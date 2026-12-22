@@ -59,6 +59,7 @@ async fn main() {
         store: Arc::new(Mutex::new(store)),
         notifier,
         approval_base: std::env::var("MUSECUTOR_APPROVAL_BASE").unwrap_or_default(),
+        issuer: None,
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
