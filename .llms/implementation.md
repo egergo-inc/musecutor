@@ -33,6 +33,9 @@
   - Executor channel and HTTP command route are tracked by issues #15 and #12
   - Executor verification core is `musecutor-executor` library target
   - Audit entries render as one JSON line each
+  - Client core is `musecutor-client` library target
+  - Client private keys live only in the client process
+  - Client request types duplicate the server shape until protocol owns them
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`

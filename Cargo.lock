@@ -791,6 +791,15 @@ dependencies = [
 [[package]]
 name = "musecutor-client"
 version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "ml-dsa",
+ "musecutor-protocol",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "musecutor-executor"
