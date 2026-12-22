@@ -118,6 +118,7 @@
   - ML-DSA-65 JWS signing uses empty context string
   - Ed25519 verification uses strict verification
   - Claims JSON is decoded only after both signatures verify
+  - `jti` is 16 random bytes, unpadded base64url, generated at approval
   - Both signature halves are always evaluated, even when the first fails
   - Verification timing does not reveal which signature half failed
 - Proof of possession
