@@ -795,6 +795,13 @@ version = "0.1.0"
 [[package]]
 name = "musecutor-executor"
 version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ml-dsa",
+ "musecutor-protocol",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "musecutor-protocol"
