@@ -10,3 +10,4 @@ description = "Shared protocol types and verification for musecutor"
 workspace = true
 
 [dependencies]
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }

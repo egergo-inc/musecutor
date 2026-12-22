@@ -77,6 +77,12 @@
   - ML-KEM token authentication
     - Rejected because encapsulation does not authenticate the approver
     - Rejected because anyone can encapsulate to a public key
+- ML-DSA implementation risk
+  - RustCrypto `ml-dsa` has never been independently audited
+  - Exact version pin prevents silent implementation changes
+  - Known-answer fixtures detect output changes on version bumps
+  - Ed25519 signature remains required if ML-DSA verification is flawed
+  - ML-DSA signature remains required if Ed25519 verification is flawed
 - Residual classical links
   - Public TLS certificate authentication is classical
   - Hybrid TLS key exchange can protect confidentiality

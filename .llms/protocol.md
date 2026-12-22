@@ -38,6 +38,7 @@
   - ML-DSA provides post-quantum authentication
   - ML-KEM is not used for token authentication
   - ML-KEM role is hybrid TLS key exchange where available
+  - ML-DSA-65 implementation is RustCrypto `ml-dsa` pinned exactly at 0.1.3
 - Token format
   - JWT claims
   - JWS General JSON Serialization
