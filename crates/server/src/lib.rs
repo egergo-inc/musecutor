@@ -1850,3 +1850,225 @@ pub mod proxy {
         }
     }
 }
+
+/// Authelia OIDC flow core for the approval UI.
+///
+/// Authorization-code flow with PKCE, `state`, and `nonce`. ID-token
+/// signature verification against Authelia JWKS and HTTP route wiring
+/// remain in issue #9; claims mapping to [`crate::ui::Principal`] is
+/// here so it is testable without a live Authelia.
+pub mod oidc {
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+
+    use crate::ui::Principal;
+
+    /// OIDC client configuration. The client secret is configuration,
+    /// never recorded in the repo.
+    #[derive(Clone, Debug)]
+    pub struct OidcConfig {
+        /// Issuer base URL, e.g. `https://authelia.egergo.com`.
+        pub issuer: String,
+        /// Client identifier registered in Authelia.
+        pub client_id: String,
+        /// Redirect URI registered in Authelia.
+        pub redirect_uri: String,
+    }
+
+    /// One in-flight authorization request.
+    #[derive(Clone, Debug)]
+    pub struct AuthRequest {
+        /// CSRF state value to compare on callback.
+        pub state: String,
+        /// Nonce to compare in the ID token.
+        pub nonce: String,
+        /// PKCE code verifier, sent only to the token endpoint.
+        pub code_verifier: String,
+        /// Authorization URL to redirect the browser to.
+        pub authorize_url: String,
+    }
+
+    fn random_token() -> Result<String, String> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|err| err.to_string())?;
+        Ok(Base64UrlUnpadded::encode_string(&bytes))
+    }
+
+    fn url_encode(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(char::from(byte));
+                }
+                _ => {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+        }
+        out
+    }
+
+    /// Start an authorization-code flow with PKCE S256.
+    ///
+    /// `fresh_second_factor` adds `prompt=login` and `acr_values`
+    /// requesting two-factor authentication, for sudo approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the OS RNG fails.
+    pub fn begin_auth(
+        config: &OidcConfig,
+        fresh_second_factor: bool,
+    ) -> Result<AuthRequest, String> {
+        let state = random_token()?;
+        let nonce = random_token()?;
+        let code_verifier = random_token()?;
+        let challenge = Base64UrlUnpadded::encode_string(&Sha256::digest(code_verifier.as_bytes()));
+        let mut url = format!(
+            "{}/api/oidc/authorization?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+            config.issuer.trim_end_matches('/'),
+            url_encode(&config.client_id),
+            url_encode(&config.redirect_uri),
+            url_encode("openid profile groups"),
+            url_encode(&state),
+            url_encode(&nonce),
+            url_encode(&challenge),
+        );
+        if fresh_second_factor {
+            url.push_str("&prompt=login&acr_values=");
+            url.push_str(&url_encode("urn:authelia:level:two_factor"));
+        }
+        Ok(AuthRequest {
+            state,
+            nonce,
+            code_verifier,
+            authorize_url: url,
+        })
+    }
+
+    /// ID-token claims this server consumes.
+    #[derive(Clone, Debug, Deserialize)]
+    pub struct IdTokenClaims {
+        /// Subject.
+        pub sub: String,
+        /// Audience; must contain the client identifier.
+        pub aud: serde_json::Value,
+        /// Issuer; must equal the configured issuer.
+        pub iss: String,
+        /// Expiry, Unix seconds.
+        pub exp: i64,
+        /// Nonce echoed from the authorization request.
+        pub nonce: Option<String>,
+        /// Authentication time, Unix seconds.
+        pub auth_time: Option<i64>,
+        /// Authentication methods references.
+        pub amr: Option<Vec<String>>,
+        /// Group memberships.
+        pub groups: Option<Vec<String>>,
+    }
+
+    /// Validate claims and map them to a UI principal.
+    ///
+    /// Signature verification happens before this is called; this
+    /// checks issuer, audience, expiry, and nonce, then maps
+    /// subject, groups, `auth_time`, and `amr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string naming the failed check.
+    pub fn principal_from_claims(
+        config: &OidcConfig,
+        claims: &IdTokenClaims,
+        expected_nonce: &str,
+        now: i64,
+    ) -> Result<Principal, String> {
+        if claims.iss.trim_end_matches('/') != config.issuer.trim_end_matches('/') {
+            return Err("issuer mismatch".to_owned());
+        }
+        let audience_ok = match &claims.aud {
+            serde_json::Value::String(aud) => aud == &config.client_id,
+            serde_json::Value::Array(auds) => auds
+                .iter()
+                .any(|aud| aud.as_str() == Some(&config.client_id)),
+            _ => false,
+        };
+        if !audience_ok {
+            return Err("audience mismatch".to_owned());
+        }
+        if now >= claims.exp {
+            return Err("id token expired".to_owned());
+        }
+        if claims.nonce.as_deref() != Some(expected_nonce) {
+            return Err("nonce mismatch".to_owned());
+        }
+        Ok(Principal {
+            subject: claims.sub.clone(),
+            groups: claims
+                .groups
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            auth_time: claims.auth_time.unwrap_or(0),
+            amr: claims
+                .amr
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<HashSet<_>>(),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn config() -> OidcConfig {
+            OidcConfig {
+                issuer: "https://authelia.example".to_owned(),
+                client_id: "musecutor".to_owned(),
+                redirect_uri: "https://musecutor.example/ui/callback".to_owned(),
+            }
+        }
+
+        #[test]
+        fn authorize_url_carries_pkce_state_and_nonce() {
+            let auth = begin_auth(&config(), true).unwrap();
+            assert!(auth.authorize_url.contains("code_challenge_method=S256"));
+            assert!(
+                auth.authorize_url
+                    .contains(&format!("state={}", auth.state))
+            );
+            assert!(
+                auth.authorize_url
+                    .contains(&format!("nonce={}", auth.nonce))
+            );
+            assert!(auth.authorize_url.contains("prompt=login"));
+            assert!(!auth.authorize_url.contains(&auth.code_verifier));
+        }
+
+        #[test]
+        fn claims_map_to_principal_and_reject_bad_nonce() {
+            let claims = IdTokenClaims {
+                sub: "egergo".to_owned(),
+                aud: serde_json::json!("musecutor"),
+                iss: "https://authelia.example".to_owned(),
+                exp: 1_800_000_900,
+                nonce: Some("n-1".to_owned()),
+                auth_time: Some(1_800_000_000),
+                amr: Some(vec!["totp".to_owned()]),
+                groups: Some(vec!["admins".to_owned()]),
+            };
+            let principal =
+                principal_from_claims(&config(), &claims, "n-1", 1_800_000_100).unwrap();
+            assert_eq!(principal.subject, "egergo");
+            assert!(principal.groups.contains("admins"));
+            assert!(principal_from_claims(&config(), &claims, "other", 1_800_000_100).is_err());
+        }
+    }
+}
