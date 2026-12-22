@@ -1,0 +1,225 @@
+//! Agent-VM client core: ephemeral session keys, session-request and
+//! poll proof construction.
+//!
+//! Network transport and vault-surrogate handling land with the
+//! client issues; this crate never holds the master token itself.
+
+use base64ct::{Base64UrlUnpadded, Encoding};
+use ed25519_dalek::SigningKey as EdSigningKey;
+use ml_dsa::{MlDsa65, Seed, SigningKey as MlSigningKey};
+use musecutor_protocol::pop::{ProofOfPossession, SessionSigningKey, sign_pop};
+use serde::Serialize;
+
+/// Why client construction failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientError {
+    /// Random generation failed.
+    Random,
+    /// Purpose or field validation failed.
+    Invalid,
+    /// Serialization failed.
+    Serialize,
+}
+
+/// One ephemeral session: hybrid keypair plus request identifier.
+/// Private keys live only in this process and die with it.
+pub struct Session {
+    /// Client-chosen unique request identifier; also the proof `jti`
+    /// for create and poll.
+    pub request_id: String,
+    /// Ephemeral hybrid signing key.
+    pub signing_key: SessionSigningKey,
+}
+
+impl Session {
+    /// Generate a fresh ephemeral hybrid session keypair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Random`] if the OS RNG fails.
+    pub fn generate() -> Result<Self, ClientError> {
+        let mut ed_seed = [0_u8; 32];
+        let mut ml_seed = [0_u8; 32];
+        let mut request_id = [0_u8; 16];
+        getrandom::fill(&mut ed_seed).map_err(|_| ClientError::Random)?;
+        getrandom::fill(&mut ml_seed).map_err(|_| ClientError::Random)?;
+        getrandom::fill(&mut request_id).map_err(|_| ClientError::Random)?;
+        Ok(Self {
+            request_id: Base64UrlUnpadded::encode_string(&request_id),
+            signing_key: SessionSigningKey {
+                ed25519: EdSigningKey::from_bytes(&ed_seed),
+                ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from(ml_seed)),
+            },
+        })
+    }
+}
+
+/// Session-request fields, matching the server's canonical shape.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionRequestBody {
+    /// Client-chosen unique request identifier.
+    pub request_id: String,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution is requested.
+    pub sudo: bool,
+    /// Requested TTL in seconds; `None` means the default.
+    pub ttl_secs: Option<i64>,
+    /// One-sentence purpose, shown to the approver.
+    pub purpose: String,
+    /// Unpadded base64url Ed25519 session public key.
+    pub ed25519_public_key: String,
+    /// Unpadded base64url ML-DSA-65 session public key.
+    pub ml_dsa_65_public_key: String,
+}
+
+/// Signed session request ready to POST.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionRequest {
+    /// Request fields covered by the proof.
+    pub body: SessionRequestBody,
+    /// Dual-signed proof of possession.
+    pub proof: ProofOfPossession,
+}
+
+fn nonce() -> Result<[u8; 16], ClientError> {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| ClientError::Random)?;
+    Ok(nonce)
+}
+
+/// Build a dual-signed session request for `POST /v1/session-requests`.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] on RNG, validation, or serialization failure.
+pub fn build_session_request(
+    session: &Session,
+    machine: &str,
+    user: &str,
+    sudo: bool,
+    ttl_secs: Option<i64>,
+    purpose: &str,
+    now: i64,
+) -> Result<SessionRequest, ClientError> {
+    let public = session.signing_key.verifying_key().public_key();
+    let body = SessionRequestBody {
+        request_id: session.request_id.clone(),
+        machine: machine.to_owned(),
+        user: user.to_owned(),
+        sudo,
+        ttl_secs,
+        purpose: purpose.to_owned(),
+        ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
+        ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
+    };
+    let body_json = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
+    let proof = sign_pop(
+        &session.signing_key,
+        &session.request_id,
+        "POST",
+        "/v1/session-requests",
+        &body_json,
+        now,
+        &nonce()?,
+        purpose,
+    )
+    .map_err(|_| ClientError::Invalid)?;
+    Ok(SessionRequest { body, proof })
+}
+
+/// Build a dual-signed poll proof for
+/// `POST /v1/session-requests/{request_id}/poll`.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] on RNG or validation failure.
+pub fn build_poll_proof(
+    session: &Session,
+    purpose: &str,
+    now: i64,
+) -> Result<ProofOfPossession, ClientError> {
+    sign_pop(
+        &session.signing_key,
+        &session.request_id,
+        "POST",
+        &format!("/v1/session-requests/{}/poll", session.request_id),
+        session.request_id.as_bytes(),
+        now,
+        &nonce()?,
+        purpose,
+    )
+    .map_err(|_| ClientError::Invalid)
+}
+
+/// Build a dual-signed command proof bound to the approved `jti`.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] on RNG or validation failure.
+pub fn build_command_proof(
+    session: &Session,
+    jti: &str,
+    body: &[u8],
+    purpose: &str,
+    now: i64,
+) -> Result<ProofOfPossession, ClientError> {
+    sign_pop(
+        &session.signing_key,
+        jti,
+        "POST",
+        "/v1/commands",
+        body,
+        now,
+        &nonce()?,
+        purpose,
+    )
+    .map_err(|_| ClientError::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use musecutor_protocol::pop::{MemoryNonceStore, verify_pop};
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn request_and_poll_proofs_verify() {
+        let session = Session::generate().unwrap();
+        let request = build_session_request(
+            &session,
+            "host-b",
+            "carol",
+            false,
+            None,
+            "Check the host is alive.",
+            NOW,
+        )
+        .unwrap();
+        let body_json = serde_json::to_vec(&request.body).unwrap();
+        verify_pop(
+            &session.signing_key.verifying_key(),
+            &request.proof,
+            &body_json,
+            NOW,
+            300,
+            &mut MemoryNonceStore::default(),
+        )
+        .unwrap();
+
+        let poll = build_poll_proof(&session, "Poll for approval.", NOW).unwrap();
+        verify_pop(
+            &session.signing_key.verifying_key(),
+            &poll,
+            session.request_id.as_bytes(),
+            NOW,
+            300,
+            &mut MemoryNonceStore::default(),
+        )
+        .unwrap();
+    }
+}
