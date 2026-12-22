@@ -7,13 +7,13 @@ name = "musecutor-client"
 version = "0.1.0"
 
 [[package]]
+name = "musecutor-executor"
+version = "0.1.0"
+
+[[package]]
 name = "musecutor-protocol"
 version = "0.1.0"
 
 [[package]]
 name = "musecutor-server"
-version = "0.1.0"
-
-[[package]]
-name = "musecutor-sub-executor"
 version = "0.1.0"

@@ -15,8 +15,8 @@
   - `musecutor-protocol` is a library crate
   - `crates/server` is package `musecutor-server`
   - `musecutor-server` is a binary crate for the taipei server
-  - `crates/sub-executor` is package `musecutor-sub-executor`
-  - `musecutor-sub-executor` is a binary crate for per-host execution
+  - `crates/executor` is package `musecutor-executor`
+  - `musecutor-executor` is a binary crate for per-host execution
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a binary crate for the agent-VM client
   - All packages share workspace version 0.1.0
