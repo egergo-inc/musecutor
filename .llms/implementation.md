@@ -1,8 +1,8 @@
 - Language
   - Taipei server is Rust
-  - Sub-executors are Rust
+  - Executors are Rust
   - Client is intended to be Rust
-  - Server and sub-executors share one protocol crate
+  - Server and executors share one protocol crate
   - Protocol crate owns shared types
   - Protocol crate owns JWS dual-signature signing
   - Protocol crate owns JWS dual-signature verification
@@ -105,16 +105,16 @@
   - Issuer key storage format is `undecided` (#20)
   - Issuer key backup procedure is `undecided` (#20)
   - Issuer key rotation procedure is `undecided` (#20)
-  - Issuer public-key distribution to sub-executors is `undecided` (#20)
+  - Issuer public-key distribution to executors is `undecided` (#20)
   - Master-token generation procedure is `undecided` (#20)
   - Master-token rotation procedure is `undecided` (#20)
   - Public hostname is `undecided` (#2)
   - SWAG or reverse-proxy configuration is `undecided` (#19)
   - TLS hybrid key-exchange support at the terminator is unverified (#19)
-  - Sub-executor UID is `undecided` (#21)
-  - Sub-executor systemd or container deployment is `undecided` (#21)
-  - Sub-executor audit-log format is `undecided` (#13)
-  - Sub-executor audit-log retention is `undecided` (#13)
+  - Executor UID is `undecided` (#21)
+  - Executor systemd or container deployment is `undecided` (#21)
+  - Executor audit-log format is `undecided` (#13)
+  - Executor audit-log retention is `undecided` (#13)
   - Command synchronous or asynchronous semantics are `undecided` (#14)
   - Command streaming output semantics are `undecided` (#14)
   - Command cancellation semantics are `undecided` (#14)
@@ -127,7 +127,7 @@
   - Sudo invocation mechanism is `undecided` (#14)
   - Sudo mechanism must not expose Gergo password to the client
   - First supported hosts are `undecided` (#21)
-  - Taipei sub-executor inclusion is `undecided` (#21)
+  - Taipei executor inclusion is `undecided` (#21)
 - Development rules
   - Repository is `egergo/musecutor` on GitHub
   - Repository is private

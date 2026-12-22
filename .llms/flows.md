@@ -64,26 +64,26 @@
   - Server verifies both proof-of-possession signatures
   - Server verifies nonce is not replayed
   - Server verifies purpose is present
-  - Server proxies the command to the target sub-executor
-  - Sub-executor verifies both issuer signatures again
-  - Sub-executor verifies audience equals itself
-  - Sub-executor verifies expiry
-  - Sub-executor verifies session-key binding
-  - Sub-executor verifies both proof-of-possession signatures again
-  - Sub-executor verifies nonce is not replayed
-  - Sub-executor enforces local policy
-  - Sub-executor may refuse sudo sessions outright
-  - Sub-executor executes the command
-  - Sub-executor writes command to audit log
-  - Sub-executor writes purpose to audit log
-  - Sub-executor writes session `jti` to audit log
+  - Server proxies the command to the target executor
+  - Executor verifies both issuer signatures again
+  - Executor verifies audience equals itself
+  - Executor verifies expiry
+  - Executor verifies session-key binding
+  - Executor verifies both proof-of-possession signatures again
+  - Executor verifies nonce is not replayed
+  - Executor enforces local policy
+  - Executor may refuse sudo sessions outright
+  - Executor executes the command
+  - Executor writes command to audit log
+  - Executor writes purpose to audit log
+  - Executor writes session `jti` to audit log
 - Revocation flow
   - Gergo revokes a session in the UI
   - Server flips the registry record status to revoked
   - Proxy refuses later commands for that `jti`
   - Short expiry bounds sessions that are not revoked
   - Issuer-key epoch bump is the emergency revocation mechanism
-  - Issuer-key rotation requires updating every sub-executor
+  - Issuer-key rotation requires updating every executor
 - Denial and spam flow
   - Denial is as easy as approval in the UI
   - Denied requests cannot be approved later

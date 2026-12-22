@@ -110,4 +110,4 @@
   - Registry record must match JWT session-key binding exactly
   - Registry record must match JWT expiry exactly
   - Session proof of possession is required
-  - Sub-executor local policy must allow the session
+  - Executor local policy must allow the session
