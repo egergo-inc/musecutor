@@ -1,0 +1,92 @@
+- Session request flow
+  - Client generates an ephemeral hybrid session keypair
+  - Ephemeral private keys stay in the agent VM
+  - Ephemeral private keys are deleted at expiry
+  - Client sends `POST /v1/session-requests`
+  - Request carries the vault-substituted master token
+  - Request body contains machine
+  - Request body contains user
+  - Request body contains sudo flag
+  - Request body contains requested TTL
+  - Request body contains one-sentence purpose
+  - Request body contains session public keys
+  - Request is dual-signed by the session private keys
+  - Server verifies the master token hash
+  - Server verifies both session signatures
+  - Server enforces allowed machines
+  - Server enforces allowed users
+  - Server enforces TTL caps
+  - Server enforces sudo TTL cap
+  - Server rate-limits session requests
+  - Server allows one pending request at a time
+  - Pending request expires after approximately 5 minutes
+  - Server stores the pending request
+  - Server sends the Discord request ping
+- Approval flow
+  - Gergo opens the approval link
+  - UI authenticates Gergo through OIDC
+  - UI shows machine
+  - UI shows user
+  - UI shows sudo flag
+  - UI shows TTL
+  - UI shows one-sentence purpose
+  - UI shows session-key fingerprint
+  - Gergo can approve as requested
+  - Gergo can narrow TTL
+  - Gergo can turn sudo off
+  - Gergo can deny
+  - Widening scope requires a new request
+  - Sudo approval requires fresh second factor
+  - Approval generates `jti` on the server
+  - Approval writes the approved-session registry record
+  - Approval mints the dual-signed JWT
+  - Approval transition, registry insertion, and minting are one transaction
+  - Server sends the Discord mint ping
+- Poll flow
+  - Client polls with the master token
+  - Poll is dual-signed by the session private keys
+  - Server returns pending status before approval
+  - Server returns denied status after denial
+  - Server returns expired status after pending expiry
+  - Server returns the JWT after approval
+  - Leaked master token alone cannot use the returned JWT
+  - Returned JWT is bound to the ephemeral session private keys
+- Command flow
+  - Client creates a one-sentence purpose for the command
+  - Client dual-signs the proof-of-possession payload
+  - Client sends JWT to the host-a server
+  - Client sends proof of possession to the host-a server
+  - Client sends command body to the host-a server
+  - Server verifies both issuer signatures
+  - Server verifies registry record exists
+  - Server verifies registry record is active
+  - Server verifies registry record matches JWT exactly
+  - Server verifies both proof-of-possession signatures
+  - Server verifies nonce is not replayed
+  - Server verifies purpose is present
+  - Server proxies the command to the target sub-executor
+  - Sub-executor verifies both issuer signatures again
+  - Sub-executor verifies audience equals itself
+  - Sub-executor verifies expiry
+  - Sub-executor verifies session-key binding
+  - Sub-executor verifies both proof-of-possession signatures again
+  - Sub-executor verifies nonce is not replayed
+  - Sub-executor enforces local policy
+  - Sub-executor may refuse sudo sessions outright
+  - Sub-executor executes the command
+  - Sub-executor writes command to audit log
+  - Sub-executor writes purpose to audit log
+  - Sub-executor writes session `jti` to audit log
+- Revocation flow
+  - Gergo revokes a session in the UI
+  - Server flips the registry record status to revoked
+  - Proxy refuses later commands for that `jti`
+  - Short expiry bounds sessions that are not revoked
+  - Issuer-key epoch bump is the emergency revocation mechanism
+  - Issuer-key rotation requires updating every sub-executor
+- Denial and spam flow
+  - Denial is as easy as approval in the UI
+  - Denied requests cannot be approved later
+  - Denial starts a cooldown before another request
+  - Rate limiting bounds approval spam
+  - One pending request bounds approval fatigue

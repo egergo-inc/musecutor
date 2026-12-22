@@ -1,0 +1,85 @@
+- Security invariants
+  - Standing master token cannot execute
+  - Session creation always requires Gergo approval
+  - Public API cannot mint
+  - Public API cannot assert approval
+  - Execution requires signed JWT
+  - Execution requires active approved registry record
+  - Execution requires session proof of possession
+  - Scope cannot widen after approval
+  - Purpose is mandatory accountability text
+  - Purpose truth is not machine-verifiable
+  - Host-a holds no SSH private keys to target hosts
+  - Sub-executor does not trust server-asserted scope without token verification
+- Compromise levels
+  - Master-token leak
+    - Attacker can create session requests
+    - Attacker can poll session requests
+    - Attacker cannot execute
+    - Attacker cannot approve
+    - Main impact is approval spam
+  - Issuer-key leak alone
+    - Attacker can mint validly signed JWTs
+    - Attacker has no approved registry record
+    - Proxy refuses unapproved `jti`
+    - Sub-executor refuses direct connections outside the host-a server channel
+    - Main impact is inert forged tokens
+  - Database write alone
+    - Attacker can insert an approved registry record
+    - Attacker cannot forge issuer signatures
+    - Proxy and sub-executor reject the unsigned or wrongly signed token
+    - Main impact is inert registry records
+  - Database read alone
+    - Attacker learns session metadata
+    - Attacker does not learn ephemeral session private keys
+    - Attacker does not learn issuer private keys from the database
+    - Main impact is metadata disclosure
+  - Full host-a server RCE
+    - Attacker reaches issuer keys
+    - Attacker reaches approved-session registry
+    - Attacker reaches proxy identity
+    - Attacker can mint arbitrary sessions
+    - Recovery requires issuer-key rotation on every sub-executor
+    - This is the accepted cost of merging coordinator and session manager
+  - Host-a root compromise
+    - Server separation does not survive host root compromise
+    - Recovery requires host recovery and issuer-key rotation
+  - OIDC provider compromise
+    - Attacker may impersonate Gergo in the approval UI
+    - Sudo fresh-factor checks reduce session-hijack impact
+    - Recovery requires OIDC provider credential and session revocation
+  - Approved-session misuse
+    - Approval does not prevent misuse inside the approved scope
+    - Mitigation is narrow machine scope
+    - Mitigation is narrow user scope
+    - Mitigation is explicit sudo flag
+    - Mitigation is short TTL
+    - Mitigation is per-command purpose
+    - Mitigation is audit logging
+    - Mitigation is registry revocation
+    - Mitigation is sub-executor local policy
+- Rejected alternatives
+  - Host-a SSH jump host
+    - Rejected because stored SSH keys would make host-a a skeleton key
+  - Separate coordinator and session manager
+    - Rejected as too paranoid for this home system
+    - Rejected because shared-store mailbox protocol adds its own bug surface
+    - Rejected because host-a root collapses the separation anyway
+  - Registry-only sessions
+    - Rejected because database write alone would execute
+    - Rejected because sub-executors would trust server-asserted scope
+  - Token-only sessions
+    - Rejected because revocation needs the registry
+    - Rejected because unapproved mints need registry refusal
+  - PASETO
+    - Rejected because no discussed version specifies ML-DSA hybrid signatures
+    - Rejected because a custom version would be nonstandard
+  - ML-KEM token authentication
+    - Rejected because encapsulation does not authenticate the approver
+    - Rejected because anyone can encapsulate to a public key
+- Residual classical links
+  - Public TLS certificate authentication is classical
+  - Hybrid TLS key exchange can protect confidentiality
+  - OIDC provider approval authentication is classical or symmetric
+  - Master token is symmetric
+  - Registry and audit metadata are not post-quantum protected
