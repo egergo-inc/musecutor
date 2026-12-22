@@ -95,6 +95,12 @@
   - Pull requests are relatively small
   - Pull requests address a single issue
   - Pull requests are understandable in isolation
+  - Pull requests are always squash-merged
+  - The pull request title and description become the squash commit message
+  - Every pull request description is written to stand alone as that commit message
+  - Every pull request description states why the change exists
+  - Every pull request description states what changed
+  - Every pull request description states how the change was verified
   - Every code change updates affected `.llms/` sections in the same change
   - Code changes remain uncommitted until Gergo says to commit
   - Ansible playbooks are prepared by Muse and run by Gergo
