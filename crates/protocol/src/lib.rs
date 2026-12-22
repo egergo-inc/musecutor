@@ -10,3 +10,5 @@
 /// The pinned ML-DSA implementation, re-exported so every component uses
 /// exactly the version the protocol crate was tested against.
 pub use ml_dsa;
+
+pub mod types;

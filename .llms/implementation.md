@@ -29,6 +29,11 @@
   - Protocol library contains crate documentation only
   - Protocol library re-exports pinned `ml-dsa` as `musecutor_protocol::ml_dsa`
   - Protocol library wraps no ML-DSA operation yet
+  - Protocol types live in `crates/protocol/src/types.rs`
+  - Protocol dependency `serde` uses derive feature
+  - Protocol dependency `sha2` is pinned exactly at 0.11.3
+  - Protocol dependency `base64ct` is pinned exactly at 1.8.3
+  - Protocol dev-dependency `serde_json` covers serialization round-trip tests
   - `Cargo.lock` is committed
   - `/target` is gitignored
 - Toolchain and lints
