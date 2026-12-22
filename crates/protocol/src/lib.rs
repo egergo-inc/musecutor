@@ -12,4 +12,5 @@
 pub use ml_dsa;
 
 pub mod jws;
+pub mod pop;
 pub mod types;

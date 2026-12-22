@@ -77,6 +77,10 @@
   - ML-KEM token authentication
     - Rejected because encapsulation does not authenticate the approver
     - Rejected because anyone can encapsulate to a public key
+- Proof-of-possession strictness
+  - Purpose is inside both signatures, not beside them
+  - Replay recording happens only for fully valid proofs
+  - Stale proofs are rejected before execution
 - JWS verifier strictness
   - RFC 7515 at-least-one-signature default is overridden
   - Duplicate algorithm entries are rejected
