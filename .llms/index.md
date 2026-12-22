@@ -1,0 +1,24 @@
+- Purpose
+  - Describe the developed executor code precisely enough to verify it against this description
+  - Describe the developed executor code precisely enough to fully reproduce it from this description
+- Format
+  - Every file in `.llms/` contains only unordered dashed lists
+  - Nested dashed items refine their parent item
+  - Each item states one verifiable fact, rule, interface, invariant, or decision
+  - Undecided items are explicitly marked `undecided`
+  - Implemented behavior and intended behavior are explicitly distinguished
+- Maintenance rule
+  - Every code change updates the affected `.llms/` sections in the same change
+  - A code change is incomplete while `.llms/` still describes the previous behavior
+  - Refactors update module, file, dependency, and data-flow items even when external behavior is unchanged
+  - Tests are described with the behavior they verify
+- Files
+  - `architecture.md` describes components, trust boundaries, storage, and deployment shape
+  - `protocol.md` describes credentials, token format, signatures, claims, and verification policy
+  - `flows.md` describes session request, approval, polling, command execution, revocation, and expiry flows
+  - `security.md` describes compromise levels, invariants, and rejected alternatives
+  - `implementation.md` describes language, crates, client integration, and open implementation details
+- Current status
+  - Design decided on 2026-12-22
+  - Implementation not started
+  - This directory is the seed description to move into the code repository root when implementation starts

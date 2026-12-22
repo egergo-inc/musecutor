@@ -1,0 +1,113 @@
+- Master token
+  - One static token
+  - Vault-substituted on public HTTPS egress
+  - Client never receives the real token value
+  - Client receives an `hsurr:` surrogate
+  - Surrogate is sent as `Authorization: Bearer <surrogate>`
+  - Sentinel swaps surrogate for real token only on approved egress to the registered host
+  - Master token can create session requests
+  - Master token can poll session requests
+  - Master token cannot execute commands
+  - Master token cannot approve sessions
+  - Server stores master token only as a hash
+- Scope
+  - Scope is exactly `machine`
+  - Scope is exactly `user`
+  - Scope is exactly `sudo`
+  - No finer capability bits are included
+  - Expiry is credential mechanics, not scope
+  - `jti` is credential mechanics, not scope
+  - Session-key binding is credential mechanics, not scope
+- Session lifetime
+  - Default TTL is 30 minutes
+  - Maximum TTL is 2 hours
+  - Sudo TTL is capped at 30 minutes
+  - Sudo cap applies regardless of requested TTL
+  - No refresh token exists
+  - Renewal requires a new request
+  - Renewal requires a new approval
+  - Idle timeout is `undecided`
+- Asymmetric cryptography
+  - Issuer signatures use Ed25519
+  - Issuer signatures use ML-DSA-65
+  - Both issuer signatures are required
+  - Ephemeral session signatures use Ed25519
+  - Ephemeral session signatures use ML-DSA-65
+  - Both session signatures are required
+  - Combination rule is AND, never OR
+  - ML-DSA provides post-quantum authentication
+  - ML-KEM is not used for token authentication
+  - ML-KEM role is hybrid TLS key exchange where available
+- Token format
+  - JWT claims
+  - JWS General JSON Serialization
+  - Exactly two signature entries
+  - One signature entry uses `alg: EdDSA`
+  - One signature entry uses `alg: ML-DSA-65`
+  - ML-DSA JOSE registration is RFC 9964
+  - Compact JWS is not used
+  - Composite-`alg` draft format is not used
+  - Token size is approximately 5 KB JSON
+  - Token transport uses POST bodies
+- Token claims
+  - `iss` identifies the issuer
+  - `aud` identifies the target machine
+  - `machine` identifies the target machine
+  - `user` identifies the Unix user
+  - `sudo` is a boolean
+  - `iat` is issued-at time
+  - `exp` is expiry time
+  - `jti` is the unique token identifier
+  - `cnf` binds the token to the ephemeral session key
+  - Purpose is not enforced scope
+- `jti`
+  - Server generates `jti` at approval time
+  - Client does not choose `jti`
+  - `jti` is random
+  - `jti` has at least 128 bits of randomness or is a UUID
+  - Registry record uses the same `jti`
+  - JWT carries the same `jti`
+  - Knowing `jti` alone grants no authority
+- Hybrid session-key binding
+  - Binding covers the Ed25519 public key
+  - Binding covers the ML-DSA-65 public key
+  - Exact `cnf` thumbprint construction is `undecided`
+  - Construction must be specified once in the protocol crate
+  - Verifiers must not improvise the construction
+- Verifier policy
+  - Exactly two signature entries are required
+  - EdDSA entry must use the expected issuer `kid`
+  - ML-DSA-65 entry must use the expected issuer `kid`
+  - Both signatures must verify over the same payload
+  - Single-signature tokens are rejected
+  - Unprotected headers are rejected
+  - `jku` header parameter is rejected
+  - `x5u` header parameter is rejected
+  - `jwk` header parameter is rejected
+  - `crit` extensions are rejected
+  - Claims are checked only after both signatures pass
+  - No algorithm negotiation exists
+  - No signature fallback exists
+- Proof of possession
+  - Session request is dual-signed by the ephemeral session private keys
+  - Poll request is dual-signed by the ephemeral session private keys
+  - Every command request is dual-signed by the ephemeral session private keys
+  - Command proof payload contains `jti`
+  - Command proof payload contains method
+  - Command proof payload contains path
+  - Command proof payload contains body SHA-384 hash
+  - Command proof payload contains issued-at time
+  - Command proof payload contains nonce
+  - Command proof payload contains one-sentence purpose
+  - Replayed nonce is rejected
+  - Missing purpose is rejected
+  - Empty purpose is rejected
+- Execution authorization
+  - Valid dual-signed JWT is required
+  - Active approved-session registry record is required
+  - Registry record must match JWT `jti` exactly
+  - Registry record must match JWT scope exactly
+  - Registry record must match JWT session-key binding exactly
+  - Registry record must match JWT expiry exactly
+  - Session proof of possession is required
+  - Sub-executor local policy must allow the session
