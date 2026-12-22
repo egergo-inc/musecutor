@@ -40,6 +40,7 @@
   - ID-token JWKS verification and UI route wiring are tracked by issue #9
   - Command route is `POST /v1/commands`
   - Verified commands are acknowledged, not executed, until the executor channel lands
+  - Approval page renders through `minijinja` 3.1.0 with HTML auto-escaping
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
