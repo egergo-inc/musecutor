@@ -13,7 +13,7 @@
     - Issuer signing keys
     - SQLite store
     - Approved-session registry
-  - Sub-executor
+  - Executor
     - One instance per target host
     - Rust implementation
     - Authoritative token and proof-of-possession verification
@@ -28,10 +28,10 @@
     - Polls for approval
     - Sends commands with purpose summaries
 - Topology
-  - Host-a server plus per-host sub-executors
+  - Host-a server plus per-host executors
   - Host-a does not SSH-jump to target hosts
   - Host-a holds no SSH private keys to target hosts
-  - Sub-executors accept connections only from the host-a server over an authenticated channel
+  - Executors accept connections only from the host-a server over an authenticated channel
   - Authenticated channel mechanism is `undecided` between mTLS and equivalent
 - Server routes
   - Public API routes accept master-token session requests

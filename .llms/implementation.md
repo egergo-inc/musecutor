@@ -1,19 +1,59 @@
 - Language
   - Host-a server is Rust
-  - Sub-executors are Rust
+  - Executors are Rust
   - Client is intended to be Rust
-  - Server and sub-executors share one protocol crate
+  - Server and executors share one protocol crate
   - Protocol crate owns shared types
   - Protocol crate owns JWS dual-signature signing
   - Protocol crate owns JWS dual-signature verification
   - Protocol crate owns verifier policy
   - Protocol crate owns purpose validation
 - Workspace shape
-  - `protocol` crate is shared
-  - `server` crate implements the host-a server
-  - `sub-executor` crate implements per-host execution
-  - `client` crate implements the agent-VM client
-  - Exact crate names are `undecided` (#3)
+  - Workspace root `Cargo.toml` uses resolver 3
+  - Workspace members live under `crates/`
+  - `crates/protocol` is package `musecutor-protocol`
+  - `musecutor-protocol` is a library crate
+  - `crates/server` is package `musecutor-server`
+  - `musecutor-server` is a binary crate for the host-a server
+  - `crates/executor` is package `musecutor-executor`
+  - `musecutor-executor` is a binary crate for per-host execution
+  - `crates/client` is package `musecutor-client`
+  - `musecutor-client` is a binary crate for the agent-VM client
+  - All packages share workspace version 0.1.0
+  - All packages use Rust edition 2024
+  - All packages declare rust-version 1.100
+  - No package is publishable to crates.io
+  - Binary crates do not depend on `musecutor-protocol` yet
+  - Binary crates gain the protocol dependency in the first change that uses it
+  - Skeleton binaries have empty `main` functions
+  - Skeleton protocol library contains crate documentation only
+  - `Cargo.lock` is committed
+  - `/target` is gitignored
+- Toolchain and lints
+  - `rust-toolchain.toml` pins channel 1.100.1
+  - Toolchain profile is minimal
+  - Toolchain components are clippy and rustfmt
+  - Workspace lint forbids unsafe code
+  - Workspace lint warns on missing documentation
+  - Workspace Clippy lints enable `all` at warn level
+  - Workspace Clippy lints enable `pedantic` at warn level
+  - CI promotes warnings to errors
+- Continuous integration
+  - Workflow file is `.github/workflows/ci.yml`
+  - Workflow runs on pushes to `main`
+  - Workflow runs on pull requests
+  - Workflow permissions are contents read only
+  - Superseded workflow runs on the same ref are cancelled
+  - Workflow job runs on `ubuntu-latest`
+  - Workflow uses `actions/checkout@v6`
+  - Workflow uses `actions-rust-lang/setup-rust-toolchain@v2`
+  - Toolchain action reads `rust-toolchain.toml`
+  - Workflow runs `cargo fmt --all --check`
+  - Workflow runs Clippy on the workspace with all targets and all features
+  - Workflow runs Clippy with `--locked`
+  - Workflow runs Clippy with warnings denied
+  - Workflow runs `cargo test` on the workspace with all features
+  - Workflow runs tests with `--locked`
 - ML-DSA implementation options
   - RustCrypto `ml-dsa` 0.1.3 was checked on 2026-12-22
   - RustCrypto `ml-dsa` is pure Rust
@@ -65,16 +105,16 @@
   - Issuer key storage format is `undecided` (#20)
   - Issuer key backup procedure is `undecided` (#20)
   - Issuer key rotation procedure is `undecided` (#20)
-  - Issuer public-key distribution to sub-executors is `undecided` (#20)
+  - Issuer public-key distribution to executors is `undecided` (#20)
   - Master-token generation procedure is `undecided` (#20)
   - Master-token rotation procedure is `undecided` (#20)
   - Public hostname is `undecided` (#2)
   - reverse-proxy configuration is `undecided` (#19)
   - TLS hybrid key-exchange support at the terminator is unverified (#19)
-  - Sub-executor UID is `undecided` (#21)
-  - Sub-executor systemd or container deployment is `undecided` (#21)
-  - Sub-executor audit-log format is `undecided` (#13)
-  - Sub-executor audit-log retention is `undecided` (#13)
+  - Executor UID is `undecided` (#21)
+  - Executor systemd or container deployment is `undecided` (#21)
+  - Executor audit-log format is `undecided` (#13)
+  - Executor audit-log retention is `undecided` (#13)
   - Command synchronous or asynchronous semantics are `undecided` (#14)
   - Command streaming output semantics are `undecided` (#14)
   - Command cancellation semantics are `undecided` (#14)
@@ -87,7 +127,7 @@
   - Sudo invocation mechanism is `undecided` (#14)
   - Sudo mechanism must not expose Gergo password to the client
   - First supported hosts are `undecided` (#21)
-  - Host-a sub-executor inclusion is `undecided` (#21)
+  - Host-a executor inclusion is `undecided` (#21)
 - Development rules
   - Repository is `musecutor` on GitHub
   - Repository is private
