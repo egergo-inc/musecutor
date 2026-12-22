@@ -77,6 +77,12 @@
   - ML-KEM token authentication
     - Rejected because encapsulation does not authenticate the approver
     - Rejected because anyone can encapsulate to a public key
+- Session-request intake
+  - Unknown machines are rejected before storage
+  - Unknown users are rejected before storage
+  - Sudo TTL above 30 minutes is rejected, not clamped
+  - Tampering with any request field invalidates the proof
+  - Create and poll proof nonces are replay-checked against SQLite
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs
@@ -86,8 +92,6 @@
   - Duplicate algorithm entries are rejected
   - Header parameters cannot redirect key selection
   - Strict Ed25519 verification rejects weak-key and malleability cases
-  - Both signature halves are always evaluated, even when the first fails
-  - Verification timing does not reveal which signature half failed
 - Hybrid key binding
   - Domain separation prevents thumbprint reuse in another protocol
   - Algorithm labels prevent key-position confusion
