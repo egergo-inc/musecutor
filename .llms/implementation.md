@@ -17,7 +17,10 @@
   - `musecutor-server` is a binary crate for the host-a server
   - `musecutor-server` also exposes a library crate for server core logic
   - Server core lives in `crates/server/src/lib.rs`
-  - Server core has no HTTP routing yet
+  - Server HTTP routing uses `axum` 0.8.9 on `tokio` 1.55.0
+  - Public routes are `POST /v1/session-requests` and `POST /v1/session-requests/{request_id}/poll`
+  - Server binary reads bind, database path, master-token hash, and allowlists from environment
+  - Container hardening is deployment work tracked by issue #19
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`

@@ -36,6 +36,8 @@
 - Server routes
   - Public API routes accept master-token session requests
   - Public API routes accept master-token session polls
+  - Poll proof is dual-signed against the stored session keys
+  - Poll proof body hash covers the request identifier bytes
   - Public API routes accept JWT plus proof-of-possession command requests
   - UI routes require OIDC authentication
   - No public API route can mint a token
@@ -63,10 +65,9 @@
   - SQLite store on host-a
   - Pending session requests are stored
   - Pending request lifetime is 5 minutes
+  - Denial cooldown is 5 minutes
   - Create rate limit is one attempt per 10 seconds
-  - Multiple pending requests may exist
-  - Requestor IP is stored with each session request
-  - Seen proof nonces are stored in SQLite
+  - One pending request exists at a time
   - Approved-session registry records are stored
   - Registry record key is `jti`
   - Registry record contains approved request hash

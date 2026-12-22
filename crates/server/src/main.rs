@@ -1,6 +1,64 @@
-//! Host-a server: session requests, approval UI, registry, and command proxy.
+//! Host-a server binary: public session-request API.
 //!
-//! Skeleton binary only. Behaviour lands with the issues assigned to this
-//! crate's milestone; see the pinned roadmap issue.
+//! Configuration comes from the environment:
+//! `MUSECUTOR_BIND`, `MUSECUTOR_DB`, `MUSECUTOR_MASTER_TOKEN_SHA384_HEX`,
+//! `MUSECUTOR_ALLOWED_MACHINES`, and `MUSECUTOR_ALLOWED_USERS`
+//! (comma-separated allowlists).
 
-fn main() {}
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use musecutor_server::http::{AppState, router};
+use musecutor_server::{Config, Store};
+
+fn env_list(name: &str) -> HashSet<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_hash_hex(text: &str) -> Option<[u8; 48]> {
+    if text.len() != 96 {
+        return None;
+    }
+    let mut out = [0_u8; 48];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[tokio::main]
+async fn main() {
+    let bind = std::env::var("MUSECUTOR_BIND").unwrap_or_else(|_| "127.0.0.1:8125".to_owned());
+    let db = PathBuf::from(
+        std::env::var("MUSECUTOR_DB").unwrap_or_else(|_| "musecutor.sqlite3".to_owned()),
+    );
+    let hash_hex = std::env::var("MUSECUTOR_MASTER_TOKEN_SHA384_HEX")
+        .expect("MUSECUTOR_MASTER_TOKEN_SHA384_HEX must be set");
+    let config = Config {
+        master_token_sha384: parse_hash_hex(&hash_hex)
+            .expect("master token hash must be 96 hex characters"),
+        allowed_machines: env_list("MUSECUTOR_ALLOWED_MACHINES"),
+        allowed_users: env_list("MUSECUTOR_ALLOWED_USERS"),
+    };
+    let store = Store::open(&db).expect("open session-request store");
+    let app = router(AppState {
+        config: Arc::new(config),
+        store: Arc::new(Mutex::new(store)),
+    });
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .expect("bind public API");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("serve public API");
+}
