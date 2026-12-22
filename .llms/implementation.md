@@ -36,6 +36,8 @@
   - Client core is `musecutor-client` library target
   - Client private keys live only in the client process
   - Client request types duplicate the server shape until protocol owns them
+  - OIDC flow core is `musecutor_server::oidc`
+  - ID-token JWKS verification and UI route wiring are tracked by issue #9
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
