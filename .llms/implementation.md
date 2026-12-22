@@ -38,6 +38,8 @@
   - Client request types duplicate the server shape until protocol owns them
   - OIDC flow core is `musecutor_server::oidc`
   - ID-token JWKS verification and UI route wiring are tracked by issue #9
+  - Command route is `POST /v1/commands`
+  - Verified commands are acknowledged, not executed, until the executor channel lands
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
