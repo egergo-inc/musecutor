@@ -77,6 +77,11 @@
   - ML-KEM token authentication
     - Rejected because encapsulation does not authenticate the approver
     - Rejected because anyone can encapsulate to a public key
+- Hybrid key binding
+  - Domain separation prevents thumbprint reuse in another protocol
+  - Algorithm labels prevent key-position confusion
+  - Length prefixes prevent boundary ambiguity
+  - Both public keys are required inputs to the thumbprint
 - ML-DSA implementation risk
   - RustCrypto `ml-dsa` has never been independently audited
   - Exact version pin prevents silent implementation changes
