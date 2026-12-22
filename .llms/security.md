@@ -10,7 +10,7 @@
   - Purpose is mandatory accountability text
   - Purpose truth is not machine-verifiable
   - Taipei holds no SSH private keys to target hosts
-  - Sub-executor does not trust server-asserted scope without token verification
+  - Executor does not trust server-asserted scope without token verification
 - Compromise levels
   - Master-token leak
     - Attacker can create session requests
@@ -22,12 +22,12 @@
     - Attacker can mint validly signed JWTs
     - Attacker has no approved registry record
     - Proxy refuses unapproved `jti`
-    - Sub-executor refuses direct connections outside the taipei server channel
+    - Executor refuses direct connections outside the taipei server channel
     - Main impact is inert forged tokens
   - Database write alone
     - Attacker can insert an approved registry record
     - Attacker cannot forge issuer signatures
-    - Proxy and sub-executor reject the unsigned or wrongly signed token
+    - Proxy and executor reject the unsigned or wrongly signed token
     - Main impact is inert registry records
   - Database read alone
     - Attacker learns session metadata
@@ -39,7 +39,7 @@
     - Attacker reaches approved-session registry
     - Attacker reaches proxy identity
     - Attacker can mint arbitrary sessions
-    - Recovery requires issuer-key rotation on every sub-executor
+    - Recovery requires issuer-key rotation on every executor
     - This is the accepted cost of merging coordinator and session manager
   - Taipei root compromise
     - Server separation does not survive host root compromise
@@ -57,7 +57,7 @@
     - Mitigation is per-command purpose
     - Mitigation is audit logging
     - Mitigation is registry revocation
-    - Mitigation is sub-executor local policy
+    - Mitigation is executor local policy
 - Rejected alternatives
   - Taipei SSH jump host
     - Rejected because stored SSH keys would make taipei a skeleton key
@@ -67,7 +67,7 @@
     - Rejected because taipei root collapses the separation anyway
   - Registry-only sessions
     - Rejected because database write alone would execute
-    - Rejected because sub-executors would trust server-asserted scope
+    - Rejected because executors would trust server-asserted scope
   - Token-only sessions
     - Rejected because revocation needs the registry
     - Rejected because unapproved mints need registry refusal

@@ -1,0 +1,12 @@
+[package]
+name = "musecutor-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Agent-VM client for requesting sessions and running commands"
+
+[lints]
+workspace = true
+
+[dependencies]

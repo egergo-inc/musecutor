@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/server",
+    "crates/executor",
+    "crates/client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"

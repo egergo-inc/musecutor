@@ -1,0 +1,12 @@
+[package]
+name = "musecutor-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Taipei server: session requests, approval UI, registry, and command proxy"
+
+[lints]
+workspace = true
+
+[dependencies]
