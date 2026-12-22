@@ -11,4 +11,5 @@
 /// exactly the version the protocol crate was tested against.
 pub use ml_dsa;
 
+pub mod jws;
 pub mod types;

@@ -33,7 +33,9 @@
   - Protocol dependency `serde` uses derive feature
   - Protocol dependency `sha2` is pinned exactly at 0.11.3
   - Protocol dependency `base64ct` is pinned exactly at 1.8.3
-  - Protocol dev-dependency `serde_json` covers serialization round-trip tests
+  - Protocol dependency `serde_json` handles JWS and claims JSON
+  - Protocol dependency `ed25519-dalek` is pinned exactly at 3.0.0
+  - JWS signing and verification live in `crates/protocol/src/jws.rs`
   - `Cargo.lock` is committed
   - `/target` is gitignored
 - Toolchain and lints
