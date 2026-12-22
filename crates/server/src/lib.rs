@@ -231,6 +231,73 @@ pub struct Store {
     last_create_attempt: Option<i64>,
 }
 
+/// Versioned schema migrations, applied in order. The database
+/// `user_version` pragma records the applied version; each migration
+/// runs in its own transaction. Never edit a shipped migration;
+/// append a new one.
+const MIGRATIONS: &[&str] = &[
+    // v1: session requests, approved-session registry, seen nonces.
+    "CREATE TABLE IF NOT EXISTS session_requests (
+        request_id TEXT PRIMARY KEY,
+        machine TEXT NOT NULL,
+        user TEXT NOT NULL,
+        sudo INTEGER NOT NULL,
+        ttl_secs INTEGER NOT NULL,
+        purpose TEXT NOT NULL,
+        ed25519_public_key BLOB NOT NULL,
+        ml_dsa_65_public_key BLOB NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        denied_at INTEGER,
+        requestor_ip TEXT
+    );
+    CREATE TABLE IF NOT EXISTS approved_sessions (
+        jti TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL UNIQUE,
+        request_hash BLOB NOT NULL,
+        machine TEXT NOT NULL,
+        user TEXT NOT NULL,
+        sudo INTEGER NOT NULL,
+        cnf_thumbprint TEXT NOT NULL,
+        ed25519_public_key BLOB NOT NULL,
+        ml_dsa_65_public_key BLOB NOT NULL,
+        token TEXT NOT NULL,
+        status TEXT NOT NULL,
+        issued_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS seen_nonces (
+        jti TEXT NOT NULL,
+        nonce BLOB NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (jti, nonce)
+    );",
+];
+
+fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
+    let current: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| ServerError::Store)?;
+    let current = usize::try_from(current).map_err(|_| ServerError::Store)?;
+    if current > MIGRATIONS.len() {
+        return Err(ServerError::Store);
+    }
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.transaction().map_err(|_| ServerError::Store)?;
+        tx.execute_batch(migration)
+            .map_err(|_| ServerError::Store)?;
+        tx.pragma_update(
+            None,
+            "user_version",
+            i64::try_from(index + 1).unwrap_or(i64::MAX),
+        )
+        .map_err(|_| ServerError::Store)?;
+        tx.commit().map_err(|_| ServerError::Store)?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Open or create the store at `path`.
     ///
@@ -253,46 +320,8 @@ impl Store {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, ServerError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS session_requests (
-                request_id TEXT PRIMARY KEY,
-                machine TEXT NOT NULL,
-                user TEXT NOT NULL,
-                sudo INTEGER NOT NULL,
-                ttl_secs INTEGER NOT NULL,
-                purpose TEXT NOT NULL,
-                ed25519_public_key BLOB NOT NULL,
-                ml_dsa_65_public_key BLOB NOT NULL,
-                status TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL,
-                denied_at INTEGER,
-                requestor_ip TEXT
-            );
-            CREATE TABLE IF NOT EXISTS approved_sessions (
-                jti TEXT PRIMARY KEY,
-                request_id TEXT NOT NULL UNIQUE,
-                request_hash BLOB NOT NULL,
-                machine TEXT NOT NULL,
-                user TEXT NOT NULL,
-                sudo INTEGER NOT NULL,
-                cnf_thumbprint TEXT NOT NULL,
-                ed25519_public_key BLOB NOT NULL,
-                ml_dsa_65_public_key BLOB NOT NULL,
-                token TEXT NOT NULL,
-                status TEXT NOT NULL,
-                issued_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS seen_nonces (
-                jti TEXT NOT NULL,
-                nonce BLOB NOT NULL,
-                seen_at INTEGER NOT NULL,
-                PRIMARY KEY (jti, nonce)
-            );",
-        )
-        .map_err(|_| ServerError::Store)?;
+    fn init(mut conn: Connection) -> Result<Self, ServerError> {
+        migrate(&mut conn)?;
         Ok(Self {
             conn,
             last_create_attempt: None,
@@ -2146,5 +2175,30 @@ pub mod oidc {
             assert!(principal.groups.contains("admins"));
             assert!(principal_from_claims(&config(), &claims, "other", 1_800_000_100).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrations_apply_and_are_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        // Reopening an up-to-date database is a no-op.
+        migrate(&mut conn).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3);
     }
 }
