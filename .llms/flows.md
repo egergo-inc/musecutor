@@ -64,6 +64,8 @@
   - Server verifies both proof-of-possession signatures
   - Server verifies nonce is not replayed
   - Server verifies purpose is present
+  - Server verifies proof freshness
+  - Server verifies body hash matches the received body
   - Server proxies the command to the target executor
   - Executor verifies both issuer signatures again
   - Executor verifies audience equals itself
@@ -71,6 +73,8 @@
   - Executor verifies session-key binding
   - Executor verifies both proof-of-possession signatures again
   - Executor verifies nonce is not replayed
+  - Executor verifies proof freshness
+  - Executor verifies body hash matches the received body
   - Executor enforces local policy
   - Executor may refuse sudo sessions outright
   - Executor executes the command
