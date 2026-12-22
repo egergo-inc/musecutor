@@ -947,6 +947,9 @@ pub mod http {
         pub notifier: Option<Arc<dyn crate::notify::Notifier>>,
         /// Base URL for approval links.
         pub approval_base: String,
+        /// Issuer verifying key for command verification, once
+        /// configured.
+        pub issuer: Option<Arc<musecutor_protocol::jws::IssuerVerifyingKey>>,
     }
 
     /// Poll request body: dual-signed proof against the stored keys.
@@ -1049,12 +1052,72 @@ pub mod http {
         }
     }
 
+    /// Command request body: capability token, proof, and command.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CommandBody {
+        /// Dual-signed capability token.
+        pub token: String,
+        /// Dual-signed proof of possession.
+        pub proof: musecutor_protocol::pop::ProofOfPossession,
+        /// Command payload, forwarded to the executor verbatim.
+        pub command: serde_json::Value,
+    }
+
+    async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+        let Some(issuer) = &state.issuer else {
+            return error_response(ServerError::Store);
+        };
+        let Ok(parsed) = serde_json::from_slice::<CommandBody>(&body) else {
+            return error_response(ServerError::Malformed);
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let Ok(command_json) = serde_json::to_vec(&parsed.command) else {
+            return error_response(ServerError::Malformed);
+        };
+        let result = {
+            let mut store = state.store.lock().expect("store mutex poisoned");
+            crate::proxy::verify_command(
+                &mut store,
+                issuer,
+                &crate::proxy::CommandRequest {
+                    token: &parsed.token,
+                    proof: &parsed.proof,
+                    method: "POST",
+                    path: "/v1/commands",
+                    body: &command_json,
+                },
+                now,
+            )
+        };
+        match result {
+            // Executor forwarding lands with the authenticated
+            // channel (#15); until then a verified command is
+            // acknowledged with its claims and not executed.
+            Ok(claims) => (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "verified": true,
+                    "machine": claims.scope.machine,
+                    "user": claims.scope.user,
+                    "sudo": claims.scope.sudo,
+                    "jti": claims.jti,
+                })),
+            )
+                .into_response(),
+            Err(err) => error_response(err),
+        }
+    }
+
     /// Build the public API router. No route can mint a token or assert
     /// approval; approval and command routes land in later issues.
     pub fn router(state: AppState) -> Router {
         Router::new()
             .route("/v1/session-requests", post(create))
             .route("/v1/session-requests/{request_id}/poll", post(poll))
+            .route("/v1/commands", post(command))
             .with_state(state)
     }
 
@@ -1074,6 +1137,7 @@ pub mod http {
                 store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
                 notifier: None,
                 approval_base: "https://musecutor.example".to_owned(),
+                issuer: None,
             };
             let app = router(state);
             let body = serde_json::to_string(&request(false, None)).unwrap();
