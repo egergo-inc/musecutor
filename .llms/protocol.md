@@ -26,7 +26,7 @@
   - No refresh token exists
   - Renewal requires a new request
   - Renewal requires a new approval
-  - Idle timeout is `undecided`
+  - Idle timeout is `undecided` (#12)
 - Asymmetric cryptography
   - Issuer signatures use Ed25519
   - Issuer signatures use ML-DSA-65
@@ -61,6 +61,13 @@
   - `jti` is the unique token identifier
   - `cnf` binds the token to the ephemeral session key
   - Purpose is not enforced scope
+  - Claims type is `musecutor_protocol::types::Claims`
+  - Scope type is `musecutor_protocol::types::Scope`
+  - Scope fields serialize flattened into the claims object
+  - `aud` must equal `machine`
+  - `exp` must be after `iat`
+  - Required string claims must be non-empty
+  - Structural validation does not authenticate claims
 - `jti`
   - Server generates `jti` at approval time
   - Client does not choose `jti`
@@ -72,7 +79,20 @@
 - Hybrid session-key binding
   - Binding covers the Ed25519 public key
   - Binding covers the ML-DSA-65 public key
-  - Exact `cnf` thumbprint construction is `undecided`
+  - `cnf` object carries one field named `hybrid_thumbprint`
+  - `hybrid_thumbprint` is unpadded base64url
+  - Thumbprint hash is SHA-384
+  - Thumbprint input starts with domain `musecutor/hybrid-session-key/v1`
+  - Thumbprint input separates domain and labels with zero bytes
+  - Thumbprint input includes label `Ed25519`
+  - Thumbprint input includes big-endian u32 Ed25519 key length
+  - Thumbprint input includes raw 32-byte Ed25519 public key
+  - Thumbprint input includes label `ML-DSA-65`
+  - Thumbprint input includes big-endian u32 ML-DSA-65 key length
+  - Thumbprint input includes raw 1,952-byte ML-DSA-65 public key
+  - Thumbprint output is 48 bytes
+  - Thumbprint base64url form is 64 characters
+  - Swapping either public key changes the thumbprint
   - Construction must be specified once in the protocol crate
   - Verifiers must not improvise the construction
 - Verifier policy
