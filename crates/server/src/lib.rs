@@ -468,6 +468,29 @@ impl Store {
         Ok(stored)
     }
 
+    /// The current pending request, if any, applying expiry first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn pending_request(&mut self, now: i64) -> Result<Option<StoredRequest>, ServerError> {
+        self.expire_pending(now)?;
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT request_id FROM session_requests
+                 WHERE status = 'pending' ORDER BY created_at LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ServerError::Store)?;
+        match id {
+            Some(id) => self.get_request(&id, now),
+            None => Ok(None),
+        }
+    }
+
     /// Mark a pending request denied. Approval is not implemented in
     /// this layer.
     ///
@@ -534,7 +557,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    const NOW: i64 = 1_700_000_000;
+    pub(crate) const NOW: i64 = 1_700_000_000;
     pub(crate) const TOKEN: &str = "master-token-for-tests";
 
     pub(crate) fn config() -> Config {
@@ -831,6 +854,360 @@ pub mod http {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+}
+
+/// Approval UI core: principal checks, sessions, CSRF, and actions.
+///
+/// OIDC transport (#9) produces [`ui::Principal`] values; minting and
+/// the registry (#10) consume [`ui::ApprovalIntent`].
+pub mod ui {
+    use std::collections::{HashMap, HashSet};
+
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use musecutor_protocol::types::HybridPublicKey;
+
+    use crate::{RequestStatus, ServerError, Store, StoredRequest};
+
+    /// Application session lifetime in seconds.
+    pub const SESSION_TTL_SECS: i64 = 15 * 60;
+    /// Maximum age of second-factor authentication for sudo approval.
+    pub const SUDO_FRESH_AUTH_SECS: i64 = 5 * 60;
+    /// Group required for approval access.
+    pub const ADMIN_GROUP: &str = "admins";
+
+    /// Authenticated principal from the OIDC layer.
+    #[derive(Clone, Debug)]
+    pub struct Principal {
+        /// Subject identifier.
+        pub subject: String,
+        /// Group memberships.
+        pub groups: HashSet<String>,
+        /// Authentication time, Unix seconds.
+        pub auth_time: i64,
+        /// Authentication method references, e.g. `pwd`, `totp`, `webauthn`.
+        pub amr: HashSet<String>,
+    }
+
+    impl Principal {
+        fn is_admin(&self) -> bool {
+            self.groups.contains(ADMIN_GROUP)
+        }
+
+        fn has_fresh_second_factor(&self, now: i64) -> bool {
+            now - self.auth_time <= SUDO_FRESH_AUTH_SECS
+                && (self.amr.contains("totp")
+                    || self.amr.contains("webauthn")
+                    || self.amr.contains("mfa"))
+        }
+    }
+
+    /// One application session.
+    #[derive(Clone, Debug)]
+    pub struct Session {
+        /// Authenticated principal.
+        pub principal: Principal,
+        /// CSRF token required on action POSTs.
+        pub csrf_token: String,
+        /// Expiry time, Unix seconds.
+        pub expires_at: i64,
+    }
+
+    /// In-memory application sessions.
+    #[derive(Default)]
+    pub struct Sessions {
+        by_token: HashMap<String, Session>,
+    }
+
+    fn random_token() -> Result<String, ServerError> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| ServerError::Store)?;
+        Ok(Base64UrlUnpadded::encode_string(&bytes))
+    }
+
+    impl Sessions {
+        /// Create a session for an admin principal. Returns the cookie
+        /// value and the `Set-Cookie` header value.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`ServerError::Unauthorized`] for non-admins.
+        pub fn create(
+            &mut self,
+            principal: Principal,
+            now: i64,
+        ) -> Result<(String, String), ServerError> {
+            if !principal.is_admin() {
+                return Err(ServerError::Unauthorized);
+            }
+            let token = random_token()?;
+            let session = Session {
+                principal,
+                csrf_token: random_token()?,
+                expires_at: now + SESSION_TTL_SECS,
+            };
+            self.by_token.insert(token.clone(), session);
+            let cookie = format!(
+                "musecutor_session={token}; Secure; HttpOnly; SameSite=Lax; Path=/ui; Max-Age={SESSION_TTL_SECS}"
+            );
+            Ok((token, cookie))
+        }
+
+        /// Look up a live session by cookie value.
+        #[must_use]
+        pub fn get(&self, token: &str, now: i64) -> Option<&Session> {
+            self.by_token
+                .get(token)
+                .filter(|session| session.expires_at > now && session.principal.is_admin())
+        }
+    }
+
+    fn escape_html(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    /// Hybrid session-key fingerprint shown to the approver.
+    #[must_use]
+    pub fn fingerprint(request: &StoredRequest) -> String {
+        let ed: [u8; 32] = request
+            .ed25519_public_key
+            .clone()
+            .try_into()
+            .unwrap_or([0; 32]);
+        let ml: [u8; 1952] = request
+            .ml_dsa_65_public_key
+            .clone()
+            .try_into()
+            .unwrap_or([0; 1952]);
+        HybridPublicKey {
+            ed25519: ed,
+            ml_dsa_65: Box::new(ml),
+        }
+        .thumbprint()
+        .to_base64url()
+    }
+
+    /// Render the pending-request approval page.
+    #[must_use]
+    pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
+        format!(
+            "<!doctype html><title>Approve session</title>\
+             <h1>Approve session</h1><dl>\
+             <dt>Machine</dt><dd>{}</dd>\
+             <dt>User</dt><dd>{}</dd>\
+             <dt>Sudo</dt><dd>{}</dd>\
+             <dt>TTL seconds</dt><dd>{}</dd>\
+             <dt>Purpose</dt><dd>{}</dd>\
+             <dt>Session key fingerprint</dt><dd>{}</dd></dl>\
+             <form method=\"post\" action=\"/ui/requests/{}/approve\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{}\"></label>\
+             <label>Sudo <input name=\"sudo\" type=\"checkbox\"{}></label>\
+             <button type=\"submit\">Approve</button></form>\
+             <form method=\"post\" action=\"/ui/requests/{}/deny\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <button type=\"submit\">Deny</button></form>",
+            escape_html(&request.machine),
+            escape_html(&request.user),
+            request.sudo,
+            request.ttl_secs,
+            escape_html(&request.purpose),
+            fingerprint(request),
+            escape_html(&request.request_id),
+            escape_html(csrf_token),
+            request.ttl_secs,
+            if request.sudo { " checked" } else { "" },
+            escape_html(&request.request_id),
+            escape_html(csrf_token),
+        )
+    }
+
+    /// A validated approval, possibly narrowed. Minting consumes this.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ApprovalIntent {
+        /// Request being approved.
+        pub request_id: String,
+        /// Effective TTL after narrowing.
+        pub ttl_secs: i64,
+        /// Effective sudo flag after narrowing.
+        pub sudo: bool,
+    }
+
+    fn check_csrf(session: &Session, presented: &str) -> Result<(), ServerError> {
+        let mut diff = session.csrf_token.len() ^ presented.len();
+        for (a, b) in session.csrf_token.bytes().zip(presented.bytes()) {
+            diff |= usize::from(a ^ b);
+        }
+        if diff == 0 {
+            Ok(())
+        } else {
+            Err(ServerError::Unauthorized)
+        }
+    }
+
+    /// Validate an approve action: CSRF, pending state, narrowing only,
+    /// and fresh second factor when the effective scope has sudo.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for CSRF failure, non-pending request,
+    /// widening, or missing fresh second factor.
+    pub fn approve(
+        store: &mut Store,
+        session: &Session,
+        csrf: &str,
+        request_id: &str,
+        ttl_secs: i64,
+        sudo: bool,
+        now: i64,
+    ) -> Result<ApprovalIntent, ServerError> {
+        check_csrf(session, csrf)?;
+        let request = store
+            .get_request(request_id, now)?
+            .ok_or(ServerError::Malformed)?;
+        if request.status != RequestStatus::Pending {
+            return Err(ServerError::Malformed);
+        }
+        if ttl_secs <= 0 || ttl_secs > request.ttl_secs || (sudo && !request.sudo) {
+            return Err(ServerError::Policy);
+        }
+        if sudo && !session.principal.has_fresh_second_factor(now) {
+            return Err(ServerError::Unauthorized);
+        }
+        Ok(ApprovalIntent {
+            request_id: request_id.to_owned(),
+            ttl_secs,
+            sudo,
+        })
+    }
+
+    /// Apply a deny action after CSRF validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for CSRF failure or storage failure.
+    pub fn deny(
+        store: &mut Store,
+        session: &Session,
+        csrf: &str,
+        request_id: &str,
+        now: i64,
+    ) -> Result<bool, ServerError> {
+        check_csrf(session, csrf)?;
+        store.deny_request(request_id, now)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::tests::{NOW, TOKEN, config, request};
+
+        fn principal(groups: &[&str], amr: &[&str], auth_time: i64) -> Principal {
+            Principal {
+                subject: "carol".to_owned(),
+                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+                auth_time,
+                amr: amr.iter().map(|a| (*a).to_owned()).collect(),
+            }
+        }
+
+        fn store_with_pending(sudo: bool) -> Store {
+            let mut store = Store::in_memory().unwrap();
+            store
+                .create_request(&config(), TOKEN, &request(sudo, None), None, NOW)
+                .unwrap();
+            store
+        }
+
+        #[test]
+        fn sessions_require_admins_and_set_cookie_flags() {
+            let mut sessions = Sessions::default();
+            assert_eq!(
+                sessions.create(principal(&["users"], &["pwd"], NOW), NOW),
+                Err(ServerError::Unauthorized)
+            );
+            let (token, cookie) = sessions
+                .create(principal(&["admins"], &["pwd"], NOW), NOW)
+                .unwrap();
+            assert!(cookie.contains("Secure"));
+            assert!(cookie.contains("HttpOnly"));
+            assert!(cookie.contains("SameSite=Lax"));
+            assert!(sessions.get(&token, NOW).is_some());
+            assert!(sessions.get(&token, NOW + SESSION_TTL_SECS + 1).is_none());
+        }
+
+        #[test]
+        fn approve_narrows_but_never_widens() {
+            let mut store = store_with_pending(true);
+            let mut sessions = Sessions::default();
+            let (token, _) = sessions
+                .create(principal(&["admins"], &["pwd", "totp"], NOW), NOW)
+                .unwrap();
+            let session = sessions.get(&token, NOW).unwrap().clone();
+            let intent = approve(
+                &mut store,
+                &session,
+                &session.csrf_token.clone(),
+                "req-1",
+                900,
+                false,
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(intent.ttl_secs, 900);
+            assert!(!intent.sudo);
+            assert_eq!(
+                approve(
+                    &mut store,
+                    &session,
+                    &session.csrf_token.clone(),
+                    "req-1",
+                    7200,
+                    true,
+                    NOW,
+                ),
+                Err(ServerError::Policy)
+            );
+            assert_eq!(
+                approve(&mut store, &session, "wrong", "req-1", 900, false, NOW),
+                Err(ServerError::Unauthorized)
+            );
+        }
+
+        #[test]
+        fn sudo_approval_requires_fresh_second_factor() {
+            let mut store = store_with_pending(true);
+            let mut sessions = Sessions::default();
+            let (token, _) = sessions
+                .create(principal(&["admins"], &["pwd"], NOW), NOW)
+                .unwrap();
+            let session = sessions.get(&token, NOW).unwrap().clone();
+            assert_eq!(
+                approve(
+                    &mut store,
+                    &session,
+                    &session.csrf_token.clone(),
+                    "req-1",
+                    1800,
+                    true,
+                    NOW,
+                ),
+                Err(ServerError::Unauthorized)
+            );
+        }
+
+        #[test]
+        fn page_shows_scope_purpose_and_fingerprint() {
+            let mut store = store_with_pending(false);
+            let pending = store.pending_request(NOW).unwrap().unwrap();
+            let page = render_pending(&pending, "csrf-1");
+            assert!(page.contains("host-b"));
+            assert!(page.contains("Check host-b uptime"));
+            assert!(page.contains(&fingerprint(&pending)));
         }
     }
 }

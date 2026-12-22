@@ -21,6 +21,11 @@
   - Public routes are `POST /v1/session-requests` and `POST /v1/session-requests/{request_id}/poll`
   - Server binary reads bind, database path, master-token hash, and allowlists from environment
   - Container hardening is deployment work tracked by issue #19
+  - Approval UI core lives in `musecutor_server::ui`
+  - Application sessions are in-memory with 15-minute lifetime
+  - Session and CSRF tokens are 32 random bytes from `getrandom` 0.4.4
+  - OIDC transport is tracked by issue #9
+  - Minting and registry are tracked by issue #10
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`

@@ -83,6 +83,8 @@
   - Sudo TTL above 30 minutes is rejected, not clamped
   - Tampering with any request field invalidates the proof
   - Error responses carry only a coarse error code
+  - Approval page HTML-escapes request fields
+  - CSRF comparison does not early-exit on first differing byte
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs
