@@ -4,4 +4,9 @@
 //! signing and verification, verifier policy, proof-of-possession payloads,
 //! and purpose validation shared by the server, executors, and client.
 //! It intentionally contains no behaviour yet; each piece lands with its
-//! own issue and tests.
+//! own issue and tests. The ML-DSA implementation dependency is pinned
+//! here and exercised by known-answer tests before any API wraps it.
+
+/// The pinned ML-DSA implementation, re-exported so every component uses
+/// exactly the version the protocol crate was tested against.
+pub use ml_dsa;

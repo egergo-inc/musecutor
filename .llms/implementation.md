@@ -26,7 +26,9 @@
   - Binary crates do not depend on `musecutor-protocol` yet
   - Binary crates gain the protocol dependency in the first change that uses it
   - Skeleton binaries have empty `main` functions
-  - Skeleton protocol library contains crate documentation only
+  - Protocol library contains crate documentation only
+  - Protocol library re-exports pinned `ml-dsa` as `musecutor_protocol::ml_dsa`
+  - Protocol library wraps no ML-DSA operation yet
   - `Cargo.lock` is committed
   - `/target` is gitignored
 - Toolchain and lints
@@ -54,19 +56,52 @@
   - Workflow runs Clippy with warnings denied
   - Workflow runs `cargo test` on the workspace with all features
   - Workflow runs tests with `--locked`
-- ML-DSA implementation options
-  - RustCrypto `ml-dsa` 0.1.3 was checked on 2026-12-22
-  - RustCrypto `ml-dsa` is pure Rust
-  - RustCrypto `ml-dsa` supports ML-DSA-65
-  - RustCrypto `ml-dsa` passes ACVP vectors according to checked sources
-  - RustCrypto `ml-dsa` passes Wycheproof vectors according to checked sources
-  - RustCrypto `ml-dsa` README warns it has never been independently audited
-  - `aws-lc-rs` offers stable ML-DSA APIs over AWS-LC according to checked sources
-  - `aws-lc-rs` has a FIPS path according to checked sources
-  - `aws-lc-rs` requires a C toolchain in the build
-  - Crate choice is `undecided` (#4)
-  - Chosen crate version must be pinned exactly
-  - Test vectors must be revalidated on any crate bump
+- ML-DSA implementation
+  - Chosen crate is RustCrypto `ml-dsa`
+  - Chosen version is pinned exactly as `=0.1.3`
+  - Dependency lives in `musecutor-protocol`
+  - Dependency uses default features disabled
+  - Dependency enables `alloc`
+  - Dependency enables `zeroize`
+  - Dependency does not enable `getrandom` yet
+  - Dependency does not enable `pkcs8` yet
+  - `ml-dsa` 0.1.3 is pure Rust
+  - `ml-dsa` 0.1.3 supports ML-DSA-65
+  - `ml-dsa` 0.1.3 test suite includes NIST ACVP vectors
+  - `ml-dsa` 0.1.3 test suite includes Wycheproof vectors
+  - `ml-dsa` README warns it has never been independently audited
+  - Pure Rust keeps one build toolchain for server, executors, and client
+  - Seed-based signing keys match the intended 32-byte private-key storage
+  - Deterministic signing API enables byte-exact known-answer tests
+  - Context-string API matches FIPS 204 signing and verification
+  - Hybrid Ed25519 requirement bounds an ML-DSA implementation failure
+  - `aws-lc-rs` 1.20.0 was checked on 2026-12-22
+  - `aws-lc-rs` ML-DSA APIs are stable
+  - `aws-lc-rs` has a FIPS-validated module path
+  - `aws-lc-rs` requires compiling C and assembly through `aws-lc-sys`
+  - `aws-lc-rs` was not chosen because FIPS validation is not required here
+  - `aws-lc-rs` was not chosen because the C build is avoidable complexity here
+  - `libcrux-ml-dsa` 0.0.13 was checked on 2026-12-22
+  - `libcrux-ml-dsa` formally verifies arithmetic, NTT, and serialization code
+  - `libcrux-ml-dsa` formal verification does not cover the entire signer
+  - `libcrux-ml-dsa` 0.0.x API is not stable
+  - `fips204` 0.5.2 was checked on 2026-12-22
+  - `fips204` is pure Rust without unsafe code
+  - `fips204` makes no independent-audit claim
+  - `fips204` 0.5.2 cross-checked the committed known-answer fixtures byte for byte
+  - Known-answer seed is bytes 0 through 31
+  - Known-answer message is `musecutor ML-DSA-65 known-answer test`
+  - Known-answer context is empty
+  - Known-answer public-key fixture is `crates/protocol/tests/fixtures/ml_dsa_65_pk.bin`
+  - Known-answer signature fixture is `crates/protocol/tests/fixtures/ml_dsa_65_sig.bin`
+  - Known-answer tests verify key generation
+  - Known-answer tests verify deterministic signing
+  - Known-answer tests verify signature verification
+  - Known-answer tests verify tampered-message rejection
+  - Known-answer tests verify wrong-context rejection
+  - Any `ml-dsa` version bump requires revalidating the known-answer fixtures
+  - Any `ml-dsa` version bump requires checking the changelog for security fixes
+  - Any `ml-dsa` version bump requires checking audit status again
 - ML-DSA-65 sizes
   - Public key is 1,952 bytes
   - Signature is 3,309 bytes
