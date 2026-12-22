@@ -109,6 +109,17 @@
   - Claims are checked only after both signatures pass
   - No algorithm negotiation exists
   - No signature fallback exists
+  - Protected header contains exactly `alg`, `kid`, and `typ`
+  - Protected header `typ` is `JWT`
+  - Signature entry contains exactly `protected` and `signature`
+  - Token object contains exactly `payload` and `signatures`
+  - Unknown fields anywhere in the token are rejected
+  - Signing input is ASCII `protected.payload` per signature entry
+  - ML-DSA-65 JWS signing uses empty context string
+  - Ed25519 verification uses strict verification
+  - Claims JSON is decoded only after both signatures verify
+  - Both signature halves are always evaluated, even when the first fails
+  - Verification timing does not reveal which signature half failed
 - Proof of possession
   - Session request is dual-signed by the ephemeral session private keys
   - Poll request is dual-signed by the ephemeral session private keys
