@@ -54,6 +54,7 @@
   - Server returns denied status after denial
   - Server returns expired status after pending expiry
   - Server returns the JWT after approval
+  - Poll returns no token before approval or after revocation
   - Leaked master token alone cannot use the returned JWT
   - Returned JWT is bound to the ephemeral session private keys
 - Command flow
@@ -96,6 +97,6 @@
 - Denial and spam flow
   - Denial is as easy as approval in the UI
   - Denied requests cannot be approved later
-  - Denial starts a cooldown before another request
+  - Denial does not block later requests
   - Rate limiting bounds approval spam
-  - One pending request bounds approval fatigue
+  - Master-token compromise is handled by rotation, not intake limits
