@@ -37,6 +37,7 @@
   - Gergo can approve as requested
   - Gergo can narrow TTL
   - Gergo can turn sudo off
+  - Widening TTL or enabling sudo at approval is rejected
   - Gergo can deny
   - Widening scope requires a new request
   - Sudo approval requires fresh second factor
