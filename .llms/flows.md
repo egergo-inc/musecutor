@@ -11,6 +11,9 @@
   - Request body contains one-sentence purpose
   - Request body contains session public keys
   - Request is dual-signed by the session private keys
+  - Session-request proof covers canonical JSON of the request body fields
+  - Session-request proof path is `/v1/session-requests`
+  - Session-request proof identifier equals the client request identifier
   - Server verifies the master token hash
   - Server verifies both session signatures
   - Server enforces allowed machines

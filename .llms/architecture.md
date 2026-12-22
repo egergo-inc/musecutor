@@ -62,6 +62,10 @@
 - Storage
   - SQLite store on taipei
   - Pending session requests are stored
+  - Pending request lifetime is 5 minutes
+  - Denial cooldown is 5 minutes
+  - Create rate limit is one attempt per 10 seconds
+  - One pending request exists at a time
   - Approved-session registry records are stored
   - Registry record key is `jti`
   - Registry record contains approved request hash
