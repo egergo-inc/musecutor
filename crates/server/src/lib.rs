@@ -1283,13 +1283,6 @@ pub mod ui {
         }
     }
 
-    fn escape_html(text: &str) -> String {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
-
     /// Hybrid session-key fingerprint shown to the approver.
     #[must_use]
     pub fn fingerprint(request: &StoredRequest) -> String {
@@ -1311,41 +1304,45 @@ pub mod ui {
         .to_base64url()
     }
 
+    /// Approval page template, auto-escaped by minijinja.
+    const APPROVAL_TEMPLATE: &str = "<!doctype html><title>Approve session</title>\
+        <h1>Approve session</h1><dl>\
+        <dt>Machine</dt><dd>{{ machine }}</dd>\
+        <dt>User</dt><dd>{{ user }}</dd>\
+        <dt>Sudo</dt><dd>{{ sudo }}</dd>\
+        <dt>TTL seconds</dt><dd>{{ ttl_secs }}</dd>\
+        <dt>Purpose</dt><dd>{{ purpose }}</dd>\
+        <dt>Session key fingerprint</dt><dd>{{ fingerprint }}</dd>\
+        <dt>Requestor IP</dt><dd>{{ requestor_ip }}</dd></dl>\
+        <form method=\"post\" action=\"/ui/requests/{{ request_id }}/approve\">\
+        <input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_token }}\">\
+        <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{{ ttl_secs }}\"></label>\
+        <label>Sudo <input name=\"sudo\" type=\"checkbox\"{% if sudo %} checked{% endif %}></label>\
+        <button type=\"submit\">Approve</button></form>\
+        <form method=\"post\" action=\"/ui/requests/{{ request_id }}/deny\">\
+        <input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_token }}\">\
+        <button type=\"submit\">Deny</button></form>";
+
     /// Render the pending-request approval page.
     #[must_use]
     pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
-        format!(
-            "<!doctype html><title>Approve session</title>\
-             <h1>Approve session</h1><dl>\
-             <dt>Machine</dt><dd>{}</dd>\
-             <dt>User</dt><dd>{}</dd>\
-             <dt>Sudo</dt><dd>{}</dd>\
-             <dt>TTL seconds</dt><dd>{}</dd>\
-             <dt>Purpose</dt><dd>{}</dd>\
-             <dt>Session key fingerprint</dt><dd>{}</dd>\
-             <dt>Requestor IP</dt><dd>{}</dd></dl>\
-             <form method=\"post\" action=\"/ui/requests/{}/approve\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-             <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{}\"></label>\
-             <label>Sudo <input name=\"sudo\" type=\"checkbox\"{}></label>\
-             <button type=\"submit\">Approve</button></form>\
-             <form method=\"post\" action=\"/ui/requests/{}/deny\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-             <button type=\"submit\">Deny</button></form>",
-            escape_html(&request.machine),
-            escape_html(&request.user),
-            request.sudo,
-            request.ttl_secs,
-            escape_html(&request.purpose),
-            fingerprint(request),
-            escape_html(request.requestor_ip.as_deref().unwrap_or("unknown")),
-            escape_html(&request.request_id),
-            escape_html(csrf_token),
-            request.ttl_secs,
-            if request.sudo { " checked" } else { "" },
-            escape_html(&request.request_id),
-            escape_html(csrf_token),
+        let mut env = minijinja::Environment::new();
+        env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+        env.render_str(
+            APPROVAL_TEMPLATE,
+            minijinja::context!(
+                machine => &request.machine,
+                user => &request.user,
+                sudo => request.sudo,
+                ttl_secs => request.ttl_secs,
+                purpose => &request.purpose,
+                fingerprint => fingerprint(request),
+                requestor_ip => request.requestor_ip.as_deref().unwrap_or("unknown"),
+                request_id => &request.request_id,
+                csrf_token => csrf_token,
+            ),
         )
+        .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
     }
 
     /// A validated approval, possibly narrowed. Minting consumes this.
@@ -1530,6 +1527,21 @@ pub mod ui {
             assert!(page.contains("moshke"));
             assert!(page.contains("Check moshke uptime"));
             assert!(page.contains(&fingerprint(&pending)));
+            assert!(page.contains("/ui/requests/req-1/approve"));
+            assert!(page.contains("/ui/requests/req-1/deny"));
+            assert!(page.contains("csrf-1"));
+        }
+
+        #[test]
+        fn page_escapes_html_in_request_fields() {
+            let mut store = store_with_pending(false);
+            let mut pending = store.pending_request(NOW).unwrap().unwrap();
+            pending.purpose = "<script>alert(1)</script>".to_owned();
+            pending.machine = "\"><img src=x>".to_owned();
+            let page = render_pending(&pending, "csrf-1");
+            assert!(!page.contains("<script>"));
+            assert!(page.contains("&lt;script&gt;"));
+            assert!(!page.contains("\"><img"));
         }
     }
 }
