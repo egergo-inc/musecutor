@@ -134,6 +134,16 @@
   - Replayed nonce is rejected
   - Missing purpose is rejected
   - Empty purpose is rejected
+  - Purpose is single-line
+  - Purpose is at most 280 characters
+  - Proof payload serializes as JSON with exactly the seven named fields
+  - Proof signing input is domain `musecutor/pop/v1` plus zero byte plus payload JSON
+  - Body hash is SHA-384 of the exact request body
+  - Nonce is at least 16 bytes
+  - Proof freshness window is verifier-chosen maximum age
+  - Proof future clock-skew allowance is 60 seconds
+  - Nonce is recorded only after purpose, freshness, body, and both signatures pass
+  - Forged proofs cannot burn a nonce
 - Execution authorization
   - Valid dual-signed JWT is required
   - Active approved-session registry record is required
