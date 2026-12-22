@@ -52,6 +52,8 @@
   - `nonce` required
   - Admins group only
   - Short application session
+  - Application session lifetime is 15 minutes
+  - Sudo fresh-authentication window is 5 minutes
   - Session cookie uses `Secure`
   - Session cookie uses `HttpOnly`
   - Session cookie uses `SameSite=Lax`
