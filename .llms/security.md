@@ -82,6 +82,7 @@
   - Unknown users are rejected before storage
   - Sudo TTL above 30 minutes is rejected, not clamped
   - Tampering with any request field invalidates the proof
+  - Create and poll proof nonces are replay-checked against SQLite
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs

@@ -24,8 +24,6 @@ pub const MAX_TTL_SECS: i64 = 2 * 60 * 60;
 pub const SUDO_MAX_TTL_SECS: i64 = 30 * 60;
 /// Pending session-request lifetime in seconds.
 pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
-/// Cooldown after a denial before another request is accepted.
-pub const DENIAL_COOLDOWN_SECS: i64 = 5 * 60;
 /// Minimum interval between accepted create attempts.
 pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
 /// Maximum proof-of-possession age for session requests.
@@ -159,6 +157,8 @@ pub struct StoredRequest {
     pub created_at: i64,
     /// Pending expiry time, Unix seconds.
     pub expires_at: i64,
+    /// Requestor IP as seen by the server, if known.
+    pub requestor_ip: Option<String>,
 }
 
 /// Why a session request was rejected.
@@ -172,10 +172,6 @@ pub enum ServerError {
     Policy,
     /// TTL exceeds policy caps.
     Ttl,
-    /// Another request is already pending.
-    PendingExists,
-    /// Denial cooldown is still running.
-    Cooldown,
     /// Create rate limit hit.
     RateLimited,
     /// Request identifier already exists.
@@ -226,7 +222,14 @@ impl Store {
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
-                denied_at INTEGER
+                denied_at INTEGER,
+                requestor_ip TEXT
+            );
+            CREATE TABLE IF NOT EXISTS seen_nonces (
+                jti TEXT NOT NULL,
+                nonce BLOB NOT NULL,
+                seen_at INTEGER NOT NULL,
+                PRIMARY KEY (jti, nonce)
             );",
         )
         .map_err(|_| ServerError::Store)?;
@@ -234,6 +237,30 @@ impl Store {
             conn,
             last_create_attempt: None,
         })
+    }
+
+    fn record_nonce(&mut self, proof: &ProofOfPossession, now: i64) -> Result<(), ServerError> {
+        let nonce = Base64UrlUnpadded::decode_vec(&proof.payload.nonce)
+            .map_err(|_| ServerError::Malformed)?;
+        self.conn
+            .execute(
+                "DELETE FROM seen_nonces WHERE seen_at < ?1",
+                params![now - POP_MAX_AGE_SECS - 60],
+            )
+            .map_err(|_| ServerError::Store)?;
+        let inserted = self.conn.execute(
+            "INSERT INTO seen_nonces (jti, nonce, seen_at) VALUES (?1, ?2, ?3)",
+            params![proof.payload.jti, nonce, now],
+        );
+        match inserted {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(ServerError::Malformed)
+            }
+            Err(_) => Err(ServerError::Store),
+        }
     }
 
     fn expire_pending(&mut self, now: i64) -> Result<(), ServerError> {
@@ -259,6 +286,7 @@ impl Store {
         config: &Config,
         master_token: &str,
         request: &SessionRequest,
+        requestor_ip: Option<&str>,
         now: i64,
     ) -> Result<StoredRequest, ServerError> {
         if !config.master_token_ok(master_token) {
@@ -294,30 +322,7 @@ impl Store {
         let ml_bytes: [u8; 1952] = decode_key(&body.ml_dsa_65_public_key)?;
         verify_request_proof(request, &ed_bytes, &ml_bytes, now)?;
 
-        let pending: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM session_requests WHERE status = 'pending'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| ServerError::Store)?;
-        if pending > 0 {
-            return Err(ServerError::PendingExists);
-        }
-        let last_denied: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT MAX(denied_at) FROM session_requests WHERE status = 'denied'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| ServerError::Store)?;
-        if let Some(denied_at) = last_denied
-            && now - denied_at < DENIAL_COOLDOWN_SECS
-        {
-            return Err(ServerError::Cooldown);
-        }
+        self.record_nonce(&request.proof, now)?;
 
         let stored = StoredRequest {
             request_id: body.request_id.clone(),
@@ -331,13 +336,14 @@ impl Store {
             status: RequestStatus::Pending,
             created_at: now,
             expires_at: now + PENDING_EXPIRY_SECS,
+            requestor_ip: requestor_ip.map(str::to_owned),
         };
         let inserted = self.conn.execute(
             "INSERT INTO session_requests
              (request_id, machine, user, sudo, ttl_secs, purpose,
               ed25519_public_key, ml_dsa_65_public_key, status,
-              created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              created_at, expires_at, requestor_ip)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 stored.request_id,
                 stored.machine,
@@ -350,6 +356,7 @@ impl Store {
                 stored.status.as_str(),
                 stored.created_at,
                 stored.expires_at,
+                stored.requestor_ip,
             ],
         );
         match inserted {
@@ -378,7 +385,7 @@ impl Store {
             .query_row(
                 "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
                         ed25519_public_key, ml_dsa_65_public_key, status,
-                        created_at, expires_at
+                        created_at, expires_at, requestor_ip
                  FROM session_requests WHERE request_id = ?1",
                 params![request_id],
                 |row| {
@@ -395,6 +402,7 @@ impl Store {
                         status: RequestStatus::parse(&status).unwrap_or(RequestStatus::Expired),
                         created_at: row.get(9)?,
                         expires_at: row.get(10)?,
+                        requestor_ip: row.get(11)?,
                     })
                 },
             )
@@ -520,7 +528,7 @@ mod tests {
     fn creates_pending_request_and_expires_it() {
         let mut store = Store::in_memory().unwrap();
         let stored = store
-            .create_request(&config(), TOKEN, &request(false, None), NOW)
+            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
             .unwrap();
         assert_eq!(stored.ttl_secs, DEFAULT_TTL_SECS);
         assert_eq!(stored.status, RequestStatus::Pending);
@@ -535,26 +543,26 @@ mod tests {
     fn rejects_wrong_master_token_and_policy_violations() {
         let mut store = Store::in_memory().unwrap();
         assert_eq!(
-            store.create_request(&config(), "wrong", &request(false, None), NOW),
+            store.create_request(&config(), "wrong", &request(false, None), None, NOW),
             Err(ServerError::Unauthorized)
         );
         assert_eq!(
-            store.create_request(&config(), TOKEN, &request(true, Some(3600)), NOW),
+            store.create_request(&config(), TOKEN, &request(true, Some(3600)), None, NOW),
             Err(ServerError::Ttl)
         );
         let mut bad = request(false, None);
         bad.body.machine = "unknown".to_owned();
         assert_eq!(
-            store.create_request(&config(), TOKEN, &bad, NOW + 60),
+            store.create_request(&config(), TOKEN, &bad, Some("192.0.2.1"), NOW + 60),
             Err(ServerError::Policy)
         );
     }
 
     #[test]
-    fn one_pending_then_denial_cooldown() {
+    fn multiple_pending_and_no_denial_cooldown() {
         let mut store = Store::in_memory().unwrap();
         store
-            .create_request(&config(), TOKEN, &request(false, None), NOW)
+            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
             .unwrap();
         let mut second = request(false, None);
         second.body.request_id = "req-2".to_owned();
@@ -571,15 +579,13 @@ mod tests {
             &second.body.purpose,
         )
         .unwrap();
-        assert_eq!(
-            store.create_request(&config(), TOKEN, &second, NOW + 60),
-            Err(ServerError::PendingExists)
+        // A second pending request is allowed.
+        assert!(
+            store
+                .create_request(&config(), TOKEN, &second, Some("192.0.2.2"), NOW + 60)
+                .is_ok()
         );
         assert!(store.deny_request("req-1", NOW + 120).unwrap());
-        assert_eq!(
-            store.create_request(&config(), TOKEN, &second, NOW + 180),
-            Err(ServerError::Cooldown)
-        );
     }
 
     #[test]
@@ -588,7 +594,7 @@ mod tests {
         let mut req = request(false, None);
         req.body.sudo = true;
         assert_eq!(
-            store.create_request(&config(), TOKEN, &req, NOW),
+            store.create_request(&config(), TOKEN, &req, None, NOW),
             Err(ServerError::Malformed)
         );
     }

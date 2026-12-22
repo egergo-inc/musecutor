@@ -94,6 +94,6 @@
 - Denial and spam flow
   - Denial is as easy as approval in the UI
   - Denied requests cannot be approved later
-  - Denial starts a cooldown before another request
+  - Denial does not block later requests
   - Rate limiting bounds approval spam
-  - One pending request bounds approval fatigue
+  - Master-token compromise is handled by rotation, not intake limits
