@@ -13,7 +13,7 @@
   - `server` crate implements the taipei server
   - `sub-executor` crate implements per-host execution
   - `client` crate implements the agent-VM client
-  - Exact crate names are `undecided`
+  - Exact crate names are `undecided` (#3)
 - ML-DSA implementation options
   - RustCrypto `ml-dsa` 0.1.3 was checked on 2026-12-22
   - RustCrypto `ml-dsa` is pure Rust
@@ -24,7 +24,7 @@
   - `aws-lc-rs` offers stable ML-DSA APIs over AWS-LC according to checked sources
   - `aws-lc-rs` has a FIPS path according to checked sources
   - `aws-lc-rs` requires a C toolchain in the build
-  - Crate choice is `undecided`
+  - Crate choice is `undecided` (#4)
   - Chosen crate version must be pinned exactly
   - Test vectors must be revalidated on any crate bump
 - ML-DSA-65 sizes
@@ -46,8 +46,8 @@
   - Surrogate attaches only to session-request create calls
   - Surrogate attaches only to session-request poll calls
   - Surrogate does not attach to command requests
-  - Native Rust authd client is `undecided`
-  - Python shim using `dynamic_credentials.py` is `undecided`
+  - Native Rust authd client is `undecided` (#17)
+  - Python shim using `dynamic_credentials.py` is `undecided` (#17)
   - Python shim passes surrogate to Rust client on stdin if chosen
   - Surrogate never travels through argv
   - Surrogate never travels through environment variables
@@ -56,38 +56,38 @@
   - Spike proves the server receives the real master token
   - Spike proves the server does not receive the surrogate
 - Open implementation details
-  - Idle timeout is `undecided`
-  - Hybrid `cnf` thumbprint construction is `undecided`
-  - Discord webhook or channel is `undecided`
-  - Exact Discord message format is `undecided`
-  - Enrolled Authelia second factor is `undecided`
-  - Issuer key generation procedure is `undecided`
-  - Issuer key storage format is `undecided`
-  - Issuer key backup procedure is `undecided`
-  - Issuer key rotation procedure is `undecided`
-  - Issuer public-key distribution to sub-executors is `undecided`
-  - Master-token generation procedure is `undecided`
-  - Master-token rotation procedure is `undecided`
-  - Public hostname is `undecided`
-  - SWAG or reverse-proxy configuration is `undecided`
-  - TLS hybrid key-exchange support at the terminator is unverified
-  - Sub-executor UID is `undecided`
-  - Sub-executor systemd or container deployment is `undecided`
-  - Sub-executor audit-log format is `undecided`
-  - Sub-executor audit-log retention is `undecided`
-  - Command synchronous or asynchronous semantics are `undecided`
-  - Command streaming output semantics are `undecided`
-  - Command cancellation semantics are `undecided`
-  - File upload semantics are `undecided`
-  - File download semantics are `undecided`
-  - Command environment semantics are `undecided`
-  - Command working-directory semantics are `undecided`
-  - Command stdin semantics are `undecided`
-  - Command timeout semantics are `undecided`
-  - Sudo invocation mechanism is `undecided`
+  - Idle timeout is `undecided` (#12)
+  - Hybrid `cnf` thumbprint construction is `undecided` (#5)
+  - Discord webhook or channel is `undecided` (#11)
+  - Exact Discord message format is `undecided` (#11)
+  - Enrolled Authelia second factor is `undecided` (#9)
+  - Issuer key generation procedure is `undecided` (#20)
+  - Issuer key storage format is `undecided` (#20)
+  - Issuer key backup procedure is `undecided` (#20)
+  - Issuer key rotation procedure is `undecided` (#20)
+  - Issuer public-key distribution to sub-executors is `undecided` (#20)
+  - Master-token generation procedure is `undecided` (#20)
+  - Master-token rotation procedure is `undecided` (#20)
+  - Public hostname is `undecided` (#2)
+  - SWAG or reverse-proxy configuration is `undecided` (#19)
+  - TLS hybrid key-exchange support at the terminator is unverified (#19)
+  - Sub-executor UID is `undecided` (#21)
+  - Sub-executor systemd or container deployment is `undecided` (#21)
+  - Sub-executor audit-log format is `undecided` (#13)
+  - Sub-executor audit-log retention is `undecided` (#13)
+  - Command synchronous or asynchronous semantics are `undecided` (#14)
+  - Command streaming output semantics are `undecided` (#14)
+  - Command cancellation semantics are `undecided` (#14)
+  - File upload semantics are `undecided` (#14)
+  - File download semantics are `undecided` (#14)
+  - Command environment semantics are `undecided` (#14)
+  - Command working-directory semantics are `undecided` (#14)
+  - Command stdin semantics are `undecided` (#14)
+  - Command timeout semantics are `undecided` (#14)
+  - Sudo invocation mechanism is `undecided` (#14)
   - Sudo mechanism must not expose Gergo password to the client
-  - First supported hosts are `undecided`
-  - Taipei sub-executor inclusion is `undecided`
+  - First supported hosts are `undecided` (#21)
+  - Taipei sub-executor inclusion is `undecided` (#21)
 - Development rules
   - Repository is `egergo/musecutor` on GitHub
   - Repository is private
@@ -102,6 +102,14 @@
   - Every pull request description states what changed
   - Every pull request description states how the change was verified
   - Every code change updates affected `.llms/` sections in the same change
+  - Work is tracked as GitHub issues in `egergo/musecutor`
+  - One issue is one pull-request-sized unit of work
+  - Issues carry component labels and milestone assignments
+  - Milestones are M0 vault-substitution spike through M5 deployment and hardening
+  - Roadmap issue is #23 and is pinned
+  - Pull request descriptions close their issue with a closing reference
+  - Every `undecided` line in `.llms/` carries its issue number
+  - A pull request that decides an `undecided` item replaces the line with the decided fact
   - Code changes remain uncommitted until Gergo says to commit
   - Ansible playbooks are prepared by Muse and run by Gergo
   - Existing files are backed up before overwriting on Gergo systems
