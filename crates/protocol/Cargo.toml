@@ -1,0 +1,12 @@
+[package]
+name = "musecutor-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Shared protocol types and verification for musecutor"
+
+[lints]
+workspace = true
+
+[dependencies]

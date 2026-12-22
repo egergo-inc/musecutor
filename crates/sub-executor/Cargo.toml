@@ -1,0 +1,12 @@
+[package]
+name = "musecutor-sub-executor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Per-host sub-executor: verification, local policy, execution, and audit"
+
+[lints]
+workspace = true
+
+[dependencies]
