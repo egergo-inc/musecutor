@@ -31,6 +31,8 @@
   - Webhook delivery uses `ureq` 3.6.0 with JSON
   - Command-proxy verification core is `musecutor_server::proxy`
   - Executor channel and HTTP command route are tracked by issues #15 and #12
+  - Executor verification core is `musecutor-executor` library target
+  - Audit entries render as one JSON line each
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
