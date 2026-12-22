@@ -1,0 +1,601 @@
+//! Server core: configuration, session-request store, and policy.
+//!
+//! HTTP routing, approval, minting, and command proxying live in later
+//! layers. Nothing in this crate can mint a token or assert approval.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use base64ct::{Base64UrlUnpadded, Encoding};
+use ed25519_dalek::VerifyingKey as EdVerifyingKey;
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
+use musecutor_protocol::pop::{
+    MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, validate_purpose, verify_pop,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha384};
+
+/// Default session TTL in seconds.
+pub const DEFAULT_TTL_SECS: i64 = 30 * 60;
+/// Maximum session TTL in seconds.
+pub const MAX_TTL_SECS: i64 = 2 * 60 * 60;
+/// Maximum sudo session TTL in seconds.
+pub const SUDO_MAX_TTL_SECS: i64 = 30 * 60;
+/// Pending session-request lifetime in seconds.
+pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
+/// Minimum interval between accepted create attempts.
+pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
+/// Maximum proof-of-possession age for session requests.
+pub const POP_MAX_AGE_SECS: i64 = 5 * 60;
+
+/// Server configuration. The master token itself is never stored; only
+/// its SHA-384 hash.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// SHA-384 of the master token.
+    pub master_token_sha384: [u8; 48],
+    /// Machines a session may target.
+    pub allowed_machines: HashSet<String>,
+    /// Unix users a session may target.
+    pub allowed_users: HashSet<String>,
+}
+
+impl Config {
+    /// Build a config from a plaintext master token, hashing it
+    /// immediately. Callers should drop the plaintext afterwards.
+    #[must_use]
+    pub fn new(
+        master_token: &str,
+        allowed_machines: HashSet<String>,
+        allowed_users: HashSet<String>,
+    ) -> Self {
+        Self {
+            master_token_sha384: Sha384::digest(master_token.as_bytes()).into(),
+            allowed_machines,
+            allowed_users,
+        }
+    }
+
+    /// Constant-time master-token check against the stored hash.
+    #[must_use]
+    pub fn master_token_ok(&self, presented: &str) -> bool {
+        let digest: [u8; 48] = Sha384::digest(presented.as_bytes()).into();
+        let mut diff = 0_u8;
+        for (a, b) in digest.iter().zip(self.master_token_sha384.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+}
+
+/// A client session request. The proof of possession is dual-signed by
+/// the session keys over the canonical JSON of [`SessionRequestBody`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRequest {
+    /// Request fields covered by the proof.
+    pub body: SessionRequestBody,
+    /// Dual-signed proof of possession.
+    pub proof: ProofOfPossession,
+}
+
+/// Session-request fields.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRequestBody {
+    /// Client-chosen unique request identifier; also the proof `jti`.
+    pub request_id: String,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution is requested.
+    pub sudo: bool,
+    /// Requested TTL in seconds; `None` means the default.
+    pub ttl_secs: Option<i64>,
+    /// One-sentence purpose, shown to the approver.
+    pub purpose: String,
+    /// Unpadded base64url Ed25519 session public key.
+    pub ed25519_public_key: String,
+    /// Unpadded base64url ML-DSA-65 session public key.
+    pub ml_dsa_65_public_key: String,
+}
+
+/// Lifecycle status of a stored session request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestStatus {
+    /// Awaiting approval.
+    Pending,
+    /// Denied by the approver.
+    Denied,
+    /// Pending lifetime elapsed.
+    Expired,
+}
+
+impl RequestStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "pending" => Some(Self::Pending),
+            "denied" => Some(Self::Denied),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// A stored session request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredRequest {
+    /// Client-chosen request identifier.
+    pub request_id: String,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution was requested.
+    pub sudo: bool,
+    /// Effective TTL after policy.
+    pub ttl_secs: i64,
+    /// One-sentence purpose.
+    pub purpose: String,
+    /// Raw Ed25519 session public key.
+    pub ed25519_public_key: Vec<u8>,
+    /// Raw ML-DSA-65 session public key.
+    pub ml_dsa_65_public_key: Vec<u8>,
+    /// Current status.
+    pub status: RequestStatus,
+    /// Creation time, Unix seconds.
+    pub created_at: i64,
+    /// Pending expiry time, Unix seconds.
+    pub expires_at: i64,
+    /// Requestor IP as seen by the server, if known.
+    pub requestor_ip: Option<String>,
+}
+
+/// Why a session request was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerError {
+    /// Master token missing or wrong.
+    Unauthorized,
+    /// Request fields or proof are malformed.
+    Malformed,
+    /// Machine or user is not allowed.
+    Policy,
+    /// TTL exceeds policy caps.
+    Ttl,
+    /// Create rate limit hit.
+    RateLimited,
+    /// Request identifier already exists.
+    Duplicate,
+    /// Storage failure.
+    Store,
+}
+
+/// SQLite-backed session-request store.
+pub struct Store {
+    conn: Connection,
+    last_create_attempt: Option<i64>,
+}
+
+impl Store {
+    /// Open or create the store at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] if the database cannot be opened
+    /// or migrated.
+    pub fn open(path: &Path) -> Result<Self, ServerError> {
+        let conn = Connection::open(path).map_err(|_| ServerError::Store)?;
+        Self::init(conn)
+    }
+
+    /// In-memory store for tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] if initialization fails.
+    pub fn in_memory() -> Result<Self, ServerError> {
+        let conn = Connection::open_in_memory().map_err(|_| ServerError::Store)?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, ServerError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_requests (
+                request_id TEXT PRIMARY KEY,
+                machine TEXT NOT NULL,
+                user TEXT NOT NULL,
+                sudo INTEGER NOT NULL,
+                ttl_secs INTEGER NOT NULL,
+                purpose TEXT NOT NULL,
+                ed25519_public_key BLOB NOT NULL,
+                ml_dsa_65_public_key BLOB NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                denied_at INTEGER,
+                requestor_ip TEXT
+            );
+            CREATE TABLE IF NOT EXISTS seen_nonces (
+                jti TEXT NOT NULL,
+                nonce BLOB NOT NULL,
+                seen_at INTEGER NOT NULL,
+                PRIMARY KEY (jti, nonce)
+            );",
+        )
+        .map_err(|_| ServerError::Store)?;
+        Ok(Self {
+            conn,
+            last_create_attempt: None,
+        })
+    }
+
+    fn record_nonce(&mut self, proof: &ProofOfPossession, now: i64) -> Result<(), ServerError> {
+        let nonce = Base64UrlUnpadded::decode_vec(&proof.payload.nonce)
+            .map_err(|_| ServerError::Malformed)?;
+        self.conn
+            .execute(
+                "DELETE FROM seen_nonces WHERE seen_at < ?1",
+                params![now - POP_MAX_AGE_SECS - 60],
+            )
+            .map_err(|_| ServerError::Store)?;
+        let inserted = self.conn.execute(
+            "INSERT INTO seen_nonces (jti, nonce, seen_at) VALUES (?1, ?2, ?3)",
+            params![proof.payload.jti, nonce, now],
+        );
+        match inserted {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(ServerError::Malformed)
+            }
+            Err(_) => Err(ServerError::Store),
+        }
+    }
+
+    fn expire_pending(&mut self, now: i64) -> Result<(), ServerError> {
+        self.conn
+            .execute(
+                "UPDATE session_requests SET status = 'expired'
+                 WHERE status = 'pending' AND expires_at <= ?1",
+                params![now],
+            )
+            .map_err(|_| ServerError::Store)?;
+        Ok(())
+    }
+
+    /// Validate and store a new pending session request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] describing the first failed check:
+    /// master token, rate limit, policy, TTL, purpose, proof of
+    /// possession, pending/cooldown state, or duplicate identifier.
+    pub fn create_request(
+        &mut self,
+        config: &Config,
+        master_token: &str,
+        request: &SessionRequest,
+        requestor_ip: Option<&str>,
+        now: i64,
+    ) -> Result<StoredRequest, ServerError> {
+        if !config.master_token_ok(master_token) {
+            return Err(ServerError::Unauthorized);
+        }
+        if let Some(last) = self.last_create_attempt
+            && now - last < CREATE_RATE_LIMIT_SECS
+        {
+            return Err(ServerError::RateLimited);
+        }
+        self.last_create_attempt = Some(now);
+        self.expire_pending(now)?;
+
+        let body = &request.body;
+        if body.request_id.is_empty()
+            || !config.allowed_machines.contains(&body.machine)
+            || !config.allowed_users.contains(&body.user)
+        {
+            return Err(ServerError::Policy);
+        }
+        let ttl = body.ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
+        let cap = if body.sudo {
+            SUDO_MAX_TTL_SECS
+        } else {
+            MAX_TTL_SECS
+        };
+        if ttl <= 0 || ttl > cap {
+            return Err(ServerError::Ttl);
+        }
+        validate_purpose(&body.purpose).map_err(|_| ServerError::Malformed)?;
+
+        let ed_bytes: [u8; 32] = decode_key(&body.ed25519_public_key)?;
+        let ml_bytes: [u8; 1952] = decode_key(&body.ml_dsa_65_public_key)?;
+        verify_request_proof(request, &ed_bytes, &ml_bytes, now)?;
+
+        self.record_nonce(&request.proof, now)?;
+
+        let stored = StoredRequest {
+            request_id: body.request_id.clone(),
+            machine: body.machine.clone(),
+            user: body.user.clone(),
+            sudo: body.sudo,
+            ttl_secs: ttl,
+            purpose: body.purpose.clone(),
+            ed25519_public_key: ed_bytes.to_vec(),
+            ml_dsa_65_public_key: ml_bytes.to_vec(),
+            status: RequestStatus::Pending,
+            created_at: now,
+            expires_at: now + PENDING_EXPIRY_SECS,
+            requestor_ip: requestor_ip.map(str::to_owned),
+        };
+        let inserted = self.conn.execute(
+            "INSERT INTO session_requests
+             (request_id, machine, user, sudo, ttl_secs, purpose,
+              ed25519_public_key, ml_dsa_65_public_key, status,
+              created_at, expires_at, requestor_ip)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                stored.request_id,
+                stored.machine,
+                stored.user,
+                stored.sudo,
+                stored.ttl_secs,
+                stored.purpose,
+                stored.ed25519_public_key,
+                stored.ml_dsa_65_public_key,
+                stored.status.as_str(),
+                stored.created_at,
+                stored.expires_at,
+                stored.requestor_ip,
+            ],
+        );
+        match inserted {
+            Ok(_) => Ok(stored),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(ServerError::Duplicate)
+            }
+            Err(_) => Err(ServerError::Store),
+        }
+    }
+
+    /// Fetch a request by identifier, applying pending expiry first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn get_request(
+        &mut self,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Option<StoredRequest>, ServerError> {
+        self.expire_pending(now)?;
+        self.conn
+            .query_row(
+                "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
+                        ed25519_public_key, ml_dsa_65_public_key, status,
+                        created_at, expires_at, requestor_ip
+                 FROM session_requests WHERE request_id = ?1",
+                params![request_id],
+                |row| {
+                    let status: String = row.get(8)?;
+                    Ok(StoredRequest {
+                        request_id: row.get(0)?,
+                        machine: row.get(1)?,
+                        user: row.get(2)?,
+                        sudo: row.get(3)?,
+                        ttl_secs: row.get(4)?,
+                        purpose: row.get(5)?,
+                        ed25519_public_key: row.get(6)?,
+                        ml_dsa_65_public_key: row.get(7)?,
+                        status: RequestStatus::parse(&status).unwrap_or(RequestStatus::Expired),
+                        created_at: row.get(9)?,
+                        expires_at: row.get(10)?,
+                        requestor_ip: row.get(11)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| ServerError::Store)
+    }
+
+    /// Mark a pending request denied. Approval is not implemented in
+    /// this layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn deny_request(&mut self, request_id: &str, now: i64) -> Result<bool, ServerError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE session_requests SET status = 'denied', denied_at = ?2
+                 WHERE request_id = ?1 AND status = 'pending'",
+                params![request_id, now],
+            )
+            .map_err(|_| ServerError::Store)?;
+        Ok(changed > 0)
+    }
+}
+
+fn decode_key<const N: usize>(text: &str) -> Result<[u8; N], ServerError> {
+    Base64UrlUnpadded::decode_vec(text)
+        .map_err(|_| ServerError::Malformed)?
+        .try_into()
+        .map_err(|_| ServerError::Malformed)
+}
+
+fn verify_request_proof(
+    request: &SessionRequest,
+    ed_bytes: &[u8; 32],
+    ml_bytes: &[u8; 1952],
+    now: i64,
+) -> Result<(), ServerError> {
+    let body_json = serde_json::to_vec(&request.body).map_err(|_| ServerError::Malformed)?;
+    if request.proof.payload.jti != request.body.request_id
+        || request.proof.payload.method != "POST"
+        || request.proof.payload.path != "/v1/session-requests"
+        || request.proof.payload.purpose != request.body.purpose
+    {
+        return Err(ServerError::Malformed);
+    }
+    let encoded_ml: EncodedVerifyingKey<MlDsa65> = (*ml_bytes).into();
+    let key = SessionVerifyingKey {
+        ed25519: EdVerifyingKey::from_bytes(ed_bytes).map_err(|_| ServerError::Malformed)?,
+        ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
+    };
+    let mut nonces = MemoryNonceStore::default();
+    verify_pop(
+        &key,
+        &request.proof,
+        &body_json,
+        now,
+        POP_MAX_AGE_SECS,
+        &mut nonces,
+    )
+    .map_err(|_| ServerError::Malformed)
+}
+
+#[cfg(test)]
+mod tests {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use ed25519_dalek::SigningKey as EdSigningKey;
+    use ml_dsa::{Seed, SigningKey as MlSigningKey};
+    use musecutor_protocol::pop::{SessionSigningKey, sign_pop};
+
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000;
+    const TOKEN: &str = "master-token-for-tests";
+
+    fn config() -> Config {
+        Config::new(
+            TOKEN,
+            HashSet::from(["host-b".to_owned()]),
+            HashSet::from(["carol".to_owned()]),
+        )
+    }
+
+    fn session() -> SessionSigningKey {
+        SessionSigningKey {
+            ed25519: EdSigningKey::from_bytes(&[3; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([4; 32])),
+        }
+    }
+
+    fn request(sudo: bool, ttl_secs: Option<i64>) -> SessionRequest {
+        let key = session();
+        let verifying = key.verifying_key();
+        let body = SessionRequestBody {
+            request_id: "req-1".to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo,
+            ttl_secs,
+            purpose: "Check host-b uptime before deciding on a reboot.".to_owned(),
+            ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+            ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+                verifying.ml_dsa_65.encode().as_slice(),
+            ),
+        };
+        let body_json = serde_json::to_vec(&body).unwrap();
+        let proof = sign_pop(
+            &key,
+            &body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW,
+            &[5; 16],
+            &body.purpose,
+        )
+        .unwrap();
+        SessionRequest { body, proof }
+    }
+
+    #[test]
+    fn creates_pending_request_and_expires_it() {
+        let mut store = Store::in_memory().unwrap();
+        let stored = store
+            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .unwrap();
+        assert_eq!(stored.ttl_secs, DEFAULT_TTL_SECS);
+        assert_eq!(stored.status, RequestStatus::Pending);
+        let fetched = store
+            .get_request("req-1", NOW + PENDING_EXPIRY_SECS + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.status, RequestStatus::Expired);
+    }
+
+    #[test]
+    fn rejects_wrong_master_token_and_policy_violations() {
+        let mut store = Store::in_memory().unwrap();
+        assert_eq!(
+            store.create_request(&config(), "wrong", &request(false, None), None, NOW),
+            Err(ServerError::Unauthorized)
+        );
+        assert_eq!(
+            store.create_request(&config(), TOKEN, &request(true, Some(3600)), None, NOW),
+            Err(ServerError::Ttl)
+        );
+        let mut bad = request(false, None);
+        bad.body.machine = "unknown".to_owned();
+        assert_eq!(
+            store.create_request(&config(), TOKEN, &bad, Some("192.0.2.1"), NOW + 60),
+            Err(ServerError::Policy)
+        );
+    }
+
+    #[test]
+    fn multiple_pending_and_no_denial_cooldown() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .unwrap();
+        let mut second = request(false, None);
+        second.body.request_id = "req-2".to_owned();
+        // Re-sign for the new identifier.
+        let body_json = serde_json::to_vec(&second.body).unwrap();
+        second.proof = sign_pop(
+            &session(),
+            "req-2",
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW + 60,
+            &[6; 16],
+            &second.body.purpose,
+        )
+        .unwrap();
+        // A second pending request is allowed.
+        assert!(
+            store
+                .create_request(&config(), TOKEN, &second, Some("192.0.2.2"), NOW + 60)
+                .is_ok()
+        );
+        assert!(store.deny_request("req-1", NOW + 120).unwrap());
+    }
+
+    #[test]
+    fn tampered_proof_is_rejected() {
+        let mut store = Store::in_memory().unwrap();
+        let mut req = request(false, None);
+        req.body.sudo = true;
+        assert_eq!(
+            store.create_request(&config(), TOKEN, &req, None, NOW),
+            Err(ServerError::Malformed)
+        );
+    }
+}

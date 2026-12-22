@@ -15,6 +15,14 @@
   - `musecutor-protocol` is a library crate
   - `crates/server` is package `musecutor-server`
   - `musecutor-server` is a binary crate for the host-a server
+  - `musecutor-server` also exposes a library crate for server core logic
+  - Server core lives in `crates/server/src/lib.rs`
+  - Server core has no HTTP routing yet
+  - Server core cannot mint tokens or assert approval
+  - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
+  - Session requests table is `session_requests`
+  - Master token is stored only as SHA-384 hash in config
+  - Master-token comparison is constant-time over the hash
   - `crates/executor` is package `musecutor-executor`
   - `musecutor-executor` is a binary crate for per-host execution
   - `crates/client` is package `musecutor-client`
