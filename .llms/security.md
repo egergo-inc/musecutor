@@ -82,6 +82,9 @@
   - Unknown users are rejected before storage
   - Sudo TTL above 30 minutes is rejected, not clamped
   - Tampering with any request field invalidates the proof
+  - Create and poll proof nonces are replay-checked against SQLite
+  - Registry insertion and request approval flip are one transaction
+  - Revoked sessions return no token on poll
   - Error responses carry only a coarse error code
   - Approval page HTML-escapes request fields
   - CSRF comparison does not early-exit on first differing byte

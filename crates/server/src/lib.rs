@@ -9,9 +9,11 @@ use std::path::Path;
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
+use musecutor_protocol::jws::{IssuerSigningKey, sign_claims};
 use musecutor_protocol::pop::{
     MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, validate_purpose, verify_pop,
 };
+use musecutor_protocol::types::{Claims, Cnf, HybridPublicKey, Scope};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -112,6 +114,8 @@ pub enum RequestStatus {
     Denied,
     /// Pending lifetime elapsed.
     Expired,
+    /// Approved and minted.
+    Approved,
 }
 
 impl RequestStatus {
@@ -120,6 +124,7 @@ impl RequestStatus {
             Self::Pending => "pending",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Approved => "approved",
         }
     }
 
@@ -128,6 +133,7 @@ impl RequestStatus {
             "pending" => Some(Self::Pending),
             "denied" => Some(Self::Denied),
             "expired" => Some(Self::Expired),
+            "approved" => Some(Self::Approved),
             _ => None,
         }
     }
@@ -181,6 +187,44 @@ pub enum ServerError {
     Store,
 }
 
+/// Poll result: the request, plus the minted token once approved.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PollOutcome {
+    /// Stored request.
+    pub request: StoredRequest,
+    /// Dual-signed capability token, present only after approval.
+    pub token: Option<String>,
+}
+
+/// Approved-session registry record, keyed by `jti`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryRecord {
+    /// Token identifier generated at approval.
+    pub jti: String,
+    /// Approved request identifier.
+    pub request_id: String,
+    /// SHA-384 of the approved request fields.
+    pub request_hash: Vec<u8>,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution was approved.
+    pub sudo: bool,
+    /// Hybrid session-key thumbprint from the token `cnf` claim.
+    pub cnf_thumbprint: String,
+    /// Raw Ed25519 session public key.
+    pub ed25519_public_key: Vec<u8>,
+    /// Raw ML-DSA-65 session public key.
+    pub ml_dsa_65_public_key: Vec<u8>,
+    /// `active` or `revoked`.
+    pub status: String,
+    /// Mint time, Unix seconds.
+    pub issued_at: i64,
+    /// Expiry time, Unix seconds.
+    pub expires_at: i64,
+}
+
 /// SQLite-backed session-request store.
 pub struct Store {
     conn: Connection,
@@ -225,6 +269,21 @@ impl Store {
                 expires_at INTEGER NOT NULL,
                 denied_at INTEGER,
                 requestor_ip TEXT
+            );
+            CREATE TABLE IF NOT EXISTS approved_sessions (
+                jti TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL UNIQUE,
+                request_hash BLOB NOT NULL,
+                machine TEXT NOT NULL,
+                user TEXT NOT NULL,
+                sudo INTEGER NOT NULL,
+                cnf_thumbprint TEXT NOT NULL,
+                ed25519_public_key BLOB NOT NULL,
+                ml_dsa_65_public_key BLOB NOT NULL,
+                token TEXT NOT NULL,
+                status TEXT NOT NULL,
+                issued_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS seen_nonces (
                 jti TEXT NOT NULL,
@@ -425,7 +484,7 @@ impl Store {
         request_id: &str,
         proof: &ProofOfPossession,
         now: i64,
-    ) -> Result<StoredRequest, ServerError> {
+    ) -> Result<PollOutcome, ServerError> {
         if !config.master_token_ok(master_token) {
             return Err(ServerError::Unauthorized);
         }
@@ -465,7 +524,23 @@ impl Store {
         )
         .map_err(|_| ServerError::Malformed)?;
         self.record_nonce(proof, now)?;
-        Ok(stored)
+        let token = if stored.status == RequestStatus::Approved {
+            self.conn
+                .query_row(
+                    "SELECT token FROM approved_sessions
+                     WHERE request_id = ?1 AND status = 'active'",
+                    params![request_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ServerError::Store)?
+        } else {
+            None
+        };
+        Ok(PollOutcome {
+            request: stored,
+            token,
+        })
     }
 
     /// The current pending request, if any, applying expiry first.
@@ -489,6 +564,154 @@ impl Store {
             Some(id) => self.get_request(&id, now),
             None => Ok(None),
         }
+    }
+
+    /// Approve a pending request and mint its capability token:
+    /// `jti` generation, registry insertion, request status flip, and
+    /// signing happen together, so there is no approved record without
+    /// a token and no token without a record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if the request is not pending, the
+    /// intent widens the request, signing fails, or storage fails.
+    pub fn approve_and_mint(
+        &mut self,
+        intent: &crate::ui::ApprovalIntent,
+        issuer: &IssuerSigningKey,
+        iss: &str,
+        now: i64,
+    ) -> Result<(String, String), ServerError> {
+        let request = self
+            .get_request(&intent.request_id, now)?
+            .ok_or(ServerError::Malformed)?;
+        if request.status != RequestStatus::Pending
+            || intent.ttl_secs <= 0
+            || intent.ttl_secs > request.ttl_secs
+            || (intent.sudo && !request.sudo)
+        {
+            return Err(ServerError::Policy);
+        }
+        let mut jti_bytes = [0_u8; 16];
+        getrandom::fill(&mut jti_bytes).map_err(|_| ServerError::Store)?;
+        let jti = Base64UrlUnpadded::encode_string(&jti_bytes);
+        let ed: [u8; 32] = request
+            .ed25519_public_key
+            .clone()
+            .try_into()
+            .map_err(|_| ServerError::Store)?;
+        let ml: [u8; 1952] = request
+            .ml_dsa_65_public_key
+            .clone()
+            .try_into()
+            .map_err(|_| ServerError::Store)?;
+        let hybrid = HybridPublicKey {
+            ed25519: ed,
+            ml_dsa_65: Box::new(ml),
+        };
+        let cnf = Cnf::from(hybrid.thumbprint());
+        let claims = Claims {
+            iss: iss.to_owned(),
+            aud: request.machine.clone(),
+            scope: Scope {
+                machine: request.machine.clone(),
+                user: request.user.clone(),
+                sudo: intent.sudo,
+            },
+            iat: now,
+            exp: now + intent.ttl_secs,
+            jti: jti.clone(),
+            cnf: cnf.clone(),
+        };
+        let token = sign_claims(issuer, &claims).map_err(|_| ServerError::Store)?;
+        let request_hash =
+            Sha384::digest(serde_json::to_vec(&request).map_err(|_| ServerError::Store)?).to_vec();
+        let tx = self.conn.transaction().map_err(|_| ServerError::Store)?;
+        tx.execute(
+            "INSERT INTO approved_sessions
+             (jti, request_id, request_hash, machine, user, sudo,
+              cnf_thumbprint, ed25519_public_key, ml_dsa_65_public_key,
+              token, status, issued_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12)",
+            params![
+                jti,
+                request.request_id,
+                request_hash,
+                request.machine,
+                request.user,
+                intent.sudo,
+                cnf.hybrid_thumbprint,
+                request.ed25519_public_key,
+                request.ml_dsa_65_public_key,
+                token,
+                now,
+                now + intent.ttl_secs,
+            ],
+        )
+        .map_err(|_| ServerError::Store)?;
+        let changed = tx
+            .execute(
+                "UPDATE session_requests SET status = 'approved'
+                 WHERE request_id = ?1 AND status = 'pending'",
+                params![request.request_id],
+            )
+            .map_err(|_| ServerError::Store)?;
+        if changed != 1 {
+            return Err(ServerError::Policy);
+        }
+        tx.commit().map_err(|_| ServerError::Store)?;
+        Ok((jti, token))
+    }
+
+    /// Fetch a registry record by `jti`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn registry_record(&self, jti: &str) -> Result<Option<RegistryRecord>, ServerError> {
+        self.conn
+            .query_row(
+                "SELECT jti, request_id, request_hash, machine, user, sudo,
+                        cnf_thumbprint, ed25519_public_key,
+                        ml_dsa_65_public_key, status, issued_at, expires_at
+                 FROM approved_sessions WHERE jti = ?1",
+                params![jti],
+                |row| {
+                    Ok(RegistryRecord {
+                        jti: row.get(0)?,
+                        request_id: row.get(1)?,
+                        request_hash: row.get(2)?,
+                        machine: row.get(3)?,
+                        user: row.get(4)?,
+                        sudo: row.get(5)?,
+                        cnf_thumbprint: row.get(6)?,
+                        ed25519_public_key: row.get(7)?,
+                        ml_dsa_65_public_key: row.get(8)?,
+                        status: row.get(9)?,
+                        issued_at: row.get(10)?,
+                        expires_at: row.get(11)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| ServerError::Store)
+    }
+
+    /// Revoke an approved session by `jti`, effective immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn revoke(&mut self, jti: &str) -> Result<bool, ServerError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE approved_sessions SET status = 'revoked'
+                 WHERE jti = ?1 AND status = 'active'",
+                params![jti],
+            )
+            .map_err(|_| ServerError::Store)?;
+        Ok(changed > 0)
     }
 
     /// Mark a pending request denied. Approval is not implemented in
@@ -568,7 +791,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn session() -> SessionSigningKey {
+    pub(crate) fn session() -> SessionSigningKey {
         SessionSigningKey {
             ed25519: EdSigningKey::from_bytes(&[3; 32]),
             ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([4; 32])),
@@ -694,7 +917,7 @@ pub mod http {
     use musecutor_protocol::pop::ProofOfPossession;
     use serde::{Deserialize, Serialize};
 
-    use crate::{Config, ServerError, SessionRequest, Store, StoredRequest};
+    use crate::{Config, PollOutcome, ServerError, SessionRequest, Store};
 
     /// Shared HTTP state.
     #[derive(Clone)]
@@ -782,7 +1005,7 @@ pub mod http {
         let Some(token) = bearer(&headers) else {
             return error_response(ServerError::Unauthorized);
         };
-        let result: Result<StoredRequest, ServerError> = state
+        let result: Result<PollOutcome, ServerError> = state
             .store
             .lock()
             .map_err(|_| ServerError::Store)
@@ -1002,7 +1225,8 @@ pub mod ui {
              <dt>Sudo</dt><dd>{}</dd>\
              <dt>TTL seconds</dt><dd>{}</dd>\
              <dt>Purpose</dt><dd>{}</dd>\
-             <dt>Session key fingerprint</dt><dd>{}</dd></dl>\
+             <dt>Session key fingerprint</dt><dd>{}</dd>\
+             <dt>Requestor IP</dt><dd>{}</dd></dl>\
              <form method=\"post\" action=\"/ui/requests/{}/approve\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
              <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{}\"></label>\
@@ -1017,6 +1241,7 @@ pub mod ui {
             request.ttl_secs,
             escape_html(&request.purpose),
             fingerprint(request),
+            escape_html(request.requestor_ip.as_deref().unwrap_or("unknown")),
             escape_html(&request.request_id),
             escape_html(csrf_token),
             request.ttl_secs,
@@ -1209,5 +1434,78 @@ pub mod ui {
             assert!(page.contains("Check moshke uptime"));
             assert!(page.contains(&fingerprint(&pending)));
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use ed25519_dalek::SigningKey as EdSigningKey;
+    use ml_dsa::{Seed, SigningKey as MlSigningKey};
+    use musecutor_protocol::jws::{IssuerSigningKey, verify_claims};
+    use musecutor_protocol::pop::sign_pop;
+
+    use super::tests::{NOW, TOKEN, config, request, session};
+    use super::*;
+    use crate::ui::ApprovalIntent;
+
+    fn issuer() -> IssuerSigningKey {
+        IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[7; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([9; 32])),
+        }
+    }
+
+    #[test]
+    fn approve_mints_polls_and_revokes() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .unwrap();
+        let intent = ApprovalIntent {
+            request_id: "req-1".to_owned(),
+            ttl_secs: 900,
+            sudo: false,
+        };
+        let (jti, token) = store
+            .approve_and_mint(&intent, &issuer(), "musecutor", NOW)
+            .unwrap();
+        let claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
+        assert_eq!(claims.jti, jti);
+        assert_eq!(claims.exp, NOW + 900);
+        assert_eq!(claims.scope.machine, "moshke");
+
+        let record = store.registry_record(&jti).unwrap().unwrap();
+        assert_eq!(record.status, "active");
+        assert_eq!(record.cnf_thumbprint, claims.cnf.hybrid_thumbprint);
+
+        // Second approval of the same request fails.
+        assert!(
+            store
+                .approve_and_mint(&intent, &issuer(), "musecutor", NOW)
+                .is_err()
+        );
+
+        let proof = sign_pop(
+            &session(),
+            "req-1",
+            "POST",
+            "/v1/session-requests/req-1/poll",
+            b"req-1",
+            NOW,
+            &[8; 16],
+            "Poll for the approved session token.",
+        )
+        .unwrap();
+        let outcome = store
+            .poll_request(&config(), TOKEN, "req-1", &proof, NOW)
+            .unwrap();
+        assert_eq!(outcome.token.as_deref(), Some(token.as_str()));
+
+        assert!(store.revoke(&jti).unwrap());
+        assert_eq!(
+            store.registry_record(&jti).unwrap().unwrap().status,
+            "revoked"
+        );
     }
 }
