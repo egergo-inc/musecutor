@@ -47,6 +47,7 @@
   - Server sends the Discord mint ping
 - Poll flow
   - Client polls with the master token
+  - Poll route is `POST /v1/session-requests/{request_id}/poll`
   - Poll is dual-signed by the session private keys
   - Server returns pending status before approval
   - Server returns denied status after denial
@@ -94,6 +95,6 @@
 - Denial and spam flow
   - Denial is as easy as approval in the UI
   - Denied requests cannot be approved later
-  - Denial does not block later requests
+  - Denial starts a cooldown before another request
   - Rate limiting bounds approval spam
-  - Master-token compromise is handled by rotation, not intake limits
+  - One pending request bounds approval fatigue

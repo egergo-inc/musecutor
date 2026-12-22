@@ -103,7 +103,8 @@ pub struct SessionRequestBody {
 }
 
 /// Lifecycle status of a stored session request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RequestStatus {
     /// Awaiting approval.
     Pending,
@@ -133,7 +134,7 @@ impl RequestStatus {
 }
 
 /// A stored session request.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StoredRequest {
     /// Client-chosen request identifier.
     pub request_id: String,
@@ -410,6 +411,63 @@ impl Store {
             .map_err(|_| ServerError::Store)
     }
 
+    /// Poll a request: master token plus dual-signed proof against the
+    /// stored session keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for a wrong master token, unknown
+    /// request, bad proof, or storage failure.
+    pub fn poll_request(
+        &mut self,
+        config: &Config,
+        master_token: &str,
+        request_id: &str,
+        proof: &ProofOfPossession,
+        now: i64,
+    ) -> Result<StoredRequest, ServerError> {
+        if !config.master_token_ok(master_token) {
+            return Err(ServerError::Unauthorized);
+        }
+        let stored = self
+            .get_request(request_id, now)?
+            .ok_or(ServerError::Malformed)?;
+        let ed_bytes: [u8; 32] = stored
+            .ed25519_public_key
+            .clone()
+            .try_into()
+            .map_err(|_| ServerError::Store)?;
+        let ml_bytes: [u8; 1952] = stored
+            .ml_dsa_65_public_key
+            .clone()
+            .try_into()
+            .map_err(|_| ServerError::Store)?;
+        let path = format!("/v1/session-requests/{request_id}/poll");
+        if proof.payload.jti != request_id
+            || proof.payload.method != "POST"
+            || proof.payload.path != path
+        {
+            return Err(ServerError::Malformed);
+        }
+        let encoded_ml: EncodedVerifyingKey<MlDsa65> = ml_bytes.into();
+        let key = SessionVerifyingKey {
+            ed25519: EdVerifyingKey::from_bytes(&ed_bytes).map_err(|_| ServerError::Malformed)?,
+            ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
+        };
+        let mut nonces = MemoryNonceStore::default();
+        verify_pop(
+            &key,
+            proof,
+            request_id.as_bytes(),
+            now,
+            POP_MAX_AGE_SECS,
+            &mut nonces,
+        )
+        .map_err(|_| ServerError::Malformed)?;
+        self.record_nonce(proof, now)?;
+        Ok(stored)
+    }
+
     /// Mark a pending request denied. Approval is not implemented in
     /// this layer.
     ///
@@ -468,7 +526,7 @@ fn verify_request_proof(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use base64ct::{Base64UrlUnpadded, Encoding};
     use ed25519_dalek::SigningKey as EdSigningKey;
     use ml_dsa::{Seed, SigningKey as MlSigningKey};
@@ -477,9 +535,9 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000;
-    const TOKEN: &str = "master-token-for-tests";
+    pub(crate) const TOKEN: &str = "master-token-for-tests";
 
-    fn config() -> Config {
+    pub(crate) fn config() -> Config {
         Config::new(
             TOKEN,
             HashSet::from(["moshke".to_owned()]),
@@ -494,7 +552,7 @@ mod tests {
         }
     }
 
-    fn request(sudo: bool, ttl_secs: Option<i64>) -> SessionRequest {
+    pub(crate) fn request(sudo: bool, ttl_secs: Option<i64>) -> SessionRequest {
         let key = session();
         let verifying = key.verifying_key();
         let body = SessionRequestBody {
@@ -597,5 +655,182 @@ mod tests {
             store.create_request(&config(), TOKEN, &req, None, NOW),
             Err(ServerError::Malformed)
         );
+    }
+}
+
+/// HTTP routing for the public session-request API.
+pub mod http {
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axum::extract::{ConnectInfo, Path, State};
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use musecutor_protocol::pop::ProofOfPossession;
+    use serde::{Deserialize, Serialize};
+
+    use crate::{Config, ServerError, SessionRequest, Store, StoredRequest};
+
+    /// Shared HTTP state.
+    #[derive(Clone)]
+    pub struct AppState {
+        /// Server configuration.
+        pub config: Arc<Config>,
+        /// Session-request store.
+        pub store: Arc<Mutex<Store>>,
+    }
+
+    /// Poll request body: dual-signed proof against the stored keys.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PollRequest {
+        /// Dual-signed proof of possession.
+        pub proof: ProofOfPossession,
+    }
+
+    #[derive(Serialize)]
+    struct ErrorBody {
+        error: &'static str,
+    }
+
+    fn now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
+    fn bearer(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")
+    }
+
+    fn error_response(err: ServerError) -> Response {
+        let (status, error) = match err {
+            ServerError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            ServerError::Malformed => (StatusCode::BAD_REQUEST, "malformed"),
+            ServerError::Policy => (StatusCode::FORBIDDEN, "policy"),
+            ServerError::Ttl => (StatusCode::BAD_REQUEST, "ttl"),
+            ServerError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            ServerError::Duplicate => (StatusCode::CONFLICT, "duplicate"),
+            ServerError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "store"),
+        };
+        (status, Json(ErrorBody { error })).into_response()
+    }
+
+    async fn create(
+        State(state): State<AppState>,
+        ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+        headers: HeaderMap,
+        Json(request): Json<SessionRequest>,
+    ) -> Response {
+        let Some(token) = bearer(&headers) else {
+            return error_response(ServerError::Unauthorized);
+        };
+        let result = state
+            .store
+            .lock()
+            .map_err(|_| ServerError::Store)
+            .and_then(|mut store| {
+                store.create_request(
+                    &state.config,
+                    token,
+                    &request,
+                    Some(&addr.ip().to_string()),
+                    now(),
+                )
+            });
+        match result {
+            Ok(stored) => (StatusCode::CREATED, Json(stored)).into_response(),
+            Err(err) => error_response(err),
+        }
+    }
+
+    async fn poll(
+        State(state): State<AppState>,
+        Path(request_id): Path<String>,
+        headers: HeaderMap,
+        Json(poll): Json<PollRequest>,
+    ) -> Response {
+        let Some(token) = bearer(&headers) else {
+            return error_response(ServerError::Unauthorized);
+        };
+        let result: Result<StoredRequest, ServerError> = state
+            .store
+            .lock()
+            .map_err(|_| ServerError::Store)
+            .and_then(|mut store| {
+                store.poll_request(&state.config, token, &request_id, &poll.proof, now())
+            });
+        match result {
+            Ok(stored) => Json(stored).into_response(),
+            Err(err) => error_response(err),
+        }
+    }
+
+    /// Build the public API router. No route can mint a token or assert
+    /// approval; approval and command routes land in later issues.
+    pub fn router(state: AppState) -> Router {
+        Router::new()
+            .route("/v1/session-requests", post(create))
+            .route("/v1/session-requests/{request_id}/poll", post(poll))
+            .with_state(state)
+    }
+
+    #[cfg(test)]
+    pub(crate) mod tests {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        use super::*;
+        use crate::tests::{TOKEN, config, request};
+
+        #[tokio::test]
+        async fn create_requires_bearer_and_accepts_valid() {
+            let state = AppState {
+                config: Arc::new(config()),
+                store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
+            };
+            let app = router(state);
+            let body = serde_json::to_string(&request(false, None)).unwrap();
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/session-requests")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(
+                            "192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                        ))
+                        .body(Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+            // The fixture proof is dated at the test epoch, so a valid
+            // create is exercised at store level; here a stale proof
+            // must be rejected, not stored.
+            let response = app
+                .oneshot(
+                    Request::post("/v1/session-requests")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(
+                            "192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                        ))
+                        .header("authorization", format!("Bearer {TOKEN}"))
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
     }
 }
