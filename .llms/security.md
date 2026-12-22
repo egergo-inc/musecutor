@@ -77,6 +77,13 @@
   - ML-KEM token authentication
     - Rejected because encapsulation does not authenticate the approver
     - Rejected because anyone can encapsulate to a public key
+- JWS verifier strictness
+  - RFC 7515 at-least-one-signature default is overridden
+  - Duplicate algorithm entries are rejected
+  - Header parameters cannot redirect key selection
+  - Strict Ed25519 verification rejects weak-key and malleability cases
+  - Both signature halves are always evaluated, even when the first fails
+  - Verification timing does not reveal which signature half failed
 - Hybrid key binding
   - Domain separation prevents thumbprint reuse in another protocol
   - Algorithm labels prevent key-position confusion
