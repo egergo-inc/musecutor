@@ -1,0 +1,104 @@
+- Language
+  - Taipei server is Rust
+  - Sub-executors are Rust
+  - Client is intended to be Rust
+  - Server and sub-executors share one protocol crate
+  - Protocol crate owns shared types
+  - Protocol crate owns JWS dual-signature signing
+  - Protocol crate owns JWS dual-signature verification
+  - Protocol crate owns verifier policy
+  - Protocol crate owns purpose validation
+- Workspace shape
+  - `protocol` crate is shared
+  - `server` crate implements the taipei server
+  - `sub-executor` crate implements per-host execution
+  - `client` crate implements the agent-VM client
+  - Exact crate names are `undecided`
+- ML-DSA implementation options
+  - RustCrypto `ml-dsa` 0.1.3 was checked on 2026-12-22
+  - RustCrypto `ml-dsa` is pure Rust
+  - RustCrypto `ml-dsa` supports ML-DSA-65
+  - RustCrypto `ml-dsa` passes ACVP vectors according to checked sources
+  - RustCrypto `ml-dsa` passes Wycheproof vectors according to checked sources
+  - RustCrypto `ml-dsa` README warns it has never been independently audited
+  - `aws-lc-rs` offers stable ML-DSA APIs over AWS-LC according to checked sources
+  - `aws-lc-rs` has a FIPS path according to checked sources
+  - `aws-lc-rs` requires a C toolchain in the build
+  - Crate choice is `undecided`
+  - Chosen crate version must be pinned exactly
+  - Test vectors must be revalidated on any crate bump
+- ML-DSA-65 sizes
+  - Public key is 1,952 bytes
+  - Signature is 3,309 bytes
+  - Private-key seed is 32 bytes
+- Vault client integration
+  - Client fetches surrogate from authd Unix socket
+  - Authd socket path comes from `JARVIS_AUTHD_SOCK`
+  - Default authd socket path is `/run/hatch/auth/authd.sock`
+  - Surrogate request is `POST /v1/credentials/surrogate`
+  - Surrogate value starts with `hsurr:`
+  - Surrogate placement is bearer header
+  - Request host must exactly match the registered public host
+  - Request scheme must be HTTPS
+  - Certificate must be publicly trusted
+  - Client must honor `HTTPS_PROXY`
+  - Redirects are disabled on authenticated requests
+  - Surrogate attaches only to session-request create calls
+  - Surrogate attaches only to session-request poll calls
+  - Surrogate does not attach to command requests
+  - Native Rust authd client is `undecided`
+  - Python shim using `dynamic_credentials.py` is `undecided`
+  - Python shim passes surrogate to Rust client on stdin if chosen
+  - Surrogate never travels through argv
+  - Surrogate never travels through environment variables
+  - Surrogate never appears in logs
+  - First implementation milestone is a live vault-substitution spike
+  - Spike proves the server receives the real master token
+  - Spike proves the server does not receive the surrogate
+- Open implementation details
+  - Idle timeout is `undecided`
+  - Hybrid `cnf` thumbprint construction is `undecided`
+  - Discord webhook or channel is `undecided`
+  - Exact Discord message format is `undecided`
+  - Enrolled Authelia second factor is `undecided`
+  - Issuer key generation procedure is `undecided`
+  - Issuer key storage format is `undecided`
+  - Issuer key backup procedure is `undecided`
+  - Issuer key rotation procedure is `undecided`
+  - Issuer public-key distribution to sub-executors is `undecided`
+  - Master-token generation procedure is `undecided`
+  - Master-token rotation procedure is `undecided`
+  - Public hostname is `undecided`
+  - SWAG or reverse-proxy configuration is `undecided`
+  - TLS hybrid key-exchange support at the terminator is unverified
+  - Sub-executor UID is `undecided`
+  - Sub-executor systemd or container deployment is `undecided`
+  - Sub-executor audit-log format is `undecided`
+  - Sub-executor audit-log retention is `undecided`
+  - Command synchronous or asynchronous semantics are `undecided`
+  - Command streaming output semantics are `undecided`
+  - Command cancellation semantics are `undecided`
+  - File upload semantics are `undecided`
+  - File download semantics are `undecided`
+  - Command environment semantics are `undecided`
+  - Command working-directory semantics are `undecided`
+  - Command stdin semantics are `undecided`
+  - Command timeout semantics are `undecided`
+  - Sudo invocation mechanism is `undecided`
+  - Sudo mechanism must not expose Gergo password to the client
+  - First supported hosts are `undecided`
+  - Taipei sub-executor inclusion is `undecided`
+- Development rules
+  - Repository is `egergo/musecutor` on GitHub
+  - Repository is private
+  - Every change is made as a pull request
+  - Pull requests are relatively small
+  - Pull requests address a single issue
+  - Pull requests are understandable in isolation
+  - Every code change updates affected `.llms/` sections in the same change
+  - Code changes remain uncommitted until Gergo says to commit
+  - Ansible playbooks are prepared by Muse and run by Gergo
+  - Existing files are backed up before overwriting on Gergo systems
+  - Production keys are not generated without explicit go-ahead
+  - Public endpoints are not exposed without explicit go-ahead
+  - Vault credentials are not registered without explicit go-ahead

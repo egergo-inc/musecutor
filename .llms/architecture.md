@@ -1,0 +1,94 @@
+- Goal
+  - Expose the executor publicly from taipei
+  - Remove the Tailscale requirement for executor access
+  - Make vault substitution usable by ensuring the standing credential cannot execute commands
+- Components
+  - Taipei server
+    - Single Rust process
+    - Single container
+    - Public session-request API
+    - Public session-poll API
+    - Public command-proxy API
+    - OIDC-authenticated approval UI
+    - Issuer signing keys
+    - SQLite store
+    - Approved-session registry
+  - Sub-executor
+    - One instance per target host
+    - Rust implementation
+    - Authoritative token and proof-of-possession verification
+    - Local policy enforcement
+    - Command execution
+    - Audit logging
+  - Client
+    - Runs in the agent VM
+    - Small Rust binary from the same workspace is the intended shape
+    - Generates ephemeral session keypairs
+    - Requests sessions
+    - Polls for approval
+    - Sends commands with purpose summaries
+- Topology
+  - Taipei server plus per-host sub-executors
+  - Taipei does not SSH-jump to target hosts
+  - Taipei holds no SSH private keys to target hosts
+  - Sub-executors accept connections only from the taipei server over an authenticated channel
+  - Authenticated channel mechanism is `undecided` between mTLS and equivalent
+- Server routes
+  - Public API routes accept master-token session requests
+  - Public API routes accept master-token session polls
+  - Public API routes accept JWT plus proof-of-possession command requests
+  - UI routes require OIDC authentication
+  - No public API route can mint a token
+  - No public API route can assert approval
+  - Minting occurs only inside an authenticated approval action
+- Approval UI authentication
+  - OIDC via Authelia or similar
+  - Confidential client
+  - Authorization code flow
+  - PKCE required for this client
+  - `state` required
+  - `nonce` required
+  - Admins group only
+  - Short application session
+  - Session cookie uses `Secure`
+  - Session cookie uses `HttpOnly`
+  - Session cookie uses `SameSite=Lax`
+  - Approve and deny POSTs require a CSRF token
+  - Sudo approval requires fresh second factor
+  - Sudo approval checks fresh `auth_time`
+  - Sudo approval checks second-factor claims
+  - Stale sudo authentication re-authenticates through Authelia
+  - Normal approval uses the authenticated UI session alone
+- Storage
+  - SQLite store on taipei
+  - Pending session requests are stored
+  - Approved-session registry records are stored
+  - Registry record key is `jti`
+  - Registry record contains approved request hash
+  - Registry record contains machine
+  - Registry record contains user
+  - Registry record contains sudo flag
+  - Registry record contains session-key binding
+  - Registry record contains expiry
+  - Registry record contains status
+  - Pending to approved transition is exactly once
+  - Pending to denied transition is exactly once
+  - Pending to expired transition is exactly once
+  - Approval, registry insertion, and minting occur in one transaction
+- Notifications
+  - Discord ping on session request
+  - Discord ping contains machine
+  - Discord ping contains user
+  - Discord ping contains sudo flag
+  - Discord ping contains one-sentence session purpose
+  - Discord ping contains approval link
+  - Discord ping contains no token
+  - Discord ping contains no approval capability
+  - Approval never happens from Discord
+  - Discord ping on every mint
+- Container hardening
+  - Non-root container user
+  - Read-only filesystem
+  - No shell in image
+  - Issuer keys readable only by the server UID
+  - Master token stored only as a hash
