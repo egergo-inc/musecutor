@@ -581,6 +581,7 @@ impl Store {
         issuer: &IssuerSigningKey,
         iss: &str,
         now: i64,
+        notifier: Option<&dyn crate::notify::Notifier>,
     ) -> Result<(String, String), ServerError> {
         let request = self
             .get_request(&intent.request_id, now)?
@@ -660,6 +661,11 @@ impl Store {
             return Err(ServerError::Policy);
         }
         tx.commit().map_err(|_| ServerError::Store)?;
+        if let Some(notifier) = notifier
+            && let Ok(Some(record)) = self.registry_record(&jti)
+        {
+            let _ = notifier.send(&crate::notify::mint_message(&record));
+        }
         Ok((jti, token))
     }
 
@@ -926,6 +932,10 @@ pub mod http {
         pub config: Arc<Config>,
         /// Session-request store.
         pub store: Arc<Mutex<Store>>,
+        /// Optional Discord notifier.
+        pub notifier: Option<Arc<dyn crate::notify::Notifier>>,
+        /// Base URL for approval links.
+        pub approval_base: String,
     }
 
     /// Poll request body: dual-signed proof against the stored keys.
@@ -991,7 +1001,17 @@ pub mod http {
                 )
             });
         match result {
-            Ok(stored) => (StatusCode::CREATED, Json(stored)).into_response(),
+            Ok(stored) => {
+                if let Some(notifier) = &state.notifier {
+                    let notifier = Arc::clone(notifier);
+                    let message =
+                        crate::notify::session_request_message(&stored, &state.approval_base);
+                    tokio::task::spawn_blocking(move || {
+                        let _ = notifier.send(&message);
+                    });
+                }
+                (StatusCode::CREATED, Json(stored)).into_response()
+            }
             Err(err) => error_response(err),
         }
     }
@@ -1041,6 +1061,8 @@ pub mod http {
             let state = AppState {
                 config: Arc::new(config()),
                 store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
+                notifier: None,
+                approval_base: "https://musecutor.example".to_owned(),
             };
             let app = router(state);
             let body = serde_json::to_string(&request(false, None)).unwrap();
@@ -1468,7 +1490,7 @@ mod registry_tests {
             sudo: false,
         };
         let (jti, token) = store
-            .approve_and_mint(&intent, &issuer(), "musecutor", NOW)
+            .approve_and_mint(&intent, &issuer(), "musecutor", NOW, None)
             .unwrap();
         let claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
         assert_eq!(claims.jti, jti);
@@ -1482,7 +1504,7 @@ mod registry_tests {
         // Second approval of the same request fails.
         assert!(
             store
-                .approve_and_mint(&intent, &issuer(), "musecutor", NOW)
+                .approve_and_mint(&intent, &issuer(), "musecutor", NOW, None)
                 .is_err()
         );
 
@@ -1507,5 +1529,95 @@ mod registry_tests {
             store.registry_record(&jti).unwrap().unwrap().status,
             "revoked"
         );
+    }
+}
+
+/// Discord notifications for session requests and mints.
+///
+/// Messages carry no token and no approval capability; approval only
+/// ever happens in the authenticated UI.
+pub mod notify {
+    use crate::{RegistryRecord, StoredRequest};
+
+    /// Notification sink.
+    pub trait Notifier: Send + Sync {
+        /// Send one plain-text message.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error string when delivery fails. Failure never
+        /// approves or mints anything.
+        fn send(&self, message: &str) -> Result<(), String>;
+    }
+
+    /// Discord webhook notifier. The webhook URL is configuration
+    /// (`MUSECUTOR_DISCORD_WEBHOOK_URL`), never recorded in the repo.
+    pub struct DiscordNotifier {
+        /// Webhook URL.
+        pub webhook_url: String,
+    }
+
+    impl Notifier for DiscordNotifier {
+        fn send(&self, message: &str) -> Result<(), String> {
+            ureq::post(&self.webhook_url)
+                .send_json(serde_json::json!({ "content": message }))
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        }
+    }
+
+    /// Session-request ping: machine, user, sudo, purpose, approval
+    /// link, and requestor IP. No token, no approval capability.
+    #[must_use]
+    pub fn session_request_message(request: &StoredRequest, approval_base: &str) -> String {
+        format!(
+            "musecutor session request: {}@{} sudo={} ttl={}s from {}\nPurpose: {}\nApprove: {}/ui/requests/{}",
+            request.user,
+            request.machine,
+            request.sudo,
+            request.ttl_secs,
+            request.requestor_ip.as_deref().unwrap_or("unknown"),
+            request.purpose,
+            approval_base.trim_end_matches('/'),
+            request.request_id,
+        )
+    }
+
+    /// Mint ping, fired on every mint so a rogue mint is visible.
+    #[must_use]
+    pub fn mint_message(record: &RegistryRecord) -> String {
+        format!(
+            "musecutor session minted: {}@{} sudo={} jti={} expires={}",
+            record.user, record.machine, record.sudo, record.jti, record.expires_at,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::RequestStatus;
+
+        #[test]
+        fn request_message_has_scope_and_link_but_no_token() {
+            let request = StoredRequest {
+                request_id: "req-1".to_owned(),
+                machine: "moshke".to_owned(),
+                user: "egergo".to_owned(),
+                sudo: true,
+                ttl_secs: 1800,
+                purpose: "Restart the stuck service.".to_owned(),
+                ed25519_public_key: vec![0; 32],
+                ml_dsa_65_public_key: vec![0; 1952],
+                status: RequestStatus::Pending,
+                created_at: 0,
+                expires_at: 300,
+                requestor_ip: Some("192.0.2.1".to_owned()),
+            };
+            let message = session_request_message(&request, "https://musecutor.example/");
+            assert!(message.contains("egergo@moshke"));
+            assert!(message.contains("sudo=true"));
+            assert!(message.contains("Restart the stuck service."));
+            assert!(message.contains("https://musecutor.example/ui/requests/req-1"));
+        }
     }
 }
