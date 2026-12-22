@@ -26,7 +26,9 @@
   - Session and CSRF tokens are 32 random bytes from `getrandom` 0.4.4
   - OIDC transport is tracked by issue #9
   - Approved-session registry table is `approved_sessions`
-  - Discord mint ping is tracked by issue #11
+  - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo
+  - Approval link base is `MUSECUTOR_APPROVAL_BASE` configuration
+  - Webhook delivery uses `ureq` 3.6.0 with JSON
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
