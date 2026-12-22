@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use musecutor_server::http::{AppState, router};
+use musecutor_server::notify::DiscordNotifier;
 use musecutor_server::{Config, Store};
 
 fn env_list(name: &str) -> HashSet<String> {
@@ -48,9 +49,16 @@ async fn main() {
         allowed_users: env_list("MUSECUTOR_ALLOWED_USERS"),
     };
     let store = Store::open(&db).expect("open session-request store");
+    let notifier = std::env::var("MUSECUTOR_DISCORD_WEBHOOK_URL")
+        .ok()
+        .map(|webhook_url| {
+            Arc::new(DiscordNotifier { webhook_url }) as Arc<dyn musecutor_server::notify::Notifier>
+        });
     let app = router(AppState {
         config: Arc::new(config),
         store: Arc::new(Mutex::new(store)),
+        notifier,
+        approval_base: std::env::var("MUSECUTOR_APPROVAL_BASE").unwrap_or_default(),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
