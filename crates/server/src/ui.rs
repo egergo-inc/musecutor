@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::types::HybridPublicKey;
 
-use crate::{AuditRecord, RequestStatus, ServerError, Store, StoredRequest};
+use crate::{AuditRecord, RegistryRecord, RequestStatus, ServerError, Store, StoredRequest};
 
 /// Application session lifetime in seconds.
 pub const SESSION_TTL_SECS: i64 = 15 * 60;
@@ -191,6 +191,37 @@ pub fn render_audit(entries: &[AuditRecord]) -> String {
         .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
 }
 
+const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
+<h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Status<th>Expires<th></tr>\
+{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
+
+/// Render the approved-sessions page with revoke forms. All values
+/// are HTML-escaped by the template engine.
+#[must_use]
+pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String {
+    let mut env = minijinja::Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+    let rows: Vec<minijinja::Value> = sessions
+        .iter()
+        .map(|session| {
+            minijinja::Value::from_pairs([
+                ("jti", minijinja::Value::from(session.jti.clone())),
+                ("issued_at", minijinja::Value::from(session.issued_at)),
+                ("machine", minijinja::Value::from(session.machine.clone())),
+                ("user", minijinja::Value::from(session.user.clone())),
+                ("sudo", minijinja::Value::from(session.sudo)),
+                ("status", minijinja::Value::from(session.status.clone())),
+                ("expires_at", minijinja::Value::from(session.expires_at)),
+            ])
+        })
+        .collect();
+    env.render_str(
+        SESSIONS_TEMPLATE,
+        minijinja::context!(sessions => rows, csrf_token => csrf_token),
+    )
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+}
+
 /// A validated approval, possibly narrowed. Minting consumes this.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApprovalIntent {
@@ -202,7 +233,12 @@ pub struct ApprovalIntent {
     pub sudo: bool,
 }
 
-fn check_csrf(session: &Session, presented: &str) -> Result<(), ServerError> {
+/// Check a presented CSRF token against the session.
+///
+/// # Errors
+///
+/// Returns [`ServerError::Unauthorized`] on mismatch.
+pub fn check_csrf(session: &Session, presented: &str) -> Result<(), ServerError> {
     let mut diff = session.csrf_token.len() ^ presented.len();
     for (a, b) in session.csrf_token.bytes().zip(presented.bytes()) {
         diff |= usize::from(a ^ b);
