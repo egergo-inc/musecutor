@@ -102,6 +102,20 @@ async fn main() {
             .filter_map(|pair| pair.split_once('='))
             .map(|(machine, url)| (machine.trim().to_owned(), url.trim().to_owned()))
             .collect(),
+        channel_private_key: std::env::var("MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE")
+            .ok()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .map(Arc::new),
+        executor_allowlist: Arc::new(
+            musecutor_protocol::allowlist::ExecutorAllowlist::parse(
+                &std::env::var("MUSECUTOR_EXECUTOR_ALLOWLIST").unwrap_or_default(),
+            )
+            .expect("parse executor allowlist"),
+        ),
+        channel_registry: Arc::new(Mutex::new(
+            musecutor_server::channel_registry::ChannelRegistry::default(),
+        )),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

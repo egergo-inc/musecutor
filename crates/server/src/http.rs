@@ -41,6 +41,12 @@ pub struct AppState {
     pub pending_auths: Arc<Mutex<crate::oidc::PendingAuths>>,
     /// Executor base URLs by machine name.
     pub executors: std::collections::HashMap<String, String>,
+    /// Coordinator Noise static private key, once configured.
+    pub channel_private_key: Option<Arc<[u8; 32]>>,
+    /// Pinned executor static keys by machine.
+    pub executor_allowlist: Arc<musecutor_protocol::allowlist::ExecutorAllowlist>,
+    /// Live executor connections.
+    pub channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -516,16 +522,127 @@ async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response
 /// Executor channel endpoint: WebSocket upgrade carrying Noise XK
 /// handshake and encrypted frames. Handshake wiring lands next;
 /// for now the socket accepts and closes cleanly.
-async fn channel(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(handle_channel_socket)
+async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_channel_socket(socket, state))
 }
 
-async fn handle_channel_socket(mut socket: WebSocket) {
-    // Placeholder until Noise handshake wiring: drain until close.
-    while let Some(Ok(message)) = socket.recv().await {
-        if matches!(message, Message::Close(_)) {
-            break;
+#[allow(clippy::too_many_lines)]
+async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
+    use musecutor_protocol::channel::ChannelFrame;
+    use musecutor_protocol::noise_channel as noise;
+
+    let Some(private_key) = state.channel_private_key.clone() else {
+        return;
+    };
+    let Ok(mut handshake) = noise::coordinator_handshake(&private_key) else {
+        return;
+    };
+    // XK: read initiator hello, write responder, read initiator static.
+    let mut buf = vec![0_u8; 4096];
+    for step in 0..3 {
+        if step % 2 == 0 {
+            let Some(Ok(Message::Binary(data))) = socket.recv().await else {
+                return;
+            };
+            if handshake.read_message(&data, &mut []).is_err() {
+                return;
+            }
+        } else {
+            let Ok(written) = handshake.write_message(&[], &mut buf) else {
+                return;
+            };
+            if socket
+                .send(Message::Binary(buf[..written].to_vec().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
+    }
+    if !handshake.is_handshake_finished() {
+        return;
+    }
+    let Some(remote) = noise::remote_static(&handshake) else {
+        return;
+    };
+    let Ok(mut transport) = noise::into_transport(handshake) else {
+        return;
+    };
+    // First encrypted frame must be Hello naming an allowlisted machine.
+    let Some(Ok(Message::Binary(data))) = socket.recv().await else {
+        return;
+    };
+    let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
+        return;
+    };
+    let Ok(ChannelFrame::Hello { machine, .. }) = serde_json::from_slice(&plain) else {
+        return;
+    };
+    if !state.executor_allowlist.allows(&machine, &remote) {
+        return;
+    }
+    let welcome = ChannelFrame::Welcome { now: now() };
+    let Ok(json) = serde_json::to_vec(&welcome) else {
+        return;
+    };
+    let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+        return;
+    };
+    if socket
+        .send(Message::Binary(ciphertext.into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
+    let (generation, _superseded) = match state.channel_registry.lock() {
+        Ok(mut registry) => registry.register(&machine, sender),
+        Err(_) => (0, None),
+    };
+    // Pump dispatched frames out and executor frames in.
+    loop {
+        while let Ok(frame) = receiver.try_recv() {
+            let Ok(json) = serde_json::to_vec(&frame) else {
+                continue;
+            };
+            let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+                continue;
+            };
+            if socket
+                .send(Message::Binary(ciphertext.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(100), socket.recv()).await {
+            Ok(Some(Ok(Message::Binary(data)))) => {
+                let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
+                    break;
+                };
+                let Ok(frame) = serde_json::from_slice::<ChannelFrame>(&plain) else {
+                    break;
+                };
+                if let ChannelFrame::Ping { sequence } = frame {
+                    let pong = ChannelFrame::Pong { sequence };
+                    if let Ok(json) = serde_json::to_vec(&pong)
+                        && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
+                    {
+                        let _ = socket.send(Message::Binary(ciphertext.into())).await;
+                    }
+                }
+                // Result frames are consumed by dispatch wiring next.
+            }
+            Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) => break,
+            Ok(Some(Ok(_))) => {}
+            Err(_elapsed) => {}
+        }
+    }
+    if let Ok(mut registry) = state.channel_registry.lock() {
+        registry.unregister(&machine, generation);
     }
 }
 
@@ -575,6 +692,13 @@ pub(crate) mod tests {
             oidc_client_secret: None,
             pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
             executors: std::collections::HashMap::new(),
+            channel_private_key: None,
+            executor_allowlist: Arc::new(
+                musecutor_protocol::allowlist::ExecutorAllowlist::default(),
+            ),
+            channel_registry: Arc::new(Mutex::new(
+                crate::channel_registry::ChannelRegistry::default(),
+            )),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
