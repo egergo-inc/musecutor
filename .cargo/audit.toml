@@ -1,0 +1,9 @@
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071 (Marvin Attack, rsa 0.9.10 via openidconnect):
+    # timing sidechannel in RSA *decryption* with a private key.
+    # musecutor holds no RSA private key; openidconnect uses rsa only
+    # to verify provider ID-token signatures (public key). Revisit
+    # when openidconnect moves to rsa >= 0.10.
+    "RUSTSEC-2023-0071",
+]
