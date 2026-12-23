@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use musecutor_server::http::{AppState, router};
 use musecutor_server::notify::DiscordNotifier;
-use musecutor_server::{Config, Store};
+use musecutor_server::{Config, Store, issuer_signing_key};
 
 fn env_list(name: &str) -> HashSet<String> {
     std::env::var(name)
@@ -54,17 +54,28 @@ async fn main() {
         .map(|webhook_url| {
             Arc::new(DiscordNotifier { webhook_url }) as Arc<dyn musecutor_server::notify::Notifier>
         });
+    let issuer_signing = match (
+        std::env::var("MUSECUTOR_ISSUER_KID"),
+        std::env::var("MUSECUTOR_ISSUER_ED25519_SEED_FILE"),
+        std::env::var("MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE"),
+    ) {
+        (Ok(kid), Ok(ed_path), Ok(ml_path)) => {
+            let ed_seed = std::fs::read(&ed_path).expect("read Ed25519 issuer seed");
+            let ml_seed = std::fs::read(&ml_path).expect("read ML-DSA-65 issuer seed");
+            Some(Arc::new(
+                issuer_signing_key(&kid, &ed_seed, &ml_seed).expect("issuer seeds are 32 bytes"),
+            ))
+        }
+        _ => None,
+    };
     let app = router(AppState {
         config: Arc::new(config),
         store: Arc::new(Mutex::new(store)),
         notifier,
         approval_base: std::env::var("MUSECUTOR_APPROVAL_BASE").unwrap_or_default(),
-        issuer: None,
-        ui_sessions: std::sync::Arc::new(std::sync::Mutex::new(
-            musecutor_server::ui::Sessions::default(),
-        )),
-        issuer_signing: None,
-        iss: std::env::var("MUSECUTOR_ISS").unwrap_or_else(|_| "musecutor".to_owned()),
+        issuer: issuer_signing
+            .as_ref()
+            .map(|key| Arc::new(key.verifying_key())),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
