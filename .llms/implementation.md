@@ -241,8 +241,12 @@
   - Command working directory comes from the spec or executor default
   - Command stdin is null; interactive stdin is `undecided` (#14)
   - Command timeout defaults to 120 seconds, capped at 3600, kill on expiry
-  - Sudo invocation mechanism is `undecided` (#14)
-  - Sudo mechanism must not expose Gergo password to the client
+  - Sudo mechanism is a root helper: unprivileged network executor plus tiny no-network root helper over a Unix socket
+  - Root helper re-verifies both signatures and proof of possession itself
+  - Root helper owns the nonce replay store and authoritative audit log
+  - No sudo binary and no stored password; approval with fresh second factor is the authentication
+  - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession
+  - Commands run as `claims.user` by default; only flagged commands run as root
   - First supported hosts are `undecided` (#21)
   - Host-a executor inclusion is `undecided` (#21)
 - Development rules
