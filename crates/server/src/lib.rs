@@ -1169,6 +1169,9 @@ pub fn issuer_signing_key(
     })
 }
 
+/// Live executor channel registry.
+pub mod channel_registry;
+
 /// HTTP routing for the public session-request API.
 pub mod http;
 
