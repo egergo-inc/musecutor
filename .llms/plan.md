@@ -6,7 +6,7 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
-  - #147 executor dial-out loop: wss connect, Noise XK initiator, hello/welcome, frame pump, reconnect with backoff
+  - #147 executor dial-out remainder: dispatch handling in frame pump
   - #148 dispatch result correlation to client, resume by sequence offset on reconnect
   - #149 delete coordinator HTTP dial-out and executor HTTP listener
   - #158 reconnect immediately on network state change
