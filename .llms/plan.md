@@ -6,10 +6,12 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
-  - #151 remainder: executor forwards elevated commands to helper
+  - #147 executor dial-out remainder: dispatch handling in frame pump
+  - #148 remainder: resume buffered results by sequence offset on reconnect
+  - #158 reconnect immediately on network state change
+  - #151 remainder: wire forwarding into dispatch by elevate flag
   - #152 per-command elevation wiring and dropped-privilege execution as claims.user
   - #9 approval UI remainder: tower-sessions and axum_csrf adoption
-  - #181 frame sequence numbers and dedup design, before #68/#58
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
   - #150 channel deployment checks: reverse proxy timeouts and rate limits, X25519MLKEM768, snow audit status

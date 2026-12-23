@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 pub mod backoff;
 pub mod dial_out;
+pub mod helper_client;
 pub mod network_watch;
 pub mod result_buffer;
 
