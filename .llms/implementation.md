@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Client transport attaches the bearer credential only to create and poll
   - Issuer signing key loads from seed files named in the environment
   - Approval UI routes serve page, approve, and deny behind the session cookie
   - Executor execution is argv-form with captured output and a timeout cap
