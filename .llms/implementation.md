@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Keygen writes issuer seeds and prints master token once
   - Sessions page lists and revokes approved sessions
   - Executor serves POST /command on loopback by default
   - Verified commands forward to the configured executor
