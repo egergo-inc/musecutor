@@ -492,3 +492,102 @@ mod execute_tests {
         assert!(out.timed_out);
     }
 }
+
+/// One streamed output chunk from a running command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OutputChunk {
+    /// Standard output bytes.
+    Stdout(Vec<u8>),
+    /// Standard error bytes.
+    Stderr(Vec<u8>),
+}
+
+/// Execute a command, streaming output chunks to `sink` as they
+/// arrive instead of buffering until exit. Same policy, environment,
+/// and timeout rules as [`execute`].
+///
+/// # Errors
+///
+/// Returns [`ExecutorError`] on policy refusal or spawn failure.
+pub fn execute_streaming(
+    spec: &CommandSpec,
+    sink: &dyn Fn(OutputChunk),
+) -> Result<(Option<i32>, bool), ExecutorError> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (program, args) = spec.argv.split_first().ok_or(ExecutorError::Policy)?;
+    if spec.timeout_secs > MAX_TIMEOUT_SECS {
+        return Err(ExecutorError::Policy);
+    }
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(|_| ExecutorError::Unauthorized)?;
+    let (sender, receiver) = mpsc::channel::<OutputChunk>();
+    let mut readers = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let sender = sender.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut buffer = [0_u8; 8192];
+            while let Ok(read) = pipe.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                let _ = sender.send(OutputChunk::Stdout(buffer[..read].to_vec()));
+            }
+        }));
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let sender = sender.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut buffer = [0_u8; 8192];
+            while let Ok(read) = pipe.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                let _ = sender.send(OutputChunk::Stderr(buffer[..read].to_vec()));
+            }
+        }));
+    }
+    drop(sender);
+    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        while let Ok(chunk) = receiver.try_recv() {
+            sink(chunk);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().map_err(|_| ExecutorError::Unauthorized)?;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return Err(ExecutorError::Unauthorized),
+        }
+    };
+    for reader in readers {
+        let _ = reader.join();
+    }
+    while let Ok(chunk) = receiver.try_recv() {
+        sink(chunk);
+    }
+    Ok((status.code(), timed_out))
+}
