@@ -16,4 +16,5 @@ pub mod channel;
 pub mod jws;
 pub mod noise_channel;
 pub mod pop;
+pub mod priority;
 pub mod types;

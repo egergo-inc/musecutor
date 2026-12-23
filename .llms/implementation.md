@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Channel frame priority is control, then result, then dispatch
   - Command route dispatches over channel first, HTTP forwarding transitional
   - Executor and root-helper systemd units live in deploy/systemd
   - Channel keygen writes private key 0600 and prints public hex for pinning
