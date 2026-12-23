@@ -1,8 +1,8 @@
 //! Agent-VM client core: ephemeral session keys, session-request and
 //! poll proof construction.
 //!
-//! Network transport and vault-surrogate handling land with the
-//! client issues; this crate never holds the master token itself.
+//! Credential acquisition is the caller's problem; this crate sends
+//! the bearer value it is given and never learns where it came from.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::SigningKey as EdSigningKey;
@@ -221,5 +221,120 @@ mod tests {
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
+    }
+}
+
+/// HTTP transport to the host-a server. The bearer credential is
+/// attached only to session-request create/poll calls, never to
+/// command calls, and redirects are never followed on authenticated
+/// requests.
+pub struct Transport {
+    /// Base URL of the public server, no trailing slash.
+    pub base_url: String,
+    /// Bearer credential for create and poll, sent as-is in the
+    /// `Authorization` header.
+    pub bearer_token: String,
+}
+
+/// Poll outcome as returned by the server.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PollOutcome {
+    /// Stored request state.
+    pub request: serde_json::Value,
+    /// Minted capability token once approved.
+    pub token: Option<String>,
+}
+
+impl Transport {
+    fn agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .build()
+            .new_agent()
+    }
+
+    /// Create a session request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Invalid`] on transport or server error.
+    pub fn create_request(
+        &self,
+        request: &SessionRequest,
+    ) -> Result<serde_json::Value, ClientError> {
+        let mut response = Self::agent()
+            .post(&format!(
+                "{}/v1/session-requests",
+                self.base_url.trim_end_matches('/')
+            ))
+            .header("Authorization", &format!("Bearer {}", self.bearer_token))
+            .send_json(request)
+            .map_err(|_| ClientError::Invalid)?;
+        response
+            .body_mut()
+            .read_json()
+            .map_err(|_| ClientError::Invalid)
+    }
+
+    /// Poll a session request for approval and the minted token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Invalid`] on transport or server error.
+    pub fn poll(
+        &self,
+        session: &Session,
+        purpose: &str,
+        now: i64,
+    ) -> Result<PollOutcome, ClientError> {
+        let proof = build_poll_proof(session, purpose, now)?;
+        let url = format!(
+            "{}/v1/session-requests/{}/poll",
+            self.base_url.trim_end_matches('/'),
+            session.request_id
+        );
+        let mut response = Self::agent()
+            .post(&url)
+            .header("Authorization", &format!("Bearer {}", self.bearer_token))
+            .send_json(serde_json::json!({ "proof": proof }))
+            .map_err(|_| ClientError::Invalid)?;
+        response
+            .body_mut()
+            .read_json()
+            .map_err(|_| ClientError::Invalid)
+    }
+
+    /// Send a verified command. No bearer credential on this
+    /// route; the capability token and proof are the authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Invalid`] on transport or server error.
+    pub fn command(
+        &self,
+        session: &Session,
+        token: &str,
+        jti: &str,
+        command: &serde_json::Value,
+        purpose: &str,
+        now: i64,
+    ) -> Result<serde_json::Value, ClientError> {
+        let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
+        let proof = build_command_proof(session, jti, &body, purpose, now)?;
+        let mut response = Self::agent()
+            .post(&format!(
+                "{}/v1/commands",
+                self.base_url.trim_end_matches('/')
+            ))
+            .send_json(serde_json::json!({
+                "token": token,
+                "proof": proof,
+                "command": command,
+            }))
+            .map_err(|_| ClientError::Invalid)?;
+        response
+            .body_mut()
+            .read_json()
+            .map_err(|_| ClientError::Invalid)
     }
 }
