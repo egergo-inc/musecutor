@@ -8,7 +8,9 @@
 //! never authorization; commands still carry JWT plus proof of
 //! possession, re-verified by the executor.
 
-use snow::{Builder, HandshakeState, TransportState};
+use snow::{Builder, HandshakeState};
+
+pub use snow::TransportState;
 
 /// Noise protocol name: XK with Curve25519, `ChaChaPoly`, `BLAKE2s`.
 pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
