@@ -43,6 +43,7 @@
   - Approval page renders through `minijinja` 3.1.0 with HTML auto-escaping
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
+  - Discord message identifier is stored with the session request
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`

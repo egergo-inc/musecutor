@@ -166,6 +166,8 @@ pub struct StoredRequest {
     pub expires_at: i64,
     /// Requestor IP as seen by the server, if known.
     pub requestor_ip: Option<String>,
+    /// Discord message identifier for status edits, if notified.
+    pub discord_message_id: Option<String>,
 }
 
 /// Why a session request was rejected.
@@ -273,6 +275,8 @@ const MIGRATIONS: &[&str] = &[
         seen_at INTEGER NOT NULL,
         PRIMARY KEY (jti, nonce)
     );",
+    // v2: Discord message identifier for status edits.
+    "ALTER TABLE session_requests ADD COLUMN discord_message_id TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -437,6 +441,7 @@ impl Store {
             created_at: now,
             expires_at: now + PENDING_EXPIRY_SECS,
             requestor_ip: requestor_ip.map(str::to_owned),
+            discord_message_id: None,
         };
         let inserted = self.conn.execute(
             "INSERT INTO session_requests
@@ -485,7 +490,7 @@ impl Store {
             .query_row(
                 "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
                         ed25519_public_key, ml_dsa_65_public_key, status,
-                        created_at, expires_at, requestor_ip
+                        created_at, expires_at, requestor_ip, discord_message_id
                  FROM session_requests WHERE request_id = ?1",
                 params![request_id],
                 |row| {
@@ -503,6 +508,7 @@ impl Store {
                         created_at: row.get(9)?,
                         expires_at: row.get(10)?,
                         requestor_ip: row.get(11)?,
+                        discord_message_id: row.get(12)?,
                     })
                 },
             )
@@ -701,10 +707,16 @@ impl Store {
             return Err(ServerError::Policy);
         }
         tx.commit().map_err(|_| ServerError::Store)?;
-        if let Some(notifier) = notifier
-            && let Ok(Some(record)) = self.registry_record(&jti)
-        {
-            let _ = notifier.send(&crate::notify::mint_message(&record));
+        if let Some(notifier) = notifier {
+            if let Ok(Some(record)) = self.registry_record(&jti) {
+                let _ = notifier.send(&crate::notify::mint_message(&record));
+            }
+            if let Some(message_id) = &request.discord_message_id {
+                let _ = notifier.edit(
+                    message_id,
+                    &crate::notify::status_message(&request, "approved"),
+                );
+            }
         }
         Ok((jti, token))
     }
@@ -758,6 +770,26 @@ impl Store {
             )
             .map_err(|_| ServerError::Store)?;
         Ok(changed > 0)
+    }
+
+    /// Record the Discord message identifier for status edits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn set_discord_message_id(
+        &mut self,
+        request_id: &str,
+        message_id: &str,
+    ) -> Result<(), ServerError> {
+        self.conn
+            .execute(
+                "UPDATE session_requests SET discord_message_id = ?2
+                 WHERE request_id = ?1",
+                params![request_id, message_id],
+            )
+            .map_err(|_| ServerError::Store)?;
+        Ok(())
     }
 
     /// Mark a pending request denied. Approval is not implemented in
@@ -1047,10 +1079,16 @@ pub mod http {
             Ok(stored) => {
                 if let Some(notifier) = &state.notifier {
                     let notifier = Arc::clone(notifier);
+                    let store = Arc::clone(&state.store);
                     let message =
                         crate::notify::session_request_message(&stored, &state.approval_base);
+                    let request_id = stored.request_id.clone();
                     tokio::task::spawn_blocking(move || {
-                        let _ = notifier.send(&message);
+                        if let Ok(Some(message_id)) = notifier.send_with_id(&message)
+                            && let Ok(mut store) = store.lock()
+                        {
+                            let _ = store.set_discord_message_id(&request_id, &message_id);
+                        }
                     });
                 }
                 (StatusCode::CREATED, Json(stored)).into_response()
@@ -1664,6 +1702,26 @@ pub mod notify {
         /// Returns an error string when delivery fails. Failure never
         /// approves or mints anything.
         fn send(&self, message: &str) -> Result<(), String>;
+
+        /// Send and return the message identifier, if the sink has one.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error string when delivery fails.
+        fn send_with_id(&self, message: &str) -> Result<Option<String>, String> {
+            self.send(message)?;
+            Ok(None)
+        }
+
+        /// Edit a previously sent message in place.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error string when the edit fails. Failure never
+        /// blocks approval, denial, or expiry.
+        fn edit(&self, _message_id: &str, _message: &str) -> Result<(), String> {
+            Err("edit not supported".to_owned())
+        }
     }
 
     /// Discord webhook notifier. The webhook URL is configuration
@@ -1675,7 +1733,36 @@ pub mod notify {
 
     impl Notifier for DiscordNotifier {
         fn send(&self, message: &str) -> Result<(), String> {
-            ureq::post(&self.webhook_url)
+            self.send_with_id(message)?;
+            Ok(())
+        }
+
+        fn send_with_id(&self, message: &str) -> Result<Option<String>, String> {
+            let separator = if self.webhook_url.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            let url = format!("{}{separator}wait=true", self.webhook_url);
+            let mut response = ureq::post(&url)
+                .send_json(serde_json::json!({ "content": message }))
+                .map_err(|err| err.to_string())?;
+            let body: serde_json::Value = response
+                .body_mut()
+                .read_json()
+                .map_err(|err| err.to_string())?;
+            Ok(body
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned))
+        }
+
+        fn edit(&self, message_id: &str, message: &str) -> Result<(), String> {
+            let url = format!(
+                "{}/messages/{message_id}",
+                self.webhook_url.trim_end_matches('/')
+            );
+            ureq::patch(&url)
                 .send_json(serde_json::json!({ "content": message }))
                 .map_err(|err| err.to_string())?;
             Ok(())
@@ -1696,6 +1783,16 @@ pub mod notify {
             request.purpose,
             approval_base.trim_end_matches('/'),
             request.request_id,
+        )
+    }
+
+    /// Status edit for the original request message on approval,
+    /// denial, or timeout.
+    #[must_use]
+    pub fn status_message(request: &StoredRequest, outcome: &str) -> String {
+        format!(
+            "musecutor session request {outcome}: {}@{} sudo={} ttl={}s\nPurpose: {}",
+            request.user, request.machine, request.sudo, request.ttl_secs, request.purpose,
         )
     }
 
@@ -1728,6 +1825,7 @@ pub mod notify {
                 created_at: 0,
                 expires_at: 300,
                 requestor_ip: Some("192.0.2.1".to_owned()),
+                discord_message_id: None,
             };
             let message = session_request_message(&request, "https://musecutor.example/");
             assert!(message.contains("carol@host-b"));
@@ -2189,7 +2287,7 @@ mod migration_tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         // Reopening an up-to-date database is a no-op.
         migrate(&mut conn).unwrap();
         let tables: i64 = conn
