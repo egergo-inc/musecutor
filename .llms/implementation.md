@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Noise frames cap plaintext at 32 KiB
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
   - Channel registry holds one live connection per machine, reconnect supersedes
   - Executor result buffer is memory-only until coordinator ack
