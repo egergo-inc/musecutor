@@ -1172,6 +1172,9 @@ pub fn issuer_signing_key(
 /// Live executor channel registry.
 pub mod channel_registry;
 
+/// Pending command result waiters.
+pub mod pending_results;
+
 /// HTTP routing for the public session-request API.
 pub mod http;
 
