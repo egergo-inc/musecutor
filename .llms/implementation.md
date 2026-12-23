@@ -44,6 +44,10 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Router is axum
+  - No global body limit or request timeout: file transfer and long commands need streaming
+  - UI sessions use `tower-sessions` middleware when UI routes land
+  - CSRF uses `axum_csrf` double-submit protection when UI routes land
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
@@ -214,6 +218,7 @@
   - Pull requests address a single issue
   - Pull requests are understandable in isolation
   - Pull requests are always squash-merged
+  - Pull request branches start from `main` unless a hard dependency requires stacking
   - The pull request title and description become the squash commit message
   - Every pull request description is written to stand alone as that commit message
   - Every pull request description states why the change exists
