@@ -13,5 +13,6 @@ pub use ml_dsa;
 
 pub mod channel;
 pub mod jws;
+pub mod noise_channel;
 pub mod pop;
 pub mod types;
