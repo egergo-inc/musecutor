@@ -1,9 +1,12 @@
 //! Generate issuer key material and a master token.
 //!
-//! Usage: `musecutor-keygen <output-dir>` writes `issuer-ed25519.seed`,
-//! `issuer-ml-dsa-65.seed` (0600), `issuer-ed25519.pub`,
-//! `issuer-ml-dsa-65.pub`, and prints the master token plus its
-//! SHA-384 hex for server configuration. Refuses to overwrite.
+//! Usage: `musecutor-keygen <output-dir> <kid>` writes
+//! `issuer-ed25519.seed`, `issuer-ml-dsa-65.seed` (0600),
+//! `issuer-ed25519.pub`, `issuer-ml-dsa-65.pub`, and
+//! `master-token` (0600). Prints the kid, public-key SHA-384
+//! fingerprints, and the master-token hash hex for server
+//! configuration. The token itself never reaches the terminal.
+//! Refuses to overwrite.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -21,11 +24,25 @@ fn write_new(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Res
     options.open(path)?.write_all(bytes)
 }
 
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 fn main() -> ExitCode {
-    let Some(dir) = std::env::args().nth(1) else {
-        eprintln!("usage: musecutor-keygen <output-dir>");
+    let mut args = std::env::args().skip(1);
+    let (Some(dir), Some(kid)) = (args.next(), args.next()) else {
+        eprintln!("usage: musecutor-keygen <output-dir> <kid>");
         return ExitCode::FAILURE;
     };
+    if kid.is_empty() || kid.chars().any(char::is_whitespace) {
+        eprintln!("kid must be non-empty without whitespace");
+        return ExitCode::FAILURE;
+    }
     let dir = std::path::PathBuf::from(dir);
     if std::fs::create_dir_all(&dir).is_err() {
         eprintln!("cannot create output directory");
@@ -41,15 +58,17 @@ fn main() -> ExitCode {
         eprintln!("random generation failed");
         return ExitCode::FAILURE;
     }
-    let Ok(signing) = musecutor_server::issuer_signing_key("issuer-1", &ed_seed, &ml_seed) else {
+    let Ok(signing) = musecutor_server::issuer_signing_key(&kid, &ed_seed, &ml_seed) else {
         return ExitCode::FAILURE;
     };
     let verifying = signing.verifying_key();
-    let files: [(&str, &[u8], bool); 4] = [
+    let token = Base64UrlUnpadded::encode_string(&master);
+    let files: [(&str, &[u8], bool); 5] = [
         ("issuer-ed25519.seed", &ed_seed, true),
         ("issuer-ml-dsa-65.seed", &ml_seed, true),
         ("issuer-ed25519.pub", verifying.ed25519.as_bytes(), false),
         ("issuer-ml-dsa-65.pub", &verifying.ml_dsa_65.encode(), false),
+        ("master-token", token.as_bytes(), true),
     ];
     for (name, bytes, secret) in files {
         if write_new(&dir.join(name), bytes, secret).is_err() {
@@ -57,14 +76,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let token = Base64UrlUnpadded::encode_string(&master);
-    let hash = Sha384::digest(token.as_bytes());
-    let mut hash_hex = String::new();
-    for byte in hash {
-        use std::fmt::Write as _;
-        let _ = write!(hash_hex, "{byte:02x}");
-    }
-    println!("master token (store in vault, shown once): {token}");
-    println!("MUSECUTOR_MASTER_TOKEN_SHA384_HEX={hash_hex}");
+    println!("kid: {kid}");
+    println!(
+        "issuer-ed25519.pub sha384: {}",
+        hex(&Sha384::digest(verifying.ed25519.as_bytes()))
+    );
+    println!(
+        "issuer-ml-dsa-65.pub sha384: {}",
+        hex(&Sha384::digest(verifying.ml_dsa_65.encode()))
+    );
+    println!("master token written to master-token (0600); paste into vault, then delete");
+    println!(
+        "MUSECUTOR_MASTER_TOKEN_SHA384_HEX={}",
+        hex(&Sha384::digest(token.as_bytes()))
+    );
     ExitCode::SUCCESS
 }
