@@ -344,8 +344,21 @@ async fn ui_deny(
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
+    let request = store.get_request(&request_id, now()).ok().flatten();
     match crate::ui::deny(&mut store, &session, &form.csrf, &request_id, now()) {
-        Ok(_) => (StatusCode::OK, "denied").into_response(),
+        Ok(_) => {
+            if let (Some(notifier), Some(request)) = (&state.notifier, request)
+                && let Some(message_id) = &request.discord_message_id
+            {
+                let notifier = Arc::clone(notifier);
+                let message_id = message_id.clone();
+                let message = crate::notify::status_message(&request, "denied");
+                tokio::task::spawn_blocking(move || {
+                    let _ = notifier.edit(&message_id, &message);
+                });
+            }
+            (StatusCode::OK, "denied").into_response()
+        }
         Err(err) => error_response(err),
     }
 }

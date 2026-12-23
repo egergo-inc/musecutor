@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Denial edits the Discord request message
   - Deployment draft compose and Dockerfile, not deployed
   - Keygen writes issuer seeds and prints master token once
   - Sessions page lists and revokes approved sessions
