@@ -8,7 +8,8 @@
 - Remaining, in order
   - #147 executor dial-out remainder: dispatch handling in frame pump
   - #148 remainder: resume buffered results by sequence offset on reconnect
-  - #151 root helper: Unix socket protocol, signature re-verification, nonce store, authoritative audit
+  - #158 reconnect immediately on network state change
+  - #151 remainder: root helper binary, socket server, re-verification, nonce store, audit
   - #152 per-command elevation wiring and dropped-privilege execution as claims.user
   - #9 approval UI remainder: tower-sessions and axum_csrf adoption
   - #68 undecided streaming semantics, then streaming output end to end

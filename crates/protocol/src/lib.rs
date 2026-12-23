@@ -14,6 +14,7 @@ pub use ml_dsa;
 pub mod allowlist;
 pub mod channel;
 pub mod chunking;
+pub mod helper;
 pub mod jws;
 pub mod noise_channel;
 pub mod pop;
