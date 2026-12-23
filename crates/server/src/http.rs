@@ -423,6 +423,25 @@ async fn ui_callback(
     }
 }
 
+async fn ui_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        && let Some(token) = cookie
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("musecutor_session="))
+        && let Ok(mut sessions) = state.ui_sessions.lock()
+    {
+        sessions.destroy(token);
+    }
+    (
+        [(
+            header::SET_COOKIE,
+            "musecutor_session=; Secure; HttpOnly; SameSite=Lax; Path=/ui; Max-Age=0",
+        )],
+        axum::response::Redirect::to("/ui/login"),
+    )
+        .into_response()
+}
+
 async fn ui_pending(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if session_from_cookie(&state, &headers).is_none() {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
@@ -507,6 +526,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/audit", get(ui_audit))
         .route("/ui/sessions", get(ui_sessions))
         .route("/ui/pending", get(ui_pending))
+        .route("/ui/logout", post(ui_logout))
         .route("/ui/sessions/{jti}/revoke", post(ui_revoke))
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
