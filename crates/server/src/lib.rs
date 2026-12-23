@@ -2154,6 +2154,66 @@ pub mod oidc {
         })
     }
 
+    /// Discover OIDC provider metadata and build the authorization URL
+    /// through the `openidconnect` crate: discovery, PKCE, state, and
+    /// nonce come from the library. Blocking; call on a blocking
+    /// thread. Token exchange and JWKS verification use the same
+    /// client in the callback route (#9).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on discovery or configuration failure.
+    pub fn library_authorize_url(
+        config: &OidcConfig,
+        client_secret: &str,
+        fresh_second_factor: bool,
+    ) -> Result<AuthRequest, String> {
+        use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
+        use openidconnect::{
+            ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge, RedirectUrl,
+            Scope,
+        };
+
+        let http_client = openidconnect::ureq::AgentBuilder::new()
+            .redirects(0)
+            .build();
+        let metadata = CoreProviderMetadata::discover(
+            &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
+            &http_client,
+        )
+        .map_err(|err| err.to_string())?;
+        let client = CoreClient::from_provider_metadata(
+            metadata,
+            ClientId::new(config.client_id.clone()),
+            Some(ClientSecret::new(client_secret.to_owned())),
+        )
+        .set_redirect_uri(
+            RedirectUrl::new(config.redirect_uri.clone()).map_err(|err| err.to_string())?,
+        );
+        let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+        let mut request = client
+            .authorize_url(
+                CoreAuthenticationFlow::AuthorizationCode,
+                CsrfToken::new_random,
+                Nonce::new_random,
+            )
+            .add_scope(Scope::new("profile".to_owned()))
+            .add_scope(Scope::new("groups".to_owned()))
+            .set_pkce_challenge(pkce_challenge);
+        if fresh_second_factor {
+            request = request
+                .add_extra_param("prompt", "login")
+                .add_extra_param("acr_values", "urn:oidc-provider:level:two_factor");
+        }
+        let (url, csrf_token, nonce) = request.url();
+        Ok(AuthRequest {
+            state: csrf_token.secret().clone(),
+            nonce: nonce.secret().clone(),
+            code_verifier: pkce_verifier.secret().clone(),
+            authorize_url: url.to_string(),
+        })
+    }
+
     /// ID-token claims this server consumes.
     #[derive(Clone, Debug, Deserialize)]
     pub struct IdTokenClaims {

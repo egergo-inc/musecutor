@@ -24,7 +24,8 @@
   - Approval UI core lives in `musecutor_server::ui`
   - Application sessions are in-memory with 15-minute lifetime
   - Session and CSRF tokens are 32 random bytes from `getrandom` 0.4.4
-  - OIDC transport is tracked by issue #9
+  - OIDC discovery and authorize URL use `openidconnect` 4.1.0 over ureq
+  - OIDC token exchange and JWKS verification are tracked by issue #9
   - Approved-session registry table is `approved_sessions`
   - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo
   - Approval link base is `MUSECUTOR_APPROVAL_BASE` configuration
