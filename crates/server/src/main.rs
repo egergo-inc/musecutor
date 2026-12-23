@@ -96,12 +96,6 @@ async fn main() {
         },
         oidc_client_secret: std::env::var("MUSECUTOR_OIDC_CLIENT_SECRET").ok(),
         pending_auths: Arc::new(Mutex::new(musecutor_server::oidc::PendingAuths::default())),
-        executors: std::env::var("MUSECUTOR_EXECUTORS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|pair| pair.split_once('='))
-            .map(|(machine, url)| (machine.trim().to_owned(), url.trim().to_owned()))
-            .collect(),
         channel_private_key: std::env::var("MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE")
             .ok()
             .and_then(|path| std::fs::read(path).ok())
