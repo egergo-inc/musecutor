@@ -222,6 +222,40 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String 
     .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
 }
 
+const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title>\
+<h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
+{% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}'>Review</a></tr>{% endfor %}</table>";
+
+/// Render the pending-requests page. All values are HTML-escaped.
+#[must_use]
+pub fn render_pending_list(requests: &[StoredRequest]) -> String {
+    let mut env = minijinja::Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+    let rows: Vec<minijinja::Value> = requests
+        .iter()
+        .map(|request| {
+            minijinja::Value::from_pairs([
+                (
+                    "request_id",
+                    minijinja::Value::from(request.request_id.clone()),
+                ),
+                ("created_at", minijinja::Value::from(request.created_at)),
+                ("machine", minijinja::Value::from(request.machine.clone())),
+                ("user", minijinja::Value::from(request.user.clone())),
+                ("sudo", minijinja::Value::from(request.sudo)),
+                ("ttl_secs", minijinja::Value::from(request.ttl_secs)),
+                ("purpose", minijinja::Value::from(request.purpose.clone())),
+                (
+                    "requestor_ip",
+                    minijinja::Value::from(request.requestor_ip.clone().unwrap_or_default()),
+                ),
+            ])
+        })
+        .collect();
+    env.render_str(PENDING_TEMPLATE, minijinja::context!(requests => rows))
+        .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+}
+
 /// A validated approval, possibly narrowed. Minting consumes this.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApprovalIntent {
