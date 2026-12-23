@@ -166,7 +166,6 @@ pub struct CommandBody {
     pub command: serde_json::Value,
 }
 
-#[allow(clippy::too_many_lines)]
 async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
@@ -199,45 +198,6 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Ok(claims) => claims,
         Err(err) => return error_response(err),
     };
-    let record = {
-        let store = state.store.lock().expect("store mutex poisoned");
-        store.registry_record(&claims.jti)
-    };
-    let Ok(Some(record)) = record else {
-        return error_response(ServerError::Store);
-    };
-    let forward = musecutor_protocol::channel::CommandRequest {
-        token: parsed.token.clone(),
-        proof: parsed.proof.clone(),
-        command: parsed.command.clone(),
-        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&record.ed25519_public_key),
-        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
-            &record.ml_dsa_65_public_key,
-        ),
-    };
-    let command_id = format!("{}-{}", claims.jti, now);
-    let frame = musecutor_protocol::channel::ChannelFrame::Dispatch {
-        command_id: command_id.clone(),
-        request: Box::new(forward),
-    };
-    let dispatched = match state.channel_registry.lock() {
-        Ok(registry) => registry.dispatch(&claims.scope.machine, frame).is_ok(),
-        Err(_) => false,
-    };
-    if dispatched {
-        return (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({
-                "verified": true,
-                "dispatched": true,
-                "machine": claims.scope.machine,
-                "jti": claims.jti,
-                "command_id": command_id,
-            })),
-        )
-            .into_response();
-    }
-    // Transitional HTTP forwarding until executors all reverse-connect.
     let Some(executor_url) = state.executors.get(&claims.scope.machine) else {
         return (
             StatusCode::ACCEPTED,
@@ -249,6 +209,13 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
             })),
         )
             .into_response();
+    };
+    let record = {
+        let store = state.store.lock().expect("store mutex poisoned");
+        store.registry_record(&claims.jti)
+    };
+    let Ok(Some(record)) = record else {
+        return error_response(ServerError::Store);
     };
     let forward = musecutor_protocol::channel::CommandRequest {
         token: parsed.token.clone(),
@@ -630,10 +597,23 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         return;
     }
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
-    let (generation, _superseded) = match state.channel_registry.lock() {
+    let (generation, superseded) = match state.channel_registry.lock() {
         Ok(mut registry) => registry.register(&machine, sender),
         Err(_) => (0, None),
     };
+    if superseded.is_some()
+        && let Ok(mut store) = state.store.lock()
+    {
+        let _ = store.record_audit(
+            "",
+            &machine,
+            "",
+            false,
+            "Executor channel reconnect superseded previous connection.",
+            "channel-reconnect",
+            now(),
+        );
+    }
     // Pump dispatched frames out and executor frames in.
     loop {
         while let Ok(frame) = receiver.try_recv() {
