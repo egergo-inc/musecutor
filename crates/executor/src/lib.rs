@@ -218,6 +218,7 @@ pub fn verify_command(
     }
     if !policy.allowed_users.contains(&claims.scope.user)
         || (claims.scope.sudo && !policy.allow_sudo)
+        || (proof.payload.elevate && !claims.scope.sudo)
     {
         return Err(ExecutorError::Policy);
     }
