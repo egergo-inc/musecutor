@@ -131,6 +131,20 @@ pub enum ChannelFrame {
         /// Audit report for the server-side table.
         audit: AuditReport,
     },
+    /// Executor streams one output chunk for a running command.
+    Stream {
+        /// Correlation identifier from dispatch.
+        command_id: String,
+        /// The output chunk.
+        chunk: StreamChunk,
+    },
+    /// One file-transfer chunk in either direction.
+    File {
+        /// Correlation identifier for this transfer.
+        command_id: String,
+        /// The file chunk.
+        chunk: FileChunk,
+    },
     /// Coordinator acknowledges a result; executor may drop its
     /// in-memory buffer for this command.
     Ack {

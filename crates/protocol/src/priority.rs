@@ -15,8 +15,10 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Ack { .. }
         | ChannelFrame::Ping { .. }
         | ChannelFrame::Pong { .. } => 0,
-        ChannelFrame::Result { .. } => 1,
-        ChannelFrame::Dispatch { .. } => 2,
+        ChannelFrame::Stream { .. } => 1,
+        ChannelFrame::Result { .. } => 2,
+        ChannelFrame::Dispatch { .. } => 3,
+        ChannelFrame::File { .. } => 4,
     }
 }
 
