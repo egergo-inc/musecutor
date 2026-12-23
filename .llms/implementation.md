@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
   - Channel registry holds one live connection per machine, reconnect supersedes
   - Executor result buffer is memory-only until coordinator ack
   - Executor allowlist config is `machine=hexkey,hexkey;...` with rotation overlap
