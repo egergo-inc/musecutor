@@ -66,6 +66,25 @@ impl AuditEntry {
     }
 }
 
+/// Append one audit entry as a JSON line, creating the file if
+/// needed, and fsync before returning so the record survives a crash
+/// after execution.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Unauthorized`] on any I/O or
+/// serialization failure; callers must not execute when this fails.
+pub fn append_audit(path: &std::path::Path, entry: &AuditEntry) -> Result<(), ExecutorError> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|_| ExecutorError::Unauthorized)?;
+    writeln!(file, "{}", entry.to_json_line()?).map_err(|_| ExecutorError::Unauthorized)?;
+    file.sync_all().map_err(|_| ExecutorError::Unauthorized)
+}
+
 /// Verify one command at the executor, independently of the proxy.
 ///
 /// Checks both issuer signatures, expiry, `aud`/`machine` equals this
