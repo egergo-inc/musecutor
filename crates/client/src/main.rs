@@ -20,13 +20,90 @@ fn now() -> i64 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS] <purpose...>"
+        "usage: musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS] <purpose...>\n       musecutor-client run-command <session.json> <purpose...> -- <argv...>"
     );
     ExitCode::FAILURE
 }
 
+fn decode_seed(text: &str) -> Option<[u8; 32]> {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    Base64UrlUnpadded::decode_vec(text).ok()?.try_into().ok()
+}
+
+fn token_jti(token: &str) -> Option<String> {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    let value: serde_json::Value = serde_json::from_str(token).ok()?;
+    let payload = value.get("payload")?.as_str()?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&Base64UrlUnpadded::decode_vec(payload).ok()?).ok()?;
+    claims.get("jti")?.as_str().map(str::to_owned)
+}
+
+fn run_command(args: &[String]) -> ExitCode {
+    // run-command <session.json> <purpose...> -- <argv...>
+    let Some(separator) = args.iter().position(|arg| arg == "--") else {
+        return usage();
+    };
+    if separator < 3 || separator + 1 >= args.len() {
+        return usage();
+    }
+    let Ok(text) = std::fs::read_to_string(&args[1]) else {
+        eprintln!("cannot read session file");
+        return ExitCode::FAILURE;
+    };
+    let Ok(session_json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        eprintln!("session file is not JSON");
+        return ExitCode::FAILURE;
+    };
+    let (Some(request_id), Some(token), Some(ed_seed), Some(ml_seed)) = (
+        session_json.get("request_id").and_then(|v| v.as_str()),
+        session_json.get("token").and_then(|v| v.as_str()),
+        session_json
+            .get("ed25519_seed")
+            .and_then(|v| v.as_str())
+            .and_then(decode_seed),
+        session_json
+            .get("ml_dsa_65_seed")
+            .and_then(|v| v.as_str())
+            .and_then(decode_seed),
+    ) else {
+        eprintln!("session file missing fields");
+        return ExitCode::FAILURE;
+    };
+    let Some(jti) = token_jti(token) else {
+        eprintln!("cannot read token jti");
+        return ExitCode::FAILURE;
+    };
+    let Ok(base_url) = std::env::var("MUSECUTOR_BASE_URL") else {
+        eprintln!("MUSECUTOR_BASE_URL must be set");
+        return ExitCode::FAILURE;
+    };
+    let session = Session::from_seeds(request_id.to_owned(), ed_seed, ml_seed);
+    let transport = Transport {
+        base_url,
+        bearer_token: String::new(),
+    };
+    let purpose = args[2..separator].join(" ");
+    let command = serde_json::json!({
+        "argv": args[separator + 1..],
+        "cwd": null,
+        "env": [],
+        "timeout_secs": 120,
+    });
+    if let Ok(response) = transport.command(&session, token, &jti, &command, &purpose, now()) {
+        println!("{response}");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("command failed");
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("run-command") {
+        return run_command(&args);
+    }
     if args.first().map(String::as_str) != Some("start-session") || args.len() < 4 {
         return usage();
     }
