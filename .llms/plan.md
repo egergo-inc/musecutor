@@ -1,0 +1,27 @@
+- Plan
+  - Ordered remaining work; order is the plan, reordering is a deliberate edit
+  - Every line carries its GitHub issue number; no line without an issue, no implementation issue without a line
+  - A line states what remains; a PR finishing part of a line rewrites the line to the remainder in the same PR
+  - A finished line leaves this file, its issue closes, and the behaviour becomes spec in the other `.llms/` files
+  - New work enters as plan line plus issue before implementation
+  - Undecided lines get no implementation slices before the decision is recorded
+- Remaining, in order
+  - #147 executor dial-out loop: wss connect, Noise XK initiator, hello/welcome, frame pump, reconnect with backoff
+  - #148 dispatch result correlation to client, resume by sequence offset on reconnect
+  - #149 delete coordinator HTTP dial-out and executor HTTP listener
+  - #158 reconnect immediately on network state change
+  - #151 root helper: Unix socket protocol, signature re-verification, nonce store, authoritative audit
+  - #152 per-command elevation wiring and dropped-privilege execution as claims.user
+  - #9 approval UI remainder: tower-sessions and axum_csrf adoption
+  - #68 undecided streaming semantics, then streaming output end to end
+  - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
+  - #150 channel deployment checks: reverse proxy timeouts and rate limits, X25519MLKEM768, snow audit status
+  - #20 key ceremony rehearsal on test keys, then production generation on explicit go-ahead
+  - #19 production host-a deployment: compose, reverse proxy, OIDC client, Discord, key mounts
+  - #21 host-a executor rollout, revocation tested live before second host
+  - #22 security review pass against the threat model
+- Parents
+  - #15 channel parent, covered by #147 #148 #149 #150 #158
+  - #100 reverse-connect parent, covered by #147 #148 #149
+  - #14 execution and sudo parent, covered by #151 #152
+  - #23 roadmap points at this plan
