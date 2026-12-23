@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - UI pages share navigation and logout
   - Client builds file upload chunks
   - Executor health endpoint answers ok
   - Pending page lists requests awaiting approval

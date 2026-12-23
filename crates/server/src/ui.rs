@@ -89,6 +89,11 @@ impl Sessions {
         Ok((token, cookie))
     }
 
+    /// Destroy a session by cookie value.
+    pub fn destroy(&mut self, token: &str) {
+        self.by_token.remove(token);
+    }
+
     /// Look up a live session by cookie value.
     #[must_use]
     pub fn get(&self, token: &str, now: i64) -> Option<&Session> {
@@ -162,7 +167,7 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
 
 const AUDIT_TEMPLATE: &str = r"<!doctype html>
 <title>musecutor audit</title>
-<h1>Audit log</h1>
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
 <tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th></tr>
 {% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td></tr>
@@ -192,7 +197,7 @@ pub fn render_audit(entries: &[AuditRecord]) -> String {
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
-<h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Status<th>Expires<th></tr>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Status<th>Expires<th></tr>\
 {% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. All values
@@ -223,7 +228,7 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String 
 }
 
 const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title>\
-<h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
 {% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}'>Review</a></tr>{% endfor %}</table>";
 
 /// Render the pending-requests page. All values are HTML-escaped.
