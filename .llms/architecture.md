@@ -31,8 +31,22 @@
   - Taipei server plus per-host executors
   - Taipei does not SSH-jump to target hosts
   - Taipei holds no SSH private keys to target hosts
-  - Executors accept connections only from the taipei server over an authenticated channel
-  - Authenticated channel mechanism is `undecided` between mTLS and equivalent
+  - Executors dial out to the coordinator and hold an open channel; no executor listening port
+  - Reverse-connect only; coordinator dial-out is deleted once the channel lands
+  - Channel is Noise XK inside `wss://` WebSocket through the reverse proxy
+  - Raw X25519 static keys are pinned directly; no certificates, no CA
+  - Executor pins coordinator static key plus a backup pin
+  - Coordinator allowlist maps machine to executor static key, learned encrypted in the XK handshake
+  - Revocation deletes a pin; rotation is add-new, overlap, remove-old
+  - Noise runs end to end through the proxy; outer TLS is a deployment and PQ-confidentiality layer only
+  - Channel is identity only, never authorization
+  - Executor re-verifies JWT, proof of possession, nonce, and expiry on every command
+  - One live connection per machine; reconnect supersedes and is audit-logged
+  - No early data and no stale queued commands on wake
+  - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
+  - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
+  - Buffered results are resumable by sequence offset on reconnect
+  - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
 - Server routes
   - Public API routes accept master-token session requests
   - Public API routes accept master-token session polls
