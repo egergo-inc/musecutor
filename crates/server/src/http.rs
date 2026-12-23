@@ -639,15 +639,40 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                 let Ok(frame) = serde_json::from_slice::<ChannelFrame>(&plain) else {
                     break;
                 };
-                if let ChannelFrame::Ping { sequence } = frame {
-                    let pong = ChannelFrame::Pong { sequence };
-                    if let Ok(json) = serde_json::to_vec(&pong)
-                        && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
-                    {
-                        let _ = socket.send(Message::Binary(ciphertext.into())).await;
+                match frame {
+                    ChannelFrame::Ping { sequence } => {
+                        let pong = ChannelFrame::Pong { sequence };
+                        if let Ok(json) = serde_json::to_vec(&pong)
+                            && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
+                        {
+                            let _ = socket.send(Message::Binary(ciphertext.into())).await;
+                        }
                     }
+                    ChannelFrame::Result {
+                        command_id,
+                        response: _,
+                        audit,
+                    } => {
+                        if let Ok(mut store) = state.store.lock() {
+                            let _ = store.record_audit(
+                                &audit.jti,
+                                &audit.machine,
+                                &audit.user,
+                                audit.sudo,
+                                &audit.purpose,
+                                &audit.command,
+                                audit.at,
+                            );
+                        }
+                        let ack = ChannelFrame::Ack { command_id };
+                        if let Ok(json) = serde_json::to_vec(&ack)
+                            && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
+                        {
+                            let _ = socket.send(Message::Binary(ciphertext.into())).await;
+                        }
+                    }
+                    _ => {}
                 }
-                // Result frames are consumed by dispatch wiring next.
             }
             Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) => break,
             Ok(Some(Ok(_))) => {}

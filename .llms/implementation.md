@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Result frames record audit server-side and get Ack reply
   - Channel frames include stream and file chunks, file lowest priority
   - Channel reconnect supersede is audit-logged server-side
   - Channel frame priority is control, then result, then dispatch
