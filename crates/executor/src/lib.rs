@@ -235,3 +235,139 @@ mod tests {
         );
     }
 }
+
+/// What to run: argv form only, never a shell string. Callers that
+/// want a shell pass `["sh", "-c", ...]` explicitly, so the audit log
+/// shows exactly what executed.
+#[derive(Clone, Debug)]
+pub struct CommandSpec {
+    /// Program and arguments; first element is the program.
+    pub argv: Vec<String>,
+    /// Working directory; executor default when `None`.
+    pub cwd: Option<String>,
+    /// Extra environment variables, added to a minimal base.
+    pub env: Vec<(String, String)>,
+    /// Kill the command after this many seconds.
+    pub timeout_secs: u64,
+}
+
+/// Captured result of a finished command.
+#[derive(Clone, Debug, Serialize)]
+pub struct CommandOutput {
+    /// Exit code, or `None` when killed by a signal or timeout.
+    pub exit_code: Option<i32>,
+    /// Standard output, lossy UTF-8.
+    pub stdout: String,
+    /// Standard error, lossy UTF-8.
+    pub stderr: String,
+    /// Whether the timeout killed the command.
+    pub timed_out: bool,
+}
+
+/// Default command timeout when the caller does not specify one.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Hard cap on command timeout.
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Execute a verified command as the current user. Privilege
+/// switching (`sudo: true`, running as `claims.user`) is the root
+/// helper's job under issue #14; this core runs in-process.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Policy`] for an empty argv or a timeout
+/// above the cap, and [`ExecutorError::Unauthorized`] when spawning
+/// fails.
+pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let (program, args) = spec.argv.split_first().ok_or(ExecutorError::Policy)?;
+    if spec.timeout_secs > MAX_TIMEOUT_SECS {
+        return Err(ExecutorError::Policy);
+    }
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(|_| ExecutorError::Unauthorized)?;
+    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().map_err(|_| ExecutorError::Unauthorized)?;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return Err(ExecutorError::Unauthorized),
+        }
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    Ok(CommandOutput {
+        exit_code: status.code(),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+#[cfg(test)]
+mod execute_tests {
+    use super::*;
+
+    fn spec(argv: &[&str]) -> CommandSpec {
+        CommandSpec {
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+        }
+    }
+
+    #[test]
+    fn runs_argv_and_captures_output() {
+        let out = execute(&spec(&["echo", "hello"])).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "hello\n");
+        assert!(!out.timed_out);
+    }
+
+    #[test]
+    fn empty_argv_and_long_timeout_refused() {
+        assert_eq!(execute(&spec(&[])).unwrap_err(), ExecutorError::Policy);
+        let mut long = spec(&["true"]);
+        long.timeout_secs = MAX_TIMEOUT_SECS + 1;
+        assert_eq!(execute(&long).unwrap_err(), ExecutorError::Policy);
+    }
+
+    #[test]
+    fn timeout_kills_command() {
+        let mut slow = spec(&["sleep", "5"]);
+        slow.timeout_secs = 1;
+        let out = execute(&slow).unwrap();
+        assert!(out.timed_out);
+    }
+}
