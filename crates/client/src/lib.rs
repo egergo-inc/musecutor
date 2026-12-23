@@ -29,6 +29,8 @@ pub struct Session {
     pub request_id: String,
     /// Ephemeral hybrid signing key.
     pub signing_key: SessionSigningKey,
+    ed_seed: [u8; 32],
+    ml_seed: [u8; 32],
 }
 
 impl Session {
@@ -50,7 +52,37 @@ impl Session {
                 ed25519: EdSigningKey::from_bytes(&ed_seed),
                 ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from(ml_seed)),
             },
+            ed_seed,
+            ml_seed,
         })
+    }
+}
+
+impl Session {
+    /// Rebuild a session from exported seeds, e.g. to run commands
+    /// in a later process than `start-session`.
+    #[must_use]
+    pub fn from_seeds(request_id: String, ed_seed: [u8; 32], ml_seed: [u8; 32]) -> Self {
+        Self {
+            request_id,
+            signing_key: SessionSigningKey {
+                ed25519: EdSigningKey::from_bytes(&ed_seed),
+                ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from(ml_seed)),
+            },
+            ed_seed,
+            ml_seed,
+        }
+    }
+
+    /// Export the session seeds, base64url. Whoever holds these can
+    /// sign proofs for this session until it expires; store like a
+    /// credential and delete with the session.
+    #[must_use]
+    pub fn export_seeds(&self) -> (String, String) {
+        (
+            Base64UrlUnpadded::encode_string(&self.ed_seed),
+            Base64UrlUnpadded::encode_string(&self.ml_seed),
+        )
     }
 }
 
