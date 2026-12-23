@@ -48,7 +48,8 @@
   - No global body limit or request timeout: file transfer and long commands need streaming
   - UI sessions use `tower-sessions` middleware when UI routes land
   - CSRF uses `axum_csrf` double-submit protection when UI routes land
-  - OIDC transport uses the `openidconnect` crate, tracked by issue #53
+  - OIDC discovery and authorize URL use `openidconnect` 4.1.0 over ureq
+  - OIDC token exchange and JWKS verification are tracked by issue #9
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
@@ -218,8 +219,10 @@
   - Pull requests are relatively small
   - Pull requests address a single issue
   - Pull requests are understandable in isolation
-  - Pull requests are always squash-merged
-  - The pull request title and description become the squash commit message
+  - Pull requests are always rebase-merged
+  - Every pull request branch carries exactly one commit
+  - Review fixups amend that commit and force-push the branch
+  - The commit message is the pull request title and description
   - Every pull request description is written to stand alone as that commit message
   - Every pull request description states why the change exists
   - Every pull request description states what changed
