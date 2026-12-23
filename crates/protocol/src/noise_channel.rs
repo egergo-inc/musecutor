@@ -94,6 +94,48 @@ pub fn into_transport(handshake: HandshakeState) -> Result<TransportState, Chann
         .map_err(|_| ChannelError::Handshake)
 }
 
+/// Maximum plaintext frame size; keeps wire frames near 32 KiB
+/// to limit head-of-line blocking.
+pub const MAX_FRAME_BYTES: usize = 32 * 1024;
+
+/// Encrypt one frame for the transport.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Transport`] when oversized or on
+/// encryption failure.
+pub fn encrypt_frame(
+    transport: &mut TransportState,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ChannelError> {
+    if plaintext.len() > MAX_FRAME_BYTES {
+        return Err(ChannelError::Transport);
+    }
+    let mut out = vec![0_u8; plaintext.len() + 16];
+    let written = transport
+        .write_message(plaintext, &mut out)
+        .map_err(|_| ChannelError::Transport)?;
+    out.truncate(written);
+    Ok(out)
+}
+
+/// Decrypt one transport frame.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Transport`] on decryption failure.
+pub fn decrypt_frame(
+    transport: &mut TransportState,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, ChannelError> {
+    let mut out = vec![0_u8; ciphertext.len()];
+    let written = transport
+        .read_message(ciphertext, &mut out)
+        .map_err(|_| ChannelError::Transport)?;
+    out.truncate(written);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
