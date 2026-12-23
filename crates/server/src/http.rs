@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::pop::ProofOfPossession;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,8 @@ pub struct AppState {
     pub oidc_client_secret: Option<String>,
     /// In-flight OIDC authorization requests.
     pub pending_auths: Arc<Mutex<crate::oidc::PendingAuths>>,
+    /// Executor base URLs by machine name.
+    pub executors: std::collections::HashMap<String, String>,
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -184,22 +187,67 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
             now,
         )
     };
-    match result {
-        // Executor forwarding lands with the authenticated
-        // channel (#15); until then a verified command is
-        // acknowledged with its claims and not executed.
-        Ok(claims) => (
+    let claims = match result {
+        Ok(claims) => claims,
+        Err(err) => return error_response(err),
+    };
+    let Some(executor_url) = state.executors.get(&claims.scope.machine) else {
+        return (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
                 "verified": true,
+                "executed": false,
                 "machine": claims.scope.machine,
-                "user": claims.scope.user,
-                "sudo": claims.scope.sudo,
                 "jti": claims.jti,
             })),
         )
-            .into_response(),
-        Err(err) => error_response(err),
+            .into_response();
+    };
+    let record = {
+        let store = state.store.lock().expect("store mutex poisoned");
+        store.registry_record(&claims.jti)
+    };
+    let Ok(Some(record)) = record else {
+        return error_response(ServerError::Store);
+    };
+    let forward = musecutor_protocol::channel::CommandRequest {
+        token: parsed.token.clone(),
+        proof: parsed.proof.clone(),
+        command: parsed.command.clone(),
+        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&record.ed25519_public_key),
+        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+            &record.ml_dsa_65_public_key,
+        ),
+    };
+    let url = format!("{}/command", executor_url.trim_end_matches('/'));
+    let response = tokio::task::spawn_blocking(move || {
+        let agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .build()
+            .new_agent();
+        let mut response = agent.post(&url).send_json(&forward).ok()?;
+        response.body_mut().read_json::<serde_json::Value>().ok()
+    })
+    .await;
+    match response {
+        Ok(Some(value)) => {
+            if let Ok(report) = serde_json::from_value::<musecutor_protocol::channel::AuditReport>(
+                value.get("audit").cloned().unwrap_or_default(),
+            ) && let Ok(mut store) = state.store.lock()
+            {
+                let _ = store.record_audit(
+                    &report.jti,
+                    &report.machine,
+                    &report.user,
+                    report.sudo,
+                    &report.purpose,
+                    &report.command,
+                    report.at,
+                );
+            }
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        _ => error_response(ServerError::Store),
     }
 }
 
@@ -414,6 +462,7 @@ pub(crate) mod tests {
             oidc: None,
             oidc_client_secret: None,
             pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
+            executors: std::collections::HashMap::new(),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
