@@ -33,8 +33,9 @@ pub struct DialOutConfig {
 /// Run the dial-out loop forever.
 pub async fn run(config: DialOutConfig) {
     let mut backoff = Backoff::default();
+    let mut buffer = crate::result_buffer::ResultBuffer::default();
     loop {
-        match connect_once(&config).await {
+        match connect_once(&config, &mut buffer).await {
             Ok(()) => backoff.reset(),
             Err(err) => eprintln!("channel connection failed: {err}"),
         }
@@ -43,7 +44,10 @@ pub async fn run(config: DialOutConfig) {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
+async fn connect_once(
+    config: &DialOutConfig,
+    buffer: &mut crate::result_buffer::ResultBuffer,
+) -> Result<(), String> {
     let (mut socket, _) = tokio_tungstenite::connect_async(&config.url)
         .await
         .map_err(|err| err.to_string())?;
@@ -87,7 +91,19 @@ async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
         return Err("expected welcome".to_owned());
     }
     let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
-    let mut buffer = crate::result_buffer::ResultBuffer::default();
+    // Resume: resend unacknowledged results from before reconnect.
+    for (command_id, result) in buffer.pending() {
+        send_frame(
+            &mut socket,
+            &mut transport,
+            &ChannelFrame::Result {
+                command_id: command_id.to_owned(),
+                response: result.response.clone(),
+                audit: result.audit.clone(),
+            },
+        )
+        .await?;
+    }
     loop {
         let frame = recv_frame(&mut socket, &mut transport).await?;
         match frame {
