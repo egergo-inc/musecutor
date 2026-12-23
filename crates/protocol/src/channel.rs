@@ -18,6 +18,10 @@ pub struct CommandRequest {
     pub proof: ProofOfPossession,
     /// Command specification as presented by the client.
     pub command: serde_json::Value,
+    /// Session Ed25519 public key, base64url. Bound by token `cnf`.
+    pub session_ed25519_public_key: String,
+    /// Session ML-DSA-65 public key, base64url. Bound by token `cnf`.
+    pub session_ml_dsa_65_public_key: String,
 }
 
 /// Result of one executed command.
