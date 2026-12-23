@@ -45,6 +45,8 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Executor execution is argv-form with captured output and a timeout cap
+  - Privilege switching and streaming output are tracked by issue #14
   - Router is axum
   - No global body limit or request timeout: file transfer and long commands need streaming
   - UI sessions use `tower-sessions` middleware when UI routes land
