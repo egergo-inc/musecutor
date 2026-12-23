@@ -39,8 +39,6 @@ pub struct AppState {
     pub oidc_client_secret: Option<String>,
     /// In-flight OIDC authorization requests.
     pub pending_auths: Arc<Mutex<crate::oidc::PendingAuths>>,
-    /// Executor base URLs by machine name.
-    pub executors: std::collections::HashMap<String, String>,
     /// Coordinator Noise static private key, once configured.
     pub channel_private_key: Option<Arc<[u8; 32]>>,
     /// Pinned executor static keys by machine.
@@ -259,57 +257,18 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     if let Ok(mut pending) = state.pending_results.lock() {
         pending.cancel(&command_id);
     }
-    let Some(executor_url) = state.executors.get(&claims.scope.machine) else {
-        return (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({
-                "verified": true,
-                "executed": false,
-                "machine": claims.scope.machine,
-                "jti": claims.jti,
-            })),
-        )
-            .into_response();
-    };
-    let forward = musecutor_protocol::channel::CommandRequest {
-        token: parsed.token.clone(),
-        proof: parsed.proof.clone(),
-        command: parsed.command.clone(),
-        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&record.ed25519_public_key),
-        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
-            &record.ml_dsa_65_public_key,
-        ),
-    };
-    let url = format!("{}/command", executor_url.trim_end_matches('/'));
-    let response = tokio::task::spawn_blocking(move || {
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .build()
-            .new_agent();
-        let mut response = agent.post(&url).send_json(&forward).ok()?;
-        response.body_mut().read_json::<serde_json::Value>().ok()
-    })
-    .await;
-    match response {
-        Ok(Some(value)) => {
-            if let Ok(report) = serde_json::from_value::<musecutor_protocol::channel::AuditReport>(
-                value.get("audit").cloned().unwrap_or_default(),
-            ) && let Ok(mut store) = state.store.lock()
-            {
-                let _ = store.record_audit(
-                    &report.jti,
-                    &report.machine,
-                    &report.user,
-                    report.sudo,
-                    &report.purpose,
-                    &report.command,
-                    report.at,
-                );
-            }
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        _ => error_response(ServerError::Store),
-    }
+    // Executor offline: fail fast, no stale queue.
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "verified": true,
+            "executed": false,
+            "error": "executor_offline",
+            "machine": claims.scope.machine,
+            "jti": claims.jti,
+        })),
+    )
+        .into_response()
 }
 
 fn session_from_cookie(state: &AppState, headers: &HeaderMap) -> Option<crate::ui::Session> {
@@ -786,7 +745,6 @@ pub(crate) mod tests {
             oidc: None,
             oidc_client_secret: None,
             pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
-            executors: std::collections::HashMap::new(),
             channel_private_key: None,
             executor_allowlist: Arc::new(
                 musecutor_protocol::allowlist::ExecutorAllowlist::default(),
