@@ -89,10 +89,12 @@ async fn main() {
                     issuer,
                     client_id,
                     redirect_uri,
+                    two_factor_acr: std::env::var("MUSECUTOR_OIDC_TWO_FACTOR_ACR").ok(),
                 })
             }
             _ => None,
         },
+        oidc_client_secret: std::env::var("MUSECUTOR_OIDC_CLIENT_SECRET").ok(),
         pending_auths: Arc::new(Mutex::new(musecutor_server::oidc::PendingAuths::default())),
     });
     let listener = tokio::net::TcpListener::bind(&bind)

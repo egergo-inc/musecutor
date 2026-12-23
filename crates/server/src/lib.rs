@@ -1136,12 +1136,12 @@ pub(crate) fn session_verifying_key(ed: &[u8], ml: &[u8]) -> Option<SessionVerif
 /// before anything reaches an executor.
 pub mod proxy;
 
-/// Authelia OIDC flow core for the approval UI.
+/// OIDC flow core for the approval UI.
 ///
 /// Authorization-code flow with PKCE, `state`, and `nonce`. ID-token
-/// signature verification against Authelia JWKS and HTTP route wiring
+/// signature verification against provider JWKS and HTTP route wiring
 /// remain in issue #9; claims mapping to [`crate::ui::Principal`] is
-/// here so it is testable without a live Authelia.
+/// here so it is testable without a live provider.
 pub mod oidc;
 
 #[cfg(test)]
