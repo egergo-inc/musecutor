@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Verified commands forward to the configured executor
   - Client run-command signs from the session file
   - Callback exchanges the code and verifies the ID token
   - Session seeds export for later command processes
