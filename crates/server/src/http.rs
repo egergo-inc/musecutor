@@ -47,6 +47,8 @@ pub struct AppState {
     pub executor_allowlist: Arc<musecutor_protocol::allowlist::ExecutorAllowlist>,
     /// Live executor connections.
     pub channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
+    /// Pending command result waiters.
+    pub pending_results: Arc<Mutex<crate::pending_results::PendingResults>>,
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -166,6 +168,7 @@ pub struct CommandBody {
     pub command: serde_json::Value,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
@@ -198,6 +201,64 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Ok(claims) => claims,
         Err(err) => return error_response(err),
     };
+    let record = {
+        let store = state.store.lock().expect("store mutex poisoned");
+        store.registry_record(&claims.jti)
+    };
+    let Ok(Some(record)) = record else {
+        return error_response(ServerError::Store);
+    };
+    let forward = musecutor_protocol::channel::CommandRequest {
+        token: parsed.token.clone(),
+        proof: parsed.proof.clone(),
+        command: parsed.command.clone(),
+        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&record.ed25519_public_key),
+        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+            &record.ml_dsa_65_public_key,
+        ),
+    };
+    let command_id = format!("{}-{}", claims.jti, now);
+    let receiver = match state.pending_results.lock() {
+        Ok(mut pending) => Some(pending.register(&command_id)),
+        Err(_) => None,
+    };
+    let frame = musecutor_protocol::channel::ChannelFrame::Dispatch {
+        command_id: command_id.clone(),
+        request: Box::new(forward),
+    };
+    let dispatched = match state.channel_registry.lock() {
+        Ok(registry) => registry.dispatch(&claims.scope.machine, frame).is_ok(),
+        Err(_) => false,
+    };
+    if dispatched {
+        if let Some(receiver) = receiver {
+            let waited = tokio::task::spawn_blocking(move || {
+                receiver.recv_timeout(std::time::Duration::from_secs(130))
+            })
+            .await;
+            if let Ok(Ok((response, audit))) = waited {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"response": response, "audit": audit})),
+                )
+                    .into_response();
+            }
+        }
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "verified": true,
+                "dispatched": true,
+                "machine": claims.scope.machine,
+                "jti": claims.jti,
+                "command_id": command_id,
+            })),
+        )
+            .into_response();
+    }
+    if let Ok(mut pending) = state.pending_results.lock() {
+        pending.cancel(&command_id);
+    }
     let Some(executor_url) = state.executors.get(&claims.scope.machine) else {
         return (
             StatusCode::ACCEPTED,
@@ -209,13 +270,6 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
             })),
         )
             .into_response();
-    };
-    let record = {
-        let store = state.store.lock().expect("store mutex poisoned");
-        store.registry_record(&claims.jti)
-    };
-    let Ok(Some(record)) = record else {
-        return error_response(ServerError::Store);
     };
     let forward = musecutor_protocol::channel::CommandRequest {
         token: parsed.token.clone(),
@@ -650,9 +704,12 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                     }
                     ChannelFrame::Result {
                         command_id,
-                        response: _,
+                        response,
                         audit,
                     } => {
+                        if let Ok(mut pending) = state.pending_results.lock() {
+                            pending.complete(&command_id, (response, audit.clone()));
+                        }
                         if let Ok(mut store) = state.store.lock() {
                             let _ = store.record_audit(
                                 &audit.jti,
@@ -737,6 +794,9 @@ pub(crate) mod tests {
             channel_registry: Arc::new(Mutex::new(
                 crate::channel_registry::ChannelRegistry::default(),
             )),
+            pending_results: Arc::new(
+                Mutex::new(crate::pending_results::PendingResults::default()),
+            ),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
