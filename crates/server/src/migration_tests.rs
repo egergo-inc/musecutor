@@ -7,7 +7,7 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     // Reopening an up-to-date database is a no-op.
     migrate(&mut conn).unwrap();
     let tables: i64 = conn
@@ -17,5 +17,5 @@ fn migrations_apply_and_are_idempotent() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 3);
+    assert_eq!(tables, 5);
 }

@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Server stores reported audit entries for the UI
   - Client binary starts a session and polls for approval
   - Executor audit entries append as JSON lines with fsync
   - Server modules live in separate files: http, ui, notify, proxy, oidc
