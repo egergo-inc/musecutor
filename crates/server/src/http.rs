@@ -296,6 +296,19 @@ async fn ui_deny(
     }
 }
 
+async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if session_from_cookie(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    }
+    let Ok(store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match store.recent_audit(200) {
+        Ok(entries) => axum::response::Html(crate::ui::render_audit(&entries)).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 pub fn router(state: AppState) -> Router {
@@ -306,6 +319,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/requests/{request_id}", get(ui_request_page))
         .route("/ui/requests/{request_id}/approve", post(ui_approve))
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
+        .route("/ui/audit", get(ui_audit))
         .with_state(state)
 }
 
