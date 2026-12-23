@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Channel messages are typed in the protocol crate
   - Executor loads policy and issuer public keys from configuration
   - Server stores reported audit entries for the UI
   - Client binary starts a session and polls for approval
