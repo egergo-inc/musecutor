@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::types::HybridPublicKey;
 
-use crate::{RequestStatus, ServerError, Store, StoredRequest};
+use crate::{AuditRecord, RequestStatus, ServerError, Store, StoredRequest};
 
 /// Application session lifetime in seconds.
 pub const SESSION_TTL_SECS: i64 = 15 * 60;
@@ -158,6 +158,37 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
         ),
     )
     .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+}
+
+const AUDIT_TEMPLATE: &str = r"<!doctype html>
+<title>musecutor audit</title>
+<h1>Audit log</h1>
+<table>
+<tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th></tr>
+{% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td></tr>
+{% endfor %}</table>
+";
+
+/// Render the audit log page, newest first. All fields HTML-escaped.
+#[must_use]
+pub fn render_audit(entries: &[AuditRecord]) -> String {
+    let mut env = minijinja::Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+    let rows: Vec<minijinja::Value> = entries
+        .iter()
+        .map(|entry| {
+            minijinja::Value::from_pairs([
+                ("at", minijinja::Value::from(entry.at)),
+                ("machine", minijinja::Value::from(entry.machine.clone())),
+                ("user", minijinja::Value::from(entry.user.clone())),
+                ("sudo", minijinja::Value::from(entry.sudo)),
+                ("purpose", minijinja::Value::from(entry.purpose.clone())),
+                ("command", minijinja::Value::from(entry.command.clone())),
+            ])
+        })
+        .collect();
+    env.render_str(AUDIT_TEMPLATE, minijinja::context!(entries => rows))
+        .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
 }
 
 /// A validated approval, possibly narrowed. Minting consumes this.
