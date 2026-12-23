@@ -60,6 +60,11 @@ async fn main() {
         notifier,
         approval_base: std::env::var("MUSECUTOR_APPROVAL_BASE").unwrap_or_default(),
         issuer: None,
+        ui_sessions: std::sync::Arc::new(std::sync::Mutex::new(
+            musecutor_server::ui::Sessions::default(),
+        )),
+        issuer_signing: None,
+        iss: std::env::var("MUSECUTOR_ISS").unwrap_or_else(|_| "musecutor".to_owned()),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

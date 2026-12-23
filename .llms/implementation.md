@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Approval UI routes serve page, approve, and deny behind the session cookie
   - Executor execution is argv-form with captured output and a timeout cap
   - Privilege switching and streaming output are tracked by issue #14
   - Router is axum
