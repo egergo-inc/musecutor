@@ -505,6 +505,47 @@ impl Store {
         }
     }
 
+    /// List pending requests, newest first, applying expiry first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn list_pending(&mut self, now: i64) -> Result<Vec<StoredRequest>, ServerError> {
+        self.expire_pending(now)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
+                        ed25519_public_key, ml_dsa_65_public_key, status,
+                        created_at, expires_at, requestor_ip, discord_message_id
+                 FROM session_requests WHERE status = 'pending'
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|_| ServerError::Store)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let status: String = row.get(8)?;
+                Ok(StoredRequest {
+                    request_id: row.get(0)?,
+                    machine: row.get(1)?,
+                    user: row.get(2)?,
+                    sudo: row.get(3)?,
+                    ttl_secs: row.get(4)?,
+                    purpose: row.get(5)?,
+                    ed25519_public_key: row.get(6)?,
+                    ml_dsa_65_public_key: row.get(7)?,
+                    status: RequestStatus::parse(&status).unwrap_or(RequestStatus::Expired),
+                    created_at: row.get(9)?,
+                    expires_at: row.get(10)?,
+                    requestor_ip: row.get(11)?,
+                    discord_message_id: row.get(12)?,
+                })
+            })
+            .map_err(|_| ServerError::Store)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ServerError::Store)
+    }
+
     /// Fetch a request by identifier, applying pending expiry first.
     ///
     /// # Errors
