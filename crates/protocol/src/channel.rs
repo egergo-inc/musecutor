@@ -61,3 +61,38 @@ pub struct AuditReport {
     /// Time, Unix seconds.
     pub at: i64,
 }
+
+/// One streamed output chunk, executor to server to client.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamChunk {
+    /// Token identifier the command runs under.
+    pub jti: String,
+    /// `stdout` or `stderr`.
+    pub stream: String,
+    /// Chunk bytes, base64url.
+    pub data: String,
+    /// Sequence number within the stream, starting at 0.
+    pub sequence: u64,
+}
+
+/// One file-transfer chunk. Each chunk is bound to the session by
+/// its own proof of possession over the chunk hash, offset, and
+/// purpose (issue #58); the receiver writes to a temporary path,
+/// verifies the whole-file hash, then renames.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChunk {
+    /// Token identifier the transfer runs under.
+    pub jti: String,
+    /// Destination path on the executor.
+    pub path: String,
+    /// Byte offset of this chunk in the file.
+    pub offset: u64,
+    /// Chunk bytes, base64url.
+    pub data: String,
+    /// SHA-384 hex of the whole file.
+    pub file_sha384_hex: String,
+    /// Total file size in bytes.
+    pub total_bytes: u64,
+}
