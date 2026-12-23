@@ -236,8 +236,8 @@
   - Public hostname is `undecided` (#2)
   - reverse-proxy configuration is `undecided` (#19)
   - TLS hybrid key-exchange support at the terminator is unverified (#19)
-  - Executor UID is `undecided` (#21)
-  - Executor systemd or container deployment is `undecided` (#21)
+  - Executor runs as host systemd service user `musecutor`
+  - Root helper runs as host systemd service
   - Executor audit log is append-only JSON lines with fsync
   - Executor audit-log retention is `undecided` (#13)
   - Commands are synchronous request/response for now
@@ -255,8 +255,9 @@
   - No sudo binary and no stored password; approval with fresh second factor is the authentication
   - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession
   - Commands run as `claims.user` by default; only flagged commands run as root
-  - First supported hosts are `undecided` (#21)
-  - Host-a executor inclusion is `undecided` (#21)
+  - First supported host is host-a only; host-b and others later
+  - Host-a executor reverse-connects through reverse proxy like any host
+  - Revocation is tested live before a second host is added
 - Development rules
   - Repository is `musecutor` on GitHub
   - Repository is private
