@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Form, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use musecutor_protocol::pop::ProofOfPossession;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,12 @@ pub struct AppState {
     /// Issuer verifying key for command verification, once
     /// configured.
     pub issuer: Option<Arc<musecutor_protocol::jws::IssuerVerifyingKey>>,
+    /// Approval UI sessions, created by the OIDC callback.
+    pub ui_sessions: Arc<Mutex<crate::ui::Sessions>>,
+    /// Issuer signing key for minting on approval, once configured.
+    pub issuer_signing: Option<Arc<musecutor_protocol::jws::IssuerSigningKey>>,
+    /// Issuer name stamped into minted tokens.
+    pub iss: String,
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -191,6 +197,105 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     }
 }
 
+fn session_from_cookie(state: &AppState, headers: &HeaderMap) -> Option<crate::ui::Session> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    let token = cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("musecutor_session="))?;
+    let sessions = state.ui_sessions.lock().ok()?;
+    sessions.get(token, now()).cloned()
+}
+
+async fn ui_request_page(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = session_from_cookie(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    };
+    let Ok(mut store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match store.get_request(&request_id, now()) {
+        Ok(Some(request)) => {
+            axum::response::Html(crate::ui::render_pending(&request, &session.csrf_token))
+                .into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "no such request").into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApproveForm {
+    csrf: String,
+    ttl_secs: i64,
+    sudo: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DenyForm {
+    csrf: String,
+}
+
+async fn ui_approve(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ApproveForm>,
+) -> Response {
+    let Some(session) = session_from_cookie(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    };
+    let Some(issuer) = &state.issuer_signing else {
+        return error_response(ServerError::Store);
+    };
+    let Ok(mut store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    let intent = match crate::ui::approve(
+        &mut store,
+        &session,
+        &form.csrf,
+        &request_id,
+        form.ttl_secs,
+        form.sudo.is_some(),
+        now(),
+    ) {
+        Ok(intent) => intent,
+        Err(err) => return error_response(err),
+    };
+    match store.approve_and_mint(
+        &intent,
+        issuer,
+        &state.iss,
+        now(),
+        state.notifier.as_deref(),
+    ) {
+        Ok(_) => (StatusCode::OK, "approved").into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn ui_deny(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<DenyForm>,
+) -> Response {
+    let Some(session) = session_from_cookie(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    };
+    let Ok(mut store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match crate::ui::deny(&mut store, &session, &form.csrf, &request_id, now()) {
+        Ok(_) => (StatusCode::OK, "denied").into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 pub fn router(state: AppState) -> Router {
@@ -198,6 +303,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/session-requests", post(create))
         .route("/v1/session-requests/{request_id}/poll", post(poll))
         .route("/v1/commands", post(command))
+        .route("/ui/requests/{request_id}", get(ui_request_page))
+        .route("/ui/requests/{request_id}/approve", post(ui_approve))
+        .route("/ui/requests/{request_id}/deny", post(ui_deny))
         .with_state(state)
 }
 
@@ -218,6 +326,9 @@ pub(crate) mod tests {
             notifier: None,
             approval_base: "https://musecutor.example".to_owned(),
             issuer: None,
+            ui_sessions: Arc::new(Mutex::new(crate::ui::Sessions::default())),
+            issuer_signing: None,
+            iss: "musecutor".to_owned(),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
