@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints
   - Noise XK handshake core in protocol crate via snow 0.10.3 pinned
   - Runtime image is debian:trixie-slim matching the build image glibc

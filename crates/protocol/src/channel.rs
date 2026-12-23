@@ -96,3 +96,72 @@ pub struct FileChunk {
     /// Total file size in bytes.
     pub total_bytes: u64,
 }
+
+/// One frame on the Noise channel, JSON inside the encrypted
+/// transport. Frames are capped near 32 KiB on the wire to limit
+/// head-of-line blocking; large payloads chunk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChannelFrame {
+    /// Executor greeting after handshake: identity and versions.
+    Hello {
+        /// Machine name this executor serves.
+        machine: String,
+        /// Executor software version.
+        version: String,
+    },
+    /// Coordinator greeting: its clock for expiry sanity.
+    Welcome {
+        /// Coordinator time, Unix seconds.
+        now: i64,
+    },
+    /// Coordinator dispatches one command.
+    Dispatch {
+        /// Correlation identifier for this command.
+        command_id: String,
+        /// The forwarded command.
+        request: Box<CommandRequest>,
+    },
+    /// Executor returns one command result.
+    Result {
+        /// Correlation identifier from dispatch.
+        command_id: String,
+        /// Execution result.
+        response: CommandResponse,
+        /// Audit report for the server-side table.
+        audit: AuditReport,
+    },
+    /// Coordinator acknowledges a result; executor may drop its
+    /// in-memory buffer for this command.
+    Ack {
+        /// Correlation identifier being acknowledged.
+        command_id: String,
+    },
+    /// Liveness probe either direction.
+    Ping {
+        /// Probe sequence number.
+        sequence: u64,
+    },
+    /// Liveness reply.
+    Pong {
+        /// Sequence number from the ping.
+        sequence: u64,
+    },
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::ChannelFrame;
+
+    #[test]
+    fn frames_round_trip_and_reject_unknown() {
+        let frame = ChannelFrame::Hello {
+            machine: "host-a".to_owned(),
+            version: "0.1.0".to_owned(),
+        };
+        let json = serde_json::to_string(&frame).unwrap();
+        let back: ChannelFrame = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ChannelFrame::Hello { .. }));
+        assert!(serde_json::from_str::<ChannelFrame>(r#"{"type":"nope"}"#).is_err());
+    }
+}
