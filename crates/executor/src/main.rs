@@ -121,6 +121,9 @@ fn main() -> ExitCode {
         audit_log: Arc::new(std::path::PathBuf::from(audit_log)),
         nonces: Arc::new(Mutex::new(MemoryNonceStore::default())),
     };
+    let dial_policy = state.policy.clone();
+    let dial_issuer = state.issuer.clone();
+    let dial_audit = state.audit_log.clone();
     let app = axum::Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/command", post(command))
@@ -147,6 +150,9 @@ fn main() -> ExitCode {
                 machine: machine_name,
                 private_key,
                 coordinator_keys: vec![coordinator],
+                policy: dial_policy,
+                issuer: dial_issuer,
+                audit_log: dial_audit,
             })
         }
         _ => None,
