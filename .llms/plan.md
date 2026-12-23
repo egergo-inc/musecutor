@@ -7,7 +7,7 @@
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
   - #147 executor dial-out remainder: dispatch handling in frame pump
-  - #148 remainder: wire pending waiters into command route and channel handler, resume by sequence offset
+  - #148 remainder: resume buffered results by sequence offset on reconnect
   - #149 delete coordinator HTTP dial-out and executor HTTP listener
   - #158 reconnect immediately on network state change
   - #151 root helper: Unix socket protocol, signature re-verification, nonce store, authoritative audit
