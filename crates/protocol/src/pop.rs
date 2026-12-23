@@ -90,6 +90,11 @@ pub struct PopPayload {
     pub nonce: String,
     /// Mandatory one-sentence purpose summary.
     pub purpose: String,
+    /// Per-command elevation request: run as root. Only valid when
+    /// the token scope grants sudo; verifiers reject elevation
+    /// without it. Absent means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elevate: bool,
 }
 
 /// A dual-signed proof of possession.
@@ -202,6 +207,29 @@ pub fn sign_pop(
     nonce: &[u8],
     purpose: &str,
 ) -> Result<ProofOfPossession, PopError> {
+    sign_pop_elevated(key, jti, method, path, body, iat, nonce, purpose, false)
+}
+
+/// Create a dual-signed proof, optionally requesting per-command
+/// elevation to root. Elevation is inside the signed payload, so it
+/// cannot be added or removed in transit.
+///
+/// # Errors
+///
+/// Returns [`PopError`] if the purpose or fields are invalid, or signing
+/// fails.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_pop_elevated(
+    key: &SessionSigningKey,
+    jti: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    iat: i64,
+    nonce: &[u8],
+    purpose: &str,
+    elevate: bool,
+) -> Result<ProofOfPossession, PopError> {
     let payload = PopPayload {
         jti: jti.to_owned(),
         method: method.to_owned(),
@@ -210,6 +238,7 @@ pub fn sign_pop(
         iat,
         nonce: b64(nonce),
         purpose: purpose.to_owned(),
+        elevate,
     };
     validate_payload(&payload)?;
     let input = signing_input(&payload)?;

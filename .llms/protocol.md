@@ -132,6 +132,8 @@
   - Command proof payload contains issued-at time
   - Command proof payload contains nonce
   - Command proof payload contains one-sentence purpose
+  - Command proof payload carries per-command `elevate` flag, absent means false
+  - Elevation without sudo scope is rejected by the executor
   - Replayed nonce is rejected
   - Missing purpose is rejected
   - Empty purpose is rejected
