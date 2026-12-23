@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Channel keygen writes private key 0600 and prints public hex for pinning
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
   - Noise frames cap plaintext at 32 KiB
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
