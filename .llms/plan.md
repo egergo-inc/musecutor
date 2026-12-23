@@ -6,8 +6,8 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
-  - #149 delete coordinator HTTP dial-out and executor HTTP listener
-  - #158 reconnect immediately on network state change
+  - #147 executor dial-out remainder: dispatch handling in frame pump
+  - #148 remainder: resume buffered results by sequence offset on reconnect
   - #151 root helper: Unix socket protocol, signature re-verification, nonce store, authoritative audit
   - #152 per-command elevation wiring and dropped-privilege execution as claims.user
   - #9 approval UI remainder: tower-sessions and axum_csrf adoption
