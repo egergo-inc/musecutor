@@ -227,6 +227,25 @@ pub struct RegistryRecord {
     pub expires_at: i64,
 }
 
+/// One server-side audit entry, as reported by an executor.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditRecord {
+    /// Token identifier.
+    pub jti: String,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution was approved.
+    pub sudo: bool,
+    /// One-sentence purpose from the proof of possession.
+    pub purpose: String,
+    /// Command as presented.
+    pub command: String,
+    /// Time, Unix seconds.
+    pub at: i64,
+}
+
 /// SQLite-backed session-request store.
 pub struct Store {
     conn: Connection,
@@ -277,6 +296,17 @@ const MIGRATIONS: &[&str] = &[
     );",
     // v2: Discord message identifier for status edits.
     "ALTER TABLE session_requests ADD COLUMN discord_message_id TEXT;",
+    // v3: server-side audit entries reported by executors.
+    "CREATE TABLE IF NOT EXISTS audit_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        jti TEXT NOT NULL,
+        machine TEXT NOT NULL,
+        user TEXT NOT NULL,
+        sudo INTEGER NOT NULL,
+        purpose TEXT NOT NULL,
+        command TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -770,6 +800,63 @@ impl Store {
             )
             .map_err(|_| ServerError::Store)?;
         Ok(changed > 0)
+    }
+
+    /// Store one audit entry reported by an executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit(
+        &mut self,
+        jti: &str,
+        machine: &str,
+        user: &str,
+        sudo: bool,
+        purpose: &str,
+        command: &str,
+        at: i64,
+    ) -> Result<(), ServerError> {
+        self.conn
+            .execute(
+                "INSERT INTO audit_entries
+                 (jti, machine, user, sudo, purpose, command, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![jti, machine, user, i64::from(sudo), purpose, command, at],
+            )
+            .map_err(|_| ServerError::Store)?;
+        Ok(())
+    }
+
+    /// List recent audit entries, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on database failure.
+    pub fn recent_audit(&self, limit: i64) -> Result<Vec<AuditRecord>, ServerError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT jti, machine, user, sudo, purpose, command, at
+                 FROM audit_entries ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|_| ServerError::Store)?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok(AuditRecord {
+                    jti: row.get(0)?,
+                    machine: row.get(1)?,
+                    user: row.get(2)?,
+                    sudo: row.get::<_, i64>(3)? != 0,
+                    purpose: row.get(4)?,
+                    command: row.get(5)?,
+                    at: row.get(6)?,
+                })
+            })
+            .map_err(|_| ServerError::Store)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ServerError::Store)
     }
 
     /// Record the Discord message identifier for status edits.
