@@ -203,11 +203,12 @@
   - Surrogate attaches only to session-request create calls
   - Surrogate attaches only to session-request poll calls
   - Surrogate does not attach to command requests
-  - Native Rust authd client is `undecided` (#17)
-  - Python shim using `dynamic_credentials.py` is `undecided` (#17)
+  - Surrogate acquisition is an external wrapper: fetches via `dynamic_credentials.py`, sets `MUSECUTOR_BEARER_TOKEN`, execs the client
+  - Native Rust authd client is rejected; the client stays agnostic to Muse internals
+  - Whether one surrogate survives a long approval wait is tested in the spike (#2)
   - Python shim passes surrogate to Rust client on stdin if chosen
   - Surrogate never travels through argv
-  - Surrogate never travels through environment variables
+  - Surrogate travels to the client through `MUSECUTOR_BEARER_TOKEN` environment variable set by the wrapper
   - Surrogate never appears in logs
   - First implementation milestone is a live vault-substitution spike
   - Spike proves the server receives the real master token
