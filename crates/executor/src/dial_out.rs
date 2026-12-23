@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::backoff::Backoff;
 
 /// Dial-out configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DialOutConfig {
     /// Coordinator channel URL, `wss://.../v1/channel`.
     pub url: String,
@@ -22,6 +22,12 @@ pub struct DialOutConfig {
     pub private_key: [u8; 32],
     /// Pinned coordinator static public keys (primary, backup).
     pub coordinator_keys: Vec<[u8; 32]>,
+    /// Local policy for dispatched commands.
+    pub policy: std::sync::Arc<crate::Policy>,
+    /// Issuer verifying key.
+    pub issuer: std::sync::Arc<musecutor_protocol::jws::IssuerVerifyingKey>,
+    /// Audit log path.
+    pub audit_log: std::sync::Arc<std::path::PathBuf>,
 }
 
 /// Run the dial-out loop forever.
@@ -36,6 +42,7 @@ pub async fn run(config: DialOutConfig) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
     let (mut socket, _) = tokio_tungstenite::connect_async(&config.url)
         .await
@@ -79,16 +86,62 @@ async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
     if !matches!(welcome, ChannelFrame::Welcome { .. }) {
         return Err("expected welcome".to_owned());
     }
-    // Frame pump: dispatch handling lands with result correlation.
+    let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
+    let mut buffer = crate::result_buffer::ResultBuffer::default();
     loop {
         let frame = recv_frame(&mut socket, &mut transport).await?;
-        if let ChannelFrame::Ping { sequence } = frame {
-            send_frame(
-                &mut socket,
-                &mut transport,
-                &ChannelFrame::Pong { sequence },
-            )
-            .await?;
+        match frame {
+            ChannelFrame::Ping { sequence } => {
+                send_frame(
+                    &mut socket,
+                    &mut transport,
+                    &ChannelFrame::Pong { sequence },
+                )
+                .await?;
+            }
+            ChannelFrame::Dispatch {
+                command_id,
+                request,
+            } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                match crate::handle_command(
+                    &config.policy,
+                    &config.issuer,
+                    &config.audit_log,
+                    &request,
+                    now,
+                    &mut nonces,
+                ) {
+                    Ok((response, audit)) => {
+                        buffer.store(
+                            &command_id,
+                            crate::result_buffer::BufferedResult {
+                                response: response.clone(),
+                                audit: audit.clone(),
+                            },
+                        );
+                        send_frame(
+                            &mut socket,
+                            &mut transport,
+                            &ChannelFrame::Result {
+                                command_id,
+                                response,
+                                audit,
+                            },
+                        )
+                        .await?;
+                    }
+                    Err(_) => {
+                        eprintln!("dispatched command rejected");
+                    }
+                }
+            }
+            ChannelFrame::Ack { command_id } => {
+                buffer.ack(&command_id);
+            }
+            _ => {}
         }
     }
 }
