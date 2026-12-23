@@ -785,6 +785,43 @@ impl Store {
             .map_err(|_| ServerError::Store)
     }
 
+    /// List approved sessions, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    pub fn list_sessions(&self, limit: i64) -> Result<Vec<RegistryRecord>, ServerError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT jti, request_id, request_hash, machine, user, sudo,
+                        cnf_thumbprint, ed25519_public_key,
+                        ml_dsa_65_public_key, status, issued_at, expires_at
+                 FROM approved_sessions ORDER BY issued_at DESC LIMIT ?1",
+            )
+            .map_err(|_| ServerError::Store)?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok(RegistryRecord {
+                    jti: row.get(0)?,
+                    request_id: row.get(1)?,
+                    request_hash: row.get(2)?,
+                    machine: row.get(3)?,
+                    user: row.get(4)?,
+                    sudo: row.get::<_, i64>(5)? != 0,
+                    cnf_thumbprint: row.get(6)?,
+                    ed25519_public_key: row.get(7)?,
+                    ml_dsa_65_public_key: row.get(8)?,
+                    status: row.get(9)?,
+                    issued_at: row.get(10)?,
+                    expires_at: row.get(11)?,
+                })
+            })
+            .map_err(|_| ServerError::Store)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ServerError::Store)
+    }
+
     /// Revoke an approved session by `jti`, effective immediately.
     ///
     /// # Errors

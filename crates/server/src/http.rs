@@ -410,6 +410,48 @@ async fn ui_callback(
     }
 }
 
+async fn ui_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(session) = session_from_cookie(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    };
+    let Ok(store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match store.list_sessions(200) {
+        Ok(sessions) => {
+            axum::response::Html(crate::ui::render_sessions(&sessions, &session.csrf_token))
+                .into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct RevokeForm {
+    csrf_token: String,
+}
+
+async fn ui_revoke(
+    State(state): State<AppState>,
+    Path(jti): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    let Some(session) = session_from_cookie(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    };
+    if crate::ui::check_csrf(&session, &form.csrf_token).is_err() {
+        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+    }
+    let Ok(mut store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match store.revoke(&jti) {
+        Ok(_) => axum::response::Redirect::to("/ui/sessions").into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if session_from_cookie(&state, &headers).is_none() {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
@@ -434,6 +476,8 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/requests/{request_id}/approve", post(ui_approve))
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
         .route("/ui/audit", get(ui_audit))
+        .route("/ui/sessions", get(ui_sessions))
+        .route("/ui/sessions/{jti}/revoke", post(ui_revoke))
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
         .with_state(state)
