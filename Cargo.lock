@@ -1289,6 +1289,7 @@ dependencies = [
 name = "musecutor-executor"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "ed25519-dalek",
  "ml-dsa",
  "musecutor-protocol",

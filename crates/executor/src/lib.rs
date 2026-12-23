@@ -10,7 +10,7 @@ use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
 use musecutor_protocol::pop::{NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop};
 use musecutor_protocol::types::Claims;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Maximum proof-of-possession age accepted by the executor.
 pub const POP_MAX_AGE_SECS: i64 = 5 * 60;
@@ -110,6 +110,80 @@ pub fn append_audit(path: &std::path::Path, entry: &AuditEntry) -> Result<(), Ex
         .map_err(|_| ExecutorError::Unauthorized)?;
     writeln!(file, "{}", entry.to_json_line()?).map_err(|_| ExecutorError::Unauthorized)?;
     file.sync_all().map_err(|_| ExecutorError::Unauthorized)
+}
+
+/// Handle one forwarded command end to end: verify token and
+/// proof against local policy, append the audit entry (failure
+/// blocks execution), execute, and build the response plus audit
+/// report for the server.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError`] on verification, policy, audit, or
+/// command-spec failure. Nothing executes on error.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_command(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    audit_path: &std::path::Path,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    nonces: &mut dyn NonceStore,
+) -> Result<
+    (
+        musecutor_protocol::channel::CommandResponse,
+        musecutor_protocol::channel::AuditReport,
+    ),
+    ExecutorError,
+> {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    let ed_key = Base64UrlUnpadded::decode_vec(&request.session_ed25519_public_key)
+        .map_err(|_| ExecutorError::Unauthorized)?;
+    let ml_key = Base64UrlUnpadded::decode_vec(&request.session_ml_dsa_65_public_key)
+        .map_err(|_| ExecutorError::Unauthorized)?;
+    let body = serde_json::to_vec(&request.command).map_err(|_| ExecutorError::Unauthorized)?;
+    let claims = verify_command(
+        policy,
+        issuer,
+        &request.token,
+        &ed_key,
+        &ml_key,
+        &request.proof,
+        &body,
+        now,
+        nonces,
+    )?;
+    let spec: CommandSpec =
+        serde_json::from_value(request.command.clone()).map_err(|_| ExecutorError::Policy)?;
+    let entry = AuditEntry {
+        jti: claims.jti.clone(),
+        machine: claims.scope.machine.clone(),
+        user: claims.scope.user.clone(),
+        sudo: claims.scope.sudo,
+        purpose: request.proof.payload.purpose.clone(),
+        command: spec.argv.join(" "),
+        at: now,
+    };
+    append_audit(audit_path, &entry)?;
+    let output = execute(&spec)?;
+    Ok((
+        musecutor_protocol::channel::CommandResponse {
+            jti: claims.jti.clone(),
+            exit_code: output.exit_code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            timed_out: output.timed_out,
+        },
+        musecutor_protocol::channel::AuditReport {
+            jti: entry.jti,
+            machine: entry.machine,
+            user: entry.user,
+            sudo: entry.sudo,
+            purpose: entry.purpose,
+            command: entry.command,
+            at: entry.at,
+        },
+    ))
 }
 
 /// Verify one command at the executor, independently of the proxy.
@@ -285,7 +359,8 @@ mod tests {
 /// What to run: argv form only, never a shell string. Callers that
 /// want a shell pass `["sh", "-c", ...]` explicitly, so the audit log
 /// shows exactly what executed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     /// Program and arguments; first element is the program.
     pub argv: Vec<String>,
