@@ -15,6 +15,33 @@ use serde::Serialize;
 /// Maximum proof-of-possession age accepted by the executor.
 pub const POP_MAX_AGE_SECS: i64 = 5 * 60;
 
+/// Build the hybrid issuer verifying key from raw public-key bytes
+/// (Ed25519 32 bytes, ML-DSA-65 1952 bytes). Executors hold only
+/// public material; forging requires the server-side seeds.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Unauthorized`] on wrong lengths or an
+/// invalid Ed25519 point.
+pub fn issuer_verifying_key(
+    kid: &str,
+    ed25519_public_key: &[u8],
+    ml_dsa_65_public_key: &[u8],
+) -> Result<IssuerVerifyingKey, ExecutorError> {
+    let ed_bytes: [u8; 32] = ed25519_public_key
+        .try_into()
+        .map_err(|_| ExecutorError::Unauthorized)?;
+    let ml_bytes: [u8; 1952] = ml_dsa_65_public_key
+        .try_into()
+        .map_err(|_| ExecutorError::Unauthorized)?;
+    let encoded_ml: EncodedVerifyingKey<MlDsa65> = ml_bytes.into();
+    Ok(IssuerVerifyingKey {
+        kid: kid.to_owned(),
+        ed25519: EdVerifyingKey::from_bytes(&ed_bytes).map_err(|_| ExecutorError::Unauthorized)?,
+        ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
+    })
+}
+
 /// Local policy for this host. The executor may refuse `sudo: true`
 /// outright even when a token carries it.
 #[derive(Clone, Debug)]
