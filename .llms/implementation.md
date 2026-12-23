@@ -44,6 +44,11 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Router is axum
+  - No global body limit or request timeout: file transfer and long commands need streaming
+  - UI sessions use `tower-sessions` middleware when UI routes land
+  - CSRF uses `axum_csrf` double-submit protection when UI routes land
+  - OIDC transport uses the `openidconnect` crate, tracked by issue #53
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
