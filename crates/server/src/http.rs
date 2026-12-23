@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -512,6 +513,22 @@ async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response
     }
 }
 
+/// Executor channel endpoint: WebSocket upgrade carrying Noise XK
+/// handshake and encrypted frames. Handshake wiring lands next;
+/// for now the socket accepts and closes cleanly.
+async fn channel(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(handle_channel_socket)
+}
+
+async fn handle_channel_socket(mut socket: WebSocket) {
+    // Placeholder until Noise handshake wiring: drain until close.
+    while let Some(Ok(message)) = socket.recv().await {
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
+    }
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 pub fn router(state: AppState) -> Router {
@@ -520,6 +537,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/session-requests", post(create))
         .route("/v1/session-requests/{request_id}/poll", post(poll))
         .route("/v1/commands", post(command))
+        .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
         .route("/ui/requests/{request_id}/approve", post(ui_approve))
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
