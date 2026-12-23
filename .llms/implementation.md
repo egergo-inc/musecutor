@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Session seeds export for later command processes
   - Executor handles a forwarded command end to end
   - Login route redirects to Authelia and stores pending state
   - Audit log page lists recent entries behind session auth
