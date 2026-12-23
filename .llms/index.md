@@ -18,7 +18,8 @@
   - `flows.md` describes session request, approval, polling, command execution, revocation, and expiry flows
   - `security.md` describes compromise levels, invariants, and rejected alternatives
   - `implementation.md` describes language, crates, client integration, and open implementation details
-- Current status
-  - Design decided on 2026-12-22
-  - Implementation not started
-  - This directory is the seed description to move into the code repository root when implementation starts
+  - `plan.md` is the ordered remaining-work plan, every line issue-linked
+- Plan convention
+  - `plan.md` lines state what remains, each with its GitHub issue
+  - Partial progress rewrites the line to the remainder in the same PR
+  - Finished lines leave the plan, close their issue, and become spec
