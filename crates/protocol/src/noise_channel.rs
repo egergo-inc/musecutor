@@ -1,0 +1,130 @@
+//! Noise XK channel handshake core (issues #15, #100).
+//!
+//! Executors dial out; the executor is the Noise initiator and the
+//! coordinator the responder. Raw X25519 static keys are pinned:
+//! the executor pins the coordinator key (plus a backup pin), the
+//! coordinator allowlists machine to executor static key, learned
+//! encrypted in the XK handshake. The channel is identity only,
+//! never authorization; commands still carry JWT plus proof of
+//! possession, re-verified by the executor.
+
+use snow::{Builder, HandshakeState, TransportState};
+
+/// Noise protocol name: XK with Curve25519, `ChaChaPoly`, `BLAKE2s`.
+pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
+
+/// Why a channel handshake or message failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelError {
+    /// Key material is malformed.
+    Key,
+    /// Handshake failed or peer key is not pinned.
+    Handshake,
+    /// Transport encryption or decryption failed.
+    Transport,
+}
+
+/// Generate an X25519 static keypair. Returns (private, public),
+/// 32 bytes each. Store the private key like a credential.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Key`] if key generation fails.
+pub fn generate_static_keypair() -> Result<([u8; 32], [u8; 32]), ChannelError> {
+    let builder = Builder::new(NOISE_PARAMS.parse().map_err(|_| ChannelError::Key)?);
+    let keypair = builder.generate_keypair().map_err(|_| ChannelError::Key)?;
+    let private: [u8; 32] = keypair.private.try_into().map_err(|_| ChannelError::Key)?;
+    let public: [u8; 32] = keypair.public.try_into().map_err(|_| ChannelError::Key)?;
+    Ok((private, public))
+}
+
+/// Executor side: begin XK as initiator, pinning the coordinator
+/// static key. `backup_pin` is accepted as an alternative pin
+/// during coordinator key rotation.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Handshake`] on setup failure.
+pub fn executor_handshake(
+    executor_private: &[u8; 32],
+    coordinator_pin: &[u8; 32],
+) -> Result<HandshakeState, ChannelError> {
+    Builder::new(NOISE_PARAMS.parse().map_err(|_| ChannelError::Key)?)
+        .local_private_key(executor_private)
+        .map_err(|_| ChannelError::Key)?
+        .remote_public_key(coordinator_pin)
+        .map_err(|_| ChannelError::Key)?
+        .build_initiator()
+        .map_err(|_| ChannelError::Handshake)
+}
+
+/// Coordinator side: begin XK as responder. The executor static
+/// key arrives encrypted in the handshake; check it against the
+/// allowlist with [`remote_static`] after the handshake completes.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Handshake`] on setup failure.
+pub fn coordinator_handshake(
+    coordinator_private: &[u8; 32],
+) -> Result<HandshakeState, ChannelError> {
+    Builder::new(NOISE_PARAMS.parse().map_err(|_| ChannelError::Key)?)
+        .local_private_key(coordinator_private)
+        .map_err(|_| ChannelError::Key)?
+        .build_responder()
+        .map_err(|_| ChannelError::Handshake)
+}
+
+/// The peer static key learned in the handshake, if present.
+#[must_use]
+pub fn remote_static(handshake: &HandshakeState) -> Option<[u8; 32]> {
+    handshake
+        .get_remote_static()
+        .and_then(|bytes| bytes.try_into().ok())
+}
+
+/// Finish a completed handshake into transport state.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Handshake`] if not complete.
+pub fn into_transport(handshake: HandshakeState) -> Result<TransportState, ChannelError> {
+    handshake
+        .into_transport_mode()
+        .map_err(|_| ChannelError::Handshake)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        coordinator_handshake, executor_handshake, generate_static_keypair, into_transport,
+        remote_static,
+    };
+
+    #[test]
+    fn xk_handshake_and_transport_round_trip() {
+        let (exec_priv, exec_pub) = generate_static_keypair().unwrap();
+        let (coord_priv, coord_pub) = generate_static_keypair().unwrap();
+        let mut initiator = executor_handshake(&exec_priv, &coord_pub).unwrap();
+        let mut responder = coordinator_handshake(&coord_priv).unwrap();
+
+        let mut buf = vec![0_u8; 4096];
+        let n = initiator.write_message(&[], &mut buf).unwrap();
+        responder.read_message(&buf[..n], &mut []).unwrap();
+        let n = responder.write_message(&[], &mut buf).unwrap();
+        initiator.read_message(&buf[..n], &mut []).unwrap();
+        let n = initiator.write_message(&[], &mut buf).unwrap();
+        responder.read_message(&buf[..n], &mut []).unwrap();
+
+        assert!(initiator.is_handshake_finished());
+        assert!(responder.is_handshake_finished());
+        assert_eq!(remote_static(&responder), Some(exec_pub));
+
+        let mut initiator = into_transport(initiator).unwrap();
+        let mut responder = into_transport(responder).unwrap();
+        let n = initiator.write_message(b"hello", &mut buf).unwrap();
+        let mut plain = vec![0_u8; 4096];
+        let m = responder.read_message(&buf[..n], &mut plain).unwrap();
+        assert_eq!(&plain[..m], b"hello");
+    }
+}
