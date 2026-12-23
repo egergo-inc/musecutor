@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 pub mod backoff;
+pub mod dial_out;
 pub mod result_buffer;
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
