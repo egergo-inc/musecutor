@@ -10,7 +10,55 @@
 use std::collections::HashSet;
 use std::process::ExitCode;
 
-use musecutor_executor::{Policy, issuer_verifying_key};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use musecutor_executor::{Policy, handle_command, issuer_verifying_key};
+use musecutor_protocol::pop::MemoryNonceStore;
+
+#[derive(Clone)]
+struct AppState {
+    policy: Arc<Policy>,
+    issuer: Arc<musecutor_protocol::jws::IssuerVerifyingKey>,
+    audit_log: Arc<std::path::PathBuf>,
+    nonces: Arc<Mutex<MemoryNonceStore>>,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+async fn command(
+    State(state): State<AppState>,
+    axum::Json(request): axum::Json<musecutor_protocol::channel::CommandRequest>,
+) -> axum::response::Response {
+    let result = tokio::task::spawn_blocking(move || {
+        let mut nonces = state.nonces.lock().expect("nonce mutex poisoned");
+        handle_command(
+            &state.policy,
+            &state.issuer,
+            &state.audit_log,
+            &request,
+            now(),
+            &mut *nonces,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok((response, audit))) => axum::Json(serde_json::json!({
+            "response": response,
+            "audit": audit,
+        }))
+        .into_response(),
+        Ok(Err(_)) => (StatusCode::UNAUTHORIZED, "rejected").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed").into_response(),
+    }
+}
 
 fn main() -> ExitCode {
     let Ok(machine) = std::env::var("MUSECUTOR_MACHINE") else {
@@ -41,15 +89,39 @@ fn main() -> ExitCode {
         eprintln!("cannot read issuer public key files");
         return ExitCode::FAILURE;
     };
-    if issuer_verifying_key(&kid, &ed_key, &ml_key).is_err() {
+    let Ok(issuer) = issuer_verifying_key(&kid, &ed_key, &ml_key) else {
         eprintln!("invalid issuer public keys");
         return ExitCode::FAILURE;
-    }
+    };
+    let audit_log =
+        std::env::var("MUSECUTOR_AUDIT_LOG").unwrap_or_else(|_| "musecutor-audit.jsonl".to_owned());
+    let bind =
+        std::env::var("MUSECUTOR_EXECUTOR_BIND").unwrap_or_else(|_| "127.0.0.1:8126".to_owned());
     eprintln!(
-        "executor configured for {} ({} users, sudo={}); channel pending issue #15",
+        "executor for {} ({} users, sudo={}) listening on {bind}",
         policy.machine,
         policy.allowed_users.len(),
         policy.allow_sudo
     );
-    ExitCode::SUCCESS
+    let state = AppState {
+        policy: Arc::new(policy),
+        issuer: Arc::new(issuer),
+        audit_log: Arc::new(std::path::PathBuf::from(audit_log)),
+        nonces: Arc::new(Mutex::new(MemoryNonceStore::default())),
+    };
+    let app = axum::Router::new()
+        .route("/command", post(command))
+        .with_state(state);
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return ExitCode::FAILURE;
+    };
+    runtime.block_on(async move {
+        match tokio::net::TcpListener::bind(&bind).await {
+            Ok(listener) => match axum::serve(listener, app).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            },
+            Err(_) => ExitCode::FAILURE,
+        }
+    })
 }
