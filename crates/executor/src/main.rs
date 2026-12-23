@@ -60,6 +60,17 @@ async fn command(
     }
 }
 
+fn parse_hex_key(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut key = [0_u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(key)
+}
+
 fn main() -> ExitCode {
     let Ok(machine) = std::env::var("MUSECUTOR_MACHINE") else {
         eprintln!("MUSECUTOR_MACHINE must be set");
@@ -103,6 +114,7 @@ fn main() -> ExitCode {
         policy.allowed_users.len(),
         policy.allow_sudo
     );
+    let machine_name = policy.machine.clone();
     let state = AppState {
         policy: Arc::new(policy),
         issuer: Arc::new(issuer),
@@ -113,9 +125,38 @@ fn main() -> ExitCode {
         .route("/healthz", get(|| async { "ok" }))
         .route("/command", post(command))
         .with_state(state);
+    let dial_out = match (
+        std::env::var("MUSECUTOR_CHANNEL_URL"),
+        std::env::var("MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE"),
+        std::env::var("MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX"),
+    ) {
+        (Ok(url), Ok(key_path), Ok(hex)) => {
+            let Some(private_key) = std::fs::read(&key_path)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            else {
+                eprintln!("cannot read channel private key");
+                return ExitCode::FAILURE;
+            };
+            let Some(coordinator) = parse_hex_key(&hex) else {
+                eprintln!("invalid coordinator public key hex");
+                return ExitCode::FAILURE;
+            };
+            Some(musecutor_executor::dial_out::DialOutConfig {
+                url,
+                machine: machine_name,
+                private_key,
+                coordinator_keys: vec![coordinator],
+            })
+        }
+        _ => None,
+    };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
     };
+    if let Some(config) = dial_out {
+        runtime.spawn(musecutor_executor::dial_out::run(config));
+    }
     runtime.block_on(async move {
         match tokio::net::TcpListener::bind(&bind).await {
             Ok(listener) => match axum::serve(listener, app).await {
