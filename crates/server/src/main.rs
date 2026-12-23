@@ -116,6 +116,9 @@ async fn main() {
         channel_registry: Arc::new(Mutex::new(
             musecutor_server::channel_registry::ChannelRegistry::default(),
         )),
+        pending_results: Arc::new(Mutex::new(
+            musecutor_server::pending_results::PendingResults::default(),
+        )),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
