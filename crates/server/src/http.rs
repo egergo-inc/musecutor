@@ -482,6 +482,7 @@ async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response
 /// approval; approval and command routes land in later issues.
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/healthz", get(|| async { "ok" }))
         .route("/v1/session-requests", post(create))
         .route("/v1/session-requests/{request_id}/poll", post(poll))
         .route("/v1/commands", post(command))
