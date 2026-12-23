@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ui::Principal;
@@ -11,12 +11,15 @@ use crate::ui::Principal;
 /// never recorded in the repo.
 #[derive(Clone, Debug)]
 pub struct OidcConfig {
-    /// Issuer base URL, e.g. `https://oidc.example.com`.
+    /// Issuer base URL, e.g. `https://idp.example.com`.
     pub issuer: String,
-    /// Client identifier registered in OIDC provider.
+    /// Client identifier registered with the provider.
     pub client_id: String,
-    /// Redirect URI registered in OIDC provider.
+    /// Redirect URI registered with the provider.
     pub redirect_uri: String,
+    /// ACR value requesting fresh two-factor authentication, when
+    /// the provider supports one (provider-specific string).
+    pub two_factor_acr: Option<String>,
 }
 
 /// One in-flight authorization request.
@@ -77,8 +80,11 @@ pub fn begin_auth(config: &OidcConfig, fresh_second_factor: bool) -> Result<Auth
         url_encode(&challenge),
     );
     if fresh_second_factor {
-        url.push_str("&prompt=login&acr_values=");
-        url.push_str(&url_encode("urn:oidc-provider:level:two_factor"));
+        url.push_str("&prompt=login");
+        if let Some(acr) = &config.two_factor_acr {
+            url.push_str("&acr_values=");
+            url.push_str(&url_encode(acr));
+        }
     }
     Ok(AuthRequest {
         state,
@@ -88,7 +94,7 @@ pub fn begin_auth(config: &OidcConfig, fresh_second_factor: bool) -> Result<Auth
     })
 }
 
-/// Discover OIDC provider metadata and build the authorization URL
+/// Discover provider metadata and build the authorization URL
 /// through the `openidconnect` crate: discovery, PKCE, state, and
 /// nonce come from the library. Blocking; call on a blocking
 /// thread. Token exchange and JWKS verification use the same
@@ -134,9 +140,10 @@ pub fn library_authorize_url(
         .add_scope(Scope::new("groups".to_owned()))
         .set_pkce_challenge(pkce_challenge);
     if fresh_second_factor {
-        request = request
-            .add_extra_param("prompt", "login")
-            .add_extra_param("acr_values", "urn:oidc-provider:level:two_factor");
+        request = request.add_extra_param("prompt", "login");
+        if let Some(acr) = &config.two_factor_acr {
+            request = request.add_extra_param("acr_values", acr.as_str());
+        }
     }
     let (url, csrf_token, nonce) = request.url();
     Ok(AuthRequest {
@@ -167,6 +174,121 @@ impl PendingAuths {
         let (request, expires_at) = self.entries.remove(state)?;
         (expires_at > now).then_some(request)
     }
+}
+
+/// Provider-specific additional ID-token claims.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ProviderClaims {
+    /// Group memberships.
+    pub groups: Option<Vec<String>>,
+    /// Authentication methods references.
+    pub amr: Option<Vec<String>>,
+}
+
+impl openidconnect::AdditionalClaims for ProviderClaims {}
+
+/// Exchange an authorization code, verify the ID token against
+/// provider JWKS through the `openidconnect` crate, and map claims
+/// to a principal. Blocking; call on a blocking thread.
+///
+/// # Errors
+///
+/// Returns an error string on discovery, exchange, or verification
+/// failure.
+pub fn exchange_code(
+    config: &OidcConfig,
+    client_secret: &str,
+    pending: &AuthRequest,
+    code: &str,
+) -> Result<Principal, String> {
+    use openidconnect::core::{
+        CoreAuthDisplay, CoreAuthPrompt, CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey,
+        CoreJweContentEncryptionAlgorithm, CoreProviderMetadata, CoreRevocableToken,
+        CoreRevocationErrorResponse, CoreTokenIntrospectionResponse, CoreTokenType,
+    };
+    use openidconnect::{
+        AuthorizationCode, Client, ClientId, ClientSecret, IssuerUrl, Nonce, PkceCodeVerifier,
+        RedirectUrl, StandardErrorResponse,
+    };
+
+    type ProviderClient = Client<
+        ProviderClaims,
+        CoreAuthDisplay,
+        CoreGenderClaim,
+        CoreJweContentEncryptionAlgorithm,
+        CoreJsonWebKey,
+        CoreAuthPrompt,
+        StandardErrorResponse<CoreErrorResponseType>,
+        openidconnect::StandardTokenResponse<
+            openidconnect::IdTokenFields<
+                ProviderClaims,
+                openidconnect::EmptyExtraTokenFields,
+                CoreGenderClaim,
+                CoreJweContentEncryptionAlgorithm,
+                openidconnect::core::CoreJwsSigningAlgorithm,
+            >,
+            CoreTokenType,
+        >,
+        CoreTokenIntrospectionResponse,
+        CoreRevocableToken,
+        CoreRevocationErrorResponse,
+        openidconnect::EndpointSet,
+        openidconnect::EndpointNotSet,
+        openidconnect::EndpointNotSet,
+        openidconnect::EndpointNotSet,
+        openidconnect::EndpointMaybeSet,
+        openidconnect::EndpointMaybeSet,
+    >;
+
+    let http_client = openidconnect::ureq::AgentBuilder::new()
+        .redirects(0)
+        .build();
+    let metadata = CoreProviderMetadata::discover(
+        &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
+        &http_client,
+    )
+    .map_err(|err| err.to_string())?;
+    let client = ProviderClient::from_provider_metadata(
+        metadata,
+        ClientId::new(config.client_id.clone()),
+        Some(ClientSecret::new(client_secret.to_owned())),
+    )
+    .set_redirect_uri(
+        RedirectUrl::new(config.redirect_uri.clone()).map_err(|err| err.to_string())?,
+    );
+    let token_response = client
+        .exchange_code(AuthorizationCode::new(code.to_owned()))
+        .map_err(|err| err.to_string())?
+        .set_pkce_verifier(PkceCodeVerifier::new(pending.code_verifier.clone()))
+        .request(&http_client)
+        .map_err(|err| err.to_string())?;
+    let id_token = token_response
+        .extra_fields()
+        .id_token()
+        .ok_or_else(|| "no id token".to_owned())?;
+    let claims = id_token
+        .claims(
+            &client.id_token_verifier(),
+            &Nonce::new(pending.nonce.clone()),
+        )
+        .map_err(|err| err.to_string())?;
+    let additional = claims.additional_claims();
+    Ok(Principal {
+        subject: claims.subject().to_string(),
+        groups: additional
+            .groups
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        auth_time: claims.auth_time().map_or(0, |time| time.timestamp()),
+        amr: additional
+            .amr
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+    })
 }
 
 /// ID-token claims this server consumes.
@@ -248,9 +370,10 @@ mod tests {
 
     fn config() -> OidcConfig {
         OidcConfig {
-            issuer: "https://oidc.example".to_owned(),
+            issuer: "https://idp.example".to_owned(),
             client_id: "musecutor".to_owned(),
             redirect_uri: "https://musecutor.example/ui/callback".to_owned(),
+            two_factor_acr: Some("urn:example:level:two_factor".to_owned()),
         }
     }
 
@@ -275,7 +398,7 @@ mod tests {
         let claims = IdTokenClaims {
             sub: "carol".to_owned(),
             aud: serde_json::json!("musecutor"),
-            iss: "https://oidc.example".to_owned(),
+            iss: "https://idp.example".to_owned(),
             exp: 1_800_000_900,
             nonce: Some("n-1".to_owned()),
             auth_time: Some(1_800_000_000),

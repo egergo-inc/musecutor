@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Form, Path, State};
+use axum::extract::{ConnectInfo, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -33,6 +33,8 @@ pub struct AppState {
     pub iss: String,
     /// OIDC configuration for the approval UI login, once set.
     pub oidc: Option<crate::oidc::OidcConfig>,
+    /// OIDC client secret, once configured. Never logged.
+    pub oidc_client_secret: Option<String>,
     /// In-flight OIDC authorization requests.
     pub pending_auths: Arc<Mutex<crate::oidc::PendingAuths>>,
 }
@@ -315,6 +317,51 @@ async fn ui_login(State(state): State<AppState>) -> Response {
     axum::response::Redirect::to(&url).into_response()
 }
 
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: String,
+    state: String,
+}
+
+async fn ui_callback(
+    State(state): State<AppState>,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let (Some(config), Some(secret)) = (&state.oidc, &state.oidc_client_secret) else {
+        return error_response(ServerError::Store);
+    };
+    let pending = {
+        let Ok(mut pending) = state.pending_auths.lock() else {
+            return error_response(ServerError::Store);
+        };
+        pending.take(&query.state, now())
+    };
+    let Some(pending) = pending else {
+        return (StatusCode::UNAUTHORIZED, "unknown state").into_response();
+    };
+    let config = config.clone();
+    let secret = secret.clone();
+    let code = query.code.clone();
+    let principal = tokio::task::spawn_blocking(move || {
+        crate::oidc::exchange_code(&config, &secret, &pending, &code)
+    })
+    .await;
+    let Ok(Ok(principal)) = principal else {
+        return (StatusCode::UNAUTHORIZED, "login failed").into_response();
+    };
+    let Ok(mut sessions) = state.ui_sessions.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match sessions.create(principal, now()) {
+        Ok((_, cookie)) => (
+            [(header::SET_COOKIE, cookie)],
+            axum::response::Redirect::to("/ui/audit"),
+        )
+            .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
 async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if session_from_cookie(&state, &headers).is_none() {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
@@ -340,6 +387,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
         .route("/ui/audit", get(ui_audit))
         .route("/ui/login", get(ui_login))
+        .route("/ui/callback", get(ui_callback))
         .with_state(state)
 }
 
@@ -364,6 +412,7 @@ pub(crate) mod tests {
             issuer_signing: None,
             iss: "musecutor".to_owned(),
             oidc: None,
+            oidc_client_secret: None,
             pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
         };
         let app = router(state);
