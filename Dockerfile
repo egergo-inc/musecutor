@@ -3,7 +3,7 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p musecutor-server -p musecutor-executor -p musecutor-client
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN useradd --system --no-create-home musecutor
 COPY --from=build /src/target/release/musecutor-server /usr/local/bin/
 COPY --from=build /src/target/release/musecutor-executor /usr/local/bin/
