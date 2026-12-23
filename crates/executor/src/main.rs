@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use musecutor_executor::{Policy, handle_command, issuer_verifying_key};
 use musecutor_protocol::pop::MemoryNonceStore;
 
@@ -110,6 +110,7 @@ fn main() -> ExitCode {
         nonces: Arc::new(Mutex::new(MemoryNonceStore::default())),
     };
     let app = axum::Router::new()
+        .route("/healthz", get(|| async { "ok" }))
         .route("/command", post(command))
         .with_state(state);
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
