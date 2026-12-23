@@ -1289,12 +1289,14 @@ dependencies = [
 name = "musecutor-executor"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64ct",
  "ed25519-dalek",
  "ml-dsa",
  "musecutor-protocol",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
