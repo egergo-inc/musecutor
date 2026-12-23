@@ -423,6 +423,21 @@ async fn ui_callback(
     }
 }
 
+async fn ui_pending(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if session_from_cookie(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    }
+    let Ok(mut store) = state.store.lock() else {
+        return error_response(ServerError::Store);
+    };
+    match store.list_pending(now()) {
+        Ok(requests) => {
+            axum::response::Html(crate::ui::render_pending_list(&requests)).into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
 async fn ui_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
@@ -491,6 +506,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
         .route("/ui/audit", get(ui_audit))
         .route("/ui/sessions", get(ui_sessions))
+        .route("/ui/pending", get(ui_pending))
         .route("/ui/sessions/{jti}/revoke", post(ui_revoke))
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
