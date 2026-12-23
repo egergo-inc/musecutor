@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Runtime image is debian:trixie-slim matching the build image glibc
   - CI audits dependencies with cargo-audit
   - Security review checklist recorded, not yet performed
   - README summarizes design and components
