@@ -31,6 +31,10 @@ pub struct AppState {
     pub issuer_signing: Option<Arc<musecutor_protocol::jws::IssuerSigningKey>>,
     /// Issuer name stamped into minted tokens.
     pub iss: String,
+    /// OIDC configuration for the approval UI login, once set.
+    pub oidc: Option<crate::oidc::OidcConfig>,
+    /// In-flight OIDC authorization requests.
+    pub pending_auths: Arc<Mutex<crate::oidc::PendingAuths>>,
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -296,6 +300,21 @@ async fn ui_deny(
     }
 }
 
+async fn ui_login(State(state): State<AppState>) -> Response {
+    let Some(config) = &state.oidc else {
+        return error_response(ServerError::Store);
+    };
+    let Ok(request) = crate::oidc::begin_auth(config, false) else {
+        return error_response(ServerError::Store);
+    };
+    let url = request.authorize_url.clone();
+    let Ok(mut pending) = state.pending_auths.lock() else {
+        return error_response(ServerError::Store);
+    };
+    pending.insert(request, now());
+    axum::response::Redirect::to(&url).into_response()
+}
+
 async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if session_from_cookie(&state, &headers).is_none() {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
@@ -320,6 +339,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/requests/{request_id}/approve", post(ui_approve))
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
         .route("/ui/audit", get(ui_audit))
+        .route("/ui/login", get(ui_login))
         .with_state(state)
 }
 
@@ -343,6 +363,8 @@ pub(crate) mod tests {
             ui_sessions: Arc::new(Mutex::new(crate::ui::Sessions::default())),
             issuer_signing: None,
             iss: "musecutor".to_owned(),
+            oidc: None,
+            pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
