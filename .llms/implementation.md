@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Executor allowlist config is `machine=hexkey,hexkey;...` with rotation overlap
   - Executor channel endpoint is `GET /v1/channel` WebSocket upgrade
   - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints

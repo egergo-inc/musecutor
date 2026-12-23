@@ -11,6 +11,7 @@
 /// exactly the version the protocol crate was tested against.
 pub use ml_dsa;
 
+pub mod allowlist;
 pub mod channel;
 pub mod jws;
 pub mod noise_channel;
