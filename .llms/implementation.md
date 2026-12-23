@@ -45,6 +45,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Login route redirects to OIDC provider and stores pending state
   - Audit log page lists recent entries behind session auth
   - Channel messages are typed in the protocol crate
   - Executor loads policy and issuer public keys from configuration

@@ -79,6 +79,21 @@ async fn main() {
         ui_sessions: Arc::new(Mutex::new(musecutor_server::ui::Sessions::default())),
         issuer_signing,
         iss: std::env::var("MUSECUTOR_ISS").unwrap_or_else(|_| "musecutor".to_owned()),
+        oidc: match (
+            std::env::var("MUSECUTOR_OIDC_ISSUER"),
+            std::env::var("MUSECUTOR_OIDC_CLIENT_ID"),
+            std::env::var("MUSECUTOR_OIDC_REDIRECT_URI"),
+        ) {
+            (Ok(issuer), Ok(client_id), Ok(redirect_uri)) => {
+                Some(musecutor_server::oidc::OidcConfig {
+                    issuer,
+                    client_id,
+                    redirect_uri,
+                })
+            }
+            _ => None,
+        },
+        pending_auths: Arc::new(Mutex::new(musecutor_server::oidc::PendingAuths::default())),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -145,6 +145,28 @@ pub fn library_authorize_url(
         code_verifier: pkce_verifier.secret().clone(),
         authorize_url: url.to_string(),
     })
+}
+
+/// In-flight authorization requests keyed by `state`, with expiry.
+/// Callback consumes an entry exactly once.
+#[derive(Default)]
+pub struct PendingAuths {
+    entries: HashMap<String, (AuthRequest, i64)>,
+}
+
+impl PendingAuths {
+    /// Store one in-flight request, expiring after 10 minutes.
+    pub fn insert(&mut self, request: AuthRequest, now: i64) {
+        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        self.entries
+            .insert(request.state.clone(), (request, now + 600));
+    }
+
+    /// Consume the request for `state` if present and unexpired.
+    pub fn take(&mut self, state: &str, now: i64) -> Option<AuthRequest> {
+        let (request, expires_at) = self.entries.remove(state)?;
+        (expires_at > now).then_some(request)
+    }
 }
 
 /// ID-token claims this server consumes.
