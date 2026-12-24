@@ -219,4 +219,4 @@
   - Channel frames `stream`, `stream_final`, `cancel`, and `stream_ack` carry the chunk, final frame plus audit report, cancellation, and acknowledged next offset respectively; unknown fields are rejected
   - Cancellation is a highest-priority control frame; the final frame reports cancelled with bytes delivered
   - Resume after channel drop starts from the last acknowledged offset per stream (`stream_ack` next offset); executor restart loses queued chunks and the outcome is reported unknown
-  - Implemented: the frame types and their round-trip/unknown-field tests; no coordinator or client consumer is wired yet
+  - Implemented: the frame types and their round-trip/unknown-field tests, receiver dedup by byte offset with non-advancing classification, and the coordinator relay registry consuming both; no channel-handler or client consumer is wired yet
