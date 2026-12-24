@@ -12,7 +12,7 @@
   - #181 frame sequence numbers and dedup design, before #68/#58 implementation
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
-  - #150 channel deployment checks: SWAG timeouts and rate limits, X25519MLKEM768, snow audit status
+  - #150 remainder: run check script against production SWAG config at deploy time (snow audit status recorded)
   - #20 key ceremony rehearsal on test keys, then production generation on explicit go-ahead
   - #19 production taipei deployment: compose, SWAG, OIDC client, Discord, key mounts
   - #21 taipei executor rollout, revocation tested live before second host
