@@ -103,8 +103,8 @@
   - Privilege switching and streaming output are tracked by issue #14
   - Router is axum
   - No global body limit or request timeout: file transfer and long commands need streaming
-  - UI sessions use `tower-sessions` middleware when UI routes land
-  - CSRF uses `axum_csrf` double-submit protection when UI routes land
+  - UI sessions are in-memory with 15-minute lifetime; `tower-sessions` adoption is the #9 remainder
+  - CSRF uses `axum_csrf` 0.12 double-submit protection: `__Host-musecutor_csrf` cookie, Secure, HttpOnly, SameSite=Lax, path `/`; forms carry the authenticity token, POST handlers verify it
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
