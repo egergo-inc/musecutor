@@ -178,6 +178,30 @@
   - Proof future clock-skew allowance is 60 seconds
   - Nonce is recorded only after purpose, freshness, body, and both signatures pass
   - Forged proofs cannot burn a nonce
+- File-transfer manifest (#58)
+  - Implemented behaviour: signed manifest types, signing, and verification in `musecutor_protocol::transfer`
+  - Intended behaviour: transfer routes, channel chunk frames, executor file handling, and client transport are not implemented yet
+  - Authentication is one signed manifest, not per-chunk signatures (decided Dec 24, recorded on #58)
+  - Manifest is dual-signed by the ephemeral session private keys; both signatures are required, combination rule is AND
+  - Manifest payload contains transfer ID, direction, machine, user, path, and one-sentence purpose
+  - Upload manifest additionally contains total size and whole-file SHA-384, both required
+  - Upload manifest may contain permission mode; absent mode means the executor umask decides
+  - Upload manifest overwrite flag is explicit; absent means false and an existing file is refused
+  - Download manifest contains no size, SHA-384, or mode, and overwrite is false; size and hash are executor-side facts reported in the intended download trailer
+  - Direction serializes as `upload` or `download`
+  - Transfer ID is unpadded base64url for at least 16 random bytes, client-generated; resume is by transfer ID plus offset
+  - Path is one absolute path to a single regular file; relative paths, the root directory, trailing slash, and NUL are rejected
+  - Mode is permission bits only, at most `0o777`; setuid, setgid, and sticky bits are rejected
+  - SHA-384 is unpadded base64url for exactly 48 bytes
+  - Purpose follows the proof-of-possession rules: non-empty, single-line, at most 280 characters, inside both signatures
+  - Unknown manifest fields are rejected; a manifest without a purpose field does not deserialize
+  - Manifest signing input is domain `musecutor/transfer-manifest/v1` plus zero byte plus manifest JSON
+  - Signing refuses a malformed manifest and a `root` user before sending
+  - Verification re-checks structure and purpose, refuses `root`, requires machine and user to match the expected session scope, then verifies both signatures
+  - Both signature halves are always evaluated, even when the first fails
+  - File transfer as root is refused in v1, including a validly signed root manifest
+  - Intended behaviour: executor verifies JWT, registry record, session-key binding, and manifest before opening anything; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
+  - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, and mandatory purpose
 - Execution authorization
   - Valid dual-signed JWT is required
   - Active approved-session registry record is required
