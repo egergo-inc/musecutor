@@ -5,15 +5,20 @@
 //! enforces the root-owned sudo allowlist itself: both issuer
 //! signatures, proof of possession, nonce, expiry, `sudo: true`,
 //! elevate flag, and `claims.user` in
-//! `MUSECUTOR_SUDO_ALLOWED_USERS` are all required. Environment:
+//! `MUSECUTOR_SUDO_ALLOWED_USERS` are all required.
+//! Configuration is one clap derive struct: CLI flag overrides
+//! environment variable overrides default. Environment:
 //! machine, sudo allowlist, issuer public keys, audit log, plus
-//! `MUSECUTOR_HELPER_SOCKET`.
+//! `MUSECUTOR_HELPER_SOCKET`. No configuration value is a
+//! secret: issuer keys are public and only paths are configured.
 
 use std::collections::HashSet;
 use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use clap::Parser;
 use musecutor_executor::helper_loop::{HelperLoop, HelperLoopConfig};
 use musecutor_executor::{Policy, handle_command, issuer_verifying_key};
 use musecutor_protocol::helper::{HelperReply, HelperRequest};
@@ -25,15 +30,47 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Root helper configuration.
+#[derive(Debug, Parser)]
+#[command(version, about = "Root helper: re-verifies elevated commands")]
+struct Args {
+    /// Machine this helper serves.
+    #[arg(long, env = "MUSECUTOR_MACHINE")]
+    machine: String,
+    /// Users permitted to elevate, comma-separated.
+    #[arg(long, env = "MUSECUTOR_SUDO_ALLOWED_USERS", value_delimiter = ',')]
+    sudo_allowed_users: Vec<String>,
+    /// Issuer key identifier.
+    #[arg(long, env = "MUSECUTOR_ISSUER_KID")]
+    issuer_kid: String,
+    /// Issuer Ed25519 public key file.
+    #[arg(long, env = "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE")]
+    issuer_ed25519_public_key_file: PathBuf,
+    /// Issuer ML-DSA-65 public key file.
+    #[arg(long, env = "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE")]
+    issuer_ml_dsa_65_public_key_file: PathBuf,
+    /// Audit log path, appended as JSON lines.
+    #[arg(
+        long,
+        env = "MUSECUTOR_AUDIT_LOG",
+        default_value = "musecutor-audit.jsonl"
+    )]
+    audit_log: PathBuf,
+    /// Unix socket path to bind.
+    #[arg(
+        long,
+        env = "MUSECUTOR_HELPER_SOCKET",
+        default_value = "/run/musecutor/helper.sock"
+    )]
+    helper_socket: PathBuf,
+}
+
 fn main() -> ExitCode {
-    let Ok(machine) = std::env::var("MUSECUTOR_MACHINE") else {
-        eprintln!("MUSECUTOR_MACHINE must be set");
-        return ExitCode::FAILURE;
-    };
-    let sudo_allowed_users: HashSet<String> = std::env::var("MUSECUTOR_SUDO_ALLOWED_USERS")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
+    let args = Args::parse();
+    let sudo_allowed_users: HashSet<String> = args
+        .sudo_allowed_users
+        .iter()
+        .map(|item| item.trim())
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect();
@@ -42,33 +79,25 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let policy = Policy {
-        machine,
+        machine: args.machine,
         user: None,
         sudo_allowed_users,
         allow_sudo: true,
         require_elevate: true,
     };
-    let (Ok(kid), Ok(ed_path), Ok(ml_path)) = (
-        std::env::var("MUSECUTOR_ISSUER_KID"),
-        std::env::var("MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE"),
-        std::env::var("MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE"),
+    let (Ok(ed_key), Ok(ml_key)) = (
+        std::fs::read(&args.issuer_ed25519_public_key_file),
+        std::fs::read(&args.issuer_ml_dsa_65_public_key_file),
     ) else {
-        eprintln!("issuer key configuration must be set");
-        return ExitCode::FAILURE;
-    };
-    let (Ok(ed_key), Ok(ml_key)) = (std::fs::read(&ed_path), std::fs::read(&ml_path)) else {
         eprintln!("cannot read issuer public key files");
         return ExitCode::FAILURE;
     };
-    let Ok(issuer) = issuer_verifying_key(&kid, &ed_key, &ml_key) else {
+    let Ok(issuer) = issuer_verifying_key(&args.issuer_kid, &ed_key, &ml_key) else {
         eprintln!("invalid issuer public keys");
         return ExitCode::FAILURE;
     };
-    let audit_log = std::path::PathBuf::from(
-        std::env::var("MUSECUTOR_AUDIT_LOG").unwrap_or_else(|_| "musecutor-audit.jsonl".to_owned()),
-    );
-    let socket_path = std::env::var("MUSECUTOR_HELPER_SOCKET")
-        .unwrap_or_else(|_| "/run/musecutor/helper.sock".to_owned());
+    let audit_log = args.audit_log;
+    let socket_path = args.helper_socket;
     let _ = std::fs::remove_file(&socket_path);
     let Ok(listener) = UnixListener::bind(&socket_path) else {
         eprintln!("cannot bind helper socket");
