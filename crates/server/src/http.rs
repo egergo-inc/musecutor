@@ -677,8 +677,15 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         return;
     }
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
+    let notify = Arc::new(tokio::sync::Notify::new());
     let (generation, superseded) = match state.channel_registry.lock() {
-        Ok(mut registry) => registry.register(&machine, &user, elevation_available, sender),
+        Ok(mut registry) => registry.register(
+            &machine,
+            &user,
+            elevation_available,
+            sender,
+            Arc::clone(&notify),
+        ),
         Err(_) => (0, None),
     };
     if superseded.is_some()
@@ -695,8 +702,19 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
             now(),
         );
     }
-    // Pump dispatched frames out and executor frames in.
-    loop {
+    // Pump dispatched frames out and executor frames in. The
+    // queue drains unconditionally at the top of every
+    // iteration, then the pump waits in `select!` on either an
+    // inbound socket frame or the dispatch `Notify`: no
+    // polling timeout, and no lost wakeup, because a dispatch
+    // during the drain or the inbound handling stores a
+    // `Notify` permit that the next wait consumes immediately,
+    // and a dispatch racing a ready socket frame is picked up
+    // by the next drain either way. Cancelling `socket.recv()`
+    // when the `Notify` wins is safe: it is a stream
+    // `poll_next`, and the previous 100 ms timeout cancelled
+    // it on every idle iteration.
+    'pump: loop {
         while let Ok(frame) = receiver.try_recv() {
             let Ok(json) = serde_json::to_vec(&frame) else {
                 continue;
@@ -709,11 +727,15 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                 .await
                 .is_err()
             {
-                break;
+                break 'pump;
             }
         }
-        match tokio::time::timeout(std::time::Duration::from_millis(100), socket.recv()).await {
-            Ok(Some(Ok(Message::Binary(data)))) => {
+        let message = tokio::select! {
+            () = notify.notified() => continue 'pump,
+            message = socket.recv() => message,
+        };
+        match message {
+            Some(Ok(Message::Binary(data))) => {
                 let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
                     break;
                 };
@@ -761,9 +783,8 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                     _ => {}
                 }
             }
-            Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) => break,
-            Ok(Some(Ok(_))) => {}
-            Err(_elapsed) => {}
+            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+            Some(Ok(_)) => {}
         }
     }
     if let Ok(mut registry) = state.channel_registry.lock() {

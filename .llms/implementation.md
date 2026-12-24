@@ -75,6 +75,10 @@
   - Noise frames cap plaintext at 32 KiB
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
   - Channel registry holds one live connection per `(machine, user)` instance with its advertised elevation availability, reconnect supersedes only that instance
+  - Server channel frame pump drains the dispatch queue, then waits in `tokio::select!` on the socket receive or a per-connection `tokio::sync::Notify`; there is no polling timeout
+  - Registry dispatch queues the frame, then signals that connection's `Notify` with `notify_one`; a dispatch racing the drain stores a permit the next wait consumes, and several dispatches coalesce into one wakeup that drains the whole queue
+  - Supersede registers a fresh `Notify` with the new connection, so dispatch wakes only the current connection's pump; a failed dispatch signals nothing
+  - Test `dispatch_notifies_only_the_current_connection` verifies waiter wakeup, stored-permit wakeup, supersede isolation, and silent failed dispatch
   - Executor result buffer is memory-only until coordinator ack
   - A result whose serialized frame exceeds the 32 KiB cap is bounded before buffering or sending: captured output is dropped, stderr carries an explicit dropped-output marker, and exit status, timeout flag, and audit report are kept so the coordinator waiter completes and server-side audit is recorded (#202 interim, streaming semantics remain `undecided` in #68)
   - An oversized buffered result found on reconnect resend is replaced in the buffer by its bounded form, so resends cannot fail encrypt and tear the channel down in a loop
