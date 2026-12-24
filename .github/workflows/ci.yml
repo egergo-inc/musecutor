@@ -9,12 +9,12 @@ permissions:
   contents: read
 
 concurrency:
-  # Runs group by commit and never cancel, so every main and
-  # pull-request commit gets its release-binaries artifact; no
-  # intermediate commit is skipped by a newer push. The cost is
-  # a full check plus release build on every pull-request push.
-  group: ci-${{ github.ref }}-${{ github.sha }}
-  cancel-in-progress: false
+  # Main runs group by commit and never cancel, so every main
+  # commit gets its release-binaries artifact and no intermediate
+  # commit is skipped by a newer push. Pull-request runs group
+  # by ref and cancel superseded runs; they store no artifacts.
+  group: ci-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,6 +38,10 @@ jobs:
         run: cargo test --workspace --all-features --locked
   release:
     name: release binaries
+    # Main only: the optimized build on every pull-request push
+    # made pull-request CI too slow, and artifacts are for
+    # fetching binaries from main commits.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: check
     runs-on: ubuntu-latest
     steps:
@@ -55,7 +59,7 @@ jobs:
       - name: Upload per-commit release binaries
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event_name == 'pull_request' && format('musecutor-binaries-pr-{0}-{1}', github.event.pull_request.number, github.sha) || format('musecutor-binaries-main-{0}', github.sha) }}
+          name: musecutor-binaries-main-${{ github.sha }}
           path: dist/
           if-no-files-found: error
       - name: Check commit is still latest main
