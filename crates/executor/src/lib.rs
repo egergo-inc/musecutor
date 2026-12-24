@@ -10,6 +10,7 @@ pub mod dial_out;
 pub mod helper_client;
 pub mod network_watch;
 pub mod result_buffer;
+pub mod stream_exec;
 pub mod user_lookup;
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
@@ -1010,86 +1011,6 @@ mod execute_tests {
         let out = execute(&slow).unwrap();
         assert!(out.timed_out);
     }
-}
-
-/// One streamed output chunk from a running command.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OutputChunk {
-    /// Standard output bytes.
-    Stdout(Vec<u8>),
-    /// Standard error bytes.
-    Stderr(Vec<u8>),
-}
-
-/// Execute a command, streaming output chunks to `sink` as they
-/// arrive instead of buffering until exit. Same policy, environment,
-/// and timeout rules as [`execute`].
-///
-/// # Errors
-///
-/// Returns [`ExecutorError`] on policy refusal or spawn failure.
-pub fn execute_streaming(
-    spec: &CommandSpec,
-    sink: &dyn Fn(OutputChunk),
-) -> Result<(Option<i32>, bool), ExecutorError> {
-    use std::io::Read;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    let mut child = spawn_command(spec)?;
-    let (sender, receiver) = mpsc::channel::<OutputChunk>();
-    let mut readers = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let sender = sender.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut buffer = [0_u8; 8192];
-            while let Ok(read) = pipe.read(&mut buffer) {
-                if read == 0 {
-                    break;
-                }
-                let _ = sender.send(OutputChunk::Stdout(buffer[..read].to_vec()));
-            }
-        }));
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        let sender = sender.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut buffer = [0_u8; 8192];
-            while let Ok(read) = pipe.read(&mut buffer) {
-                if read == 0 {
-                    break;
-                }
-                let _ = sender.send(OutputChunk::Stderr(buffer[..read].to_vec()));
-            }
-        }));
-    }
-    drop(sender);
-    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
-    let mut timed_out = false;
-    let status = loop {
-        while let Ok(chunk) = receiver.try_recv() {
-            sink(chunk);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    kill_process_group(&mut child);
-                    break child.wait().map_err(|_| ExecutorError::Unauthorized)?;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return Err(ExecutorError::Unauthorized),
-        }
-    };
-    for reader in readers {
-        let _ = reader.join();
-    }
-    while let Ok(chunk) = receiver.try_recv() {
-        sink(chunk);
-    }
-    Ok((status.code(), timed_out))
 }
 
 /// Receive one file chunk into a temporary sibling file, verifying

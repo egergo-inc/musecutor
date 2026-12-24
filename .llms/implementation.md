@@ -61,13 +61,13 @@
   - Neither chunk helper is called by the client transport, server channel handler, or executor dial-out loop
   - Result frames record audit server-side and get Ack reply
   - Result and audit dedup is by `command_id` application key, not envelope sequence numbers
-  - Intended chunk dedup by stream sequence and file offset is tracked by #181 with #68/#58
+  - Intended chunk dedup by stream byte offset and file offset is tracked by #181 with #68/#58; stream chunks now carry the offset, no dedup consumer exists yet
   - A resent result for an already-recorded `command_id` does not duplicate the audit entry; Ack is sent either way
-  - Channel frame types include stream and file chunks
-  - Server channel handler ignores stream and file frames
-  - Executor dial-out loop ignores stream and file frames
+  - Channel frame types include stream chunks, stream finals, cancel, stream acks, and file chunks
+  - Server channel handler ignores stream, stream-final, cancel, stream-ack, and file frames
+  - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
   - Channel reconnect supersede is audit-logged server-side
-  - Protocol priority helper ranks control, then stream, then result, then dispatch, then file
+  - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
   - Channel writers do not use the protocol priority helper yet
   - Command route dispatches only over the channel; there is no HTTP forwarding to executors
   - Channel keygen writes private key 0600 and prints public hex for pinning
@@ -80,21 +80,21 @@
   - Supersede registers a fresh `Notify` with the new connection, so dispatch wakes only the current connection's pump; a failed dispatch signals nothing
   - Test `dispatch_notifies_only_the_current_connection` verifies waiter wakeup, stored-permit wakeup, supersede isolation, and silent failed dispatch
   - Executor result buffer is memory-only until coordinator ack
-  - A result whose serialized frame exceeds the 32 KiB cap is bounded before buffering or sending: captured output is dropped, stderr carries an explicit dropped-output marker, and exit status, timeout flag, and audit report are kept so the coordinator waiter completes and server-side audit is recorded (#202 interim, streaming semantics remain `undecided` in #68)
+  - A result whose serialized frame exceeds the 32 KiB cap is bounded before buffering or sending: captured output is dropped, stderr carries an explicit dropped-output marker, and exit status, timeout flag, and audit report are kept so the coordinator waiter completes and server-side audit is recorded (#202 interim until the #68 wiring deletes the whole-output Result frame)
   - An oversized buffered result found on reconnect resend is replaced in the buffer by its bounded form, so resends cannot fail encrypt and tear the channel down in a loop
   - If the audit report alone overflows the frame, its command and then purpose are truncated with a marker in the sent report; the executor-local audit log remains untruncated ground truth
   - Tests cover small results unchanged, oversized output dropped to a fitting frame, JSON-escaping inflation bounding, and oversized audit command truncation
   - Executor allowlist config is `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form, with per-instance rotation overlap
   - Executor channel endpoint is `GET /v1/channel` WebSocket upgrade
-  - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, stream, file, ping, pong
+  - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, stream, stream_final, cancel, stream_ack, file, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints
   - Noise XK handshake core in protocol crate via snow 0.10.3 pinned
   - Pinned snow version had a Trail of Bits audit in 2024-03, per upstream README (#150)
   - No container or runtime image is defined in this repo
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
-  - Buffered execution drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`), the mechanism std uses internally for two pipes; output beyond the pipe buffer does not deadlock
-  - `mio` (event-loop reactor for many fds) and `tokio::process` (async runtime conversion) were rejected for two synchronous pipes; std exposes no public select/poll for child pipes
+  - Buffered execution (the captured-output path still used by dial-out and the root helper) drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`); output beyond the pipe buffer does not deadlock
+  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop and dial-out wiring remain
   - README summarizes design and components
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
@@ -104,9 +104,14 @@
   - Server `GET /healthz` answers `ok` without authentication
   - Executor library `receive_file_chunk` verifies offset continuity and whole-file SHA-384 before renaming into place
   - Executor dial-out loop does not call `receive_file_chunk`
-  - Channel frame types carry stream and file chunks; end-to-end streaming and file transfer are not wired
-  - Executor library `execute_streaming` streams output chunks to a sink
-  - Executor dial-out loop uses captured-output execution, not `execute_streaming`
+  - Channel frame types carry stream chunks, stream finals, cancel, stream acks, and file chunks; end-to-end streaming and file transfer are not wired
+  - Executor library `stream_exec::execute_streaming` is the tokio streaming core: `tokio::process` process-group child, offset-tagged chunks into a caller-provided bounded queue, final frame with exit/timeout/cancel state, per-stream byte totals, and per-stream SHA-384
+  - Streaming core backpressure: while a chunk waits for queue space neither pipe is read, so the command blocks on write; timeout and cancellation apply while blocked, and a chunk read but not yet queued at timeout/cancel is abandoned as a gap against the final totals
+  - Streaming core cancellation: the cancel watch turning true, its sender dropping, or the chunk receiver dropping kills the process group; dropping the execution future before reap also kills the group
+  - Streaming core chunk size is the protocol `CHUNK_RAW_BYTES` (18 KiB raw) and the recommended queue capacity is `STREAM_CHUNK_QUEUE_CAPACITY` (8 chunks)
+  - Streaming core tests verify contiguous per-stream offsets, binary safety, large output through a 2-chunk queue, a full queue blocking the command until drained, timeout killing the whole process group, timeout while blocked on a full queue, cancel and receiver-drop killing the command, and empty-argv/long-timeout refusal
+  - The previous synchronous sink-based `execute_streaming` and its `OutputChunk` type are deleted
+  - Executor dial-out loop still uses captured-output execution, not the streaming core; wiring it is the #68/#223 remainder
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
   - Repository contains no deployment files or processes and assumes no reverse proxy, container runtime, or process supervisor
@@ -144,10 +149,11 @@
   - Issuer signing key loads from seed files named in the environment
   - Approval UI page, approve, deny, pending, sessions, audit, revoke, and logout routes require the session cookie
   - Login and callback routes do not require an existing session cookie
-  - Executor execution is argv-form with captured output and a timeout cap
+  - Executor execution is argv-form with a timeout cap; the wired path still captures output, and the library streaming core streams it
   - Privilege elevation is implemented by the optional root helper; the executor itself never switches uid/gid
-  - Streaming output semantics are `undecided` (#68)
+  - Streaming output semantics are decided (#68): streaming-only, offset-tagged chunks, backpressure without dropping, final frame with totals, audit counts/hash not content, disconnect cancels, channel drop resumes from acknowledged offset
   - Executor dial-out uses `tokio-tungstenite` 0.29.0 with rustls and WebPKI roots
+  - Executor `tokio` 1.55.0 features are macros, rt-multi-thread, net, time, sync, process, and io-util
   - Router sets no explicit global body limit or request timeout layer
   - UI session cookie is `musecutor_session`, scoped to `/ui`, Secure, HttpOnly, SameSite=Lax, set by the `tower-sessions` layer
   - UI session store expiry is 15 minutes of inactivity; the stored session also carries an absolute 15-minute expiry checked on every load
@@ -174,7 +180,7 @@
   - Server, executor, and client packages each depend on `musecutor-protocol`
   - Server, executor, and client packages also depend directly on `ed25519-dalek` and `ml-dsa`
   - All binaries have real `main` functions; there are no skeleton binaries
-  - Protocol library implements types, JWS, proof of possession, channel frames, Noise channel, allowlist, helper protocol, chunking, and frame priority
+  - Protocol library implements types, JWS, proof of possession, channel frames, stream frame types, Noise channel, allowlist, helper protocol, chunking, and frame priority
   - Protocol library re-exports pinned `ml-dsa` as `musecutor_protocol::ml_dsa`
   - Protocol JWS and proof-of-possession code signs and verifies with ML-DSA-65
   - Protocol types live in `crates/protocol/src/types.rs`
@@ -323,9 +329,9 @@
   - Code never deletes audit history
   - Audit entries are the accountability record
   - Audit-log rotation and backup are deployment-owned, outside this repo
-  - Commands are synchronous request/response end to end
-  - Command streaming output semantics are `undecided` (#68)
-  - Command cancellation semantics are `undecided` (#14)
+  - Commands are synchronous request/response end to end in the wired path; the streaming core is library-level only
+  - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; end-to-end wiring remains
+  - Command cancellation semantics are decided with #68: highest-priority cancel frame, process-group kill, cancelled final frame; wiring remains
   - File upload semantics are `undecided` (#58)
   - File download semantics are `undecided` (#58)
   - Command environment is cleared plus minimal PATH plus spec additions

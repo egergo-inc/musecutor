@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::pop::ProofOfPossession;
+use crate::stream::{StreamAck, StreamChunk, StreamFinal};
 
 /// One command forwarded from the server to an executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,20 +61,6 @@ pub struct AuditReport {
     pub command: String,
     /// Time, Unix seconds.
     pub at: i64,
-}
-
-/// One streamed output chunk, executor to server to client.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StreamChunk {
-    /// Token identifier the command runs under.
-    pub jti: String,
-    /// `stdout` or `stderr`.
-    pub stream: String,
-    /// Chunk bytes, base64url.
-    pub data: String,
-    /// Sequence number within the stream, starting at 0.
-    pub sequence: u64,
 }
 
 /// One file-transfer chunk. Each chunk is bound to the session by
@@ -136,11 +123,42 @@ pub enum ChannelFrame {
         audit: AuditReport,
     },
     /// Executor streams one output chunk for a running command.
+    /// The chunk carries its stream and byte offset within that
+    /// stream; `command_id` tags the command (#68).
     Stream {
         /// Correlation identifier from dispatch.
         command_id: String,
         /// The output chunk.
         chunk: StreamChunk,
+    },
+    /// Executor ends a streamed command: exit status,
+    /// timeout/cancellation state, and total bytes per stream.
+    /// Sent after the command's chunks; there is no whole-output
+    /// result frame in the streaming mode (#68).
+    StreamFinal {
+        /// Correlation identifier from dispatch.
+        command_id: String,
+        /// How the command ended and how much it produced.
+        stream_final: StreamFinal,
+        /// Audit report for the server-side table.
+        audit: AuditReport,
+    },
+    /// Coordinator cancels a running command (client disconnect
+    /// or explicit cancel): the executor kills the process group
+    /// and answers with a cancelled final frame. Highest-priority
+    /// control frame (#68).
+    Cancel {
+        /// Correlation identifier from dispatch.
+        command_id: String,
+    },
+    /// Coordinator acknowledges streamed bytes; after a channel
+    /// drop the executor resumes the stream from the acknowledged
+    /// offset (#68).
+    StreamAck {
+        /// Correlation identifier from dispatch.
+        command_id: String,
+        /// Acknowledged stream and next offset.
+        ack: StreamAck,
     },
     /// One file-transfer chunk in either direction.
     File {
@@ -170,6 +188,7 @@ pub enum ChannelFrame {
 #[cfg(test)]
 mod frame_tests {
     use super::ChannelFrame;
+    use crate::stream::{OutputStream, StreamAck, StreamChunk, StreamFinal};
 
     #[test]
     fn frames_round_trip_and_reject_unknown() {
@@ -183,5 +202,58 @@ mod frame_tests {
         let back: ChannelFrame = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, ChannelFrame::Hello { .. }));
         assert!(serde_json::from_str::<ChannelFrame>(r#"{"type":"nope"}"#).is_err());
+
+        // Streaming frames (#68) round-trip with their tags.
+        let frames = [
+            ChannelFrame::Stream {
+                command_id: "c1".to_owned(),
+                chunk: StreamChunk::new(OutputStream::Stdout, 7, b"hi"),
+            },
+            ChannelFrame::Cancel {
+                command_id: "c1".to_owned(),
+            },
+            ChannelFrame::StreamAck {
+                command_id: "c1".to_owned(),
+                ack: StreamAck {
+                    stream: OutputStream::Stderr,
+                    next_offset: 3,
+                },
+            },
+        ];
+        for frame in frames {
+            let back: ChannelFrame =
+                serde_json::from_str(&serde_json::to_string(&frame).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back).unwrap(),
+                serde_json::to_string(&frame).unwrap()
+            );
+        }
+        let final_json = serde_json::to_string(&ChannelFrame::StreamFinal {
+            command_id: "c1".to_owned(),
+            stream_final: StreamFinal {
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes: 2,
+                stderr_bytes: 0,
+                stdout_sha384_hex: "ab".to_owned(),
+                stderr_sha384_hex: "cd".to_owned(),
+            },
+            audit: super::AuditReport {
+                jti: "j".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "alice".to_owned(),
+                sudo: false,
+                purpose: "Test.".to_owned(),
+                command: "true".to_owned(),
+                at: 0,
+            },
+        })
+        .unwrap();
+        assert!(
+            final_json.contains(r#""type":"stream_final""#),
+            "{final_json}"
+        );
+        assert!(serde_json::from_str::<ChannelFrame>(&final_json).is_ok());
     }
 }

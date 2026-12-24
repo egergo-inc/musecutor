@@ -7,9 +7,9 @@
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
   - #9 remainder: verify provider second-factor enrollment (external to this repo)
-  - #223 event-loop architecture: tokio executor, poll(2) root helper
-  - #181 remainder: chunk dedup by stream sequence and file offset, with #68/#58 implementation
-  - #68 streaming output end to end (semantics decided Dec 24, recorded on issue)
+  - #223 remainder: wire the tokio streaming core into the executor dial-out loop (one task per command, bounded queues, priority writer), move transfer IO onto tokio, and make the root helper a synchronous poll(2) loop via nix with no runtime
+  - #181 remainder: implement chunk dedup by stream byte offset and file offset in the #68/#58 wiring (offset-tagged stream frame types landed; no dedup consumer yet)
+  - #68 remainder: wire streaming end to end — dial-out dispatch, cancel, stream ack and resume from acknowledged offset, coordinator incremental relay over chunked HTTP, client incremental receive, audit byte-count/hash recording, and deletion of the captured-output Result path
   - #58 file transfer end to end (semantics decided Dec 24, recorded on issue)
   - #227 start-session writes 0600 session file with seeds, prints metadata only
   - #225 record no-idle-timeout and no-audit-retention decisions in spec
@@ -17,7 +17,7 @@
   - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
   - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
   - #21 external first-host rollout, handled outside this repo; revocation tested live before second host
-  - #202 remainder: delivering oversized command output, decided with #68 streaming semantics
+  - #202 remainder: the bounded captured-result interim stays until the #68 wiring deletes the whole-output Result frame
   - #22 remainder: security re-review before first production use and after #68/#58, beyond verifier-policy negative tests (#205), proof-of-possession negative tests (#206), and registry revocation, exact-matching, and approval-atomicity tests (#221)
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209

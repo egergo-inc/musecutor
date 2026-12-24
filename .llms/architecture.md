@@ -51,7 +51,12 @@
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
   - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
   - Buffered results resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
-  - A result too large for one frame is bounded before buffering (output dropped with an explicit marker, audit report kept) until #68 streaming semantics are decided; it never resend-loops
+  - Implemented interim: a result too large for one frame is bounded before buffering (output dropped with an explicit marker, audit report kept) until the #68 end-to-end wiring deletes the whole-output Result frame; it never resend-loops
+  - Decided (#68): streaming is the only output mode; chunks are tagged by command, stream, and byte offset within that stream, and a final frame reports exit status, timeout/cancellation state, and total bytes per stream
+  - Decided (#68): backpressure never drops; bounded queues at executor and coordinator stop pipe reads when full and the command blocks on write, with the timeout applying while blocked
+  - Decided (#68): client disconnect cancels and kills the process group, with no detached execution in v1; channel drop lets the command run to timeout and resumes from the last acknowledged offset per stream
+  - Decided (#68): audit records byte counts and output hash, not output content; no full-output retention for replay and no disk spool
+  - Implemented in this slice: protocol stream frame types and the executor tokio streaming core; coordinator relay, client receive, and dial-out wiring are not implemented yet
   - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
 - Server routes
   - Public API routes accept master-token session requests
