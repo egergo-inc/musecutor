@@ -85,6 +85,14 @@
   - Create and poll proof nonces are replay-checked against SQLite
   - Registry insertion and request approval flip are one transaction
   - Revoked sessions return no token on poll
+  - Registry tests verify narrowed sudo and TTL land in both the record and the claims
+  - Registry tests verify widening, denied, and expired approvals write no record
+  - Registry tests verify a registry-insert conflict rolls back the approval flip
+  - Registry tests verify revocation removes the token from poll and is idempotent
+  - Proxy tests verify each exact-match field mismatch is rejected (machine, user, sudo, expiry, session-key binding)
+  - Proxy tests verify a validly signed token with no registry record is rejected
+  - Proxy tests verify tampered registry fields and session keys are rejected
+  - Proxy tests verify commands verify one second before expiry and are rejected at expiry
   - Error responses carry only a coarse error code
   - Approval page HTML-escapes request fields
   - CSRF comparison does not early-exit on first differing byte
