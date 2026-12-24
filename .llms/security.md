@@ -88,6 +88,14 @@
   - Error responses carry only a coarse error code
   - Approval page HTML-escapes request fields
   - CSRF comparison does not early-exit on first differing byte
+  - Master-token comparison does not early-exit on first differing digest byte
+  - Implemented behaviour: the create rate limit counts only attempts that pass the master-token check, so failed master-token attempts on create and poll are not rate-limited
+  - Decided: the server has no failed-authentication rate limit
+  - The master token is 32 random bytes, so online guessing is infeasible and a failed-authentication limit buys no guessing resistance
+  - A global failed-authentication limit would be a lockout denial-of-service against the legitimate client
+  - A per-IP failed-authentication limit would need trusted forwarded-header handling to know the client IP behind a reverse proxy (#224)
+  - Reverse-proxy rate limiting of failed authentication remains a deployment choice outside this repo
+  - Approval spam stays bounded by the post-authentication create rate limit
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs

@@ -24,7 +24,9 @@ fn env_list(name: &str) -> HashSet<String> {
 }
 
 fn parse_hash_hex(text: &str) -> Option<[u8; 48]> {
-    if text.len() != 96 {
+    // Exactly 96 hex digits: `u8::from_str_radix` alone would also
+    // accept a leading `+` in a byte pair, which is not hex config.
+    if text.len() != 96 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0_u8; 48];
@@ -123,4 +125,32 @@ async fn main() {
     )
     .await
     .expect("serve public API");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hash_hex;
+
+    #[test]
+    fn parse_hash_hex_accepts_96_hex_digits() {
+        let hash = parse_hash_hex(&"ab".repeat(48)).unwrap();
+        assert_eq!(hash, [0xab; 48]);
+        // Uppercase hex is the same hash.
+        assert_eq!(parse_hash_hex(&"AB".repeat(48)), Some([0xab; 48]));
+    }
+
+    #[test]
+    fn parse_hash_hex_rejects_malformed_config() {
+        // Empty, short, and long values.
+        assert_eq!(parse_hash_hex(""), None);
+        assert_eq!(parse_hash_hex(&"ab".repeat(47)), None);
+        assert_eq!(parse_hash_hex(&"ab".repeat(49)), None);
+        // Non-hex characters, whitespace, and a `+` sign that
+        // `u8::from_str_radix` would otherwise accept.
+        assert_eq!(parse_hash_hex(&"zz".repeat(48)), None);
+        assert_eq!(parse_hash_hex(&format!("{} ", "a".repeat(95))), None);
+        assert_eq!(parse_hash_hex(&format!("+f{}", "ab".repeat(47))), None);
+        // A plaintext token is not a hash.
+        assert_eq!(parse_hash_hex("master-token-for-tests"), None);
+    }
 }
