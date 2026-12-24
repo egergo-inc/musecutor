@@ -17,6 +17,7 @@
   - #21 external first-host rollout, handled outside this repo; revocation tested live before second host
   - #202 remainder: the bounded captured-result interim stays until the #68 wiring deletes the whole-output Result frame
   - #22 remainder: security re-review before first production use and after #68/#58, beyond verifier-policy negative tests (#205), proof-of-possession negative tests (#206), and registry revocation, exact-matching, and approval-atomicity tests (#221)
+  - #252 remainder: elevated-command end-to-end once the client gains an elevate flag, and `wss://` TLS end-to-end (localhost all-binaries harness landed)
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
   - #100 reverse-connect parent, covered by #147 #148 #149 #209
