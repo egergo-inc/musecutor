@@ -280,6 +280,9 @@
   - A valid approved sudo session for a non-allowlisted user still cannot elevate; empty helper allowlist refuses startup
   - Executor dispatch forwards exactly the elevate-flagged commands to the root helper socket (`MUSECUTOR_HELPER_SOCKET`); without a socket they are rejected, never run unprivileged
   - Executor does not consume the nonce or write audit for elevated commands; the helper is authoritative for both
+  - Executor instance runs with the full supplementary group set of its user, like the real user, not the primary group alone; group initialization is the external supervisor's job, and root-equivalent group memberships apply until removed on the host
+  - File transfer as root is refused in v1 (decided): the helper executes commands only and never receives file chunks; elevated commands can write files via the shell under approval and audit
+  - File-transfer refusal is intended behaviour for the #58 implementation; no file-transfer path reaches the helper today
   - First rollout scope is a deployment decision outside this repo
   - An executor on the coordinator's own host reverse-connects like any other executor
   - Revocation is tested live before a second host is added
