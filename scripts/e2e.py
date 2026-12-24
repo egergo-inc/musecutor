@@ -18,6 +18,7 @@ Usage: cargo build --workspace --locked && python3 scripts/e2e.py
 import argparse
 import base64
 import getpass
+import grp
 import html
 import hashlib
 import hmac
@@ -343,10 +344,13 @@ def main():
                 processes.append((name, proc, log))
                 return proc
 
-            # --- root helper (as current user; no elevate client
-            # flag exists yet, so this proves startup + socket) ---
+            # --- root helper ---
+            # Elevated execution requires the helper to run as
+            # root (execution-identity check); use passwordless
+            # sudo where the harness itself is not root, as on
+            # CI runners.
             helper_socket = os.path.join(work, "helper.sock")
-            spawn("helper", [helper_bin], clean_env({
+            helper_env = clean_env({
                 "MUSECUTOR_MACHINE": MACHINE,
                 "MUSECUTOR_SUDO_ALLOWED_USERS": user,
                 "MUSECUTOR_ISSUER_KID": KID,
@@ -356,7 +360,26 @@ def main():
                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
                 "MUSECUTOR_AUDIT_LOG": os.path.join(work, "helper-audit.jsonl"),
                 "MUSECUTOR_HELPER_SOCKET": helper_socket,
-            }))
+                # Executor (harness user) must connect to the
+                # root-owned socket: group access, mode 0660.
+                "MUSECUTOR_HELPER_SOCKET_GROUP":
+                    grp.getgrgid(os.getgid()).gr_name,
+            })
+            if os.geteuid() == 0:
+                helper_argv = [helper_bin]
+                elevated_user = user
+            else:
+                helper_argv = [
+                    "sudo", "-n", "env",
+                    *(
+                        f"{key}={value}"
+                        for key, value in helper_env.items()
+                        if key.startswith("MUSECUTOR_")
+                    ),
+                    helper_bin,
+                ]
+                elevated_user = "root"
+            spawn("helper", helper_argv, helper_env)
 
             # --- server ---
             spawn("server", [server_bin], clean_env({
@@ -405,6 +428,10 @@ def main():
                 "MUSECUTOR_MACHINE": MACHINE,
                 "MUSECUTOR_USER": user,
                 "MUSECUTOR_HELPER_SOCKET": helper_socket,
+                # Executor (harness user) must connect to the
+                # root-owned socket: group access, mode 0660.
+                "MUSECUTOR_HELPER_SOCKET_GROUP":
+                    grp.getgrgid(os.getgid()).gr_name,
                 "MUSECUTOR_ISSUER_KID": KID,
                 "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE":
                     os.path.join(issuer_dir, "issuer-ed25519.pub"),
@@ -463,12 +490,16 @@ def main():
             status, _, body = browser.request("GET", f"{base}/ui/pending")
             check(status == 200, "pending page loads after login")
 
-            def start_session(session_file, purpose):
+            def start_session(session_file, purpose, sudo=False):
+                argv = [
+                    client_bin, "start-session", MACHINE, user,
+                    "--session-file", session_file,
+                ]
+                if sudo:
+                    argv.append("--sudo")
+                argv.append(purpose)
                 return subprocess.Popen(
-                    [
-                        client_bin, "start-session", MACHINE, user,
-                        "--session-file", session_file, purpose,
-                    ],
+                    argv,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -520,10 +551,14 @@ def main():
             stub.wait_message("session minted")
             print("ok: Discord mint ping")
 
-            def run_command(purpose, argv):
-                return run(client_bin, [
-                    "run-command", session_file, purpose, "--", *argv,
-                ], env=client_env, timeout=60)
+            def run_command(purpose, argv, session=None, elevate=False):
+                command = ["run-command"]
+                if elevate:
+                    command.append("--elevate")
+                command += [session or session_file, purpose, "--", *argv]
+                return run(
+                    client_bin, command, env=client_env, timeout=60
+                )
 
             result = run_command("E2E echo check.", ["echo", "e2e-hello"])
             check(
@@ -568,6 +603,7 @@ def main():
             if wait > 0:
                 time.sleep(wait)
             denied_file = os.path.join(work, "denied.json")
+            denied_started = time.time()
             client = start_session(denied_file, "E2E denied session.")
             _, ping = stub.wait_message("E2E denied session.")
             request_id = re.search(
@@ -595,6 +631,63 @@ def main():
                 not os.path.exists(denied_file),
                 "denied session file discarded",
             )
+
+            # --- elevated command through the root helper ---
+            wait = denied_started + 11 - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            sudo_file = os.path.join(work, "sudo-session.json")
+            client = start_session(
+                sudo_file, "E2E sudo session.", sudo=True
+            )
+            _, ping = stub.wait_message("E2E sudo session.")
+            request_id = re.search(
+                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+            ).group(1)
+            status, _, page = browser.request(
+                "GET", f"{base}/ui/requests/{request_id}"
+            )
+            check(status == 200, "sudo approval page renders")
+            status, _, body = browser.request(
+                "POST",
+                f"{base}/ui/requests/{request_id}/approve",
+                form={
+                    "csrf": csrf_from(page),
+                    "ttl_secs": "1800",
+                    "sudo": "on",
+                },
+            )
+            check(
+                status == 200 and body.strip() == "approved",
+                f"sudo approve succeeds ({status} {body.strip()})",
+            )
+            stdout, stderr = client.communicate(timeout=60)
+            check(
+                client.returncode == 0,
+                f"sudo start-session completes ({stderr.strip()})",
+            )
+            stub.wait_message("session minted")
+            result = run_command(
+                "E2E elevated whoami check.",
+                ["whoami"],
+                session=sudo_file,
+                elevate=True,
+            )
+            check(
+                result.returncode == 0 and elevated_user in result.stdout,
+                "elevated run-command executes through helper "
+                f"({result.stdout.strip()[:200]} "
+                f"{result.stderr.strip()[:200]})",
+            )
+            with open(
+                os.path.join(work, "helper-audit.jsonl")
+            ) as handle:
+                helper_audit = handle.read()
+            check(
+                "E2E elevated whoami check." in helper_audit,
+                "helper audit log records elevated command purpose",
+            )
+            print("ok: elevated command through root helper")
 
             print("E2E PASSED")
     except BaseException:

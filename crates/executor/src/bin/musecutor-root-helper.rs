@@ -13,6 +13,7 @@
 //! secret: issuer keys are public and only paths are configured.
 
 use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +64,12 @@ struct Args {
         default_value = "/run/musecutor/helper.sock"
     )]
     helper_socket: PathBuf,
+    /// Group granted connect access to the helper socket;
+    /// the socket is mode 0660 with this group, else 0600.
+    /// The executor user must be in this group when the
+    /// helper runs as root.
+    #[arg(long, env = "MUSECUTOR_HELPER_SOCKET_GROUP")]
+    helper_socket_group: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -103,6 +110,28 @@ fn main() -> ExitCode {
         eprintln!("cannot bind helper socket");
         return ExitCode::FAILURE;
     };
+    // A root-owned socket at the default mode is not
+    // connectable by the unprivileged executor (connect
+    // needs write permission), so set ownership and mode
+    // explicitly: 0660 with the configured group, else
+    // owner-only 0600.
+    let mode = if let Some(group) = &args.helper_socket_group {
+        let Ok(Some(entry)) = nix::unistd::Group::from_name(group) else {
+            eprintln!("unknown helper socket group");
+            return ExitCode::FAILURE;
+        };
+        if nix::unistd::chown(&socket_path, None, Some(entry.gid)).is_err() {
+            eprintln!("cannot chgrp helper socket");
+            return ExitCode::FAILURE;
+        }
+        0o660
+    } else {
+        0o600
+    };
+    if std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(mode)).is_err() {
+        eprintln!("cannot chmod helper socket");
+        return ExitCode::FAILURE;
+    }
     let mut nonces = MemoryNonceStore::default();
     // Synchronous poll(2) loop, no runtime (#223): pending
     // clients are read without blocking each other, completed
