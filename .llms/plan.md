@@ -6,7 +6,6 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
-  - #148 remainder: resume buffered results by sequence offset on reconnect
   - #152 remainder: elevation wiring, dropped-privilege execute_as
   - #9 approval UI remainder: tower-sessions and axum_csrf adoption
   - #181 frame sequence numbers and dedup design, before #68/#58 implementation
