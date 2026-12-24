@@ -1,9 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
-use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::ui::Principal;
 
@@ -35,83 +32,35 @@ pub struct AuthRequest {
     pub authorize_url: String,
 }
 
-fn random_token() -> Result<String, String> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|err| err.to_string())?;
-    Ok(Base64UrlUnpadded::encode_string(&bytes))
-}
+/// Client type `CoreClient::from_provider_metadata` returns, with
+/// the authorization endpoint set by discovery.
+type AuthorizeClient = openidconnect::core::CoreClient<
+    openidconnect::EndpointSet,
+    openidconnect::EndpointNotSet,
+    openidconnect::EndpointNotSet,
+    openidconnect::EndpointNotSet,
+    openidconnect::EndpointMaybeSet,
+    openidconnect::EndpointMaybeSet,
+>;
 
-fn url_encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
-
-/// Start an authorization-code flow with PKCE S256.
+/// Discover provider metadata and build the authorization URL
+/// through the `openidconnect` crate: the authorization endpoint
+/// comes from discovery, and PKCE, state, and nonce come from the
+/// library. Blocking; call on a blocking thread.
 ///
 /// `fresh_second_factor` adds `prompt=login` and `acr_values`
 /// requesting two-factor authentication, for sudo approval.
 ///
 /// # Errors
 ///
-/// Returns an error string if the OS RNG fails.
-pub fn begin_auth(config: &OidcConfig, fresh_second_factor: bool) -> Result<AuthRequest, String> {
-    let state = random_token()?;
-    let nonce = random_token()?;
-    let code_verifier = random_token()?;
-    let challenge = Base64UrlUnpadded::encode_string(&Sha256::digest(code_verifier.as_bytes()));
-    let mut url = format!(
-        "{}/api/oidc/authorization?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
-        config.issuer.trim_end_matches('/'),
-        url_encode(&config.client_id),
-        url_encode(&config.redirect_uri),
-        url_encode("openid profile groups"),
-        url_encode(&state),
-        url_encode(&nonce),
-        url_encode(&challenge),
-    );
-    if fresh_second_factor {
-        url.push_str("&prompt=login");
-        if let Some(acr) = &config.two_factor_acr {
-            url.push_str("&acr_values=");
-            url.push_str(&url_encode(acr));
-        }
-    }
-    Ok(AuthRequest {
-        state,
-        nonce,
-        code_verifier,
-        authorize_url: url,
-    })
-}
-
-/// Discover provider metadata and build the authorization URL
-/// through the `openidconnect` crate: discovery, PKCE, state, and
-/// nonce come from the library. Blocking; call on a blocking
-/// thread. Token exchange and JWKS verification use the same
-/// client in the callback route (#9).
-///
-/// # Errors
-///
 /// Returns an error string on discovery or configuration failure.
-pub fn library_authorize_url(
+pub fn begin_auth(
     config: &OidcConfig,
     client_secret: &str,
     fresh_second_factor: bool,
 ) -> Result<AuthRequest, String> {
-    use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
-    use openidconnect::{
-        ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge, RedirectUrl, Scope,
-    };
+    use openidconnect::core::{CoreClient, CoreProviderMetadata};
+    use openidconnect::{ClientId, ClientSecret, IssuerUrl, RedirectUrl};
 
     let http_client = openidconnect::ureq::AgentBuilder::new()
         .redirects(0)
@@ -129,6 +78,21 @@ pub fn library_authorize_url(
     .set_redirect_uri(
         RedirectUrl::new(config.redirect_uri.clone()).map_err(|err| err.to_string())?,
     );
+    Ok(authorize_request(&client, config, fresh_second_factor))
+}
+
+/// Build one authorization request from a discovered client. The
+/// library adds the `openid` scope; `profile` and `groups` are
+/// added here. Split from discovery so the produced URL is
+/// testable without a provider.
+fn authorize_request(
+    client: &AuthorizeClient,
+    config: &OidcConfig,
+    fresh_second_factor: bool,
+) -> AuthRequest {
+    use openidconnect::core::CoreAuthenticationFlow;
+    use openidconnect::{CsrfToken, Nonce, PkceCodeChallenge, Scope};
+
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
     let mut request = client
         .authorize_url(
@@ -146,12 +110,12 @@ pub fn library_authorize_url(
         }
     }
     let (url, csrf_token, nonce) = request.url();
-    Ok(AuthRequest {
+    AuthRequest {
         state: csrf_token.secret().clone(),
         nonce: nonce.secret().clone(),
         code_verifier: pkce_verifier.secret().clone(),
         authorize_url: url.to_string(),
-    })
+    }
 }
 
 /// In-flight authorization requests keyed by `state`, with expiry.
@@ -377,20 +341,117 @@ mod tests {
         }
     }
 
+    /// Client built from a discovery document, as `begin_auth`
+    /// builds it after fetching that document from the issuer.
+    fn discovered_client() -> AuthorizeClient {
+        use openidconnect::core::{CoreClient, CoreProviderMetadata};
+        use openidconnect::{ClientId, ClientSecret, RedirectUrl};
+
+        let metadata: CoreProviderMetadata = serde_json::from_value(serde_json::json!({
+            "issuer": "https://idp.example",
+            "authorization_endpoint": "https://idp.example/oauth2/authorize",
+            "token_endpoint": "https://idp.example/oauth2/token",
+            "jwks_uri": "https://idp.example/oauth2/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }))
+        .unwrap();
+        CoreClient::from_provider_metadata(
+            metadata,
+            ClientId::new(config().client_id),
+            Some(ClientSecret::new("test-secret".to_owned())),
+        )
+        .set_redirect_uri(RedirectUrl::new(config().redirect_uri).unwrap())
+    }
+
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                b'%' => {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                    out.push(u8::from_str_radix(hex, 16).unwrap());
+                    i += 3;
+                }
+                byte => {
+                    out.push(byte);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn query_params(url: &str) -> HashMap<String, String> {
+        let (_, query) = url.split_once('?').unwrap();
+        query
+            .split('&')
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap();
+                (percent_decode(key), percent_decode(value))
+            })
+            .collect()
+    }
+
     #[test]
     fn authorize_url_carries_pkce_state_and_nonce() {
-        let auth = begin_auth(&config(), true).unwrap();
-        assert!(auth.authorize_url.contains("code_challenge_method=S256"));
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        use sha2::{Digest, Sha256};
+
+        let auth = authorize_request(&discovered_client(), &config(), true);
+        // The endpoint is the one from discovery, not a path
+        // guessed from the issuer.
         assert!(
             auth.authorize_url
-                .contains(&format!("state={}", auth.state))
+                .starts_with("https://idp.example/oauth2/authorize?")
         );
-        assert!(
-            auth.authorize_url
-                .contains(&format!("nonce={}", auth.nonce))
+        let params = query_params(&auth.authorize_url);
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["client_id"], "musecutor");
+        assert_eq!(
+            params["redirect_uri"],
+            "https://musecutor.example/ui/callback"
         );
-        assert!(auth.authorize_url.contains("prompt=login"));
+        let mut scopes: Vec<&str> = params["scope"].split_whitespace().collect();
+        scopes.sort_unstable();
+        assert_eq!(scopes, ["groups", "openid", "profile"]);
+        assert_ne!(auth.state, "");
+        assert_eq!(params["state"], auth.state);
+        assert_ne!(auth.nonce, "");
+        assert_eq!(params["nonce"], auth.nonce);
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(
+            params["code_challenge"],
+            Base64UrlUnpadded::encode_string(&Sha256::digest(auth.code_verifier.as_bytes()))
+        );
         assert!(!auth.authorize_url.contains(&auth.code_verifier));
+        assert_eq!(params["prompt"], "login");
+        assert_eq!(params["acr_values"], "urn:example:level:two_factor");
+        assert!(!params.contains_key("client_secret"));
+        assert!(!auth.authorize_url.contains("test-secret"));
+    }
+
+    #[test]
+    fn authorize_url_without_fresh_second_factor_omits_prompt_and_acr() {
+        let client = discovered_client();
+        let first = authorize_request(&client, &config(), false);
+        let second = authorize_request(&client, &config(), false);
+        let params = query_params(&first.authorize_url);
+        assert!(!params.contains_key("prompt"));
+        assert!(!params.contains_key("acr_values"));
+        assert_eq!(params["state"], first.state);
+        assert_eq!(params["nonce"], first.nonce);
+        // State, nonce, and the PKCE verifier are fresh per request.
+        assert_ne!(first.state, second.state);
+        assert_ne!(first.nonce, second.nonce);
+        assert_ne!(first.code_verifier, second.code_verifier);
     }
 
     #[test]

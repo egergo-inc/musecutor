@@ -419,10 +419,16 @@ async fn ui_deny(
 }
 
 async fn ui_login(State(state): State<AppState>) -> Response {
-    let Some(config) = &state.oidc else {
+    let (Some(config), Some(secret)) = (&state.oidc, &state.oidc_client_secret) else {
         return error_response(ServerError::Store);
     };
-    let Ok(request) = crate::oidc::begin_auth(config, false) else {
+    // Discovery is a blocking provider fetch, like the callback
+    // token exchange.
+    let config = config.clone();
+    let secret = secret.clone();
+    let request =
+        tokio::task::spawn_blocking(move || crate::oidc::begin_auth(&config, &secret, false)).await;
+    let Ok(Ok(request)) = request else {
         return error_response(ServerError::Store);
     };
     let url = request.authorize_url.clone();

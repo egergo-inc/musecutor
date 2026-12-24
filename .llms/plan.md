@@ -8,12 +8,12 @@
 - Remaining, in order
   - #9 remainder: verify provider second-factor enrollment (external to this repo)
   - #223 event-loop architecture: tokio executor, poll(2) root helper
-  - #230 adopt clap derive with the `env` feature in all four binaries (server, executor, client, root helper), replacing manual `env::var` parsing; secrets env-only with `hide_env_values`, never CLI arguments; one PR per binary, each rewriting this line to the remainder
   - #181 remainder: chunk dedup by stream sequence and file offset, with #68/#58 implementation
   - #68 streaming output end to end (semantics decided Dec 24, recorded on issue)
   - #58 file transfer end to end (semantics decided Dec 24, recorded on issue)
   - #224 trusted forwarded-IP machinery: explicit trusted-proxy config (default trust none), X-Forwarded-For walked right-to-left skipping trusted hops, spoofed headers from untrusted peers ignored, malformed headers fail safe to the peer address, resolved client IP logged
-  - #226 use library authorize URL in OIDC login, delete hand-built path
+  - #227 start-session writes 0600 session file with seeds, prints metadata only
+  - #225 record no-idle-timeout and no-audit-retention decisions in spec
   - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)
   - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
   - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
