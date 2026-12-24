@@ -26,7 +26,9 @@
   - No refresh token exists
   - Renewal requires a new request
   - Renewal requires a new approval
-  - Idle timeout is `undecided` (#12)
+  - Decided 2026-12-24: there is no session idle timeout
+  - Absolute TTL bounds the approved window
+  - Idle expiry is rejected because it adds registry state and a second clock for marginal gain
 - Asymmetric cryptography
   - Issuer signatures use Ed25519
   - Issuer signatures use ML-DSA-65
