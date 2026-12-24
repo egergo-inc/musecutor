@@ -1,0 +1,422 @@
+//! Pending streamed commands awaiting executor output (#68).
+//!
+//! The command route registers a bounded relay queue by
+//! `command_id` before dispatch; the channel handler offers
+//! stream chunks and the final frame to it as they arrive.
+//! Chunk dedup is by per-stream byte offset (#181): only the
+//! next expected chunk is queued, duplicates and gaps are
+//! answered with the current acknowledgement offset so the
+//! executor can drop or resume correctly after a reconnect.
+//! A full queue suspends the offering task instead of
+//! dropping output, which is the coordinator half of the
+//! decided backpressure rule; the HTTP relay draining the
+//! queue is what ultimately unblocks the executor.
+//!
+//! This registry is not wired into the channel handler or
+//! the command route yet; that wiring is the #68 remainder.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use musecutor_protocol::channel::AuditReport;
+use musecutor_protocol::stream::{
+    ChunkOutcome, OutputStream, StreamAck, StreamChunk, StreamFinal, StreamReceiver,
+};
+use tokio::sync::mpsc;
+
+/// Relay queue capacity in events per command. At the
+/// protocol chunk size of 18 KiB raw this bounds queued
+/// output near 144 KiB per command while absorbing bursts.
+pub const STREAM_RELAY_QUEUE_CAPACITY: usize = 8;
+
+/// One event relayed toward the client for a streamed
+/// command, in executor arrival order.
+#[derive(Clone, Debug)]
+pub enum StreamEvent {
+    /// Next expected output chunk for its stream.
+    Chunk(StreamChunk),
+    /// End of the command. `complete` is whether every byte
+    /// counted in the final totals was received; `false`
+    /// means output was lost (for example a chunk abandoned
+    /// at timeout) and the totals say how much.
+    Final {
+        /// How the command ended and how much it produced.
+        stream_final: StreamFinal,
+        /// Audit report for the server-side table.
+        audit: AuditReport,
+        /// Whether received bytes match the final totals.
+        complete: bool,
+    },
+}
+
+/// Outcome of offering one chunk to the relay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayOutcome {
+    /// Chunk queued; acknowledge `ack` to the executor.
+    Queued {
+        /// Acknowledgement at the new receiver state.
+        ack: StreamAck,
+    },
+    /// Chunk already received (resend after reconnect); not
+    /// queued again, acknowledge `ack` so the executor can
+    /// drop it.
+    Duplicate {
+        /// Acknowledgement at the current receiver state.
+        ack: StreamAck,
+    },
+    /// Chunk starts past the expected offset; not queued,
+    /// acknowledge `ack` so the executor resumes from the
+    /// gap instead of past it.
+    Gap {
+        /// Acknowledgement naming the expected offset.
+        ack: StreamAck,
+    },
+    /// Chunk partially overlaps received bytes, is empty, or
+    /// does not decode; not queued. A conforming executor
+    /// never emits it.
+    Malformed {
+        /// Acknowledgement at the unchanged receiver state.
+        ack: StreamAck,
+    },
+    /// No relay is registered for this command; nothing was
+    /// queued and nothing may be acknowledged.
+    UnknownCommand,
+    /// The relay consumer is gone (client disconnect); the
+    /// entry is removed and the caller should cancel the
+    /// command on the executor.
+    ReceiverGone,
+}
+
+/// Outcome of offering the final frame to the relay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FinalOutcome {
+    /// Final event queued and the entry removed.
+    Queued {
+        /// Whether received bytes match the final totals.
+        complete: bool,
+    },
+    /// No relay is registered for this command.
+    UnknownCommand,
+    /// The relay consumer is gone; the entry is removed.
+    ReceiverGone,
+}
+
+struct PendingStream {
+    receiver: StreamReceiver,
+    sender: mpsc::Sender<StreamEvent>,
+}
+
+/// Relay queues by command identifier. Interior locking
+/// keeps registration synchronous while offering a chunk may
+/// suspend on a full queue without holding the registry.
+#[derive(Default)]
+pub struct PendingStreams {
+    entries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<PendingStream>>>>,
+}
+
+impl PendingStreams {
+    /// Register a relay for `command_id` with the default
+    /// queue capacity. Returns the event receiver, or `None`
+    /// when a relay is already registered for the command.
+    pub fn register(&self, command_id: &str) -> Option<mpsc::Receiver<StreamEvent>> {
+        self.register_with_capacity(command_id, STREAM_RELAY_QUEUE_CAPACITY)
+    }
+
+    /// Register a relay with an explicit queue capacity.
+    /// A capacity of zero is treated as one, matching the
+    /// bounded-channel minimum.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry lock is poisoned.
+    pub fn register_with_capacity(
+        &self,
+        command_id: &str,
+        capacity: usize,
+    ) -> Option<mpsc::Receiver<StreamEvent>> {
+        let (sender, receiver) = mpsc::channel(capacity.max(1));
+        let entry = Arc::new(tokio::sync::Mutex::new(PendingStream {
+            receiver: StreamReceiver::default(),
+            sender,
+        }));
+        let mut entries = self.entries.lock().expect("pending streams poisoned");
+        if entries.contains_key(command_id) {
+            return None;
+        }
+        entries.insert(command_id.to_owned(), entry);
+        Some(receiver)
+    }
+
+    /// Drop the relay for `command_id`, closing its event
+    /// queue. Returns whether one existed. The consumer
+    /// sees the queue end without a final event.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry lock is poisoned.
+    pub fn cancel(&self, command_id: &str) -> bool {
+        self.entries
+            .lock()
+            .expect("pending streams poisoned")
+            .remove(command_id)
+            .is_some()
+    }
+
+    fn entry(&self, command_id: &str) -> Option<Arc<tokio::sync::Mutex<PendingStream>>> {
+        self.entries
+            .lock()
+            .expect("pending streams poisoned")
+            .get(command_id)
+            .cloned()
+    }
+
+    fn remove_if_same(&self, command_id: &str, entry: &Arc<tokio::sync::Mutex<PendingStream>>) {
+        let mut entries = self.entries.lock().expect("pending streams poisoned");
+        if entries
+            .get(command_id)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            entries.remove(command_id);
+        }
+    }
+
+    /// Offer one chunk from the executor. Only the next
+    /// expected chunk per stream is queued; queueing
+    /// suspends while the bounded relay queue is full, and
+    /// the receiver state advances only once queue space is
+    /// reserved, so a consumer disappearing mid-wait does
+    /// not acknowledge bytes nobody received.
+    pub async fn offer_chunk(&self, command_id: &str, chunk: StreamChunk) -> RelayOutcome {
+        let Some(entry) = self.entry(command_id) else {
+            return RelayOutcome::UnknownCommand;
+        };
+        let mut pending = entry.lock().await;
+        let ack = pending.receiver.ack(chunk.stream);
+        match pending.receiver.classify(&chunk) {
+            ChunkOutcome::Duplicate => RelayOutcome::Duplicate { ack },
+            ChunkOutcome::Gap { .. } => RelayOutcome::Gap { ack },
+            ChunkOutcome::Malformed => RelayOutcome::Malformed { ack },
+            ChunkOutcome::Accepted => {
+                // Clone the sender so the permit does not borrow
+                // `pending` while the receiver state advances.
+                let sender = pending.sender.clone();
+                let Ok(permit) = sender.reserve().await else {
+                    drop(pending);
+                    self.remove_if_same(command_id, &entry);
+                    return RelayOutcome::ReceiverGone;
+                };
+                let outcome = pending.receiver.accept(&chunk);
+                debug_assert_eq!(outcome, ChunkOutcome::Accepted);
+                let ack = pending.receiver.ack(chunk.stream);
+                permit.send(StreamEvent::Chunk(chunk));
+                RelayOutcome::Queued { ack }
+            }
+        }
+    }
+
+    /// Offer the final frame. The final event is queued
+    /// after every accepted chunk and the entry is removed;
+    /// queueing suspends while the relay queue is full.
+    pub async fn offer_final(
+        &self,
+        command_id: &str,
+        stream_final: StreamFinal,
+        audit: AuditReport,
+    ) -> FinalOutcome {
+        let Some(entry) = self.entry(command_id) else {
+            return FinalOutcome::UnknownCommand;
+        };
+        let pending = entry.lock().await;
+        let complete = pending.receiver.next_offset(OutputStream::Stdout)
+            == stream_final.stdout_bytes
+            && pending.receiver.next_offset(OutputStream::Stderr) == stream_final.stderr_bytes;
+        let Ok(permit) = pending.sender.reserve().await else {
+            drop(pending);
+            self.remove_if_same(command_id, &entry);
+            return FinalOutcome::ReceiverGone;
+        };
+        permit.send(StreamEvent::Final {
+            stream_final,
+            audit,
+            complete,
+        });
+        drop(pending);
+        self.remove_if_same(command_id, &entry);
+        FinalOutcome::Queued { complete }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use musecutor_protocol::channel::AuditReport;
+    use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+    use super::{FinalOutcome, PendingStreams, RelayOutcome, StreamEvent};
+
+    fn audit() -> AuditReport {
+        AuditReport {
+            jti: "j".to_owned(),
+            machine: "host-a".to_owned(),
+            user: "egergo".to_owned(),
+            sudo: false,
+            purpose: "Test.".to_owned(),
+            command: "true".to_owned(),
+            at: 0,
+        }
+    }
+
+    fn final_frame(stdout_bytes: u64, stderr_bytes: u64) -> StreamFinal {
+        StreamFinal {
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            stdout_bytes,
+            stderr_bytes,
+            stdout_sha384_hex: "ab".to_owned(),
+            stderr_sha384_hex: "cd".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chunks_dedup_gap_and_ack_per_stream() {
+        let pending = PendingStreams::default();
+        let mut events = pending.register("c1").unwrap();
+        assert!(pending.register("c1").is_none());
+
+        let first = StreamChunk::new(OutputStream::Stdout, 0, b"hello");
+        let RelayOutcome::Queued { ack } = pending.offer_chunk("c1", first.clone()).await else {
+            panic!("first chunk queued");
+        };
+        assert_eq!(ack.next_offset, 5);
+        // Resend after reconnect: dropped, re-acknowledged.
+        let RelayOutcome::Duplicate { ack } = pending.offer_chunk("c1", first).await else {
+            panic!("duplicate chunk");
+        };
+        assert_eq!(ack.next_offset, 5);
+        let gap = StreamChunk::new(OutputStream::Stdout, 10, b"world");
+        let RelayOutcome::Gap { ack } = pending.offer_chunk("c1", gap).await else {
+            panic!("gap chunk");
+        };
+        assert_eq!(ack.next_offset, 5);
+        let overlap = StreamChunk::new(OutputStream::Stdout, 3, b"lo wo");
+        assert!(matches!(
+            pending.offer_chunk("c1", overlap).await,
+            RelayOutcome::Malformed { .. }
+        ));
+        // Stderr advances independently.
+        let err = StreamChunk::new(OutputStream::Stderr, 0, b"e");
+        assert!(matches!(
+            pending.offer_chunk("c1", err).await,
+            RelayOutcome::Queued { .. }
+        ));
+        assert_eq!(
+            pending
+                .offer_chunk("nope", StreamChunk::new(OutputStream::Stdout, 0, b"x"))
+                .await,
+            RelayOutcome::UnknownCommand
+        );
+
+        // Only accepted chunks were queued, in arrival order.
+        assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
+        assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn final_reports_completeness_and_removes_entry() {
+        let pending = PendingStreams::default();
+        let mut events = pending.register("c1").unwrap();
+        pending
+            .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"hello"))
+            .await;
+        assert_eq!(
+            pending.offer_final("c1", final_frame(5, 0), audit()).await,
+            FinalOutcome::Queued { complete: true }
+        );
+        assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
+        let Some(StreamEvent::Final { complete, .. }) = events.recv().await else {
+            panic!("final event");
+        };
+        assert!(complete);
+        // Entry removed: a resent final is unknown, and the
+        // queue closes after the final event.
+        assert_eq!(
+            pending.offer_final("c1", final_frame(5, 0), audit()).await,
+            FinalOutcome::UnknownCommand
+        );
+        assert!(events.recv().await.is_none());
+
+        // Totals beyond received bytes declare the loss.
+        let mut events = pending.register("c2").unwrap();
+        pending
+            .offer_chunk("c2", StreamChunk::new(OutputStream::Stdout, 0, b"hi"))
+            .await;
+        assert_eq!(
+            pending.offer_final("c2", final_frame(9, 0), audit()).await,
+            FinalOutcome::Queued { complete: false }
+        );
+        events.recv().await;
+        let Some(StreamEvent::Final { complete, .. }) = events.recv().await else {
+            panic!("final event");
+        };
+        assert!(!complete);
+    }
+
+    #[tokio::test]
+    async fn full_queue_suspends_until_drained() {
+        let pending = std::sync::Arc::new(PendingStreams::default());
+        let mut events = pending.register_with_capacity("c1", 1).unwrap();
+        pending
+            .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"a"))
+            .await;
+        // A duplicate is answered without queue space.
+        assert!(matches!(
+            pending
+                .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"a"))
+                .await,
+            RelayOutcome::Duplicate { .. }
+        ));
+        let offering = {
+            let pending = std::sync::Arc::clone(&pending);
+            tokio::spawn(async move {
+                pending
+                    .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 1, b"b"))
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!offering.is_finished());
+        events.recv().await;
+        assert!(matches!(
+            offering.await.unwrap(),
+            RelayOutcome::Queued { .. }
+        ));
+        let Some(StreamEvent::Chunk(chunk)) = events.recv().await else {
+            panic!("second chunk");
+        };
+        assert_eq!(chunk.offset, 1);
+    }
+
+    #[tokio::test]
+    async fn receiver_gone_and_cancel_close_the_relay() {
+        let pending = PendingStreams::default();
+        let events = pending.register("c1").unwrap();
+        drop(events);
+        assert_eq!(
+            pending
+                .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"x"))
+                .await,
+            RelayOutcome::ReceiverGone
+        );
+        // Entry removed with the gone receiver.
+        assert_eq!(
+            pending.offer_final("c1", final_frame(0, 0), audit()).await,
+            FinalOutcome::UnknownCommand
+        );
+
+        let mut events = pending.register("c2").unwrap();
+        assert!(pending.cancel("c2"));
+        assert!(!pending.cancel("c2"));
+        assert!(events.recv().await.is_none());
+    }
+}

@@ -1277,6 +1277,9 @@ pub mod channel_registry;
 /// Pending command result waiters.
 pub mod pending_results;
 
+/// Pending streamed-command relay queues.
+pub mod pending_streams;
+
 /// HTTP routing for the public session-request API.
 pub mod http;
 

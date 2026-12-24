@@ -177,9 +177,12 @@ impl StreamReceiver {
         }
     }
 
-    /// Offer one chunk. Only [`ChunkOutcome::Accepted`]
-    /// advances state, exactly to the chunk's end offset.
-    pub fn accept(&mut self, chunk: &StreamChunk) -> ChunkOutcome {
+    /// Classify one chunk against the current state without
+    /// advancing it. A relay that must reserve queue space
+    /// before committing to a chunk classifies first, then
+    /// accepts once the space is held.
+    #[must_use]
+    pub fn classify(&self, chunk: &StreamChunk) -> ChunkOutcome {
         let expected = self.next_offset(chunk.stream);
         let Some(end) = chunk.next_offset() else {
             return ChunkOutcome::Malformed;
@@ -196,11 +199,22 @@ impl StreamReceiver {
         if chunk.offset < expected {
             return ChunkOutcome::Malformed;
         }
-        match chunk.stream {
-            OutputStream::Stdout => self.stdout_next = end,
-            OutputStream::Stderr => self.stderr_next = end,
-        }
         ChunkOutcome::Accepted
+    }
+
+    /// Offer one chunk. Only [`ChunkOutcome::Accepted`]
+    /// advances state, exactly to the chunk's end offset.
+    pub fn accept(&mut self, chunk: &StreamChunk) -> ChunkOutcome {
+        let outcome = self.classify(chunk);
+        if outcome == ChunkOutcome::Accepted
+            && let Some(end) = chunk.next_offset()
+        {
+            match chunk.stream {
+                OutputStream::Stdout => self.stdout_next = end,
+                OutputStream::Stderr => self.stderr_next = end,
+            }
+        }
+        outcome
     }
 }
 
@@ -278,6 +292,9 @@ mod tests {
     fn receiver_dedups_gaps_and_acks_per_stream() {
         let mut receiver = StreamReceiver::default();
         let first = StreamChunk::new(OutputStream::Stdout, 0, b"hello");
+        // Classification does not advance state.
+        assert_eq!(receiver.classify(&first), ChunkOutcome::Accepted);
+        assert_eq!(receiver.next_offset(OutputStream::Stdout), 0);
         assert_eq!(receiver.accept(&first), ChunkOutcome::Accepted);
         assert_eq!(receiver.accept(&first), ChunkOutcome::Duplicate);
         let gap = StreamChunk::new(OutputStream::Stdout, 10, b"world");
