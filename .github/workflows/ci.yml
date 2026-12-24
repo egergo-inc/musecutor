@@ -9,8 +9,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Runs group by commit and never cancel, so every main and
+  # pull-request commit gets its release-binaries artifact; no
+  # intermediate commit is skipped by a newer push. The cost is
+  # a full check plus release build on every pull-request push.
+  group: ci-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,12 +26,55 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          # Shared with the release job, which needs this job and
+          # restores the cache this job saves.
+          cache-shared-key: check-release
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --all-features --locked
+  release:
+    name: release binaries
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: check-release
+      - name: Build release binaries
+        run: cargo build --release --locked --workspace
+      - name: Package release binaries
+        run: |
+          mkdir dist
+          cp target/release/musecutor-server target/release/musecutor-executor target/release/musecutor-client target/release/musecutor-keygen target/release/musecutor-channel-keygen target/release/musecutor-root-helper dist/
+          cd dist && sha256sum musecutor-* > SHA256SUMS
+      - name: Upload per-commit release binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event_name == 'pull_request' && format('musecutor-binaries-pr-{0}-{1}', github.event.pull_request.number, github.sha) || format('musecutor-binaries-main-{0}', github.sha) }}
+          path: dist/
+          if-no-files-found: error
+      - name: Check commit is still latest main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: latest-main
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload latest-main release binaries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.latest-main.outputs.is_latest == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: musecutor-binaries-latest-main
+          path: dist/
+          if-no-files-found: error
   e2e:
     name: end-to-end (all binaries)
     runs-on: ubuntu-latest
