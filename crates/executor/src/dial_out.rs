@@ -9,6 +9,7 @@ use std::sync::Arc;
 use futures_util::{SinkExt, StreamExt};
 use musecutor_protocol::channel::{AuditReport, ChannelFrame, CommandResponse};
 use musecutor_protocol::noise_channel as noise;
+use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::backoff::Backoff;
@@ -58,18 +59,44 @@ const OUTCOME_QUEUE_CAPACITY: usize = 16;
 /// channel loop; a full queue backpressures the socket read.
 const INBOUND_QUEUE_CAPACITY: usize = 16;
 
+/// Bounded outbound queue between the channel loop and the
+/// priority writer task; a full queue backpressures the loop,
+/// never drops a frame.
+const OUTBOUND_QUEUE_CAPACITY: usize = 16;
+
 /// One finished command: identifier plus handler outcome.
 type CommandOutcome = (
     String,
     Result<(CommandResponse, AuditReport), crate::ExecutorError>,
 );
 
+/// What the channel loop hands the priority writer task: the
+/// writer is the only task that writes to the socket sink once
+/// the connection is established.
+enum Outbound {
+    /// One channel frame to encrypt and write.
+    Frame(Box<ChannelFrame>),
+    /// WebSocket pong payload answering a peer ping; control
+    /// class, like a channel pong frame.
+    WsPong(Vec<u8>),
+}
+
+impl Outbound {
+    /// Scheduling priority, lower is sooner.
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Frame(frame) => frame_priority(frame),
+            Self::WsPong(_) => 0,
+        }
+    }
+}
+
 /// What the socket reader task forwards to the channel loop.
 enum Inbound {
     /// One decrypted channel frame.
     Frame(Box<ChannelFrame>),
-    /// WebSocket ping payload; the loop answers with a pong so
-    /// only the loop ever writes to the socket sink.
+    /// WebSocket ping payload; the loop queues a pong for the
+    /// priority writer, the only task writing to the sink.
     WsPing(Vec<u8>),
 }
 
@@ -268,14 +295,20 @@ async fn connect_once(
         .await?;
     }
     // Split the socket: a reader task decrypts inbound frames
-    // into a bounded queue, this loop is the only writer, and
-    // command tasks report on the outcome queue. The Noise
-    // transport is shared under a mutex, locked per frame.
+    // into a bounded queue, a priority writer task is the only
+    // writer to the sink, and command tasks report on the
+    // outcome queue. The Noise transport is shared under a
+    // mutex, locked per frame. Hello, welcome, and the unacked
+    // resend above stay direct writes: they happen before the
+    // split, with this task the only writer by construction.
     let transport = Arc::new(tokio::sync::Mutex::new(transport));
-    let (mut sink, stream) = socket.split();
+    let (sink, stream) = socket.split();
     let (inbound_tx, mut inbound_rx) =
         tokio::sync::mpsc::channel::<Inbound>(INBOUND_QUEUE_CAPACITY);
     let reader = tokio::spawn(reader_task(stream, Arc::clone(&transport), inbound_tx));
+    let (outbound_tx, outbound_rx) =
+        tokio::sync::mpsc::channel::<Outbound>(OUTBOUND_QUEUE_CAPACITY);
+    let writer = tokio::spawn(writer_task(sink, Arc::clone(&transport), outbound_rx));
     let result = channel_loop(
         config,
         buffer,
@@ -283,12 +316,12 @@ async fn connect_once(
         command_slots,
         outcome_tx,
         outcome_rx,
-        &mut sink,
-        &transport,
+        &outbound_tx,
         &mut inbound_rx,
     )
     .await;
     reader.abort();
+    writer.abort();
     result
 }
 
@@ -323,9 +356,76 @@ async fn reader_task(
     }
 }
 
+/// Move everything producers already queued into the priority
+/// backlog. Called after every send, so a control frame that
+/// arrived while a bulk frame was being written is chosen
+/// before bulk frames queued earlier.
+fn drain_outbound(
+    queue: &mut PriorityQueue<Outbound>,
+    outbound_rx: &mut tokio::sync::mpsc::Receiver<Outbound>,
+) {
+    while let Ok(item) = outbound_rx.try_recv() {
+        queue.push(item.priority(), item);
+    }
+}
+
+/// Priority writer task (#223): the only writer to the socket
+/// sink once connected. Waits for work when the backlog is
+/// empty, otherwise drains the outbound queue into the
+/// priority backlog and writes the soonest frame: control
+/// (pong) first, then stream chunks, results and stream
+/// finals, dispatch, file chunks, FIFO within a class. A
+/// frame already being written is never preempted, and
+/// nothing is dropped: producers backpressure on the bounded
+/// outbound queue. Ends on write error or when every producer
+/// is gone; the channel loop reads a failed outbound send as
+/// disconnect, and the reader task ends the connection on
+/// socket failure either way.
+async fn writer_task(
+    mut sink: futures_util::stream::SplitSink<Socket, Message>,
+    transport: Arc<tokio::sync::Mutex<noise::TransportState>>,
+    mut outbound_rx: tokio::sync::mpsc::Receiver<Outbound>,
+) {
+    let mut queue = PriorityQueue::default();
+    loop {
+        if queue.is_empty() {
+            match outbound_rx.recv().await {
+                Some(item) => queue.push(item.priority(), item),
+                None => return,
+            }
+        }
+        drain_outbound(&mut queue, &mut outbound_rx);
+        let Some(item) = queue.pop() else { continue };
+        let sent = match item {
+            Outbound::Frame(frame) => send_frame_sink(&mut sink, &transport, &frame).await,
+            Outbound::WsPong(payload) => sink
+                .send(Message::Pong(payload.into()))
+                .await
+                .map_err(|err| err.to_string()),
+        };
+        if sent.is_err() {
+            return;
+        }
+    }
+}
+
+/// Queue one outbound item for the priority writer. A closed
+/// outbound queue means the writer ended (write failure), read
+/// as disconnect.
+async fn queue_outbound(
+    outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
+    item: Outbound,
+) -> Result<(), String> {
+    outbound_tx
+        .send(item)
+        .await
+        .map_err(|_| "connection closed".to_owned())
+}
+
 /// The connected channel loop: dispatch spawns command tasks,
-/// outcomes buffer and send, ping and ack are handled inline
-/// and never wait behind a running command.
+/// outcomes buffer and queue for the priority writer, ping and
+/// ack are handled inline and never wait behind a running
+/// command.
 #[allow(clippy::too_many_arguments)]
 async fn channel_loop(
     config: &DialOutConfig,
@@ -334,8 +434,7 @@ async fn channel_loop(
     command_slots: &Arc<tokio::sync::Semaphore>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
-    sink: &mut futures_util::stream::SplitSink<Socket, Message>,
-    transport: &Arc<tokio::sync::Mutex<noise::TransportState>>,
+    outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
     inbound_rx: &mut tokio::sync::mpsc::Receiver<Inbound>,
 ) -> Result<(), String> {
     loop {
@@ -343,16 +442,13 @@ async fn channel_loop(
             inbound = inbound_rx.recv() => {
                 match inbound {
                     Some(Inbound::WsPing(payload)) => {
-                        sink.send(Message::Pong(payload.into()))
-                            .await
-                            .map_err(|err| err.to_string())?;
+                        queue_outbound(outbound_tx, Outbound::WsPong(payload)).await?;
                     }
                     Some(Inbound::Frame(frame)) => match *frame {
                     ChannelFrame::Ping { sequence } => {
-                        send_frame_sink(
-                            sink,
-                            transport,
-                            &ChannelFrame::Pong { sequence },
+                        queue_outbound(
+                            outbound_tx,
+                            Outbound::Frame(Box::new(ChannelFrame::Pong { sequence })),
                         )
                         .await?;
                     }
@@ -419,7 +515,7 @@ async fn channel_loop(
                     return Err("outcome queue closed".to_owned());
                 };
                 if let Some(frame) = apply_outcome(buffer, command_id, handled) {
-                    send_frame_sink(sink, transport, &frame).await?;
+                    queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
                 }
             }
         }
@@ -574,8 +670,8 @@ mod tests {
     use musecutor_protocol::noise_channel::MAX_FRAME_BYTES;
 
     use super::{
-        CommandOutcome, OVERSIZED_RESULT_STDERR, bounded_result, needs_helper, result_frame_len,
-        spawn_command,
+        CommandOutcome, OVERSIZED_RESULT_STDERR, Outbound, bounded_result, drain_outbound,
+        needs_helper, result_frame_len, spawn_command,
     };
     use crate::result_buffer::BufferedResult;
 
@@ -708,5 +804,56 @@ mod tests {
         let (command_id, handled) = outcome_rx.recv().await.expect("outcome queue open");
         assert_eq!(command_id, "c3");
         assert!(handled.is_err());
+    }
+
+    #[tokio::test]
+    async fn writer_backlog_writes_control_before_bulk() {
+        // Backlog accumulated while the writer was blocked on a
+        // send: a result and a stream chunk queued before the
+        // pongs. Draining into the priority backlog must write
+        // both pongs first (FIFO among control), then the
+        // stream chunk, then the result.
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Outbound>(8);
+        let result = buffered("ok".to_owned(), String::new(), "true".to_owned());
+        for item in [
+            Outbound::Frame(Box::new(
+                musecutor_protocol::channel::ChannelFrame::Result {
+                    command_id: "c1".to_owned(),
+                    response: result.response,
+                    audit: result.audit,
+                },
+            )),
+            Outbound::Frame(Box::new(
+                musecutor_protocol::channel::ChannelFrame::Stream {
+                    command_id: "c1".to_owned(),
+                    chunk: musecutor_protocol::stream::StreamChunk::new(
+                        musecutor_protocol::stream::OutputStream::Stdout,
+                        0,
+                        b"x",
+                    ),
+                },
+            )),
+            Outbound::WsPong(b"peer".to_vec()),
+            Outbound::Frame(Box::new(musecutor_protocol::channel::ChannelFrame::Pong {
+                sequence: 7,
+            })),
+        ] {
+            outbound_tx.send(item).await.unwrap();
+        }
+        let mut queue = musecutor_protocol::priority::PriorityQueue::default();
+        drain_outbound(&mut queue, &mut outbound_rx);
+        let mut kinds = Vec::new();
+        while let Some(item) = queue.pop() {
+            kinds.push(match item {
+                Outbound::WsPong(_) => "ws-pong",
+                Outbound::Frame(frame) => match *frame {
+                    musecutor_protocol::channel::ChannelFrame::Pong { .. } => "pong",
+                    musecutor_protocol::channel::ChannelFrame::Stream { .. } => "stream",
+                    musecutor_protocol::channel::ChannelFrame::Result { .. } => "result",
+                    _ => "other",
+                },
+            });
+        }
+        assert_eq!(kinds, ["ws-pong", "pong", "stream", "result"]);
     }
 }

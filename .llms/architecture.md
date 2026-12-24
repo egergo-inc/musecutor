@@ -49,6 +49,7 @@
   - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
+  - Implemented: the executor outbound writer schedules its backlog by frame priority, control first and FIFO within a class; the coordinator-side pump is still FIFO
   - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
   - Buffered results resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
   - Implemented interim: a result too large for one frame is bounded before buffering (output dropped with an explicit marker, audit report kept) until the #68 end-to-end wiring deletes the whole-output Result frame; it never resend-loops

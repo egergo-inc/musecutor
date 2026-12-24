@@ -7,6 +7,8 @@
 //! chunks so queued chunks are written before it. Prevents bulk
 //! data from delaying acks, cancellation, and keepalives.
 
+use std::collections::{BTreeMap, VecDeque};
+
 use crate::channel::ChannelFrame;
 
 /// Scheduling priority, lower is sooner.
@@ -27,11 +29,70 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
     }
 }
 
+/// Backlog queue for a channel writer: [`Self::pop`] returns
+/// the lowest-priority-numbered item first, first-in-first-out
+/// within one priority class, so a control frame queued behind
+/// bulk data is written before it while same-class frames keep
+/// their order (stream chunks before the final that ends them
+/// is a class difference; chunks among themselves stay FIFO).
+/// The writer drains whatever producers queued while it was
+/// blocked on a send into this queue before choosing the next
+/// frame, which is where the reordering happens; a frame
+/// already being written is never preempted.
+#[derive(Debug)]
+pub struct PriorityQueue<T> {
+    queues: BTreeMap<u8, VecDeque<T>>,
+    len: usize,
+}
+
+impl<T> Default for PriorityQueue<T> {
+    fn default() -> Self {
+        Self {
+            queues: BTreeMap::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<T> PriorityQueue<T> {
+    /// Queue `item` at `priority` (lower is sooner, as
+    /// [`frame_priority`] ranks frames).
+    pub fn push(&mut self, priority: u8, item: T) {
+        self.queues.entry(priority).or_default().push_back(item);
+        self.len += 1;
+    }
+
+    /// Remove and return the soonest item: lowest priority
+    /// number, oldest within that class. `None` when empty.
+    pub fn pop(&mut self) -> Option<T> {
+        let priority = *self.queues.keys().next()?;
+        let queue = self.queues.get_mut(&priority)?;
+        let item = queue.pop_front()?;
+        self.len -= 1;
+        if queue.is_empty() {
+            self.queues.remove(&priority);
+        }
+        Some(item)
+    }
+
+    /// Whether nothing is queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// How many items are queued across all classes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::channel::ChannelFrame;
 
-    use super::frame_priority;
+    use super::{PriorityQueue, frame_priority};
 
     #[test]
     fn control_before_result_before_dispatch() {
@@ -51,5 +112,49 @@ mod tests {
             chunk: crate::stream::StreamChunk::new(crate::stream::OutputStream::Stdout, 0, b"x"),
         });
         assert!(cancel < chunk);
+    }
+
+    #[test]
+    fn queue_pops_lowest_priority_first_fifo_within_class() {
+        let mut queue = PriorityQueue::default();
+        assert!(queue.is_empty());
+        assert_eq!(queue.pop(), None::<&str>);
+        // Queued bulk-first, as a backlog behind a blocked send
+        // would accumulate: file, result, stream, control.
+        queue.push(4, "file-1");
+        queue.push(2, "result-1");
+        queue.push(1, "stream-1");
+        queue.push(0, "cancel-1");
+        queue.push(1, "stream-2");
+        queue.push(0, "pong-1");
+        queue.push(3, "dispatch-1");
+        assert_eq!(queue.len(), 7);
+        let order: Vec<&str> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(
+            order,
+            [
+                "cancel-1",
+                "pong-1",
+                "stream-1",
+                "stream-2",
+                "result-1",
+                "dispatch-1",
+                "file-1"
+            ]
+        );
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn queue_reopens_a_drained_class() {
+        let mut queue = PriorityQueue::default();
+        queue.push(0, "pong-1");
+        assert_eq!(queue.pop(), Some("pong-1"));
+        queue.push(4, "file-1");
+        queue.push(0, "pong-2");
+        assert_eq!(queue.pop(), Some("pong-2"));
+        assert_eq!(queue.pop(), Some("file-1"));
+        assert_eq!(queue.pop(), None);
     }
 }

@@ -79,7 +79,7 @@
   - Executor dial-out handles dispatch, buffers result until ack
   - Executor dial-out runs one blocking task per dispatched command (captured execution and helper forwarding are blocking), at most 4 concurrently; dispatches beyond the limit are refused and logged, never queued unboundedly
   - A long command does not stall the executor channel loop: ping, ack, and further dispatches are handled while commands run
-  - Executor dial-out splits the socket after welcome: a reader task decrypts inbound frames into a bounded queue (16), the channel loop is the only writer, and the Noise transport is shared under a mutex locked per frame
+  - Executor dial-out splits the socket after welcome: a reader task decrypts inbound frames into a bounded queue (16), a priority writer task is the only writer to the sink, and the Noise transport is shared under a mutex locked per frame
   - Command outcomes return on a bounded queue (16) that lives across connections; a command finishing while disconnected buffers its result on the next connection and it resends with the unacked set
   - The executor nonce store is shared across command tasks and connections under a mutex, so replay checks hold under concurrency and reconnect
   - Test `command_tasks_run_concurrently_and_refuse_over_limit` verifies a slow command occupies its slot without blocking the spawner, over-limit dispatch is refused, and the slot frees when the outcome arrives
@@ -95,7 +95,11 @@
   - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
   - Channel reconnect supersede is audit-logged server-side
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
-  - Channel writers do not use the protocol priority helper yet
+  - Executor channel writer is a dedicated tokio task, the only writer to the socket sink once connected; the channel loop queues outbound frames and WebSocket pongs on a bounded queue (16) and never writes inline
+  - Executor priority writer drains the outbound queue into a protocol `PriorityQueue` backlog after every send and writes the soonest frame: control first, then stream chunks, results and stream finals, dispatch, file chunks, FIFO within a class; a frame already being written is never preempted and nothing is dropped, producers backpressure on the bounded queue
+  - Hello, welcome, and the unacked-result resend are direct writes before the socket split, with the dial-out task the only writer by construction
+  - Priority queue tests verify lowest-priority-first with FIFO within a class and reopening a drained class; executor writer test verifies a backlog of result, stream chunk, and pongs drains as pongs, stream, result
+  - Server channel pump does not use the protocol priority helper yet; its dispatch queue is FIFO
   - Command route dispatches only over the channel; there is no HTTP forwarding to executors
   - Channel keygen writes private key 0600 and prints public hex for pinning
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
@@ -121,7 +125,7 @@
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
   - Buffered execution (the captured-output path still used by dial-out and the root helper) drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`); output beyond the pipe buffer does not deadlock
-  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop and one-task-per-command dial-out dispatch are done; priority writer, streaming dispatch wiring, and transfer IO remain
+  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, and executor priority writer are done; server-side priority writer, streaming dispatch wiring, and transfer IO remain
   - README summarizes design and components
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
@@ -233,7 +237,7 @@
   - Server, executor, and client packages each depend on `musecutor-protocol`
   - Server, executor, and client packages also depend directly on `ed25519-dalek` and `ml-dsa`
   - All binaries have real `main` functions; there are no skeleton binaries
-  - Protocol library implements types, JWS, proof of possession, signed file-transfer manifest, channel frames, stream frame types, Noise channel, allowlist, helper protocol, chunking, and frame priority
+  - Protocol library implements types, JWS, proof of possession, signed file-transfer manifest, channel frames, stream frame types, Noise channel, allowlist, helper protocol, chunking, frame priority, and the writer priority queue
   - Protocol library re-exports pinned `ml-dsa` as `musecutor_protocol::ml_dsa`
   - Protocol JWS and proof-of-possession code signs and verifies with ML-DSA-65
   - Protocol types live in `crates/protocol/src/types.rs`
