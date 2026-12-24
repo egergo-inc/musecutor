@@ -53,11 +53,15 @@ landed; re-review before first production use and after #68/#58.
     create and poll are not rate-limited, and the server
     deliberately has no failed-authentication rate limit. The
     token is 32 random bytes, so online guessing is infeasible;
-    a global limit would be a lockout denial-of-service, and a
-    per-IP limit would need trusted forwarded-header handling
-    (#224). Reverse-proxy rate limiting remains a deployment
-    choice; approval spam stays bounded by the post-auth create
-    limit. Reasoning recorded in `.llms/security.md`.
+    a global limit would be a lockout denial-of-service.
+    Trusted forwarded-IP handling landed in #224 for
+    requestor-IP recording (explicit trusted-proxy config,
+    default trusts none, spoofed headers from untrusted peers
+    ignored, malformed headers fail safe to the peer); it does
+    not add a per-IP failed-authentication limit.
+    Reverse-proxy rate limiting remains a deployment choice;
+    approval spam stays bounded by the post-auth create limit.
+    Reasoning recorded in `.llms/security.md`.
 - Approval UI: OIDC state/nonce/PKCE, admins group, CSRF, cookie
   flags, sudo fresh second factor, session fixation.
   - Verified: `axum_csrf` double-submit, tower-sessions cookie
