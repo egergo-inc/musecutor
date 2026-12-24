@@ -272,7 +272,7 @@
   - Workflow runs on pull requests
   - Workflow permissions are contents read only
   - Main workflow runs group by commit and are never cancelled, so no intermediate main commit is skipped; pull-request runs group by ref and superseded runs are cancelled
-  - Workflow job runs on `ubuntu-latest`
+  - Check, end-to-end, and audit jobs run on `ubuntu-latest`; the release job runs on `ubuntu-22.04`, pinned to the glibc 2.35 floor release so release binaries built in it do not require newer GLIBC symbol versions
   - Workflow uses `actions/checkout@v6`
   - Workflow uses `actions-rust-lang/setup-rust-toolchain@v2`
   - Toolchain action reads `rust-toolchain.toml`
@@ -299,6 +299,7 @@
   - Each release artifact contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`
   - Each release artifact contains `SHA256SUMS` with the SHA-256 of every binary in it
   - Workflow uploads release artifacts with `actions/upload-artifact@v7` and fails when no files are found
+  - Before any release artifact upload, the release job reads every packaged binary's highest required `GLIBC_x.y` symbol version with `objdump -T` and fails, naming the binary and required version, when it exceeds the 2.35 floor (#258)
   - Workflow has a separate end-to-end job (#252)
   - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug`
   - `scripts/e2e.py` is a stdlib-only Python harness spawning the real binaries on localhost in a temp directory: `musecutor-keygen`, `musecutor-channel-keygen` for coordinator and executor, `musecutor-server`, `musecutor-executor` as the current user, `musecutor-root-helper`, and `musecutor-client`
