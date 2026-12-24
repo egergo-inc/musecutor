@@ -13,7 +13,7 @@
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
   - #150 remainder: run check script against production SWAG config at deploy time (snow audit status recorded)
-  - #20 key ceremony rehearsal on test keys, then production generation on explicit go-ahead
+  - #20 remainder: production key generation on taipei, only on explicit go-ahead (rehearsal script passes)
   - #19 production taipei deployment: compose, SWAG, OIDC client, Discord, key mounts
   - #21 taipei executor rollout, revocation tested live before second host
   - #22 security review pass against the threat model
