@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""End-to-end test: start every musecutor binary and drive them.
+
+Spawns the real binaries (keygens, server, executor, root helper,
+client) on localhost with a temp directory and throwaway keys from
+the keygens. Approval goes through the real OIDC flow against a
+stub provider in this harness (discovery, authorize redirect, token
+endpoint, HS256 ID token signed with the test client secret); there
+is no test hook or backdoor in server code. The Discord webhook
+points at the same stub. Plain http/ws on localhost: outer TLS is
+the deployment layer, Noise still runs end to end. A wss:// variant
+is the #252 remainder.
+
+Usage: cargo build --workspace --locked && python3 scripts/e2e.py
+       [--bin-dir target/debug]
+"""
+
+import argparse
+import base64
+import getpass
+import html
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MACHINE = "e2e-host"
+CLIENT_ID = "musecutor-e2e"
+CLIENT_SECRET = "e2e-test-client-secret-not-production"
+KID = "e2e-test"
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+    print(f"ok: {message}")
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+class Stub:
+    """OIDC provider + Discord webhook stub, recording messages."""
+
+    def __init__(self):
+        self.codes = {}
+        self.messages = []  # (kind, content)
+        self.lock = threading.Lock()
+        self.counter = 0
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, code, body=b"", headers=None):
+                self.send_response(code)
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def reply_json(self, code, value):
+                self.reply(
+                    code,
+                    json.dumps(value).encode(),
+                    {"Content-Type": "application/json"},
+                )
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                query = dict(urllib.parse.parse_qsl(parsed.query))
+                base = f"http://127.0.0.1:{stub.port}"
+                if parsed.path == "/.well-known/openid-configuration":
+                    self.reply_json(200, {
+                        "issuer": base,
+                        "authorization_endpoint": f"{base}/authorize",
+                        "token_endpoint": f"{base}/token",
+                        "jwks_uri": f"{base}/jwks",
+                        "response_types_supported": ["code"],
+                        "subject_types_supported": ["public"],
+                        "id_token_signing_alg_values_supported": ["HS256"],
+                        "scopes_supported": ["openid", "profile", "groups"],
+                        "grant_types_supported": ["authorization_code"],
+                        "token_endpoint_auth_methods_supported": [
+                            "client_secret_basic"
+                        ],
+                    })
+                elif parsed.path == "/jwks":
+                    # HS256 verifies against the client secret; no
+                    # asymmetric keys to publish.
+                    self.reply_json(200, {"keys": []})
+                elif parsed.path == "/authorize":
+                    with stub.lock:
+                        stub.counter += 1
+                        code = f"e2e-code-{stub.counter}"
+                    stub.codes[code] = query
+                    location = (
+                        query["redirect_uri"]
+                        + "?"
+                        + urllib.parse.urlencode(
+                            {"code": code, "state": query["state"]}
+                        )
+                    )
+                    self.reply(302, headers={"Location": location})
+                else:
+                    self.reply(404)
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                if parsed.path == "/token":
+                    form = dict(urllib.parse.parse_qsl(raw.decode()))
+                    auth = stub.codes.pop(form.get("code", ""), None)
+                    if auth is None or form.get("grant_type") != "authorization_code":
+                        self.reply_json(400, {"error": "invalid_grant"})
+                        return
+                    # PKCE S256: verifier must hash to the challenge
+                    # from the authorize request.
+                    verifier = form.get("code_verifier", "")
+                    challenge = b64url(
+                        hashlib.sha256(verifier.encode()).digest()
+                    )
+                    if challenge != auth.get("code_challenge"):
+                        self.reply_json(400, {"error": "invalid_grant"})
+                        return
+                    now = int(time.time())
+                    header = {"alg": "HS256", "typ": "JWT"}
+                    claims = {
+                        "iss": f"http://127.0.0.1:{stub.port}",
+                        "aud": CLIENT_ID,
+                        "sub": "e2e-admin",
+                        "exp": now + 600,
+                        "iat": now,
+                        "auth_time": now,
+                        "nonce": auth["nonce"],
+                        "groups": ["admins"],
+                        "amr": ["pwd", "totp"],
+                    }
+                    signing = (
+                        b64url(json.dumps(header).encode())
+                        + "."
+                        + b64url(json.dumps(claims).encode())
+                    )
+                    signature = hmac.new(
+                        CLIENT_SECRET.encode(),
+                        signing.encode(),
+                        hashlib.sha256,
+                    ).digest()
+                    self.reply_json(200, {
+                        "access_token": "e2e-access-token",
+                        "token_type": "Bearer",
+                        "expires_in": 600,
+                        "id_token": signing + "." + b64url(signature),
+                    })
+                elif parsed.path == "/discord/webhook":
+                    content = json.loads(raw)["content"]
+                    with stub.lock:
+                        stub.counter += 1
+                        message_id = f"msg-{stub.counter}"
+                        stub.messages.append(("send", content))
+                    self.reply_json(200, {"id": message_id})
+                else:
+                    self.reply(404)
+
+            def do_PATCH(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                if parsed.path.startswith("/discord/webhook/messages/"):
+                    with stub.lock:
+                        stub.messages.append(
+                            ("edit", json.loads(raw)["content"])
+                        )
+                    self.reply_json(200, {})
+                else:
+                    self.reply(404)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+
+    def wait_message(self, needle, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self.lock:
+                for kind, content in self.messages:
+                    if needle in content:
+                        return kind, content
+            time.sleep(0.1)
+        raise AssertionError(f"no stub message containing {needle!r}")
+
+
+class Browser:
+    """Minimal cookie-keeping HTTP client; redirects are manual.
+
+    Cookies are replayed verbatim, so the Secure attribute on the
+    UI session and CSRF cookies does not block plain-http localhost.
+    """
+
+    def __init__(self):
+        self.cookies = {}
+
+    def request(self, method, url, form=None):
+        parsed = urllib.parse.urlparse(url)
+        body = None
+        headers = {}
+        if self.cookies:
+            headers["Cookie"] = "; ".join(
+                f"{name}={value}" for name, value in self.cookies.items()
+            )
+        if form is not None:
+            body = urllib.parse.urlencode(form).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        conn = http.client.HTTPConnection(
+            parsed.hostname, parsed.port, timeout=30
+        )
+        path = parsed.path + ("?" + parsed.query if parsed.query else "")
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        data = response.read().decode(errors="replace")
+        for name, value in response.getheaders():
+            if name.lower() == "set-cookie":
+                pair = value.split(";", 1)[0]
+                if "=" in pair:
+                    cookie_name, cookie_value = pair.split("=", 1)
+                    if cookie_value:
+                        self.cookies[cookie_name.strip()] = cookie_value.strip()
+                    else:
+                        self.cookies.pop(cookie_name.strip(), None)
+        location = response.getheader("Location")
+        conn.close()
+        return response.status, location, data
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def clean_env(extra):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("MUSECUTOR_")
+        and key.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env.update(extra)
+    return env
+
+
+def run(binary, args, env=None, timeout=60):
+    result = subprocess.run(
+        [binary, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bin-dir", default="target/debug")
+    args = parser.parse_args()
+    bin_dir = os.path.abspath(args.bin_dir)
+    user = getpass.getuser()
+
+    def binary(name):
+        path = os.path.join(bin_dir, name)
+        check(os.access(path, os.X_OK), f"binary exists: {name}")
+        return path
+
+    keygen = binary("musecutor-keygen")
+    channel_keygen = binary("musecutor-channel-keygen")
+    server_bin = binary("musecutor-server")
+    executor_bin = binary("musecutor-executor")
+    helper_bin = binary("musecutor-root-helper")
+    client_bin = binary("musecutor-client")
+
+    stub = Stub()
+    processes = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="musecutor-e2e-") as work:
+            # --- key ceremony with the real keygens ---
+            issuer_dir = os.path.join(work, "issuer")
+            result = run(keygen, [issuer_dir, KID])
+            check(result.returncode == 0, f"keygen runs: {result.stderr}")
+            match = re.search(
+                r"MUSECUTOR_MASTER_TOKEN_SHA384_HEX=([0-9a-f]{96})",
+                result.stdout,
+            )
+            check(match is not None, "keygen prints master-token hash")
+            master_hash = match.group(1)
+            with open(os.path.join(issuer_dir, "master-token")) as handle:
+                master_token = handle.read().strip()
+
+            channel_hex = {}
+            for name in ("coordinator", "executor"):
+                result = run(
+                    channel_keygen, [os.path.join(work, name)]
+                )
+                check(
+                    result.returncode == 0,
+                    f"channel-keygen {name}: {result.stderr}",
+                )
+                match = re.search(
+                    r"channel public key hex: ([0-9a-f]{64})",
+                    result.stdout,
+                )
+                check(match is not None, f"channel-keygen {name} prints hex")
+                channel_hex[name] = match.group(1)
+
+            server_port = free_port()
+            base = f"http://127.0.0.1:{server_port}"
+            stub_base = f"http://127.0.0.1:{stub.port}"
+
+            def spawn(name, argv, env):
+                log = open(os.path.join(work, f"{name}.log"), "wb")
+                proc = subprocess.Popen(
+                    argv, stdout=log, stderr=subprocess.STDOUT, env=env
+                )
+                processes.append((name, proc, log))
+                return proc
+
+            # --- root helper (as current user; no elevate client
+            # flag exists yet, so this proves startup + socket) ---
+            helper_socket = os.path.join(work, "helper.sock")
+            spawn("helper", [helper_bin], clean_env({
+                "MUSECUTOR_MACHINE": MACHINE,
+                "MUSECUTOR_SUDO_ALLOWED_USERS": user,
+                "MUSECUTOR_ISSUER_KID": KID,
+                "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE":
+                    os.path.join(issuer_dir, "issuer-ed25519.pub"),
+                "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE":
+                    os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
+                "MUSECUTOR_AUDIT_LOG": os.path.join(work, "helper-audit.jsonl"),
+                "MUSECUTOR_HELPER_SOCKET": helper_socket,
+            }))
+
+            # --- server ---
+            spawn("server", [server_bin], clean_env({
+                "MUSECUTOR_BIND": f"127.0.0.1:{server_port}",
+                "MUSECUTOR_DB": os.path.join(work, "server.sqlite3"),
+                "MUSECUTOR_MASTER_TOKEN_SHA384_HEX": master_hash,
+                "MUSECUTOR_ALLOWED_MACHINES": MACHINE,
+                "MUSECUTOR_ALLOWED_USERS": user,
+                "MUSECUTOR_DISCORD_WEBHOOK_URL":
+                    f"{stub_base}/discord/webhook",
+                "MUSECUTOR_ISSUER_KID": KID,
+                "MUSECUTOR_ISSUER_ED25519_SEED_FILE":
+                    os.path.join(issuer_dir, "issuer-ed25519.seed"),
+                "MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE":
+                    os.path.join(issuer_dir, "issuer-ml-dsa-65.seed"),
+                "MUSECUTOR_APPROVAL_BASE": base,
+                "MUSECUTOR_OIDC_ISSUER": stub_base,
+                "MUSECUTOR_OIDC_CLIENT_ID": CLIENT_ID,
+                "MUSECUTOR_OIDC_REDIRECT_URI": f"{base}/ui/callback",
+                "MUSECUTOR_OIDC_CLIENT_SECRET": CLIENT_SECRET,
+                "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE": os.path.join(
+                    work, "coordinator", "channel-private.key"
+                ),
+                "MUSECUTOR_EXECUTOR_ALLOWLIST":
+                    f"{MACHINE}/{user}={channel_hex['executor']}",
+            }))
+
+            browser = Browser()
+            deadline = time.time() + 30
+            while True:
+                try:
+                    status, _, body = browser.request(
+                        "GET", f"{base}/healthz"
+                    )
+                    if status == 200 and body.strip() == "ok":
+                        break
+                except OSError:
+                    pass
+                check(time.time() < deadline, "server healthz within 30s")
+                time.sleep(0.2)
+            print("ok: server healthz")
+
+            # --- executor as the current user ---
+            audit_log = os.path.join(work, "executor-audit.jsonl")
+            spawn("executor", [executor_bin], clean_env({
+                "MUSECUTOR_MACHINE": MACHINE,
+                "MUSECUTOR_USER": user,
+                "MUSECUTOR_HELPER_SOCKET": helper_socket,
+                "MUSECUTOR_ISSUER_KID": KID,
+                "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE":
+                    os.path.join(issuer_dir, "issuer-ed25519.pub"),
+                "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE":
+                    os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
+                "MUSECUTOR_AUDIT_LOG": audit_log,
+                "MUSECUTOR_CHANNEL_URL":
+                    f"ws://127.0.0.1:{server_port}/v1/channel",
+                "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE": os.path.join(
+                    work, "executor", "channel-private.key"
+                ),
+                "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX":
+                    channel_hex["coordinator"],
+            }))
+            deadline = time.time() + 30
+            while not os.path.exists(helper_socket):
+                check(time.time() < deadline, "helper socket within 30s")
+                time.sleep(0.1)
+            print("ok: root helper bound its socket")
+            time.sleep(1)  # executor channel connect + hello
+
+            client_env = clean_env({
+                "MUSECUTOR_BASE_URL": base,
+                "MUSECUTOR_BEARER_TOKEN": master_token,
+            })
+
+            # --- negative: wrong master token ---
+            wrong = run(client_bin, [
+                "start-session", MACHINE, user,
+                "--session-file", os.path.join(work, "wrong.json"),
+                "E2E wrong-token probe.",
+            ], env=clean_env({
+                "MUSECUTOR_BASE_URL": base,
+                "MUSECUTOR_BEARER_TOKEN": "wrong-token",
+            }))
+            check(wrong.returncode != 0, "wrong master token refused")
+
+            # --- login through the stub OIDC provider ---
+            status, location, _ = browser.request("GET", f"{base}/ui/login")
+            check(
+                status in (302, 303) and location
+                and location.startswith(f"{stub_base}/authorize"),
+                f"login redirects to provider ({status})",
+            )
+            status, location, _ = browser.request("GET", location)
+            check(
+                status == 302 and location
+                and location.startswith(f"{base}/ui/callback"),
+                "provider redirects back with code",
+            )
+            status, location, _ = browser.request("GET", location)
+            check(
+                status in (302, 303),
+                f"callback establishes UI session ({status})",
+            )
+            status, _, body = browser.request("GET", f"{base}/ui/pending")
+            check(status == 200, "pending page loads after login")
+
+            def start_session(session_file, purpose):
+                return subprocess.Popen(
+                    [
+                        client_bin, "start-session", MACHINE, user,
+                        "--session-file", session_file, purpose,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=client_env,
+                )
+
+            def csrf_from(page):
+                match = re.search(
+                    r'name="csrf" value="([^"]+)"', page
+                ) or re.search(r"name='csrf' value='([^']+)'", page)
+                check(match is not None, "CSRF token present in form")
+                return html.unescape(match.group(1))
+
+            # --- approve a session, run commands ---
+            session_file = os.path.join(work, "session.json")
+            create_started = time.time()
+            client = start_session(session_file, "E2E approved session.")
+            _, ping = stub.wait_message("session request")
+            match = re.search(r"/ui/requests/([A-Za-z0-9_-]+)", ping)
+            check(match is not None, "Discord ping carries approval link")
+            request_id = match.group(1)
+            check(
+                "E2E approved session." in ping,
+                "Discord ping carries purpose",
+            )
+            status, _, page = browser.request(
+                "GET", f"{base}/ui/requests/{request_id}"
+            )
+            check(status == 200 and MACHINE in page, "approval page renders")
+            status, _, body = browser.request(
+                "POST",
+                f"{base}/ui/requests/{request_id}/approve",
+                form={"csrf": csrf_from(page), "ttl_secs": "1800"},
+            )
+            check(
+                status == 200 and body.strip() == "approved",
+                f"approve succeeds ({status} {body.strip()})",
+            )
+            stdout, stderr = client.communicate(timeout=60)
+            check(
+                client.returncode == 0,
+                f"start-session completes ({stderr.strip()})",
+            )
+            metadata = json.loads(stdout)
+            jti = metadata["jti"]
+            check(metadata["machine"] == MACHINE, "session metadata machine")
+            mode = stat.S_IMODE(os.stat(session_file).st_mode)
+            check(mode == 0o600, f"session file mode 0600 (got {oct(mode)})")
+            stub.wait_message("session minted")
+            print("ok: Discord mint ping")
+
+            def run_command(purpose, argv):
+                return run(client_bin, [
+                    "run-command", session_file, purpose, "--", *argv,
+                ], env=client_env, timeout=60)
+
+            result = run_command("E2E echo check.", ["echo", "e2e-hello"])
+            check(
+                result.returncode == 0 and "e2e-hello" in result.stdout,
+                f"run-command echo ({result.stdout.strip()[:200]})",
+            )
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            result = run_command("E2E whoami check.", ["whoami"])
+            check(
+                result.returncode == 0 and user in result.stdout,
+                f"run-command whoami is {user}",
+            )
+            with open(audit_log) as handle:
+                audit = handle.read()
+            check(
+                "E2E echo check." in audit,
+                "executor audit log records command purpose",
+            )
+
+            # --- revoke, next command refused ---
+            status, _, page = browser.request("GET", f"{base}/ui/sessions")
+            check(status == 200 and "active" in page, "sessions page loads")
+            match = re.search(
+                r"name=csrf_token value='([^']+)'", page
+            ) or re.search(r'name="csrf_token" value="([^"]+)"', page)
+            check(match is not None, "revoke CSRF token present")
+            status, _, _ = browser.request(
+                "POST",
+                f"{base}/ui/sessions/{jti}/revoke",
+                form={"csrf_token": html.unescape(match.group(1))},
+            )
+            check(status in (200, 302, 303), f"revoke succeeds ({status})")
+            time.sleep(1.1)
+            result = run_command("E2E after revoke.", ["echo", "nope"])
+            check(
+                result.returncode != 0 or "nope" not in result.stdout,
+                "command after revoke refused",
+            )
+
+            # --- deny a second request (create rate limit 10s) ---
+            wait = create_started + 11 - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            denied_file = os.path.join(work, "denied.json")
+            client = start_session(denied_file, "E2E denied session.")
+            _, ping = stub.wait_message("E2E denied session.")
+            request_id = re.search(
+                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+            ).group(1)
+            status, _, page = browser.request(
+                "GET", f"{base}/ui/requests/{request_id}"
+            )
+            check(status == 200, "second approval page renders")
+            status, _, body = browser.request(
+                "POST",
+                f"{base}/ui/requests/{request_id}/deny",
+                form={"csrf": csrf_from(page)},
+            )
+            check(
+                status == 200 and body.strip() == "denied",
+                "deny succeeds",
+            )
+            _, stderr = client.communicate(timeout=60)
+            check(
+                client.returncode != 0,
+                f"denied start-session fails ({stderr.strip()})",
+            )
+            check(
+                not os.path.exists(denied_file),
+                "denied session file discarded",
+            )
+
+            print("E2E PASSED")
+    except BaseException:
+        for name, proc, log in processes:
+            log.flush()
+            try:
+                with open(log.name) as handle:
+                    tail = handle.read()[-2000:]
+            except OSError:
+                tail = ""
+            print(f"--- {name} log tail ---\n{tail}", file=sys.stderr)
+        raise
+    finally:
+        for _, proc, log in processes:
+            if proc.poll() is None:
+                proc.terminate()
+        for _, proc, log in processes:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log.close()
+        stub.server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -28,6 +28,17 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --all-features --locked
+  e2e:
+    name: end-to-end (all binaries)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Build workspace binaries
+        run: cargo build --workspace --locked
+      - name: End-to-end test
+        run: python3 scripts/e2e.py --bin-dir target/debug
   audit:
     name: cargo audit
     runs-on: ubuntu-latest

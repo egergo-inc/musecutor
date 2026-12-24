@@ -289,6 +289,17 @@
   - Workflow installs `cargo-audit` from source with `--locked` only on a cache miss
   - Workflow saves the installed `cargo-audit` binary with `actions/cache/save@v6` before auditing, so a failing audit does not discard the cache
   - Workflow runs `cargo audit` unchanged after restoring or installing `cargo-audit`
+  - Workflow has a separate end-to-end job (#252)
+  - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug`
+  - `scripts/e2e.py` is a stdlib-only Python harness spawning the real binaries on localhost in a temp directory: `musecutor-keygen`, `musecutor-channel-keygen` for coordinator and executor, `musecutor-server`, `musecutor-executor` as the current user, `musecutor-root-helper`, and `musecutor-client`
+  - End-to-end keys are throwaway keygen output in the temp directory; the only hardcoded test values are the OIDC client id/secret, machine name, and issuer kid
+  - End-to-end approval uses the real OIDC flow against a stub provider in the harness: discovery document, authorize redirect, PKCE-verifying token endpoint, and an HS256 ID token signed with the test client secret carrying `groups=[admins]`, fresh `auth_time`, and `amr` with `totp`
+  - No test hook or backdoor exists in server code for the end-to-end test; approval, CSRF forms, revocation, and denial go through the production UI routes
+  - End-to-end Discord webhook points at the stub, which records the session-request ping, approval status edit, and mint ping
+  - End-to-end transport is plain `http://`/`ws://` on localhost, because outer TLS is the deployment layer; the Noise channel still runs end to end
+  - End-to-end test verifies wrong master token refusal, login redirect chain, approval page and CSRF approve, session file mode `0600`, `run-command` echo and whoami as the executor user, executor audit purpose recording, UI revocation refusing the next command, and UI denial failing `start-session` and discarding its session file
+  - Root helper in the end-to-end test runs as the current user and binds its socket; elevated execution is not exercised because the client has no elevate flag yet
+  - End-to-end harness prints server, executor, and helper log tails on failure and terminates spawned processes either way
 - ML-DSA implementation
   - Chosen crate is RustCrypto `ml-dsa`
   - Chosen version is pinned exactly as `=0.1.3`
