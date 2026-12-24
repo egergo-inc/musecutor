@@ -163,6 +163,8 @@
   - Executor binary reverse-connects to the coordinator; it serves no `POST /command` listener
   - Verified commands forward over the channel to the `(machine, user)` instance named by the claims
   - Client `run-command` signs from seeds read from the session file written by `start-session`, so the two client halves compose through that file alone
+  - Client `run-command --elevate` flags that one command for root execution; the flag is inside both proof signatures, defaults off, and only a `sudo: true` session can use it (helper and executor policy still enforce)
+  - Client tests verify `--elevate` parses, an elevated command proof carries the flag and verifies, and a plain command proof does not
   - Callback exchanges the code and verifies the ID token
   - Client library `export_seeds` exports session seeds for later command processes
   - Client `start-session` requires `--session-file <path>`; there is no default session-file path

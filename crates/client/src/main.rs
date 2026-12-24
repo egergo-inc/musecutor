@@ -77,6 +77,11 @@ enum Command {
     },
     /// Run one command in an approved session.
     RunCommand {
+        /// Run this command as root through the host helper.
+        /// Requires a session approved with sudo capability;
+        /// the flag is inside the signed proof.
+        #[arg(long)]
+        elevate: bool,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -125,6 +130,7 @@ fn run_command(
     session_file_path: &std::path::Path,
     purpose: &[String],
     argv: &[String],
+    elevate: bool,
 ) -> ExitCode {
     let session_file = match read_session_file(session_file_path) {
         Ok(session_file) => session_file,
@@ -162,7 +168,7 @@ fn run_command(
         "env": [],
         "timeout_secs": 120,
     });
-    match transport.command(&session, &token, &jti, &command, &purpose, now()) {
+    match transport.command(&session, &token, &jti, &command, &purpose, now(), elevate) {
         Ok(response) => {
             println!("{response}");
             ExitCode::SUCCESS
@@ -184,10 +190,11 @@ fn main() -> ExitCode {
     let args = parse_args_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     match args.command {
         Command::RunCommand {
+            elevate,
             session_file,
             purpose,
             argv,
-        } => run_command(args.base_url, &session_file, &purpose, &argv),
+        } => run_command(args.base_url, &session_file, &purpose, &argv, elevate),
         Command::StartSession {
             machine,
             user,
@@ -364,6 +371,7 @@ mod tests {
         let args = parse_args_from([
             "musecutor-client",
             "run-command",
+            "--elevate",
             "session.json",
             "check",
             "disk",
@@ -374,6 +382,7 @@ mod tests {
         ])
         .expect("run-command parses");
         let Command::RunCommand {
+            elevate,
             session_file,
             purpose,
             argv,
@@ -381,6 +390,7 @@ mod tests {
         else {
             panic!("expected run-command");
         };
+        assert!(elevate);
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["check", "disk"]);
         assert_eq!(argv, ["df", "-h", "/"]);
