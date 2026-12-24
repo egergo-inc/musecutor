@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::types::HybridPublicKey;
+use serde::{Deserialize, Serialize};
 
 use crate::{AuditRecord, RegistryRecord, RequestStatus, ServerError, Store, StoredRequest};
 
@@ -13,7 +13,7 @@ pub const SUDO_FRESH_AUTH_SECS: i64 = 5 * 60;
 pub const ADMIN_GROUP: &str = "admins";
 
 /// Authenticated principal from the OIDC layer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Principal {
     /// Subject identifier.
     pub subject: String,
@@ -26,7 +26,9 @@ pub struct Principal {
 }
 
 impl Principal {
-    fn is_admin(&self) -> bool {
+    /// Whether the principal is in the admins group.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
         self.groups.contains(ADMIN_GROUP)
     }
 
@@ -38,66 +40,75 @@ impl Principal {
     }
 }
 
-/// One application session.
-#[derive(Clone, Debug)]
+/// One application session, stored as tower-sessions data.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Session {
     /// Authenticated principal.
     pub principal: Principal,
-    /// Expiry time, Unix seconds.
+    /// Absolute expiry time, Unix seconds. Checked on every load
+    /// in addition to the store inactivity expiry.
     pub expires_at: i64,
 }
 
-/// In-memory application sessions.
-#[derive(Default)]
-pub struct Sessions {
-    by_token: HashMap<String, Session>,
+/// Session-data key for the application session.
+const SESSION_KEY: &str = "ui_session";
+
+/// tower-sessions layer for the approval UI: in-memory store,
+/// `musecutor_session` cookie scoped to `/ui`, `Secure`, `HttpOnly`,
+/// SameSite=Lax, 15-minute inactivity expiry.
+#[must_use]
+pub fn session_layer(
+    store: tower_sessions::MemoryStore,
+) -> tower_sessions::SessionManagerLayer<tower_sessions::MemoryStore> {
+    tower_sessions::SessionManagerLayer::new(store)
+        .with_name("musecutor_session")
+        .with_path("/ui")
+        .with_secure(true)
+        .with_http_only(true)
+        .with_same_site(tower_sessions::cookie::SameSite::Lax)
+        .with_expiry(tower_sessions::Expiry::OnInactivity(
+            time::Duration::seconds(SESSION_TTL_SECS),
+        ))
 }
 
-fn random_token() -> Result<String, ServerError> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| ServerError::Store)?;
-    Ok(Base64UrlUnpadded::encode_string(&bytes))
+/// Store a fresh application session for an admin principal,
+/// cycling the session id against fixation. The layer persists
+/// it and sets the cookie.
+///
+/// # Errors
+///
+/// Returns [`ServerError::Unauthorized`] for non-admins and
+/// [`ServerError::Store`] when the session store fails.
+pub async fn store_session(
+    session: &tower_sessions::Session,
+    principal: Principal,
+    now: i64,
+) -> Result<(), ServerError> {
+    if !principal.is_admin() {
+        return Err(ServerError::Unauthorized);
+    }
+    session.cycle_id().await.map_err(|_| ServerError::Store)?;
+    session
+        .insert(
+            SESSION_KEY,
+            Session {
+                principal,
+                expires_at: now + SESSION_TTL_SECS,
+            },
+        )
+        .await
+        .map_err(|_| ServerError::Store)
 }
 
-impl Sessions {
-    /// Create a session for an admin principal. Returns the cookie
-    /// value and the `Set-Cookie` header value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServerError::Unauthorized`] for non-admins.
-    pub fn create(
-        &mut self,
-        principal: Principal,
-        now: i64,
-    ) -> Result<(String, String), ServerError> {
-        if !principal.is_admin() {
-            return Err(ServerError::Unauthorized);
-        }
-        let token = random_token()?;
-        let session = Session {
-            principal,
-            expires_at: now + SESSION_TTL_SECS,
-        };
-        self.by_token.insert(token.clone(), session);
-        let cookie = format!(
-            "musecutor_session={token}; Secure; HttpOnly; SameSite=Lax; Path=/ui; Max-Age={SESSION_TTL_SECS}"
-        );
-        Ok((token, cookie))
-    }
-
-    /// Destroy a session by cookie value.
-    pub fn destroy(&mut self, token: &str) {
-        self.by_token.remove(token);
-    }
-
-    /// Look up a live session by cookie value.
-    #[must_use]
-    pub fn get(&self, token: &str, now: i64) -> Option<&Session> {
-        self.by_token
-            .get(token)
-            .filter(|session| session.expires_at > now && session.principal.is_admin())
-    }
+/// Load the live application session, if any: present, unexpired
+/// in absolute terms, and still an admin.
+pub async fn load_session(session: &tower_sessions::Session, now: i64) -> Option<Session> {
+    session
+        .get::<Session>(SESSION_KEY)
+        .await
+        .ok()
+        .flatten()
+        .filter(|session| session.expires_at > now && session.principal.is_admin())
 }
 
 /// Hybrid session-key fingerprint shown to the approver.
@@ -334,6 +345,13 @@ mod tests {
         }
     }
 
+    fn session_for(groups: &[&str], amr: &[&str], auth_time: i64) -> Session {
+        Session {
+            principal: principal(groups, amr, auth_time),
+            expires_at: NOW + SESSION_TTL_SECS,
+        }
+    }
+
     fn store_with_pending(sudo: bool) -> Store {
         let mut store = Store::in_memory().unwrap();
         store
@@ -342,21 +360,23 @@ mod tests {
         store
     }
 
-    #[test]
-    fn sessions_require_admins_and_set_cookie_flags() {
-        let mut sessions = Sessions::default();
+    #[tokio::test]
+    async fn sessions_require_admins_and_expire_absolutely() {
+        let store = std::sync::Arc::new(tower_sessions::MemoryStore::default());
+        let session = tower_sessions::Session::new(None, store, None);
         assert_eq!(
-            sessions.create(principal(&["users"], &["pwd"], NOW), NOW),
+            store_session(&session, principal(&["users"], &["pwd"], NOW), NOW).await,
             Err(ServerError::Unauthorized)
         );
-        let (token, cookie) = sessions
-            .create(principal(&["admins"], &["pwd"], NOW), NOW)
+        store_session(&session, principal(&["admins"], &["pwd"], NOW), NOW)
+            .await
             .unwrap();
-        assert!(cookie.contains("Secure"));
-        assert!(cookie.contains("HttpOnly"));
-        assert!(cookie.contains("SameSite=Lax"));
-        assert!(sessions.get(&token, NOW).is_some());
-        assert!(sessions.get(&token, NOW + SESSION_TTL_SECS + 1).is_none());
+        assert!(load_session(&session, NOW).await.is_some());
+        assert!(
+            load_session(&session, NOW + SESSION_TTL_SECS + 1)
+                .await
+                .is_none()
+        );
     }
 
     #[test]
@@ -374,11 +394,7 @@ mod tests {
     #[test]
     fn approve_narrows_but_never_widens() {
         let mut store = store_with_pending(true);
-        let mut sessions = Sessions::default();
-        let (token, _) = sessions
-            .create(principal(&["admins"], &["pwd", "totp"], NOW), NOW)
-            .unwrap();
-        let session = sessions.get(&token, NOW).unwrap().clone();
+        let session = session_for(&["admins"], &["pwd", "totp"], NOW);
         let intent = approve(&mut store, &session, "req-1", 900, false, NOW).unwrap();
         assert_eq!(intent.ttl_secs, 900);
         assert!(!intent.sudo);
@@ -391,11 +407,7 @@ mod tests {
     #[test]
     fn sudo_approval_requires_fresh_second_factor() {
         let mut store = store_with_pending(true);
-        let mut sessions = Sessions::default();
-        let (token, _) = sessions
-            .create(principal(&["admins"], &["pwd"], NOW), NOW)
-            .unwrap();
-        let session = sessions.get(&token, NOW).unwrap().clone();
+        let session = session_for(&["admins"], &["pwd"], NOW);
         assert_eq!(
             approve(&mut store, &session, "req-1", 1800, true, NOW,),
             Err(ServerError::Unauthorized)

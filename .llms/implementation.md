@@ -22,10 +22,10 @@
   - Server binary reads bind, database path, master-token hash, and allowlists from environment
   - Process hardening and supervision are external to this repo; requirements are stated in `architecture.md`
   - Approval UI core lives in `musecutor_server::ui`
-  - Application sessions are in-memory with 15-minute lifetime
+  - Application sessions use `tower-sessions` 0.15.0 with its in-memory store
   - Session and CSRF tokens are 32 random bytes from `getrandom` 0.4.4
   - OIDC discovery and authorize URL use `openidconnect` 4.1.0 over ureq
-  - OIDC token exchange and JWKS verification are tracked by issue #9
+  - OIDC token exchange and JWKS verification run in the callback route
   - Approved-session registry table is `approved_sessions`
   - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo
   - Approval link base is `MUSECUTOR_APPROVAL_BASE` configuration
@@ -38,7 +38,7 @@
   - Client private keys live only in the client process
   - Client request types duplicate the server shape until protocol owns them
   - OIDC flow core is `musecutor_server::oidc`
-  - ID-token JWKS verification and UI route wiring are tracked by issue #9
+  - ID-token JWKS verification and UI route wiring are implemented
   - Command route is `POST /v1/commands`
   - Verified commands are acknowledged, not executed, until the executor channel lands
   - Approval page renders through `minijinja` 3.1.0 with HTML auto-escaping
@@ -103,7 +103,10 @@
   - Privilege switching and streaming output are tracked by issue #14
   - Router is axum
   - No global body limit or request timeout: file transfer and long commands need streaming
-  - UI sessions are in-memory with 15-minute lifetime; `tower-sessions` adoption is the #9 remainder
+  - UI session cookie is `musecutor_session`, scoped to `/ui`, Secure, HttpOnly, SameSite=Lax, set by the `tower-sessions` layer
+  - UI session store expiry is 15 minutes of inactivity; the stored session also carries an absolute 15-minute expiry checked on every load
+  - Login cycles the session id against fixation; logout flushes the session record from the store
+  - Hand-rolled session map and cookie parsing are deleted
   - CSRF uses `axum_csrf` 0.12 double-submit protection: `__Host-musecutor_csrf` cookie, Secure, HttpOnly, SameSite=Lax, path `/`; forms carry the authenticity token, POST handlers verify it
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite

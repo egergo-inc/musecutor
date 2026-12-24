@@ -27,6 +27,8 @@ openidconnect = { version = "4.1.0", default-features = false, features = ["ureq
 
 ureq = { version = "3.6.0", features = ["json"] }
 axum_csrf = { version = "0.12.0", features = ["layer"] }
+tower-sessions = "0.15.0"
+time = "0.3.55"
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
