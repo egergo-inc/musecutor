@@ -1,7 +1,7 @@
 //! Per-host executor verification, local policy, and audit.
 //!
 //! The executor independently verifies the capability token and proof
-//! of possession; it never trusts scope asserted by the taipei server.
+//! of possession; it never trusts scope asserted by the coordinator server.
 
 use std::collections::HashSet;
 
@@ -317,7 +317,7 @@ mod tests {
 
     fn policy(allow_sudo: bool) -> Policy {
         Policy {
-            machine: "moshke".to_owned(),
+            machine: "host-b".to_owned(),
             user: Some("egergo".to_owned()),
             sudo_allowed_users: HashSet::new(),
             allow_sudo,
@@ -327,7 +327,7 @@ mod tests {
 
     fn helper_policy(allowed: &[&str]) -> Policy {
         Policy {
-            machine: "moshke".to_owned(),
+            machine: "host-b".to_owned(),
             user: None,
             sudo_allowed_users: allowed.iter().map(|user| (*user).to_owned()).collect(),
             allow_sudo: true,
@@ -354,7 +354,7 @@ mod tests {
         let claims = verify_command(
             &policy(false),
             &issuer().verifying_key(),
-            &token(false, "moshke"),
+            &token(false, "host-b"),
             &public.ed25519,
             &*public.ml_dsa_65,
             &proof,
@@ -370,7 +370,7 @@ mod tests {
             verify_command(
                 &policy(false),
                 &issuer().verifying_key(),
-                &token(false, "taipei"),
+                &token(false, "host-a"),
                 &public.ed25519,
                 &*public.ml_dsa_65,
                 &proof,
@@ -386,7 +386,7 @@ mod tests {
             verify_command(
                 &policy(false),
                 &issuer().verifying_key(),
-                &token(true, "moshke"),
+                &token(true, "host-b"),
                 &public.ed25519,
                 &*public.ml_dsa_65,
                 &proof,
@@ -429,7 +429,7 @@ mod tests {
             verify_command(
                 policy,
                 &issuer().verifying_key(),
-                &token(sudo, "moshke"),
+                &token(sudo, "host-b"),
                 &public.ed25519,
                 &*public.ml_dsa_65,
                 proof,

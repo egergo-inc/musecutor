@@ -79,25 +79,25 @@ mod tests {
     fn register_supersede_dispatch_unregister() {
         let mut registry = ChannelRegistry::default();
         let (tx1, rx1) = mpsc::channel();
-        let (gen1, previous) = registry.register("taipei", tx1);
+        let (gen1, previous) = registry.register("host-a", tx1);
         assert!(previous.is_none());
-        assert!(registry.is_connected("taipei"));
+        assert!(registry.is_connected("host-a"));
         registry
-            .dispatch("taipei", ChannelFrame::Ping { sequence: 1 })
+            .dispatch("host-a", ChannelFrame::Ping { sequence: 1 })
             .unwrap();
         assert!(matches!(rx1.recv().unwrap(), ChannelFrame::Ping { .. }));
 
         let (tx2, _rx2) = mpsc::channel();
-        let (gen2, previous) = registry.register("taipei", tx2);
+        let (gen2, previous) = registry.register("host-a", tx2);
         assert!(previous.is_some());
         // Stale unregister must not remove the new connection.
-        assert!(!registry.unregister("taipei", gen1));
-        assert!(registry.is_connected("taipei"));
-        assert!(registry.unregister("taipei", gen2));
-        assert!(!registry.is_connected("taipei"));
+        assert!(!registry.unregister("host-a", gen1));
+        assert!(registry.is_connected("host-a"));
+        assert!(registry.unregister("host-a", gen2));
+        assert!(!registry.is_connected("host-a"));
         assert!(
             registry
-                .dispatch("taipei", ChannelFrame::Ping { sequence: 2 })
+                .dispatch("host-a", ChannelFrame::Ping { sequence: 2 })
                 .is_err()
         );
     }

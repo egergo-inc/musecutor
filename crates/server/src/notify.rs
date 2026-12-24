@@ -121,7 +121,7 @@ mod tests {
     fn request_message_has_scope_and_link_but_no_token() {
         let request = StoredRequest {
             request_id: "req-1".to_owned(),
-            machine: "moshke".to_owned(),
+            machine: "host-b".to_owned(),
             user: "egergo".to_owned(),
             sudo: true,
             ttl_secs: 1800,
@@ -135,7 +135,7 @@ mod tests {
             discord_message_id: None,
         };
         let message = session_request_message(&request, "https://musecutor.example/");
-        assert!(message.contains("egergo@moshke"));
+        assert!(message.contains("egergo@host-b"));
         assert!(message.contains("sudo=true"));
         assert!(message.contains("Restart the stuck service."));
         assert!(message.contains("https://musecutor.example/ui/requests/req-1"));

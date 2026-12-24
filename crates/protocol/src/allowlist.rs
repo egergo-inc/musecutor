@@ -72,12 +72,12 @@ mod tests {
         let key = "ab".repeat(32);
         let other = "cd".repeat(32);
         let list =
-            ExecutorAllowlist::parse(&format!("taipei={key},{other};moshke={other}")).unwrap();
-        assert!(list.allows("taipei", &[0xab; 32]));
-        assert!(list.allows("taipei", &[0xcd; 32]));
-        assert!(!list.allows("moshke", &[0xab; 32]));
+            ExecutorAllowlist::parse(&format!("host-a={key},{other};host-b={other}")).unwrap();
+        assert!(list.allows("host-a", &[0xab; 32]));
+        assert!(list.allows("host-a", &[0xcd; 32]));
+        assert!(!list.allows("host-b", &[0xab; 32]));
         assert!(!list.allows("nope", &[0xab; 32]));
-        assert!(ExecutorAllowlist::parse("taipei=xyz").is_err());
-        assert!(ExecutorAllowlist::parse("taipei").is_err());
+        assert!(ExecutorAllowlist::parse("host-a=xyz").is_err());
+        assert!(ExecutorAllowlist::parse("host-a").is_err());
     }
 }

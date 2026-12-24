@@ -60,9 +60,9 @@
 - Command flow
   - Client creates a one-sentence purpose for the command
   - Client dual-signs the proof-of-possession payload
-  - Client sends JWT to the taipei server
-  - Client sends proof of possession to the taipei server
-  - Client sends command body to the taipei server
+  - Client sends JWT to the coordinator server
+  - Client sends proof of possession to the coordinator server
+  - Client sends command body to the coordinator server
   - Server verifies both issuer signatures
   - Server verifies registry record exists
   - Server verifies registry record is active

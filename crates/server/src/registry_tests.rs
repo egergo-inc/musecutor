@@ -32,7 +32,7 @@ fn approve_mints_polls_and_revokes() {
     let claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
     assert_eq!(claims.jti, jti);
     assert_eq!(claims.exp, NOW + 900);
-    assert_eq!(claims.scope.machine, "moshke");
+    assert_eq!(claims.scope.machine, "host-b");
 
     let record = store.registry_record(&jti).unwrap().unwrap();
     assert_eq!(record.status, "active");

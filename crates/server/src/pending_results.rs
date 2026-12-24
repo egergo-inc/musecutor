@@ -60,7 +60,7 @@ mod tests {
             },
             AuditReport {
                 jti: "j".to_owned(),
-                machine: "taipei".to_owned(),
+                machine: "host-a".to_owned(),
                 user: "egergo".to_owned(),
                 sudo: false,
                 purpose: "Test.".to_owned(),
@@ -82,7 +82,7 @@ mod tests {
                 },
                 AuditReport {
                     jti: "j".to_owned(),
-                    machine: "taipei".to_owned(),
+                    machine: "host-a".to_owned(),
                     user: "egergo".to_owned(),
                     sudo: false,
                     purpose: "Test.".to_owned(),

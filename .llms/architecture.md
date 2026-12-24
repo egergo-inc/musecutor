@@ -1,11 +1,10 @@
 - Goal
-  - Expose the executor publicly from taipei
+  - Expose the coordinator publicly
   - Remove the Tailscale requirement for executor access
   - Make vault substitution usable by ensuring the standing credential cannot execute commands
 - Components
-  - Taipei server
+  - Coordinator server
     - Single Rust process
-    - Single container
     - Public session-request API
     - Public session-poll API
     - Public command-proxy API
@@ -28,9 +27,9 @@
     - Polls for approval
     - Sends commands with purpose summaries
 - Topology
-  - Taipei server plus per-host executors
-  - Taipei does not SSH-jump to target hosts
-  - Taipei holds no SSH private keys to target hosts
+  - Coordinator server plus per-host executors
+  - Coordinator does not SSH-jump to target hosts
+  - Coordinator holds no SSH private keys to target hosts
   - Executors dial out to the coordinator and hold an open channel; no executor listening port
   - Reverse-connect only; coordinator dial-out is deleted once the channel lands
   - Channel is Noise XK inside `wss://` WebSocket through the reverse proxy
@@ -39,7 +38,7 @@
   - Executor identity is `(machine, user)`; two users on one host are two instances with separate Noise keys, state, and audit logs
   - Coordinator allowlist currently maps machine to executor static key, learned encrypted in the XK handshake; per-instance `(machine, user)` allowlist, registry, hello capabilities, and routing are planned (#195)
   - Revocation deletes a pin; rotation is add-new, overlap, remove-old
-  - Noise runs end to end through the proxy; outer TLS is a deployment and PQ-confidentiality layer only
+  - Noise runs end to end through the proxy; outer TLS is an external transport and PQ-confidentiality layer only
   - Channel is identity only, never authorization
   - Executor re-verifies JWT, proof of possession, nonce, and expiry on every command
   - One live connection per machine currently; one per `(machine, user)` instance is planned (#195), reconnect supersedes and is audit-logged
@@ -59,7 +58,7 @@
   - No public API route can assert approval
   - Minting occurs only inside an authenticated approval action
 - Approval UI authentication
-  - OIDC via Authelia or similar
+  - OIDC via any OIDC provider
   - Confidential client
   - Authorization code flow
   - PKCE required for this client
@@ -76,10 +75,10 @@
   - Sudo approval requires fresh second factor
   - Sudo approval checks fresh `auth_time`
   - Sudo approval checks second-factor claims
-  - Stale sudo authentication re-authenticates through Authelia
+  - Stale sudo authentication re-authenticates through the OIDC provider
   - Normal approval uses the authenticated UI session alone
 - Storage
-  - SQLite store on taipei
+  - SQLite store local to the coordinator server
   - Pending session requests are stored
   - Pending request lifetime is 5 minutes
   - Create rate limit is one attempt per 10 seconds
@@ -110,9 +109,9 @@
   - Discord ping contains no approval capability
   - Approval never happens from Discord
   - Discord ping on every mint
-- Container hardening
-  - Non-root container user
-  - Read-only filesystem
-  - No shell in image
-  - Issuer keys readable only by the server UID
+- Process hardening requirements for whoever deploys this
+  - Server runs as a non-root user
+  - Issuer keys readable only by the server user
   - Master token stored only as a hash
+  - Reverse proxy, if any, must support long-lived `wss://` connections to the channel endpoint without idle-timeout cuts
+  - Process supervision is external to this repo

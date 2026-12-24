@@ -224,7 +224,7 @@ mod tests {
         let session = Session::generate().unwrap();
         let request = build_session_request(
             &session,
-            "moshke",
+            "host-b",
             "egergo",
             false,
             None,
@@ -256,7 +256,7 @@ mod tests {
     }
 }
 
-/// HTTP transport to the taipei server. The bearer credential is
+/// HTTP transport to the coordinator server. The bearer credential is
 /// attached only to session-request create/poll calls, never to
 /// command calls, and redirects are never followed on authenticated
 /// requests.
