@@ -180,7 +180,7 @@
   - Server, executor, and client packages each depend on `musecutor-protocol`
   - Server, executor, and client packages also depend directly on `ed25519-dalek` and `ml-dsa`
   - All binaries have real `main` functions; there are no skeleton binaries
-  - Protocol library implements types, JWS, proof of possession, channel frames, stream frame types, Noise channel, allowlist, helper protocol, chunking, and frame priority
+  - Protocol library implements types, JWS, proof of possession, signed file-transfer manifest, channel frames, stream frame types, Noise channel, allowlist, helper protocol, chunking, and frame priority
   - Protocol library re-exports pinned `ml-dsa` as `musecutor_protocol::ml_dsa`
   - Protocol JWS and proof-of-possession code signs and verifies with ML-DSA-65
   - Protocol types live in `crates/protocol/src/types.rs`
@@ -192,6 +192,7 @@
   - JWS signing and verification live in `crates/protocol/src/jws.rs`
   - JWS verifier negative tests live in the `jws.rs` test module and mint correctly dual-signed invalid payloads through a test-only payload signer
   - Proof of possession lives in `crates/protocol/src/pop.rs`
+  - Signed file-transfer manifest types, signing, and verification live in `crates/protocol/src/transfer.rs` (#58 first slice; no transfer route, channel frame, executor file handling, or client transport uses them yet)
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed
   - `/target` is gitignored
@@ -332,8 +333,8 @@
   - Commands are synchronous request/response end to end in the wired path; the streaming core is library-level only
   - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; end-to-end wiring remains
   - Command cancellation semantics are decided with #68: highest-priority cancel frame, process-group kill, cancelled final frame; wiring remains
-  - File upload semantics are `undecided` (#58)
-  - File download semantics are `undecided` (#58)
+  - File upload semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the upload path is not
+  - File download semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the download path is not
   - Command environment is cleared plus minimal PATH plus spec additions
   - Command working directory comes from the spec or executor default
   - Command stdin is null; interactive stdin is `undecided` (#14)
@@ -358,7 +359,7 @@
   - Group initialization is the external supervisor's job; executor code does not initialize supplementary groups
   - Root-equivalent group memberships apply until removed on the host
   - File transfer as root is refused in v1 (decided): the helper executes commands only and never receives file chunks; elevated commands can write files via the shell under approval and audit
-  - File-transfer refusal is intended behaviour for the #58 implementation; no file-transfer path reaches the helper today
+  - File-transfer manifest signing and verification refuse a `root` user; no file-transfer path reaches the helper today
   - First rollout scope is a deployment decision outside this repo
   - An executor on the coordinator's own host reverse-connects like any other executor
   - Revocation is tested live before a second host is added
