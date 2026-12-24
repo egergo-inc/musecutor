@@ -76,7 +76,7 @@ async fn main() {
         issuer: issuer_signing
             .as_ref()
             .map(|key| Arc::new(key.verifying_key())),
-        ui_sessions: Arc::new(Mutex::new(musecutor_server::ui::Sessions::default())),
+        session_store: tower_sessions::MemoryStore::default(),
         issuer_signing,
         iss: std::env::var("MUSECUTOR_ISS").unwrap_or_else(|_| "musecutor".to_owned()),
         oidc: match (

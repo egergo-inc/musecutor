@@ -6,7 +6,7 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
-  - #9 approval UI remainder: tower-sessions adoption (axum_csrf done)
+  - #9 remainder: verify provider second-factor enrollment (external to this repo)
   - #181 remainder: chunk dedup by stream sequence and file offset, with #68/#58 implementation
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
