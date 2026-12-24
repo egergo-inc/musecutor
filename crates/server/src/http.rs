@@ -443,7 +443,24 @@ async fn ui_callback(
     }
 }
 
-async fn ui_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct LogoutForm {
+    csrf: String,
+}
+
+async fn ui_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LogoutForm>,
+) -> Response {
+    // Logout is state-changing: require the session CSRF token
+    // like every other UI POST.
+    let Some(session) = session_from_cookie(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    };
+    if crate::ui::check_csrf(&session, &form.csrf).is_err() {
+        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+    }
     if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
         && let Some(token) = cookie
             .split(';')
@@ -463,16 +480,18 @@ async fn ui_logout(State(state): State<AppState>, headers: HeaderMap) -> Respons
 }
 
 async fn ui_pending(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if session_from_cookie(&state, &headers).is_none() {
+    let Some(session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
-    }
+    };
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     match store.list_pending(now()) {
-        Ok(requests) => {
-            axum::response::Html(crate::ui::render_pending_list(&requests)).into_response()
-        }
+        Ok(requests) => axum::response::Html(crate::ui::render_pending_list(
+            &requests,
+            &session.csrf_token,
+        ))
+        .into_response(),
         Err(err) => error_response(err),
     }
 }
@@ -520,14 +539,15 @@ async fn ui_revoke(
 }
 
 async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if session_from_cookie(&state, &headers).is_none() {
+    let Some(session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
-    }
+    };
     let Ok(store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     match store.recent_audit(200) {
-        Ok(entries) => axum::response::Html(crate::ui::render_audit(&entries)).into_response(),
+        Ok(entries) => axum::response::Html(crate::ui::render_audit(&entries, &session.csrf_token))
+            .into_response(),
         Err(err) => error_response(err),
     }
 }
