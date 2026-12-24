@@ -24,7 +24,10 @@ landed; re-review before first production use and after #68/#58.
     coordinator nonces persist in SQLite `seen_nonces`.
   - Finding: executor and helper nonce stores are in-memory
     only; restart inside the freshness window forgets them.
-    Filed as #203.
+    Accepted by decision (#203, 2026-12-24): reasoning recorded
+    in `.llms/security.md`, proof freshness shrunk from
+    5 minutes to 60 seconds plus skew allowance as the paired
+    mitigation.
 - Registry: approval transaction atomicity, revocation immediacy,
   exact claim matching.
   - Verified by registry tests; revocation is a status flip

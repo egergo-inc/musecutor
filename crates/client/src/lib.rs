@@ -213,7 +213,7 @@ pub fn build_command_proof(
 
 #[cfg(test)]
 mod tests {
-    use musecutor_protocol::pop::{MemoryNonceStore, verify_pop};
+    use musecutor_protocol::pop::{MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop};
 
     use super::*;
 
@@ -238,7 +238,7 @@ mod tests {
             &request.proof,
             &body_json,
             NOW,
-            300,
+            MAX_PROOF_AGE_SECS,
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
@@ -249,7 +249,7 @@ mod tests {
             &poll,
             session.request_id.as_bytes(),
             NOW,
-            300,
+            MAX_PROOF_AGE_SECS,
             &mut MemoryNonceStore::default(),
         )
         .unwrap();

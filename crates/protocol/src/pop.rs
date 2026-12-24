@@ -20,8 +20,12 @@ use sha2::{Digest, Sha384};
 use crate::types::HybridPublicKey;
 
 const POP_DOMAIN: &[u8] = b"musecutor/pop/v1\0";
-/// Maximum accepted proof age is chosen by the verifier; clock skew
-/// allowance for proofs dated slightly in the future.
+/// Maximum accepted proof age in seconds, applied by every verifier
+/// (coordinator, executor, root helper). Kept short because executor
+/// and helper nonce stores are memory-only by decision (#203): the
+/// replay window after a restart is this age plus the skew allowance.
+pub const MAX_PROOF_AGE_SECS: i64 = 60;
+/// Clock skew allowance for proofs dated slightly in the future.
 pub const MAX_CLOCK_SKEW_SECS: i64 = 60;
 /// Minimum nonce length in bytes.
 pub const MIN_NONCE_LEN: usize = 16;
@@ -132,7 +136,10 @@ pub trait NonceStore {
     fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool;
 }
 
-/// In-memory [`NonceStore`] for tests and single-process verifiers.
+/// In-memory [`NonceStore`]: tests, and the executor and root
+/// helper in production by decision (#203) — a restart forgets seen
+/// nonces, bounded by the 60-second proof freshness window and the
+/// coordinator's persistent store on the normal route.
 #[derive(Default)]
 pub struct MemoryNonceStore {
     seen: HashSet<(String, Vec<u8>)>,
@@ -349,11 +356,11 @@ mod tests {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
+            verify_pop(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
             Ok(())
         );
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
+            verify_pop(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
             Err(PopError::Replay)
         );
     }
@@ -384,7 +391,7 @@ mod tests {
                 &tampered,
                 BODY,
                 NOW,
-                300,
+                MAX_PROOF_AGE_SECS,
                 &mut store,
             ),
             Err(PopError::Signature)
@@ -396,16 +403,30 @@ mod tests {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify_pop(&key, &proof(), b"other body", NOW, 300, &mut store),
+            verify_pop(
+                &key,
+                &proof(),
+                b"other body",
+                NOW,
+                MAX_PROOF_AGE_SECS,
+                &mut store
+            ),
             Err(PopError::Signature)
         );
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW + 301, 300, &mut store),
+            verify_pop(
+                &key,
+                &proof(),
+                BODY,
+                NOW + MAX_PROOF_AGE_SECS + 1,
+                MAX_PROOF_AGE_SECS,
+                &mut store
+            ),
             Err(PopError::Stale)
         );
         // Neither failure recorded the nonce.
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
+            verify_pop(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
             Ok(())
         );
     }

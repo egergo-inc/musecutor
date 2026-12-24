@@ -114,6 +114,17 @@
   - Negative tests cover wrong `jti`, wrong session key, and either hybrid key half swapped
   - Negative tests cover elevate without sudo scope at a plain executor instance and at the helper
   - Negative tests cover nonce replay under the same `jti` and nonce reuse under a different `jti`
+  - Proof maximum age is 60 seconds plus 60 seconds future clock-skew allowance
+- Accepted risk: memory-only executor and helper nonce stores (#203, decided 2026-12-24)
+  - Executor and root helper nonce stores are memory-only; a restart forgets seen nonces
+  - Coordinator nonce store persists in SQLite and blocks replay through the normal proxy route
+  - Replay of a captured proof additionally requires a restart inside the 60-second freshness window and a path bypassing the coordinator
+  - Executor has no listener; commands arrive only over the authenticated Noise channel
+  - Root helper is reachable only over its local Unix socket
+  - Realistic replay paths are a compromised coordinator replaying after an executor restart, or a compromised executor replaying a captured elevate proof to a restarted helper
+  - Both paths are already inside the trust boundary and replay a previously approved command
+  - Paired mitigation is the 60-second proof freshness window, shrunk from 5 minutes with this decision
+  - Persistent nonce-store files were implemented in #217 and rejected; no nonce-store state file exists
 - JWS verifier strictness
   - RFC 7515 at-least-one-signature default is overridden
   - Duplicate algorithm entries are rejected
