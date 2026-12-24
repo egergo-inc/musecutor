@@ -529,6 +529,15 @@ pub fn validate_execution_identity(
     }
 }
 
+/// Kill the child's whole process group on timeout, so
+/// grandchildren do not survive the command. Children are
+/// spawned as process-group leaders (`process_group(0)`).
+fn kill_process_group(child: &mut std::process::Child) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap_or(i32::MAX));
+    let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+    let _ = child.kill();
+}
+
 /// Drain one ready nonblocking pipe, bounded per round.
 fn drain<R: std::io::Read>(
     pipe: &mut Option<R>,
@@ -573,22 +582,11 @@ fn drain<R: std::io::Read>(
     }
 }
 
-/// Execute a verified command as the current user. Identity was
-/// validated by [`validate_execution_identity`]; this core never
-/// switches uid/gid.
-///
-/// # Errors
-///
-/// Returns [`ExecutorError::Policy`] for an empty argv or a timeout
-/// above the cap, and [`ExecutorError::Unauthorized`] when spawning
-/// fails.
-pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
-    use std::os::fd::{AsFd, AsRawFd};
+/// Validate `spec` and spawn it as a process-group leader with
+/// piped stdout/stderr, cleared environment, and null stdin.
+fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, ExecutorError> {
+    use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
     let (program, args) = spec.argv.split_first().ok_or(ExecutorError::Policy)?;
     if spec.timeout_secs > MAX_TIMEOUT_SECS {
@@ -601,14 +599,34 @@ pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|_| ExecutorError::Unauthorized)?;
+    command.spawn().map_err(|_| ExecutorError::Unauthorized)
+}
+
+/// Execute a verified command as the current user. Identity was
+/// validated by [`validate_execution_identity`]; this core never
+/// switches uid/gid.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Policy`] for an empty argv or a timeout
+/// above the cap, and [`ExecutorError::Unauthorized`] when spawning
+/// fails.
+pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::time::{Duration, Instant};
+
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    let mut child = spawn_command(spec)?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     // Drain both pipes from this one thread with poll(2) over
@@ -639,7 +657,7 @@ pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
             }
             if status.is_none() && Instant::now() >= deadline {
                 timed_out = true;
-                let _ = child.kill();
+                kill_process_group(&mut child);
                 status = Some(child.wait().map_err(|_| ExecutorError::Unauthorized)?);
             }
         }
@@ -763,6 +781,40 @@ mod execute_tests {
     }
 
     #[test]
+    fn timeout_kills_whole_process_group() {
+        let pid_file =
+            std::env::temp_dir().join(format!("musecutor-grandchild-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let mut slow = spec(&[
+            "sh",
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; wait",
+            "sh",
+            pid_file.to_str().unwrap(),
+        ]);
+        slow.timeout_secs = 1;
+        let out = execute(&slow).unwrap();
+        assert!(out.timed_out);
+        let grandchild: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        // Grandchild must be gone, not just the direct child.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match nix::sys::signal::kill(nix::unistd::Pid::from_raw(grandchild), None) {
+                Err(nix::errno::Errno::ESRCH) => break,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => panic!("grandchild {grandchild} survived timeout kill: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn timeout_kills_command() {
         let mut slow = spec(&["sleep", "5"]);
         slow.timeout_secs = 1;
@@ -792,29 +844,10 @@ pub fn execute_streaming(
     sink: &dyn Fn(OutputChunk),
 ) -> Result<(Option<i32>, bool), ExecutorError> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let (program, args) = spec.argv.split_first().ok_or(ExecutorError::Policy)?;
-    if spec.timeout_secs > MAX_TIMEOUT_SECS {
-        return Err(ExecutorError::Policy);
-    }
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(cwd) = &spec.cwd {
-        command.current_dir(cwd);
-    }
-    for (key, value) in &spec.env {
-        command.env(key, value);
-    }
-    let mut child = command.spawn().map_err(|_| ExecutorError::Unauthorized)?;
+    let mut child = spawn_command(spec)?;
     let (sender, receiver) = mpsc::channel::<OutputChunk>();
     let mut readers = Vec::new();
     if let Some(mut pipe) = child.stdout.take() {
@@ -853,7 +886,7 @@ pub fn execute_streaming(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_process_group(&mut child);
                     break child.wait().map_err(|_| ExecutorError::Unauthorized)?;
                 }
                 std::thread::sleep(Duration::from_millis(10));
