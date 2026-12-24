@@ -109,6 +109,8 @@ async fn connect_once(
         noise::into_transport(handshake).map_err(|_| "transport conversion failed")?;
     let hello = ChannelFrame::Hello {
         machine: config.machine.clone(),
+        user: config.policy.user.clone().unwrap_or_default(),
+        elevation_available: config.helper_socket.is_some(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     send_frame(&mut socket, &mut transport, &hello).await?;

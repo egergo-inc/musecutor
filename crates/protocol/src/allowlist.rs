@@ -1,54 +1,64 @@
 //! Executor static-key allowlist for the Noise channel.
 //!
-//! The coordinator maps machine name to pinned X25519 static
-//! public keys. Rotation is add-new, overlap, remove-old, so a
-//! machine may list several keys; revocation deletes them.
+//! The coordinator maps executor identity `(machine, user)` to
+//! pinned X25519 static public keys. Rotation is add-new,
+//! overlap, remove-old, so an instance may list several keys;
+//! revocation deletes them, per instance.
 
 use std::collections::HashMap;
 
-/// Machine name to pinned executor static public keys.
+/// Executor identity `(machine, user)` to pinned static keys.
 #[derive(Clone, Debug, Default)]
 pub struct ExecutorAllowlist {
-    keys: HashMap<String, Vec<[u8; 32]>>,
+    keys: HashMap<(String, String), Vec<[u8; 32]>>,
 }
 
 impl ExecutorAllowlist {
-    /// Parse `machine=hexkey,hexkey;machine2=hexkey` config.
+    /// Parse `machine/user=hexkey,hexkey;machine2/user2=hexkey`.
     /// Keys are 64 hex characters (32 bytes).
     ///
     /// # Errors
     ///
     /// Returns the offending entry on malformed input.
     pub fn parse(config: &str) -> Result<Self, String> {
-        let mut keys: HashMap<String, Vec<[u8; 32]>> = HashMap::new();
+        let mut keys: HashMap<(String, String), Vec<[u8; 32]>> = HashMap::new();
         for entry in config.split(';').filter(|e| !e.trim().is_empty()) {
-            let (machine, list) = entry
+            let (identity, list) = entry
                 .split_once('=')
                 .ok_or_else(|| entry.trim().to_owned())?;
-            let machine = machine.trim();
-            if machine.is_empty() {
+            let (machine, user) = identity
+                .trim()
+                .split_once('/')
+                .ok_or_else(|| entry.trim().to_owned())?;
+            let (machine, user) = (machine.trim(), user.trim());
+            if machine.is_empty() || user.is_empty() || user.contains('/') {
                 return Err(entry.trim().to_owned());
             }
             for hex in list.split(',').filter(|h| !h.trim().is_empty()) {
                 let key = parse_hex_key(hex.trim()).ok_or_else(|| hex.trim().to_owned())?;
-                keys.entry(machine.to_owned()).or_default().push(key);
+                keys.entry((machine.to_owned(), user.to_owned()))
+                    .or_default()
+                    .push(key);
             }
         }
         Ok(Self { keys })
     }
 
-    /// Whether `key` is pinned for `machine`.
+    /// Whether `key` is pinned for the `(machine, user)` instance.
     #[must_use]
-    pub fn allows(&self, machine: &str, key: &[u8; 32]) -> bool {
+    pub fn allows(&self, machine: &str, user: &str, key: &[u8; 32]) -> bool {
         self.keys
-            .get(machine)
+            .get(&(machine.to_owned(), user.to_owned()))
             .is_some_and(|list| list.iter().any(|pinned| pinned == key))
     }
 
-    /// Machines with at least one pinned key.
+    /// Instances with at least one pinned key.
     #[must_use]
-    pub fn machines(&self) -> Vec<&str> {
-        self.keys.keys().map(String::as_str).collect()
+    pub fn instances(&self) -> Vec<(&str, &str)> {
+        self.keys
+            .keys()
+            .map(|(machine, user)| (machine.as_str(), user.as_str()))
+            .collect()
     }
 }
 
@@ -71,13 +81,19 @@ mod tests {
     fn parse_and_check() {
         let key = "ab".repeat(32);
         let other = "cd".repeat(32);
-        let list =
-            ExecutorAllowlist::parse(&format!("host-a={key},{other};host-b={other}")).unwrap();
-        assert!(list.allows("host-a", &[0xab; 32]));
-        assert!(list.allows("host-a", &[0xcd; 32]));
-        assert!(!list.allows("host-b", &[0xab; 32]));
-        assert!(!list.allows("nope", &[0xab; 32]));
-        assert!(ExecutorAllowlist::parse("host-a=xyz").is_err());
+        let list = ExecutorAllowlist::parse(&format!(
+            "host-a/alice={key},{other};host-a/bob={other};host-b/alice={other}"
+        ))
+        .unwrap();
+        assert!(list.allows("host-a", "alice", &[0xab; 32]));
+        assert!(list.allows("host-a", "alice", &[0xcd; 32]));
+        // Same machine, different user instance: distinct pin.
+        assert!(!list.allows("host-a", "bob", &[0xab; 32]));
+        assert!(!list.allows("host-b", "alice", &[0xab; 32]));
+        assert!(!list.allows("nope", "alice", &[0xab; 32]));
+        assert!(ExecutorAllowlist::parse("host-a/alice=xyz").is_err());
         assert!(ExecutorAllowlist::parse("host-a").is_err());
+        // Machine-only identity is no longer accepted.
+        assert!(ExecutorAllowlist::parse(&format!("host-a={key}")).is_err());
     }
 }

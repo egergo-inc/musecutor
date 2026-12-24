@@ -6,10 +6,9 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
-  - #152 remainder: supplementary-groups policy and file-transfer-as-root decision (chat, not a docs PR)
-  - #195 coordinator routing by (machine, user): allowlist, registry, hello capabilities, dispatch
+  - #152 remainder: file-transfer-as-root decision (chat, not a docs PR); supplementary groups decided: full group set like the real user
   - #9 approval UI remainder: tower-sessions and axum_csrf adoption (logout CSRF done)
-  - #181 frame sequence numbers and dedup design, before #68/#58 implementation
+  - #181 application-key dedup implementation (decided: no envelope sequence numbers), before #68/#58 implementation
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
   - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)

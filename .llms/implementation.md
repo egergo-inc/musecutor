@@ -56,9 +56,9 @@
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
   - Noise frames cap plaintext at 32 KiB
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
-  - Channel registry holds one live connection per machine, reconnect supersedes
+  - Channel registry holds one live connection per `(machine, user)` instance with its advertised elevation availability, reconnect supersedes only that instance
   - Executor result buffer is memory-only until coordinator ack
-  - Executor allowlist config is `machine=hexkey,hexkey;...` with rotation overlap
+  - Executor allowlist config is `machine/user=hexkey,hexkey;...` with per-instance rotation overlap
   - Executor channel endpoint is `GET /v1/channel` WebSocket upgrade
   - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints
@@ -253,7 +253,7 @@
   - Public hostname is a deployment choice outside this repo
   - Reverse proxy, if any, must pass long-lived `wss://` channel connections and must not throttle reconnect bursts
   - TLS hybrid key-exchange support at the terminator is a deployment property to verify outside this repo (#150)
-  - Executor identity is `(machine, user)`; each instance runs as the user it executes as, with its own Noise key, state, and audit log (coordinator routing by identity is #195)
+  - Executor identity is `(machine, user)`; each instance runs as the user it executes as, with its own Noise key, state, and audit log; coordinator routes by that identity
   - Root helper is a separate privileged process; supervision of both is external to this repo
   - Executor audit log is append-only JSON lines with fsync
   - Executor audit-log retention is `undecided` (#13)
