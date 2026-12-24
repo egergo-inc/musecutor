@@ -8,7 +8,7 @@
 - Remaining, in order
   - #9 remainder: verify provider second-factor enrollment (external to this repo)
   - #223 remainder: wire the tokio streaming core into the executor dial-out loop (one task per command, bounded queues, priority writer) and move transfer IO onto tokio (root helper synchronous poll(2) loop done)
-  - #230 remainder: clap derive + env for client and root helper binaries (executor and server done; secrets env-only with `hide_env_values` and never CLI arguments, one PR per binary rewriting this line to the remainder)
+  - #230 remainder: clap derive + env for the root helper binary (executor, server, and client done; secrets env-only with `hide_env_values` and never CLI arguments, one PR per binary rewriting this line to the remainder)
   - #181 remainder: implement chunk dedup by stream byte offset and file offset in the #68/#58 wiring (offset-tagged stream frame types landed; no dedup consumer yet)
   - #68 remainder: wire streaming end to end — dial-out dispatch, cancel, stream ack and resume from acknowledged offset, coordinator incremental relay over chunked HTTP, client incremental receive, audit byte-count/hash recording, and deletion of the captured-output Result path
   - #58 remainder: transfer routes and channel frames, executor temp-write/hash-check/rename, download streaming with size/hash trailer, client transport, resume by transfer ID and offset, local policy limits, and transfer audit (signed manifest types landed; semantics decided Dec 24, recorded on issue)
