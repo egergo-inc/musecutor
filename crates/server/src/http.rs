@@ -224,8 +224,18 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         command_id: command_id.clone(),
         request: Box::new(forward),
     };
+    // Route by (machine, user); an elevate-flagged command
+    // fails fast when the matching instance advertises no root
+    // helper. Unflagged commands in a sudo session still run
+    // as the executor user.
     let dispatched = match state.channel_registry.lock() {
-        Ok(registry) => registry.dispatch(&claims.scope.machine, frame).is_ok(),
+        Ok(registry) => {
+            (!parsed.proof.payload.elevate
+                || registry.elevation_available(&claims.scope.machine, &claims.scope.user))
+                && registry
+                    .dispatch(&claims.scope.machine, &claims.scope.user, frame)
+                    .is_ok()
+        }
         Err(_) => false,
     };
     if dispatched {
@@ -328,6 +338,20 @@ async fn ui_approve(
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
+    // Sudo approval fails fast when the matching executor
+    // instance does not advertise elevation availability.
+    if form.sudo.is_some() {
+        let request = store.get_request(&request_id, now()).ok().flatten();
+        let available = request.as_ref().is_some_and(|request| {
+            state
+                .channel_registry
+                .lock()
+                .is_ok_and(|registry| registry.elevation_available(&request.machine, &request.user))
+        });
+        if !available {
+            return error_response(ServerError::Policy);
+        }
+    }
     let intent = match crate::ui::approve(
         &mut store,
         &session,
@@ -602,17 +626,24 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
     let Ok(mut transport) = noise::into_transport(handshake) else {
         return;
     };
-    // First encrypted frame must be Hello naming an allowlisted machine.
+    // First encrypted frame must be Hello naming an allowlisted
+    // (machine, user) instance.
     let Some(Ok(Message::Binary(data))) = socket.recv().await else {
         return;
     };
     let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
         return;
     };
-    let Ok(ChannelFrame::Hello { machine, .. }) = serde_json::from_slice(&plain) else {
+    let Ok(ChannelFrame::Hello {
+        machine,
+        user,
+        elevation_available,
+        ..
+    }) = serde_json::from_slice(&plain)
+    else {
         return;
     };
-    if !state.executor_allowlist.allows(&machine, &remote) {
+    if !state.executor_allowlist.allows(&machine, &user, &remote) {
         return;
     }
     let welcome = ChannelFrame::Welcome { now: now() };
@@ -631,7 +662,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
     }
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
     let (generation, superseded) = match state.channel_registry.lock() {
-        Ok(mut registry) => registry.register(&machine, sender),
+        Ok(mut registry) => registry.register(&machine, &user, elevation_available, sender),
         Err(_) => (0, None),
     };
     if superseded.is_some()
@@ -640,7 +671,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         let _ = store.record_audit(
             "",
             &machine,
-            "",
+            &user,
             false,
             "Executor channel reconnect superseded previous connection.",
             "channel-reconnect",
@@ -716,7 +747,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         }
     }
     if let Ok(mut registry) = state.channel_registry.lock() {
-        registry.unregister(&machine, generation);
+        registry.unregister(&machine, &user, generation);
     }
 }
 
