@@ -12,6 +12,8 @@
   - A code change is incomplete while `.llms/` still describes the previous behavior
   - Refactors update module, file, dependency, and data-flow items even when external behavior is unchanged
   - Tests are described with the behavior they verify
+  - Before opening or amending a pull request, re-read `.llms/` on current `main` and re-apply every applicable rule to the change
+  - Official methods come first: libc/`nix` over `/proc` parsing or process spawning
 - Files
   - `architecture.md` describes components, trust boundaries, storage, and deployment shape
   - `protocol.md` describes credentials, token format, signatures, claims, and verification policy

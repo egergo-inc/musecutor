@@ -253,7 +253,7 @@
   - Public hostname is `undecided` (#2)
   - SWAG or reverse-proxy configuration is `undecided` (#19)
   - TLS hybrid key-exchange support at the terminator is unverified (#19)
-  - Executor runs as host systemd service user `musecutor`
+  - Executor identity is `(machine, user)`; each instance runs as the user it executes as, with its own Noise key, state, and audit log (coordinator routing by identity is #195)
   - Root helper runs as host systemd service
   - Executor audit log is append-only JSON lines with fsync
   - Executor audit-log retention is `undecided` (#13)
@@ -266,12 +266,18 @@
   - Command working directory comes from the spec or executor default
   - Command stdin is null; interactive stdin is `undecided` (#14)
   - Command timeout defaults to 120 seconds, capped at 3600, kill on expiry
-  - Sudo mechanism is a root helper: unprivileged network executor plus tiny no-network root helper over a Unix socket
+  - Sudo mechanism is an optional root helper: network executor running as `claims.user` plus tiny no-network root helper over a Unix socket; helper-drops-for-all is rejected
   - Root helper re-verifies both signatures and proof of possession itself
   - Root helper owns the nonce replay store and authoritative audit log
   - No sudo binary and no stored password; approval with fresh second factor is the authentication
-  - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession
-  - Commands run as `claims.user` by default; only flagged commands run as root
+  - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession, and the flag controls helper use
+  - Unflagged commands run as the executor process user; `claims.user` must equal it or the command is refused before spawn, with no uid/gid switching
+  - Executor startup refuses when `MUSECUTOR_USER` does not resolve to the process uid/gid, read via `getuid`/`getgid`
+  - Hosts without a helper socket refuse `sudo: true` sessions; elevation availability is per executor instance
+  - Helper requires all of: both issuer signatures, proof of possession, fresh nonce, unexpired token, `sudo: true`, elevate flag, and `claims.user` in root-owned `MUSECUTOR_SUDO_ALLOWED_USERS`
+  - A valid approved sudo session for a non-allowlisted user still cannot elevate; empty helper allowlist refuses startup
+  - Executor dispatch forwards exactly the elevate-flagged commands to the root helper socket (`MUSECUTOR_HELPER_SOCKET`); without a socket they are rejected, never run unprivileged
+  - Executor does not consume the nonce or write audit for elevated commands; the helper is authoritative for both
   - First supported host is taipei only; moshke and others later
   - Taipei executor reverse-connects through SWAG like any host
   - Revocation is tested live before a second host is added

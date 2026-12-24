@@ -1,8 +1,13 @@
 //! Root helper: re-verifies elevated commands over Unix socket.
 //!
-//! No network. Owns nonce store and authoritative audit log.
-//! Environment mirrors executor: machine, allowed users, issuer
-//! public keys, audit log, plus `MUSECUTOR_HELPER_SOCKET`.
+//! Optional per host; only elevate-flagged commands reach it.
+//! No network. Owns nonce store and authoritative audit log, and
+//! enforces the root-owned sudo allowlist itself: both issuer
+//! signatures, proof of possession, nonce, expiry, `sudo: true`,
+//! elevate flag, and `claims.user` in
+//! `MUSECUTOR_SUDO_ALLOWED_USERS` are all required. Environment:
+//! machine, sudo allowlist, issuer public keys, audit log, plus
+//! `MUSECUTOR_HELPER_SOCKET`.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -24,18 +29,23 @@ fn main() -> ExitCode {
         eprintln!("MUSECUTOR_MACHINE must be set");
         return ExitCode::FAILURE;
     };
-    let allowed_users: HashSet<String> = std::env::var("MUSECUTOR_ALLOWED_USERS")
+    let sudo_allowed_users: HashSet<String> = std::env::var("MUSECUTOR_SUDO_ALLOWED_USERS")
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect();
-    // Helper only exists for sudo hosts.
+    if sudo_allowed_users.is_empty() {
+        eprintln!("MUSECUTOR_SUDO_ALLOWED_USERS must name at least one user");
+        return ExitCode::FAILURE;
+    }
     let policy = Policy {
         machine,
-        allowed_users,
+        user: None,
+        sudo_allowed_users,
         allow_sudo: true,
+        require_elevate: true,
     };
     let (Ok(kid), Ok(ed_path), Ok(ml_path)) = (
         std::env::var("MUSECUTOR_ISSUER_KID"),
