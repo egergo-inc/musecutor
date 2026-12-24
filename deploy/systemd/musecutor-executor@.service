@@ -1,0 +1,27 @@
+[Unit]
+Description=musecutor executor for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# One instance per (machine, user), running as that user.
+User=%i
+# Full supplementary group set, just like the real user (decided
+# 2026-12-24): User= initializes it from the group database;
+# SupplementaryGroups only extends it, here for helper-socket access.
+SupplementaryGroups=musecutor
+EnvironmentFile=/etc/musecutor/executor-%i.env
+ExecStart=/usr/local/bin/musecutor-executor
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+# Real filesystem access as %i (decided 2026-12-24): no
+# ProtectSystem/ProtectHome here; the root helper keeps its hardening.
+PrivateTmp=true
+StateDirectory=musecutor-%i
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/musecutor-%i
+
+[Install]
+WantedBy=multi-user.target

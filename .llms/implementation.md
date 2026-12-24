@@ -52,7 +52,10 @@
   - Channel reconnect supersede is audit-logged server-side
   - Channel frame priority is control, then result, then dispatch
   - Command route dispatches over channel first, HTTP forwarding transitional
-  - Executor and root-helper systemd units live in deploy/systemd
+  - Executor template unit `musecutor-executor@<user>.service` and root-helper unit live in deploy/systemd; per-instance env, state, Noise key, and audit paths
+  - Executor unit has no `ProtectSystem`/`ProtectHome`: commands get the instance user's real filesystem access (decided 2026-12-24); root-helper unit keeps `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateNetwork=true`
+  - Executor instance gets the user's full supplementary group set, just like the real user (decided 2026-12-24): `User=` initializes it from the group database, `SupplementaryGroups=musecutor` only extends it for helper-socket access
+  - If the instance user is in the `docker` group, commands are root-equivalent on that host; accepted until the membership is removed
   - Channel keygen writes private key 0600 and prints public hex for pinning
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
   - Noise frames cap plaintext at 32 KiB
