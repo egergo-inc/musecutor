@@ -1,5 +1,7 @@
+use std::time::{Duration, Instant};
+
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
-use musecutor_protocol::pop::{ProofOfPossession, verify_pop};
+use musecutor_protocol::pop::{NonceStore, ProofOfPossession, verify_pop};
 use musecutor_protocol::types::Claims;
 
 use crate::{POP_MAX_AGE_SECS, ServerError, Store};
@@ -16,6 +18,40 @@ pub struct CommandRequest<'a> {
     pub path: &'a str,
     /// Exact request body.
     pub body: &'a [u8],
+}
+
+/// Stage durations for one command verification, for timing logs.
+///
+/// Durations only: never token, proof, purpose, or command
+/// material. `proof_verify` includes `nonce`, which is also
+/// reported separately as its subset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommandTiming {
+    /// Both issuer signatures over the capability token.
+    pub token_verify: Duration,
+    /// Registry record lookup and exact claim matching.
+    pub registry: Duration,
+    /// Proof-of-possession verification, nonce included.
+    pub proof_verify: Duration,
+    /// Nonce check-and-record inside proof verification.
+    pub nonce: Duration,
+}
+
+/// Nonce store wrapper that records how long the inner
+/// check-and-record took, so it can be split out of proof
+/// verification timing.
+struct TimedNonceStore<'a> {
+    inner: crate::StoreNonceStore<'a>,
+    elapsed: Duration,
+}
+
+impl NonceStore for TimedNonceStore<'_> {
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool {
+        let started = Instant::now();
+        let recorded = self.inner.check_and_record(jti, nonce);
+        self.elapsed += started.elapsed();
+        recorded
+    }
 }
 
 /// Verify one command request end to end at the proxy.
@@ -35,6 +71,19 @@ pub fn verify_command(
     request: &CommandRequest<'_>,
     now: i64,
 ) -> Result<Claims, ServerError> {
+    verify_command_timed(store, issuer, request, now).0
+}
+
+/// [`verify_command`] plus per-stage durations for timing logs.
+///
+/// The timing is returned on failure too, with stages that were
+/// never reached left at zero.
+pub fn verify_command_timed(
+    store: &mut Store,
+    issuer: &IssuerVerifyingKey,
+    request: &CommandRequest<'_>,
+    now: i64,
+) -> (Result<Claims, ServerError>, CommandTiming) {
     let (token, proof, method, path, body) = (
         request.token,
         request.proof,
@@ -42,17 +91,32 @@ pub fn verify_command(
         request.path,
         request.body,
     );
-    let claims = verify_claims(issuer, token).map_err(|_| ServerError::Unauthorized)?;
+    let mut timing = CommandTiming::default();
+    let started = Instant::now();
+    let Ok(claims) = verify_claims(issuer, token) else {
+        timing.token_verify = started.elapsed();
+        return (Err(ServerError::Unauthorized), timing);
+    };
+    timing.token_verify = started.elapsed();
     if now >= claims.exp
         || proof.payload.jti != claims.jti
         || proof.payload.method != method
         || proof.payload.path != path
     {
-        return Err(ServerError::Unauthorized);
+        return (Err(ServerError::Unauthorized), timing);
     }
-    let record = store
-        .registry_record(&claims.jti)?
-        .ok_or(ServerError::Unauthorized)?;
+    let started = Instant::now();
+    let record = match store.registry_record(&claims.jti) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            timing.registry = started.elapsed();
+            return (Err(ServerError::Unauthorized), timing);
+        }
+        Err(err) => {
+            timing.registry = started.elapsed();
+            return (Err(err), timing);
+        }
+    };
     if record.status != "active"
         || record.machine != claims.scope.machine
         || record.user != claims.scope.user
@@ -60,24 +124,40 @@ pub fn verify_command(
         || record.cnf_thumbprint != claims.cnf.hybrid_thumbprint
         || record.expires_at != claims.exp
     {
-        return Err(ServerError::Unauthorized);
+        timing.registry = started.elapsed();
+        return (Err(ServerError::Unauthorized), timing);
     }
-    let session_key =
+    let Some(session_key) =
         crate::session_verifying_key(&record.ed25519_public_key, &record.ml_dsa_65_public_key)
-            .ok_or(ServerError::Unauthorized)?;
+    else {
+        timing.registry = started.elapsed();
+        return (Err(ServerError::Unauthorized), timing);
+    };
     if session_key.public_key().thumbprint().to_base64url() != claims.cnf.hybrid_thumbprint {
-        return Err(ServerError::Unauthorized);
+        timing.registry = started.elapsed();
+        return (Err(ServerError::Unauthorized), timing);
     }
-    verify_pop(
+    timing.registry = started.elapsed();
+    let mut nonce_store = TimedNonceStore {
+        inner: crate::StoreNonceStore { store },
+        elapsed: Duration::ZERO,
+    };
+    let started = Instant::now();
+    let verified = verify_pop(
         &session_key,
         proof,
         body,
         now,
         POP_MAX_AGE_SECS,
-        &mut crate::StoreNonceStore { store },
-    )
-    .map_err(|_| ServerError::Unauthorized)?;
-    Ok(claims)
+        &mut nonce_store,
+    );
+    timing.proof_verify = started.elapsed();
+    timing.nonce = nonce_store.elapsed;
+    if verified.is_ok() {
+        (Ok(claims), timing)
+    } else {
+        (Err(ServerError::Unauthorized), timing)
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +432,53 @@ mod tests {
                 .unwrap();
         }
         assert!(attempt(&mut store, &token, &jti, 60, NOW).is_ok());
+    }
+
+    #[test]
+    fn timed_verification_reports_stage_durations() {
+        let (mut store, jti, token) = approved();
+        let body = br#"{"argv":["true"]}"#;
+        let proof = sign_pop(
+            &session(),
+            &jti,
+            "POST",
+            "/v1/commands",
+            body,
+            NOW,
+            &[80; 16],
+            "Check the host is alive.",
+        )
+        .unwrap();
+        let (result, timing) = verify_command_timed(
+            &mut store,
+            &issuer().verifying_key(),
+            &CommandRequest {
+                token: &token,
+                proof: &proof,
+                method: "POST",
+                path: "/v1/commands",
+                body,
+            },
+            NOW,
+        );
+        assert!(result.is_ok());
+        // Nonce recording is a subset of proof verification, and a
+        // replay failure still reports the stages it reached.
+        assert!(timing.proof_verify >= timing.nonce);
+        let (replay, replay_timing) = verify_command_timed(
+            &mut store,
+            &issuer().verifying_key(),
+            &CommandRequest {
+                token: &token,
+                proof: &proof,
+                method: "POST",
+                path: "/v1/commands",
+                body,
+            },
+            NOW,
+        );
+        assert!(replay.is_err());
+        assert!(replay_timing.proof_verify >= replay_timing.nonce);
     }
 
     #[test]
