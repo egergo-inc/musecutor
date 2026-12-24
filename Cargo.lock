@@ -1782,6 +1782,7 @@ dependencies = [
  "axum",
  "axum_csrf",
  "base64ct",
+ "clap",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "minijinja",
