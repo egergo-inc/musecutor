@@ -28,6 +28,17 @@ pub struct DialOutConfig {
     pub issuer: std::sync::Arc<musecutor_protocol::jws::IssuerVerifyingKey>,
     /// Audit log path.
     pub audit_log: std::sync::Arc<std::path::PathBuf>,
+    /// Root-helper Unix socket; required for elevated commands.
+    pub helper_socket: Option<std::path::PathBuf>,
+}
+
+/// Whether a dispatched request must go to the root helper:
+/// exactly when its proof of possession flags elevation. The
+/// helper re-verifies everything; the executor does not consume
+/// the nonce or audit elevated commands itself.
+#[must_use]
+pub fn needs_helper(request: &musecutor_protocol::channel::CommandRequest) -> bool {
+    request.proof.payload.elevate
 }
 
 /// Run the dial-out loop forever.
@@ -116,14 +127,22 @@ async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                match crate::handle_command(
-                    &config.policy,
-                    &config.issuer,
-                    &config.audit_log,
-                    &request,
-                    now,
-                    &mut nonces,
-                ) {
+                let handled = if needs_helper(&request) {
+                    match &config.helper_socket {
+                        Some(socket) => crate::helper_client::forward_elevated(socket, &request),
+                        None => Err(crate::ExecutorError::Policy),
+                    }
+                } else {
+                    crate::handle_command(
+                        &config.policy,
+                        &config.issuer,
+                        &config.audit_log,
+                        &request,
+                        now,
+                        &mut nonces,
+                    )
+                };
+                match handled {
                     Ok((response, audit)) => {
                         buffer.store(
                             &command_id,
@@ -191,5 +210,28 @@ async fn recv_frame(
             Some(Ok(_)) => {}
             _ => return Err("connection closed".to_owned()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_helper;
+
+    #[test]
+    fn elevation_flag_routes_to_helper() {
+        let mut request: musecutor_protocol::channel::CommandRequest =
+            serde_json::from_value(serde_json::json!({
+                "token": "t",
+                "session_ed25519_public_key": "AA",
+                "session_ml_dsa_65_public_key": "AA",
+                "proof": {"payload": {"jti": "j", "method": "POST", "path": "/v1/commands",
+                    "body_sha384": "AA", "iat": 0, "nonce": "AA", "purpose": "p"},
+                    "ed25519_signature": "AA", "ml_dsa_65_signature": "AA"},
+                "command": {"argv": ["true"]}
+            }))
+            .unwrap();
+        assert!(!needs_helper(&request));
+        request.proof.payload.elevate = true;
+        assert!(needs_helper(&request));
     }
 }

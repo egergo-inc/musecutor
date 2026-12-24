@@ -4,7 +4,8 @@
 //! `MUSECUTOR_ALLOWED_USERS`, `MUSECUTOR_ALLOW_SUDO`,
 //! issuer public key files, `MUSECUTOR_AUDIT_LOG`,
 //! `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`,
-//! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`.
+//! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, optional
+//! `MUSECUTOR_HELPER_SOCKET` (required for elevated commands).
 
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
         policy: Arc::new(policy),
         issuer: Arc::new(issuer),
         audit_log: Arc::new(std::path::PathBuf::from(audit_log)),
+        helper_socket: std::env::var_os("MUSECUTOR_HELPER_SOCKET").map(std::path::PathBuf::from),
     };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
