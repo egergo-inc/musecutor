@@ -101,8 +101,14 @@
   - Privilege switching and streaming output are tracked by issue #14
   - Router is axum
   - No global body limit or request timeout: file transfer and long commands need streaming
-  - UI sessions use `tower-sessions` middleware when UI routes land
-  - CSRF uses `axum_csrf` double-submit protection when UI routes land
+  - UI sessions currently use the in-house in-memory `Sessions` store; `tower-sessions` adoption is planned, not done (#9)
+  - CSRF currently uses per-session tokens checked in constant time on every UI POST, logout included; `axum_csrf` adoption is planned, not done (#9)
+  - Checked 2026-12-24: `tower-sessions` 0.15.0 and `axum_csrf` 0.12.0 both resolve against axum 0.8.9 in a scratch crate
+  - Adoption cost is dependency surface: the scratch resolve pulled tower-cookies and session-store crates; pin exact versions and re-run cargo audit in the adoption PR
+  - Adoption must preserve cookie flags Secure, HttpOnly, SameSite=Lax, Path=/ui and the short session TTL
+  - Adoption must preserve admins-only session creation and fresh-second-factor check for sudo approval; principal data moves into the session record
+  - `axum_csrf` double-submit would replace per-session CSRF tokens; forms keep a hidden field either way, so templates change only in field name/value source
+  - Migration order: tower-sessions MemoryStore behind existing handlers first, axum_csrf second, each its own PR with the UI tests kept green
   - Server core cannot mint tokens or assert approval
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
