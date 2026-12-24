@@ -12,8 +12,6 @@
   - #181 remainder: implement chunk dedup by stream byte offset and file offset in the #68/#58 wiring (offset-tagged stream frame types landed; no dedup consumer yet)
   - #68 remainder: wire streaming end to end — dial-out dispatch, cancel, stream ack and resume from acknowledged offset, coordinator incremental relay over chunked HTTP, client incremental receive, audit byte-count/hash recording, and deletion of the captured-output Result path
   - #58 remainder: transfer routes and channel frames, executor temp-write/hash-check/rename, download streaming with size/hash trailer, client transport, resume by transfer ID and offset, local policy limits, and transfer audit (signed manifest types landed; semantics decided Dec 24, recorded on issue)
-  - #227 start-session writes 0600 session file with seeds, prints metadata only
-  - #225 record no-idle-timeout and no-audit-retention decisions in spec
   - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)
   - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
   - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
