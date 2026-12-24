@@ -39,7 +39,7 @@
   - Approval UI OIDC is enabled only when issuer, client id, and redirect URI are all set, as before
   - Unreadable or wrong-length channel private key file disables the channel key, as before
   - Server binary tests verify secret flags are rejected without echoing values, malformed hash errors do not echo the value, help hides secret flags and environment values, list flags trim entries, and positional arguments are rejected
-  - Client binary configuration is one clap derive struct in `crates/client/src/main.rs`; root helper clap adoption is the #230 remainder in `plan.md`
+  - Client binary configuration is one clap derive struct in `crates/client/src/main.rs`
   - `musecutor-keygen` argument parsing is unchanged by the server clap adoption
   - Process hardening and supervision are external to this repo; requirements are stated in `architecture.md`
   - Approval UI core lives in `musecutor_server::ui`
@@ -205,7 +205,10 @@
   - Client bearer value is environment-only (`MUSECUTOR_BEARER_TOKEN`): hidden flag, `hide_env_values`, and parsing rejects a command-line source without echoing the value, as with server secrets
   - Client subcommands keep their shapes: `start-session <machine> <user> [--sudo] [--ttl SECS] --session-file <path> <purpose...>` and `run-command <session.json> <purpose...> -- <argv...>`
   - Client config tests verify both subcommand shapes including argv flags after `--`, missing session-file/purpose rejection, bearer-on-command-line rejection without echo, and help hiding the bearer flag
-  - Root helper still parses configuration manually; its clap conversion is the #230 remainder in `plan.md`
+  - Root helper configuration is one clap derive struct in `crates/executor/src/bin/musecutor-root-helper.rs`; CLI flag overrides environment variable overrides default (#230)
+  - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`
+  - Root helper audit log defaults to `musecutor-audit.jsonl` and socket to `/run/musecutor/helper.sock`; empty sudo allowlist still refuses startup
+  - Root helper configuration carries no secret values: issuer keys are public and only paths are configured, so no helper field is env-only or `hide_env_values`
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a library crate plus a binary for the agent-VM client
