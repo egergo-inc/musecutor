@@ -10,10 +10,11 @@
 //! `MUSECUTOR_HELPER_SOCKET`.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use musecutor_executor::helper_loop::{HelperLoop, HelperLoopConfig};
 use musecutor_executor::{Policy, handle_command, issuer_verifying_key};
 use musecutor_protocol::helper::{HelperReply, HelperRequest};
 use musecutor_protocol::pop::MemoryNonceStore;
@@ -74,34 +75,34 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut nonces = MemoryNonceStore::default();
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let mut reader = BufReader::new(match stream.try_clone() {
-            Ok(clone) => clone,
-            Err(_) => continue,
-        });
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<HelperRequest>(&line) {
-            Ok(HelperRequest::Ping) => HelperReply::Pong,
-            Ok(HelperRequest::Execute { request }) => {
-                match handle_command(&policy, &issuer, &audit_log, &request, now(), &mut nonces) {
-                    Ok((response, audit)) => HelperReply::Done { response, audit },
-                    Err(_) => HelperReply::Rejected {
-                        reason: "rejected".to_owned(),
-                    },
+    // Synchronous poll(2) loop, no runtime (#223): pending
+    // clients are read without blocking each other, completed
+    // requests execute sequentially.
+    let Ok(mut helper) =
+        HelperLoop::new(
+            listener,
+            HelperLoopConfig::default(),
+            |request| match request {
+                HelperRequest::Ping => HelperReply::Pong,
+                HelperRequest::Execute { request } => {
+                    match handle_command(&policy, &issuer, &audit_log, &request, now(), &mut nonces)
+                    {
+                        Ok((response, audit)) => HelperReply::Done { response, audit },
+                        Err(_) => HelperReply::Rejected {
+                            reason: "rejected".to_owned(),
+                        },
+                    }
                 }
-            }
-            Err(_) => HelperReply::Rejected {
-                reason: "malformed".to_owned(),
             },
-        };
-        let mut writer = stream;
-        if let Ok(json) = serde_json::to_string(&reply) {
-            let _ = writeln!(writer, "{json}");
+        )
+    else {
+        eprintln!("cannot set helper socket nonblocking");
+        return ExitCode::FAILURE;
+    };
+    loop {
+        if helper.step(Duration::from_secs(1)).is_err() {
+            eprintln!("helper poll loop failed");
+            return ExitCode::FAILURE;
         }
     }
-    ExitCode::SUCCESS
 }
