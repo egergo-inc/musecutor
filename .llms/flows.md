@@ -82,7 +82,8 @@
   - Executor verifies proof freshness
   - Executor verifies body hash matches the received body
   - Executor enforces local policy
-  - Executor may refuse sudo sessions outright
+  - Executor instance refuses commands whose `claims.user` differs from its process user
+  - Instance without a root helper refuses sudo sessions outright; helper enforces its root-owned sudo allowlist on elevate-flagged commands
   - Executor executes the command
   - Executor writes command to audit log
   - Executor writes purpose to audit log

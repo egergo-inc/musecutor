@@ -36,12 +36,13 @@
   - Channel is Noise XK inside `wss://` WebSocket through the reverse proxy
   - Raw X25519 static keys are pinned directly; no certificates, no CA
   - Executor pins coordinator static key plus a backup pin
-  - Coordinator allowlist maps machine to executor static key, learned encrypted in the XK handshake
+  - Executor identity is `(machine, user)`; two users on one host are two instances with separate Noise keys, state, and audit logs
+  - Coordinator allowlist currently maps machine to executor static key, learned encrypted in the XK handshake; per-instance `(machine, user)` allowlist, registry, hello capabilities, and routing are planned (#195)
   - Revocation deletes a pin; rotation is add-new, overlap, remove-old
   - Noise runs end to end through the proxy; outer TLS is a deployment and PQ-confidentiality layer only
   - Channel is identity only, never authorization
   - Executor re-verifies JWT, proof of possession, nonce, and expiry on every command
-  - One live connection per machine; reconnect supersedes and is audit-logged
+  - One live connection per machine currently; one per `(machine, user)` instance is planned (#195), reconnect supersedes and is audit-logged
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
   - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
