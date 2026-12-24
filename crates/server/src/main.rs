@@ -329,6 +329,7 @@ async fn main() {
         pending_results: Arc::new(Mutex::new(
             musecutor_server::pending_results::PendingResults::default(),
         )),
+        pending_streams: Arc::new(musecutor_server::pending_streams::PendingStreams::default()),
         trusted_proxies: Arc::new(
             musecutor_server::client_ip::TrustedProxies::parse(&args.trusted_proxies)
                 .expect("parse MUSECUTOR_TRUSTED_PROXIES"),

@@ -12,8 +12,10 @@
 //! decided backpressure rule; the HTTP relay draining the
 //! queue is what ultimately unblocks the executor.
 //!
-//! This registry is not wired into the channel handler or
-//! the command route yet; that wiring is the #68 remainder.
+//! The channel handler offers stream and stream-final
+//! frames to this registry and answers with stream acks
+//! (#181); registering relays from the command route and
+//! draining them over chunked HTTP is the #68 remainder.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

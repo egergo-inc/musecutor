@@ -96,7 +96,8 @@
   - Chunk dedup by stream byte offset is consumed by the coordinator pending-stream relay registry (#181); file-offset dedup remains tracked by #181 with #58
   - A resent result for an already-recorded `command_id` does not duplicate the audit entry; Ack is sent either way
   - Channel frame types include stream chunks, stream finals, cancel, stream acks, and file chunks
-  - Server channel handler ignores stream, stream-final, cancel, stream-ack, and file frames; the pending-stream relay registry exists but is not wired into it yet
+  - Server channel handler offers stream and stream-final frames to the pending-stream relay registry and answers queued, duplicate, gap, and malformed chunks with a stream ack at the receiver state (#181); unknown commands are never acknowledged, a gone relay consumer answers with cancel, and the final frame records audit (deduped by `command_id`) and is answered with the result ack
+  - Server channel handler still ignores cancel, stream-ack, and file frames, and no route registers a relay yet, so streamed frames for unregistered commands are dropped unacknowledged
   - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
   - Channel reconnect supersede is audit-logged server-side
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
@@ -159,6 +160,7 @@
   - Relay consumer disappearance removes the entry and reports receiver-gone so the caller can cancel on the executor; explicit cancel drops the entry and closes the queue without a final event
   - Protocol `StreamReceiver::classify` reports the chunk outcome without advancing state, so the relay can answer duplicates and gaps without queue space and accept only after reserving it
   - Relay tests verify per-stream dedup/gap/malformed acknowledgement offsets, unknown-command refusal, final completeness and loss declaration, full-queue suspension until drained, duplicate answering while full, and receiver-gone/cancel cleanup
+  - Channel-handler stream test verifies a queued chunk and its duplicate are both stream-acknowledged at the advanced offset with one relayed event, unknown commands get no acknowledgement, and the final frame relays complete and is acked
   - Executor dial-out loop still uses captured-output execution, not the streaming handler; wiring it is the #68/#223 remainder
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
