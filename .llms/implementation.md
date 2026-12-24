@@ -68,7 +68,9 @@
   - Pinned snow version had a Trail of Bits audit in 2024-03, per upstream README (#150)
   - Runtime image is debian:trixie-slim matching the build image glibc
   - CI audits dependencies with cargo-audit
-  - Security review checklist recorded, not yet performed
+  - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
+  - Buffered execution drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`), the mechanism std uses internally for two pipes; output beyond the pipe buffer does not deadlock
+  - `mio` (event-loop reactor for many fds) and `tokio::process` (async runtime conversion) were rejected for two synchronous pipes; std exposes no public select/poll for child pipes
   - README summarizes design and components
   - UI pages share navigation and logout
   - Client builds file upload chunks
