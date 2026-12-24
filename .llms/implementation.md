@@ -99,7 +99,8 @@
   - Executor priority writer drains the outbound queue into a protocol `PriorityQueue` backlog after every send and writes the soonest frame: control first, then stream chunks, results and stream finals, dispatch, file chunks, FIFO within a class; a frame already being written is never preempted and nothing is dropped, producers backpressure on the bounded queue
   - Hello, welcome, and the unacked-result resend are direct writes before the socket split, with the dial-out task the only writer by construction
   - Priority queue tests verify lowest-priority-first with FIFO within a class and reopening a drained class; executor writer test verifies a backlog of result, stream chunk, and pongs drains as pongs, stream, result
-  - Server channel pump does not use the protocol priority helper yet; its dispatch queue is FIFO
+  - Server channel pump holds outbound frames in a protocol `PriorityQueue` backlog mirroring the executor writer: dispatch drains into it before each write and re-drains after every send, so control arriving mid-write jumps queued bulk; pong and result ack queue through the same backlog instead of writing inline; a frame already being written is never preempted
+  - Test `dispatch_drain_orders_control_before_bulk` verifies a bulk-first dispatch backlog drains as cancel, ping, stream chunk
   - Command route dispatches only over the channel; there is no HTTP forwarding to executors
   - Channel keygen writes private key 0600 and prints public hex for pinning
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
@@ -125,7 +126,7 @@
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
   - Buffered execution (the captured-output path still used by dial-out and the root helper) drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`); output beyond the pipe buffer does not deadlock
-  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, and executor priority writer are done; server-side priority writer, streaming dispatch wiring, and transfer IO remain
+  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, and executor and server priority writers are done; streaming dispatch wiring and transfer IO remain
   - README summarizes design and components
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
