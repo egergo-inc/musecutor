@@ -319,6 +319,14 @@ fn csrf_ok(token: &CsrfToken, presented: &str) -> bool {
     token.verify(presented).is_ok()
 }
 
+/// Unauthenticated UI requests go to the login route, which
+/// starts the OIDC flow, instead of a plain 401 body a browser
+/// cannot act on. `Redirect::to` is 303 See Other, so a POST
+/// becomes a GET on `/ui/login`.
+fn login_redirect() -> Response {
+    axum::response::Redirect::to("/ui/login").into_response()
+}
+
 async fn ui_request_page(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
@@ -326,7 +334,7 @@ async fn ui_request_page(
     csrf: CsrfToken,
 ) -> Response {
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
@@ -362,7 +370,7 @@ async fn ui_approve(
     Form(form): Form<ApproveForm>,
 ) -> Response {
     let Some(session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
@@ -418,7 +426,7 @@ async fn ui_deny(
     Form(form): Form<DenyForm>,
 ) -> Response {
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
@@ -518,7 +526,7 @@ async fn ui_logout(
     // Logout is state-changing: require the CSRF token like
     // every other UI POST.
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
@@ -535,7 +543,7 @@ async fn ui_pending(
     csrf: CsrfToken,
 ) -> Response {
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
@@ -559,7 +567,7 @@ async fn ui_sessions(
     csrf: CsrfToken,
 ) -> Response {
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     let Ok(store) = state.store.lock() else {
         return error_response(ServerError::Store);
@@ -590,7 +598,7 @@ async fn ui_revoke(
     Form(form): Form<RevokeForm>,
 ) -> Response {
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf_token) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
@@ -610,7 +618,7 @@ async fn ui_audit(
     csrf: CsrfToken,
 ) -> Response {
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+        return login_redirect();
     };
     let Ok(store) = state.store.lock() else {
         return error_response(ServerError::Store);
@@ -1074,6 +1082,52 @@ pub(crate) mod tests {
             .await,
             StatusCode::SEE_OTHER
         );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_ui_routes_redirect_to_login() {
+        let app = router(test_state(tower_sessions::MemoryStore::default()));
+        for path in [
+            "/ui/pending",
+            "/ui/sessions",
+            "/ui/audit",
+            "/ui/requests/some-request",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                "/ui/login",
+                "{path}"
+            );
+        }
+        for (path, form) in [
+            ("/ui/logout", "csrf=x"),
+            ("/ui/requests/some-request/approve", "csrf=x&ttl_secs=60"),
+            ("/ui/requests/some-request/deny", "csrf=x"),
+            ("/ui/sessions/some-jti/revoke", "csrf_token=x"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                "/ui/login",
+                "{path}"
+            );
+        }
     }
 
     fn test_state(session_store: tower_sessions::MemoryStore) -> AppState {

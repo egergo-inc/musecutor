@@ -190,6 +190,7 @@
   - Client transport attaches the bearer credential only to create and poll
   - Issuer signing key loads from seed files named in the environment
   - Approval UI page, approve, deny, pending, sessions, audit, revoke, and logout routes require the session cookie
+  - Unauthenticated requests to those UI routes redirect with 303 See Other to `/ui/login`, which starts the OIDC flow, instead of returning a plain 401 body; a test verifies the redirect on every UI page and POST route (#262)
   - Login and callback routes do not require an existing session cookie
   - Executor execution is argv-form with a timeout cap; the wired path still captures output, and the library streaming core streams it
   - Privilege elevation is implemented by the optional root helper; the executor itself never switches uid/gid
