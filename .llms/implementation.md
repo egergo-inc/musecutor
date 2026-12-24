@@ -373,6 +373,10 @@
   - External vault substitution is intended to swap the surrogate for the real token only on approved egress to the registered public host
   - External vault substitution is intended to require HTTPS with a publicly trusted certificate
   - Honoring `HTTPS_PROXY` is an external egress requirement; the client transport sets no explicit proxy configuration
+  - Client transport TLS roots are the webpki (Mozilla) roots from `webpki-root-certs` 1.0.12 plus every PEM certificate in the file named by `SSL_CERT_FILE` when set and non-empty, so a TLS-intercepting egress proxy CA distributed through `SSL_CERT_FILE` is trusted in addition to, never instead of, the webpki roots
+  - An unreadable or certificate-free `SSL_CERT_FILE` fails the client transport loudly with the path and cause; there is no silent fallback to webpki-only roots
+  - Client transport errors preserve the underlying cause: non-success HTTP status with the server error body, or the TLS/IO error text, surfaced by `start-session`, poll, and `run-command` instead of a bare failure line, never containing bearer or token material
+  - Client root-certificate tests verify the webpki-only count, that a PEM file adds its certificates on top of the webpki set, and that a certificate-free file is an error
   - Client transport disables redirects
   - Bearer value attaches only to session-request create calls
   - Bearer value attaches only to session-request poll calls

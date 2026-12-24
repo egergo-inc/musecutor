@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 /// Why client construction failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClientError {
     /// Random generation failed.
     Random,
@@ -24,7 +24,25 @@ pub enum ClientError {
     Serialize,
     /// Session-file I/O failed, or its permissions are too open.
     Io,
+    /// Transport or HTTP failure, with the underlying cause
+    /// (HTTP status, TLS, or I/O) preserved for the operator.
+    /// Never contains bearer or token material.
+    Transport(String),
 }
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Random => write!(f, "random generation failed"),
+            Self::Invalid => write!(f, "invalid input"),
+            Self::Serialize => write!(f, "serialization failed"),
+            Self::Io => write!(f, "session-file I/O failed"),
+            Self::Transport(cause) => write!(f, "{cause}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
 
 /// One ephemeral session: hybrid keypair plus request identifier.
 /// The seeds live in this process and, after approval, in the
@@ -574,6 +592,36 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn root_certificates_add_ssl_cert_file_to_webpki() {
+        use base64ct::{Base64, Encoding as _};
+        let webpki = Transport::root_certificates(None).unwrap();
+        assert_eq!(webpki.len(), webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+
+        // Re-encode one webpki root as PEM, standing in for an
+        // egress-proxy CA bundle named by SSL_CERT_FILE.
+        let der = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let encoded = Base64::encode_string(der);
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        let path = temp_session_path("ssl-cert-file");
+        std::fs::write(&path, &pem).unwrap();
+        let combined = Transport::root_certificates(Some(&path)).unwrap();
+        assert_eq!(combined.len(), webpki.len() + 1);
+        std::fs::remove_file(&path).unwrap();
+
+        // A certificate-free file is a loud error, not a fallback.
+        std::fs::write(&path, "not a pem file\n").unwrap();
+        assert!(matches!(
+            Transport::root_certificates(Some(&path)),
+            Err(ClientError::Transport(_))
+        ));
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 /// HTTP transport to the coordinator server. The bearer credential is
@@ -598,41 +646,127 @@ pub struct PollOutcome {
 }
 
 impl Transport {
-    fn agent() -> ureq::Agent {
-        ureq::Agent::config_builder()
+    /// Root certificates for TLS: the webpki (Mozilla) roots,
+    /// plus every PEM certificate in the file named by
+    /// `SSL_CERT_FILE` when that variable is set and non-empty.
+    /// A TLS-intercepting egress proxy presents certificates
+    /// signed by its own CA, distributed exactly through
+    /// `SSL_CERT_FILE`; trusting it in addition to (never
+    /// instead of) the webpki roots keeps both the proxied and
+    /// the direct route working. An unreadable or
+    /// certificate-free `SSL_CERT_FILE` is a loud error, not a
+    /// silent fallback.
+    fn root_certs() -> Result<ureq::tls::RootCerts, ClientError> {
+        let extra = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty());
+        let certs = Self::root_certificates(extra.as_deref().map(std::path::Path::new))?;
+        Ok(ureq::tls::RootCerts::new_with_certs(&certs))
+    }
+
+    fn root_certificates(
+        ssl_cert_file: Option<&std::path::Path>,
+    ) -> Result<Vec<ureq::tls::Certificate<'static>>, ClientError> {
+        use ureq::tls::{Certificate, PemItem};
+        let mut certs: Vec<Certificate<'static>> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|der| Certificate::from_der(der.as_ref()).to_owned())
+            .collect();
+        if let Some(path) = ssl_cert_file {
+            let pem = std::fs::read(path).map_err(|e| {
+                ClientError::Transport(format!("SSL_CERT_FILE {}: {e}", path.display()))
+            })?;
+            let mut added = 0_usize;
+            for item in ureq::tls::parse_pem(&pem) {
+                match item {
+                    Ok(PemItem::Certificate(cert)) => {
+                        certs.push(cert);
+                        added += 1;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(ClientError::Transport(format!(
+                            "SSL_CERT_FILE {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            if added == 0 {
+                return Err(ClientError::Transport(format!(
+                    "SSL_CERT_FILE {}: no PEM certificates",
+                    path.display()
+                )));
+            }
+        }
+        Ok(certs)
+    }
+
+    fn agent() -> Result<ureq::Agent, ClientError> {
+        Ok(ureq::Agent::config_builder()
             .max_redirects(0)
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(Self::root_certs()?)
+                    .build(),
+            )
             .build()
-            .new_agent()
+            .new_agent())
+    }
+
+    /// POST JSON and decode the JSON response. Non-success
+    /// status is an error carrying the status and the response
+    /// body (the server's error object), so a 401/403/429 is
+    /// distinguishable from a TLS or connection failure.
+    fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: bool,
+        body: &serde_json::Value,
+    ) -> Result<T, ClientError> {
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let mut request = Self::agent()?.post(&url);
+        if bearer {
+            request = request.header("Authorization", &format!("Bearer {}", self.bearer_token));
+        }
+        let mut response = request
+            .send_json(body)
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.body_mut().read_to_string().unwrap_or_default();
+            let text = text.trim();
+            return Err(ClientError::Transport(if text.is_empty() {
+                format!("http status {status}")
+            } else {
+                format!("http status {status}: {text}")
+            }));
+        }
+        response
+            .body_mut()
+            .read_json()
+            .map_err(|e| ClientError::Transport(e.to_string()))
     }
 
     /// Create a session request.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Invalid`] on transport or server error.
+    /// Returns [`ClientError::Transport`] with the HTTP status
+    /// or transport cause on failure.
     pub fn create_request(
         &self,
         request: &SessionRequest,
     ) -> Result<serde_json::Value, ClientError> {
-        let mut response = Self::agent()
-            .post(&format!(
-                "{}/v1/session-requests",
-                self.base_url.trim_end_matches('/')
-            ))
-            .header("Authorization", &format!("Bearer {}", self.bearer_token))
-            .send_json(request)
-            .map_err(|_| ClientError::Invalid)?;
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|_| ClientError::Invalid)
+        let body = serde_json::to_value(request).map_err(|_| ClientError::Serialize)?;
+        self.post_json("/v1/session-requests", true, &body)
     }
 
     /// Poll a session request for approval and the minted token.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Invalid`] on transport or server error.
+    /// Returns [`ClientError::Transport`] with the HTTP status
+    /// or transport cause on failure.
     pub fn poll(
         &self,
         session: &Session,
@@ -640,28 +774,20 @@ impl Transport {
         now: i64,
     ) -> Result<PollOutcome, ClientError> {
         let proof = build_poll_proof(session, purpose, now)?;
-        let url = format!(
-            "{}/v1/session-requests/{}/poll",
-            self.base_url.trim_end_matches('/'),
-            session.request_id
-        );
-        let mut response = Self::agent()
-            .post(&url)
-            .header("Authorization", &format!("Bearer {}", self.bearer_token))
-            .send_json(serde_json::json!({ "proof": proof }))
-            .map_err(|_| ClientError::Invalid)?;
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|_| ClientError::Invalid)
+        self.post_json(
+            &format!("/v1/session-requests/{}/poll", session.request_id),
+            true,
+            &serde_json::json!({ "proof": proof }),
+        )
     }
 
-    /// Send a verified command. No bearer credential on this
+    /// Send a verified command. No bearer token on this
     /// route; the capability token and proof are the authority.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Invalid`] on transport or server error.
+    /// Returns [`ClientError::Transport`] with the HTTP status
+    /// or transport cause on failure.
     pub fn command(
         &self,
         session: &Session,
@@ -673,21 +799,15 @@ impl Transport {
     ) -> Result<serde_json::Value, ClientError> {
         let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
         let proof = build_command_proof(session, jti, &body, purpose, now)?;
-        let mut response = Self::agent()
-            .post(&format!(
-                "{}/v1/commands",
-                self.base_url.trim_end_matches('/')
-            ))
-            .send_json(serde_json::json!({
+        self.post_json(
+            "/v1/commands",
+            false,
+            &serde_json::json!({
                 "token": token,
                 "proof": proof,
                 "command": command,
-            }))
-            .map_err(|_| ClientError::Invalid)?;
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|_| ClientError::Invalid)
+            }),
+        )
     }
 }
 
