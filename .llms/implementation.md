@@ -147,7 +147,9 @@
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
   - Master token is stored only as SHA-384 hash in config
-  - Master-token comparison is constant-time over the hash
+  - Server config takes the master-token hash as exactly 96 hex digits; malformed hash config fails startup
+  - Master-token comparison hashes the presented token, then compares the two 48-byte digests with `subtle` 2.6.1 `ConstantTimeEq`, pinned exactly with default features disabled
+  - Master-token tests verify the correct token is accepted, wrong, near-miss, empty, and whitespace-padded tokens are rejected, and malformed hash-hex config is rejected
   - `crates/executor` is package `musecutor-executor`
   - `musecutor-executor` is a library crate plus binaries for per-host execution
   - Executor binaries are `musecutor-executor`, `musecutor-channel-keygen`, and `musecutor-root-helper`

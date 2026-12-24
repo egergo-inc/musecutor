@@ -17,6 +17,7 @@ use musecutor_protocol::types::{Claims, Cnf, HybridPublicKey, Scope};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
+use subtle::ConstantTimeEq;
 
 /// Default session TTL in seconds.
 pub const DEFAULT_TTL_SECS: i64 = 30 * 60;
@@ -60,14 +61,15 @@ impl Config {
     }
 
     /// Constant-time master-token check against the stored hash.
+    ///
+    /// The presented token is hashed first, so the comparison always
+    /// covers two fixed-length 48-byte digests; `subtle` provides the
+    /// optimization barrier a hand-rolled XOR fold lacks, so the
+    /// compiler cannot turn the compare back into an early exit.
     #[must_use]
     pub fn master_token_ok(&self, presented: &str) -> bool {
         let digest: [u8; 48] = Sha384::digest(presented.as_bytes()).into();
-        let mut diff = 0_u8;
-        for (a, b) in digest.iter().zip(self.master_token_sha384.iter()) {
-            diff |= a ^ b;
-        }
-        diff == 0
+        bool::from(digest.as_slice().ct_eq(self.master_token_sha384.as_slice()))
     }
 }
 
@@ -1054,6 +1056,21 @@ pub(crate) mod tests {
             HashSet::from(["host-b".to_owned()]),
             HashSet::from(["carol".to_owned()]),
         )
+    }
+
+    #[test]
+    fn master_token_ok_accepts_only_the_correct_token() {
+        let config = config();
+        assert!(config.master_token_ok(TOKEN));
+        // Wrong token, near-miss differing in the last character,
+        // empty token, and a token with trailing whitespace all fail.
+        assert!(!config.master_token_ok("wrong"));
+        assert!(!config.master_token_ok("master-token-for-testx"));
+        assert!(!config.master_token_ok(""));
+        assert!(!config.master_token_ok("master-token-for-tests "));
+        // The stored value is the SHA-384 hash, never the token itself.
+        let expected: [u8; 48] = Sha384::digest(TOKEN.as_bytes()).into();
+        assert_eq!(config.master_token_sha384, expected);
     }
 
     #[test]
