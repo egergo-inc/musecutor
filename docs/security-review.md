@@ -29,6 +29,15 @@ landed; re-review before first production use and after #68/#58.
   exact claim matching.
   - Verified by registry tests; revocation is a status flip
     checked on every command at the proxy.
+  - Verified (#221): exact matching rejects each mismatched
+    field (machine, user, sudo, expiry, session-key binding),
+    a validly signed token with no registry record, and
+    tampered registry fields or session keys; commands verify
+    one second before expiry and are rejected at expiry.
+  - Verified (#221): widening, denied, and expired approvals
+    write no record and leave the request pending or terminal;
+    a registry-insert conflict rolls back the approval flip;
+    revocation removes the token from poll and is idempotent.
 - Master token: hash-only storage, constant-time compare, rate
   limit, rotation procedure.
   - Verified in spec and server core; rotation is a single-hash

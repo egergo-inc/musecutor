@@ -67,3 +67,197 @@ fn approve_mints_polls_and_revokes() {
         "revoked"
     );
 }
+
+fn intent(ttl_secs: i64, sudo: bool) -> ApprovalIntent {
+    ApprovalIntent {
+        request_id: "req-1".to_owned(),
+        ttl_secs,
+        sudo,
+    }
+}
+
+fn poll_proof(nonce: u8) -> musecutor_protocol::pop::ProofOfPossession {
+    sign_pop(
+        &session(),
+        "req-1",
+        "POST",
+        "/v1/session-requests/req-1/poll",
+        b"req-1",
+        NOW,
+        &[nonce; 16],
+        "Poll for the approved session token.",
+    )
+    .unwrap()
+}
+
+#[test]
+fn approval_narrows_sudo_and_ttl_in_record_and_claims() {
+    let mut store = Store::in_memory().unwrap();
+    store
+        .create_request(&config(), TOKEN, &request(true, Some(1800)), None, NOW)
+        .unwrap();
+    // Approver turns sudo off and shortens the TTL: both the registry
+    // record and the minted claims must carry the narrowed scope.
+    let (jti, token) = store
+        .approve_and_mint(&intent(600, false), &issuer(), "musecutor", NOW, None)
+        .unwrap();
+    let claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
+    assert!(!claims.scope.sudo);
+    assert_eq!(claims.scope.user, "egergo");
+    assert_eq!(claims.aud, claims.scope.machine);
+    assert_eq!(claims.iat, NOW);
+    assert_eq!(claims.exp, NOW + 600);
+
+    let record = store.registry_record(&jti).unwrap().unwrap();
+    assert_eq!(record.request_id, "req-1");
+    assert_eq!(record.machine, claims.scope.machine);
+    assert_eq!(record.user, claims.scope.user);
+    assert_eq!(record.sudo, claims.scope.sudo);
+    assert_eq!(record.cnf_thumbprint, claims.cnf.hybrid_thumbprint);
+    assert_eq!(record.issued_at, NOW);
+    assert_eq!(record.expires_at, claims.exp);
+    let verifying = session().verifying_key();
+    assert_eq!(record.ed25519_public_key, verifying.ed25519.to_bytes());
+    assert_eq!(
+        record.ml_dsa_65_public_key,
+        verifying.ml_dsa_65.encode().as_slice()
+    );
+}
+
+#[test]
+fn failed_approval_leaves_no_record_and_request_pending() {
+    let mut store = Store::in_memory().unwrap();
+    store
+        .create_request(&config(), TOKEN, &request(false, Some(900)), None, NOW)
+        .unwrap();
+    // Widening sudo, widening TTL, and a non-positive TTL all fail
+    // without writing a registry record or flipping the request.
+    for bad in [intent(900, true), intent(901, false), intent(0, false)] {
+        assert_eq!(
+            store.approve_and_mint(&bad, &issuer(), "musecutor", NOW, None),
+            Err(ServerError::Policy)
+        );
+    }
+    let unknown = ApprovalIntent {
+        request_id: "req-unknown".to_owned(),
+        ttl_secs: 900,
+        sudo: false,
+    };
+    assert_eq!(
+        store.approve_and_mint(&unknown, &issuer(), "musecutor", NOW, None),
+        Err(ServerError::Malformed)
+    );
+    assert_eq!(store.list_sessions(10).unwrap().len(), 0);
+    assert_eq!(
+        store.get_request("req-1", NOW).unwrap().unwrap().status,
+        RequestStatus::Pending
+    );
+    // The request is still approvable exactly once afterwards.
+    store
+        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .unwrap();
+    assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+}
+
+#[test]
+fn denied_and_expired_requests_cannot_be_approved() {
+    let mut denied = Store::in_memory().unwrap();
+    denied
+        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .unwrap();
+    assert!(denied.deny_request("req-1", NOW).unwrap());
+    assert_eq!(
+        denied.approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None),
+        Err(ServerError::Policy)
+    );
+    assert_eq!(denied.list_sessions(10).unwrap().len(), 0);
+
+    let mut expired = Store::in_memory().unwrap();
+    expired
+        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .unwrap();
+    assert_eq!(
+        expired.approve_and_mint(
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW + PENDING_EXPIRY_SECS + 1,
+            None
+        ),
+        Err(ServerError::Policy)
+    );
+    assert_eq!(expired.list_sessions(10).unwrap().len(), 0);
+}
+
+#[test]
+fn approval_rolls_back_when_registry_insert_conflicts() {
+    let mut store = Store::in_memory().unwrap();
+    store
+        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .unwrap();
+    // A pre-existing record for the same request makes the registry
+    // insert fail inside the approval transaction.
+    store
+        .conn
+        .execute(
+            "INSERT INTO approved_sessions
+             (jti, request_id, request_hash, machine, user, sudo,
+              cnf_thumbprint, ed25519_public_key, ml_dsa_65_public_key,
+              token, status, issued_at, expires_at)
+             VALUES ('conflicting-jti', 'req-1', X'00', 'host-b', 'egergo', 0,
+                     'x', X'00', X'00', 'x', 'active', ?1, ?2)",
+            params![NOW, NOW + 900],
+        )
+        .unwrap();
+    assert_eq!(
+        store.approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None),
+        Err(ServerError::Store)
+    );
+    // Atomicity: the request was not flipped to approved and no second
+    // record exists, so approval can be retried once the conflict goes.
+    assert_eq!(
+        store.get_request("req-1", NOW).unwrap().unwrap().status,
+        RequestStatus::Pending
+    );
+    assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+    store
+        .conn
+        .execute(
+            "DELETE FROM approved_sessions WHERE jti = 'conflicting-jti'",
+            [],
+        )
+        .unwrap();
+    let (jti, _token) = store
+        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .unwrap();
+    assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+    assert_eq!(
+        store.get_request("req-1", NOW).unwrap().unwrap().status,
+        RequestStatus::Approved
+    );
+    assert!(store.registry_record(&jti).unwrap().is_some());
+}
+
+#[test]
+fn revoked_session_returns_no_token_on_poll() {
+    let mut store = Store::in_memory().unwrap();
+    store
+        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .unwrap();
+    let (jti, token) = store
+        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .unwrap();
+    let outcome = store
+        .poll_request(&config(), TOKEN, "req-1", &poll_proof(11), NOW)
+        .unwrap();
+    assert_eq!(outcome.token.as_deref(), Some(token.as_str()));
+
+    assert!(store.revoke(&jti).unwrap());
+    let outcome = store
+        .poll_request(&config(), TOKEN, "req-1", &poll_proof(12), NOW)
+        .unwrap();
+    assert_eq!(outcome.token, None);
+    // Revoking again, or an unknown jti, changes nothing.
+    assert!(!store.revoke(&jti).unwrap());
+    assert!(!store.revoke("unknown-jti").unwrap());
+}
