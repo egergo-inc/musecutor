@@ -115,10 +115,17 @@
   - Sessions page lists and revokes approved sessions
   - Executor binary reverse-connects to the coordinator; it serves no `POST /command` listener
   - Verified commands forward over the channel to the `(machine, user)` instance named by the claims
-  - Client `run-command` signs from seeds read from the session file
+  - Client `run-command` signs from seeds read from the session file written by `start-session`, so the two client halves compose through that file alone
   - Callback exchanges the code and verifies the ID token
   - Client library `export_seeds` exports session seeds for later command processes
-  - Client `start-session` printed JSON contains only `request_id` and `token`, not the session seeds
+  - Client `start-session` requires `--session-file <path>`; there is no default session-file path
+  - Client `start-session` creates the session file with `create_new` and mode exactly `0600` before sending the session request, refusing to overwrite any existing file or symlink, so a taken or unwritable path fails before approval is spent
+  - Client `start-session` removes the reserved session file on request failure, denial, poll failure, approval timeout, or session-file write failure
+  - Session file is JSON containing `request_id`, `token`, `ed25519_seed`, and `ml_dsa_65_seed`, the seeds unpadded base64url
+  - Client `start-session` stdout is metadata JSON only: `machine`, `user`, `expiry`, and `jti` read unverified from the token claims for display; it contains neither the token nor any seed material
+  - Session seeds are never printed or logged by the client; the session-file type is not `Debug`
+  - Client `run-command` reads the session file through the client library, which refuses symlinks and other non-regular files and any file with group or other permission bits set, checking the mode on the opened handle
+  - Client library session-file tests verify mode `0600`, contents round-trip into a signing session with the same seeds, overwrite refusal leaving the file unchanged, refusal of a `0644` session file and of a symlink to one, malformed-token metadata rejection, and printed metadata containing neither seeds nor token
   - Executor handles a forwarded command end to end
   - Login route redirects to the hand-built OIDC authorize URL and stores pending state for 10 minutes
   - Audit log page lists recent entries behind session auth

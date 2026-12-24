@@ -11,6 +11,7 @@
   - Purpose truth is not machine-verifiable
   - Coordinator holds no SSH private keys to target hosts
   - Executor does not trust server-asserted scope without token verification
+  - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
 - Compromise levels
   - Master-token leak
     - Attacker can create session requests
