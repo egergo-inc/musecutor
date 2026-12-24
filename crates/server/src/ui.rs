@@ -167,7 +167,7 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
 
 const AUDIT_TEMPLATE: &str = r"<!doctype html>
 <title>musecutor audit</title>
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><button>Log out</button></form></nav><h1>Audit log</h1>
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
 <tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th></tr>
 {% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td></tr>
@@ -176,7 +176,7 @@ const AUDIT_TEMPLATE: &str = r"<!doctype html>
 
 /// Render the audit log page, newest first. All fields HTML-escaped.
 #[must_use]
-pub fn render_audit(entries: &[AuditRecord]) -> String {
+pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
     let mut env = minijinja::Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
     let rows: Vec<minijinja::Value> = entries
@@ -192,12 +192,15 @@ pub fn render_audit(entries: &[AuditRecord]) -> String {
             ])
         })
         .collect();
-    env.render_str(AUDIT_TEMPLATE, minijinja::context!(entries => rows))
-        .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    env.render_str(
+        AUDIT_TEMPLATE,
+        minijinja::context!(entries => rows, csrf_token => csrf_token),
+    )
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Status<th>Expires<th></tr>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Status<th>Expires<th></tr>\
 {% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. All values
@@ -228,12 +231,12 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String 
 }
 
 const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
 {% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}'>Review</a></tr>{% endfor %}</table>";
 
 /// Render the pending-requests page. All values are HTML-escaped.
 #[must_use]
-pub fn render_pending_list(requests: &[StoredRequest]) -> String {
+pub fn render_pending_list(requests: &[StoredRequest], csrf_token: &str) -> String {
     let mut env = minijinja::Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
     let rows: Vec<minijinja::Value> = requests
@@ -257,8 +260,11 @@ pub fn render_pending_list(requests: &[StoredRequest]) -> String {
             ])
         })
         .collect();
-    env.render_str(PENDING_TEMPLATE, minijinja::context!(requests => rows))
-        .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    env.render_str(
+        PENDING_TEMPLATE,
+        minijinja::context!(requests => rows, csrf_token => csrf_token),
+    )
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
 }
 
 /// A validated approval, possibly narrowed. Minting consumes this.
@@ -378,6 +384,18 @@ mod tests {
         assert!(cookie.contains("SameSite=Lax"));
         assert!(sessions.get(&token, NOW).is_some());
         assert!(sessions.get(&token, NOW + SESSION_TTL_SECS + 1).is_none());
+    }
+
+    #[test]
+    fn nav_logout_form_carries_csrf() {
+        for html in [
+            render_audit(&[], "tok123"),
+            render_pending_list(&[], "tok123"),
+            render_sessions(&[], "tok123"),
+        ] {
+            assert!(html.contains("action=/ui/logout"), "{html}");
+            assert!(html.contains("name=csrf value='tok123'"), "{html}");
+        }
     }
 
     #[test]
