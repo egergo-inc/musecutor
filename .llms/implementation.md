@@ -88,10 +88,10 @@
   - Neither chunk helper is called by the client transport, server channel handler, or executor dial-out loop
   - Result frames record audit server-side and get Ack reply
   - Result and audit dedup is by `command_id` application key, not envelope sequence numbers
-  - Intended chunk dedup by stream byte offset and file offset is tracked by #181 with #68/#58; stream chunks now carry the offset, no dedup consumer exists yet
+  - Chunk dedup by stream byte offset is consumed by the coordinator pending-stream relay registry (#181); file-offset dedup remains tracked by #181 with #58
   - A resent result for an already-recorded `command_id` does not duplicate the audit entry; Ack is sent either way
   - Channel frame types include stream chunks, stream finals, cancel, stream acks, and file chunks
-  - Server channel handler ignores stream, stream-final, cancel, stream-ack, and file frames
+  - Server channel handler ignores stream, stream-final, cancel, stream-ack, and file frames; the pending-stream relay registry exists but is not wired into it yet
   - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
   - Channel reconnect supersede is audit-logged server-side
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
@@ -140,6 +140,14 @@
   - The previous synchronous sink-based `execute_streaming` and its `OutputChunk` type are deleted
   - Executor library `handle_command_streaming` shares verification, local policy, execution-identity, and audit-before-execution preparation with captured `handle_command`, then runs the streaming core and returns the final frame plus audit report
   - Streaming handler test verifies a signed command streams stdout/stderr chunks with final byte totals, the audit entry is appended, and a replayed proof is refused
+  - Server library `pending_streams::PendingStreams` is the coordinator relay registry for streamed commands (#68): one bounded event queue per `command_id`, registered before dispatch, interior locking so offering may suspend without holding the registry
+  - Relay queue capacity is `STREAM_RELAY_QUEUE_CAPACITY` (8 events, near 144 KiB of queued output per command at the 18 KiB chunk size)
+  - Relay dedup consumer (#181): only the next expected chunk per stream is queued; duplicates, gaps, and malformed chunks are not queued and are answered with the current per-stream acknowledgement offset, and an unknown command is never acknowledged
+  - Relay backpressure: offering an accepted chunk or the final frame suspends while the bounded queue is full instead of dropping output, and receiver state advances only once queue space is reserved, so a consumer disappearing mid-wait acknowledges nothing
+  - Relay final event carries the final frame, audit report, and a completeness flag comparing received per-stream bytes against the final totals; totals beyond received bytes declare the loss, and offering the final removes the entry
+  - Relay consumer disappearance removes the entry and reports receiver-gone so the caller can cancel on the executor; explicit cancel drops the entry and closes the queue without a final event
+  - Protocol `StreamReceiver::classify` reports the chunk outcome without advancing state, so the relay can answer duplicates and gaps without queue space and accept only after reserving it
+  - Relay tests verify per-stream dedup/gap/malformed acknowledgement offsets, unknown-command refusal, final completeness and loss declaration, full-queue suspension until drained, duplicate answering while full, and receiver-gone/cancel cleanup
   - Executor dial-out loop still uses captured-output execution, not the streaming handler; wiring it is the #68/#223 remainder
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
@@ -168,7 +176,7 @@
   - Server stores reported audit entries for the UI
   - Client binary starts a session and polls for approval
   - Executor audit entries append as JSON lines with fsync
-  - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_results, client_ip
+  - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_results, pending_streams, client_ip
   - Trusted-proxy config is `MUSECUTOR_TRUSTED_PROXIES`, comma-separated addresses and CIDR ranges; unset or empty trusts none and forwarded headers are ignored
   - Malformed `MUSECUTOR_TRUSTED_PROXIES` fails server startup rather than silently widening or narrowing trust
   - Client-IP resolution lives in `musecutor_server::client_ip`; the create route logs resolved client IP and peer IP, and logs malformed forwarded headers from trusted peers
