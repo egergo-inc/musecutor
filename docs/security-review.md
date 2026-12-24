@@ -33,6 +33,19 @@ landed; re-review before first production use and after #68/#58.
   limit, rotation procedure.
   - Verified in spec and server core; rotation is a single-hash
     swap (brief create/poll failure window), decided.
+  - Hardened in #207: digest compare via `subtle` `ConstantTimeEq`
+    instead of a hand-rolled XOR fold, strict 96-hex-digit hash
+    config, correct/wrong-token and malformed-config tests.
+  - Finding, decided: the create rate limit counts only
+    authenticated attempts; failed master-token attempts on
+    create and poll are not rate-limited, and the server
+    deliberately has no failed-authentication rate limit. The
+    token is 32 random bytes, so online guessing is infeasible;
+    a global limit would be a lockout denial-of-service, and a
+    per-IP limit would need trusted forwarded-header handling
+    (#224). Reverse-proxy rate limiting remains a deployment
+    choice; approval spam stays bounded by the post-auth create
+    limit. Reasoning recorded in `.llms/security.md`.
 - Approval UI: OIDC state/nonce/PKCE, admins group, CSRF, cookie
   flags, sudo fresh second factor, session fixation.
   - Verified: `axum_csrf` double-submit, tower-sessions cookie

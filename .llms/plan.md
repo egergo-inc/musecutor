@@ -10,6 +10,7 @@
   - #181 remainder: chunk dedup by stream sequence and file offset, with #68/#58 implementation
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
+  - #224 trusted forwarded-IP machinery: explicit trusted-proxy config (default trust none), X-Forwarded-For walked right-to-left skipping trusted hops, spoofed headers from untrusted peers ignored, malformed headers fail safe to the peer address, resolved client IP logged
   - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)
   - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
   - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
