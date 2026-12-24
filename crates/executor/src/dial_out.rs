@@ -4,8 +4,10 @@
 //! coordinator static key, sends Hello, expects Welcome, then
 //! pumps frames. Reconnects with backoff forever.
 
+use std::sync::Arc;
+
 use futures_util::{SinkExt, StreamExt};
-use musecutor_protocol::channel::ChannelFrame;
+use musecutor_protocol::channel::{AuditReport, ChannelFrame, CommandResponse};
 use musecutor_protocol::noise_channel as noise;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -41,6 +43,36 @@ pub fn needs_helper(request: &musecutor_protocol::channel::CommandRequest) -> bo
     request.proof.payload.elevate
 }
 
+/// Maximum commands executing at once on this executor instance.
+/// Dispatches beyond the limit are refused (logged) instead of
+/// queueing unboundedly; the coordinator waiter times out.
+const MAX_CONCURRENT_COMMANDS: usize = 4;
+
+/// Bounded outcome queue between command tasks and the channel
+/// loop. It lives across connections, so a command finishing
+/// while the channel is down still buffers its result for resend
+/// on reconnect instead of losing it.
+const OUTCOME_QUEUE_CAPACITY: usize = 16;
+
+/// Bounded inbound queue between the socket reader task and the
+/// channel loop; a full queue backpressures the socket read.
+const INBOUND_QUEUE_CAPACITY: usize = 16;
+
+/// One finished command: identifier plus handler outcome.
+type CommandOutcome = (
+    String,
+    Result<(CommandResponse, AuditReport), crate::ExecutorError>,
+);
+
+/// What the socket reader task forwards to the channel loop.
+enum Inbound {
+    /// One decrypted channel frame.
+    Frame(Box<ChannelFrame>),
+    /// WebSocket ping payload; the loop answers with a pong so
+    /// only the loop ever writes to the socket sink.
+    WsPing(Vec<u8>),
+}
+
 /// Run the dial-out loop forever.
 pub async fn run(config: DialOutConfig) {
     let mut backoff = Backoff::default();
@@ -48,13 +80,29 @@ pub async fn run(config: DialOutConfig) {
     tokio::spawn(crate::network_watch::watch(move || {
         let _ = changed_tx.try_send(());
     }));
-    // Buffer and nonce store live across connections: unacked
-    // results resend on reconnect, and a proof replayed on a new
-    // connection is still a replay.
+    // Buffer, nonce store, concurrency limit, and outcome queue
+    // live across connections: unacked results resend on
+    // reconnect, a proof replayed on a new connection is still a
+    // replay, and a command finishing while disconnected still
+    // buffers its result for the next connection.
     let mut buffer = crate::result_buffer::ResultBuffer::default();
-    let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
+    let nonces = Arc::new(std::sync::Mutex::new(
+        musecutor_protocol::pop::MemoryNonceStore::default(),
+    ));
+    let command_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COMMANDS));
+    let (outcome_tx, mut outcome_rx) =
+        tokio::sync::mpsc::channel::<CommandOutcome>(OUTCOME_QUEUE_CAPACITY);
     loop {
-        match connect_once(&config, &mut buffer, &mut nonces).await {
+        match connect_once(
+            &config,
+            &mut buffer,
+            &nonces,
+            &command_slots,
+            &outcome_tx,
+            &mut outcome_rx,
+        )
+        .await
+        {
             Ok(()) => backoff.reset(),
             Err(err) => eprintln!("channel connection failed: {err}"),
         }
@@ -68,11 +116,79 @@ pub async fn run(config: DialOutConfig) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// Spawn one dispatched command as its own blocking task
+/// (#223: one task per command), so a long command never stalls
+/// ping, ack, or further dispatch handling in the channel loop.
+/// Returns `false` without spawning when every concurrency slot
+/// is taken. The outcome is delivered on the bounded outcome
+/// queue, which outlives any single connection.
+fn spawn_command<F>(
+    command_slots: &Arc<tokio::sync::Semaphore>,
+    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
+    command_id: String,
+    work: F,
+) -> bool
+where
+    F: FnOnce() -> Result<(CommandResponse, AuditReport), crate::ExecutorError> + Send + 'static,
+{
+    let Ok(permit) = Arc::clone(command_slots).try_acquire_owned() else {
+        return false;
+    };
+    let outcome_tx = outcome_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let handled = work();
+        // Blocking send is the backpressure: a full outcome
+        // queue parks this finished task, never the channel loop.
+        let _ = outcome_tx.blocking_send((command_id, handled));
+    });
+    true
+}
+
+/// Record one finished command in the result buffer, bounding
+/// oversized output first, and return the `Result` frame to send
+/// now (`None` when the command was rejected; nothing is
+/// buffered or sent, as before).
+fn apply_outcome(
+    buffer: &mut crate::result_buffer::ResultBuffer,
+    command_id: String,
+    handled: Result<(CommandResponse, AuditReport), crate::ExecutorError>,
+) -> Option<ChannelFrame> {
+    if let Ok((response, audit)) = handled {
+        // Bound before buffering: the buffer must never hold
+        // a result the channel cannot carry, or every
+        // reconnect resend fails the same way and tears the
+        // channel down.
+        let (result, bounded) = bounded_result(
+            &command_id,
+            crate::result_buffer::BufferedResult { response, audit },
+        );
+        if bounded {
+            eprintln!(
+                "oversized result for command {command_id} exceeded \
+                     channel frame cap; output dropped, bounded result sent"
+            );
+        }
+        buffer.store(&command_id, result.clone());
+        Some(ChannelFrame::Result {
+            command_id,
+            response: result.response,
+            audit: result.audit,
+        })
+    } else {
+        eprintln!("dispatched command rejected");
+        None
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn connect_once(
     config: &DialOutConfig,
     buffer: &mut crate::result_buffer::ResultBuffer,
-    nonces: &mut musecutor_protocol::pop::MemoryNonceStore,
+    nonces: &Arc<std::sync::Mutex<musecutor_protocol::pop::MemoryNonceStore>>,
+    command_slots: &Arc<tokio::sync::Semaphore>,
+    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
+    outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
 ) -> Result<(), String> {
     let (mut socket, _) = tokio_tungstenite::connect_async(&config.url)
         .await
@@ -118,6 +234,11 @@ async fn connect_once(
     if !matches!(welcome, ChannelFrame::Welcome { .. }) {
         return Err("expected welcome".to_owned());
     }
+    // Commands that finished while disconnected queued their
+    // outcomes; buffer them so the resend below carries them.
+    while let Ok((command_id, handled)) = outcome_rx.try_recv() {
+        let _ = apply_outcome(buffer, command_id, handled);
+    }
     // Resend everything the coordinator never acked.
     let resend: Vec<(String, crate::result_buffer::BufferedResult)> = buffer
         .pending()
@@ -146,78 +267,180 @@ async fn connect_once(
         )
         .await?;
     }
-    loop {
-        let frame = recv_frame(&mut socket, &mut transport).await?;
-        match frame {
-            ChannelFrame::Ping { sequence } => {
-                send_frame(
-                    &mut socket,
-                    &mut transport,
-                    &ChannelFrame::Pong { sequence },
-                )
-                .await?;
-            }
-            ChannelFrame::Dispatch {
-                command_id,
-                request,
-            } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                let handled = if needs_helper(&request) {
-                    match &config.helper_socket {
-                        Some(socket) => crate::helper_client::forward_elevated(socket, &request),
-                        None => Err(crate::ExecutorError::Policy),
-                    }
-                } else {
-                    crate::handle_command(
-                        &config.policy,
-                        &config.issuer,
-                        &config.audit_log,
-                        &request,
-                        now,
-                        nonces,
-                    )
+    // Split the socket: a reader task decrypts inbound frames
+    // into a bounded queue, this loop is the only writer, and
+    // command tasks report on the outcome queue. The Noise
+    // transport is shared under a mutex, locked per frame.
+    let transport = Arc::new(tokio::sync::Mutex::new(transport));
+    let (mut sink, stream) = socket.split();
+    let (inbound_tx, mut inbound_rx) =
+        tokio::sync::mpsc::channel::<Inbound>(INBOUND_QUEUE_CAPACITY);
+    let reader = tokio::spawn(reader_task(stream, Arc::clone(&transport), inbound_tx));
+    let result = channel_loop(
+        config,
+        buffer,
+        nonces,
+        command_slots,
+        outcome_tx,
+        outcome_rx,
+        &mut sink,
+        &transport,
+        &mut inbound_rx,
+    )
+    .await;
+    reader.abort();
+    result
+}
+
+/// Socket reader task: decrypt frames and forward them, plus
+/// WebSocket pings, to the channel loop. Ends on close, error,
+/// or a dropped receiver, which the loop reads as disconnect.
+async fn reader_task(
+    mut stream: futures_util::stream::SplitStream<Socket>,
+    transport: Arc<tokio::sync::Mutex<noise::TransportState>>,
+    inbound_tx: tokio::sync::mpsc::Sender<Inbound>,
+) {
+    while let Some(message) = stream.next().await {
+        let inbound = match message {
+            Ok(Message::Binary(data)) => {
+                let plain = {
+                    let mut transport = transport.lock().await;
+                    noise::decrypt_frame(&mut transport, &data)
                 };
-                match handled {
-                    Ok((response, audit)) => {
-                        // Bound before buffering: the buffer must
-                        // never hold a result the channel cannot
-                        // carry, or every reconnect resend fails
-                        // the same way and tears the channel down.
-                        let (result, bounded) = bounded_result(
-                            &command_id,
-                            crate::result_buffer::BufferedResult { response, audit },
-                        );
-                        if bounded {
-                            eprintln!(
-                                "oversized result for command {command_id} exceeded \
-                                 channel frame cap; output dropped, bounded result sent"
-                            );
-                        }
-                        buffer.store(&command_id, result.clone());
-                        send_frame(
-                            &mut socket,
-                            &mut transport,
-                            &ChannelFrame::Result {
-                                command_id,
-                                response: result.response,
-                                audit: result.audit,
-                            },
+                let Ok(plain) = plain else { return };
+                let Ok(frame) = serde_json::from_slice(&plain) else {
+                    return;
+                };
+                Inbound::Frame(Box::new(frame))
+            }
+            Ok(Message::Ping(payload)) => Inbound::WsPing(payload.to_vec()),
+            Ok(_) => continue,
+            Err(_) => return,
+        };
+        if inbound_tx.send(inbound).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The connected channel loop: dispatch spawns command tasks,
+/// outcomes buffer and send, ping and ack are handled inline
+/// and never wait behind a running command.
+#[allow(clippy::too_many_arguments)]
+async fn channel_loop(
+    config: &DialOutConfig,
+    buffer: &mut crate::result_buffer::ResultBuffer,
+    nonces: &Arc<std::sync::Mutex<musecutor_protocol::pop::MemoryNonceStore>>,
+    command_slots: &Arc<tokio::sync::Semaphore>,
+    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
+    outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
+    sink: &mut futures_util::stream::SplitSink<Socket, Message>,
+    transport: &Arc<tokio::sync::Mutex<noise::TransportState>>,
+    inbound_rx: &mut tokio::sync::mpsc::Receiver<Inbound>,
+) -> Result<(), String> {
+    loop {
+        tokio::select! {
+            inbound = inbound_rx.recv() => {
+                match inbound {
+                    Some(Inbound::WsPing(payload)) => {
+                        sink.send(Message::Pong(payload.into()))
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    }
+                    Some(Inbound::Frame(frame)) => match *frame {
+                    ChannelFrame::Ping { sequence } => {
+                        send_frame_sink(
+                            sink,
+                            transport,
+                            &ChannelFrame::Pong { sequence },
                         )
                         .await?;
                     }
-                    Err(_) => {
-                        eprintln!("dispatched command rejected");
+                    ChannelFrame::Dispatch {
+                        command_id,
+                        request,
+                    } => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| {
+                                i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+                            });
+                        let policy = Arc::clone(&config.policy);
+                        let issuer = Arc::clone(&config.issuer);
+                        let audit_log = Arc::clone(&config.audit_log);
+                        let helper_socket = config.helper_socket.clone();
+                        let nonces = Arc::clone(nonces);
+                        let accepted = spawn_command(
+                            command_slots,
+                            outcome_tx,
+                            command_id,
+                            move || {
+                                if needs_helper(&request) {
+                                    match &helper_socket {
+                                        Some(socket) => {
+                                            crate::helper_client::forward_elevated(
+                                                socket, &request,
+                                            )
+                                        }
+                                        None => Err(crate::ExecutorError::Policy),
+                                    }
+                                } else {
+                                    let mut nonces = nonces
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    crate::handle_command(
+                                        &policy,
+                                        &issuer,
+                                        &audit_log,
+                                        &request,
+                                        now,
+                                        &mut *nonces,
+                                    )
+                                }
+                            },
+                        );
+                        if !accepted {
+                            eprintln!(
+                                "dispatched command refused: \
+                                 concurrency limit reached"
+                            );
+                        }
                     }
+                    ChannelFrame::Ack { command_id } => {
+                        buffer.ack(&command_id);
+                    }
+                    _ => {}
+                    },
+                    None => return Err("connection closed".to_owned()),
                 }
             }
-            ChannelFrame::Ack { command_id } => {
-                buffer.ack(&command_id);
+            outcome = outcome_rx.recv() => {
+                let Some((command_id, handled)) = outcome else {
+                    return Err("outcome queue closed".to_owned());
+                };
+                if let Some(frame) = apply_outcome(buffer, command_id, handled) {
+                    send_frame_sink(sink, transport, &frame).await?;
+                }
             }
-            _ => {}
         }
     }
+}
+
+/// Encrypt and write one frame through the split sink, locking
+/// the shared Noise transport for this frame only.
+async fn send_frame_sink(
+    sink: &mut futures_util::stream::SplitSink<Socket, Message>,
+    transport: &Arc<tokio::sync::Mutex<noise::TransportState>>,
+    frame: &ChannelFrame,
+) -> Result<(), String> {
+    let json = serde_json::to_vec(frame).map_err(|err| err.to_string())?;
+    let ciphertext = {
+        let mut transport = transport.lock().await;
+        noise::encrypt_frame(&mut transport, &json).map_err(|_| "encrypt failed")?
+    };
+    sink.send(Message::Binary(ciphertext.into()))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Stderr marker replacing output that does not fit one channel
@@ -350,7 +573,10 @@ mod tests {
     use musecutor_protocol::channel::{AuditReport, CommandResponse};
     use musecutor_protocol::noise_channel::MAX_FRAME_BYTES;
 
-    use super::{OVERSIZED_RESULT_STDERR, bounded_result, needs_helper, result_frame_len};
+    use super::{
+        CommandOutcome, OVERSIZED_RESULT_STDERR, bounded_result, needs_helper, result_frame_len,
+        spawn_command,
+    };
     use crate::result_buffer::BufferedResult;
 
     fn buffered(stdout: String, stderr: String, command: String) -> BufferedResult {
@@ -448,5 +674,39 @@ mod tests {
         assert!(!needs_helper(&request));
         request.proof.payload.elevate = true;
         assert!(needs_helper(&request));
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn command_tasks_run_concurrently_and_refuse_over_limit() {
+        // One slot: a slow command occupies it without blocking
+        // the spawner, a second dispatch is refused, and after
+        // the outcome arrives the slot frees for the next.
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::channel::<CommandOutcome>(4);
+        let slow = buffered("ok".to_owned(), String::new(), "true".to_owned());
+        assert!(spawn_command(
+            &slots,
+            &outcome_tx,
+            "c1".to_owned(),
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok((slow.response, slow.audit))
+            }
+        ));
+        assert!(!spawn_command(&slots, &outcome_tx, "c2".to_owned(), || {
+            Err(crate::ExecutorError::Policy)
+        }));
+        let (command_id, handled) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), outcome_rx.recv())
+                .await
+                .expect("outcome within timeout")
+                .expect("outcome queue open");
+        assert_eq!(command_id, "c1");
+        assert_eq!(handled.expect("command ok").0.stdout, "ok");
+        assert!(spawn_command(&slots, &outcome_tx, "c3".to_owned(), || {
+            Err(crate::ExecutorError::Policy)
+        }));
+        let (command_id, handled) = outcome_rx.recv().await.expect("outcome queue open");
+        assert_eq!(command_id, "c3");
+        assert!(handled.is_err());
     }
 }
