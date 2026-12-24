@@ -156,3 +156,15 @@
   - Registry record must match JWT expiry exactly
   - Session proof of possession is required
   - Executor local policy must allow the session
+- Frame sequence and dedup design (#181, undecided, design only)
+  - Within one connection, Noise transport nonces are sequential: a replayed, reordered, or dropped frame fails decryption and the connection is torn down and re-established
+  - Across reconnects delivery is at-least-once for results: unacknowledged results resend after Welcome (#148)
+  - Result dedup key is `command_id`; completing an already-completed waiter is a no-op
+  - Known gap: server audit recording on Result is unconditional, so a resend after a lost ack duplicates the audit row; dedup must key the audit insert by `command_id`
+  - Dispatch is sent once and never queued for a later connection; executor nonce store (kept across reconnects) makes a repeated dispatch a replay, not a re-execution
+  - Stream chunks already carry a per-stream sequence starting at 0; receiver dedup is by (command, stream, sequence), gap handling is part of undecided #68
+  - File chunks already carry byte offset; dedup is by (session, path, offset) with whole-file hash verification, part of undecided #58
+  - Option A: application-key dedup only, as above; no frame envelope sequence number
+  - Option B: per-direction monotonic frame sequence in an envelope, receiver tracks last-seen and requests retransmit of gaps; needed only if chunk retransmit without reconnect is wanted
+  - Recommendation, undecided pending Gergo: Option A, because reconnect-plus-resend already covers loss, and envelope sequence adds state both sides must persist across restarts to mean anything
+  - Either option, audit dedup by `command_id` is required before #68/#58 implementation

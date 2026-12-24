@@ -9,7 +9,7 @@
   - #152 remainder: supplementary-groups policy and file-transfer-as-root decision (chat, not a docs PR)
   - #195 coordinator routing by (machine, user): allowlist, registry, hello capabilities, dispatch
   - #9 remainder: adopt tower-sessions 0.15 MemoryStore, then axum_csrf 0.12 (evaluated, resolves against axum 0.8.9)
-  - #181 frame sequence numbers and dedup design, before #68/#58 implementation
+  - #181 remainder: Gergo decides dedup option A (application keys) vs B (frame envelope sequence), then audit dedup by command_id
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
   - #150 channel deployment checks: SWAG timeouts and rate limits, X25519MLKEM768, snow audit status
