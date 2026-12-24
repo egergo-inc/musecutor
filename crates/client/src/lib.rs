@@ -7,7 +7,7 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::SigningKey as EdSigningKey;
 use ml_dsa::{MlDsa65, Seed, SigningKey as MlSigningKey};
-use musecutor_protocol::pop::{ProofOfPossession, SessionSigningKey, sign_pop};
+use musecutor_protocol::pop::{ProofOfPossession, SessionSigningKey, sign_pop, sign_pop_elevated};
 use serde::{Deserialize, Serialize};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -420,6 +420,8 @@ pub fn build_poll_proof(
 }
 
 /// Build a dual-signed command proof bound to the approved `jti`.
+/// `elevate` is inside both signatures: only a flagged command in
+/// a `sudo: true` session may run as root, through the helper.
 ///
 /// # Errors
 ///
@@ -430,8 +432,9 @@ pub fn build_command_proof(
     body: &[u8],
     purpose: &str,
     now: i64,
+    elevate: bool,
 ) -> Result<ProofOfPossession, ClientError> {
-    sign_pop(
+    sign_pop_elevated(
         &session.signing_key,
         jti,
         "POST",
@@ -440,6 +443,7 @@ pub fn build_command_proof(
         now,
         &nonce()?,
         purpose,
+        elevate,
     )
     .map_err(|_| ClientError::Invalid)
 }
@@ -580,6 +584,36 @@ mod tests {
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
+
+        let elevated = build_command_proof(
+            &session,
+            "test-jti",
+            b"{\"argv\":[\"id\"]}",
+            "Check root identity.",
+            NOW,
+            true,
+        )
+        .unwrap();
+        assert!(elevated.payload.elevate);
+        verify_pop(
+            &session.signing_key.verifying_key(),
+            &elevated,
+            b"{\"argv\":[\"id\"]}",
+            NOW,
+            MAX_PROOF_AGE_SECS,
+            &mut MemoryNonceStore::default(),
+        )
+        .unwrap();
+        let plain = build_command_proof(
+            &session,
+            "test-jti",
+            b"{\"argv\":[\"id\"]}",
+            "Check identity.",
+            NOW,
+            false,
+        )
+        .unwrap();
+        assert!(!plain.payload.elevate);
 
         let poll = build_poll_proof(&session, "Poll for approval.", NOW).unwrap();
         verify_pop(
@@ -783,11 +817,13 @@ impl Transport {
 
     /// Send a verified command. No bearer token on this
     /// route; the capability token and proof are the authority.
+    /// `elevate` flags this one command for root execution.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Transport`] with the HTTP status
     /// or transport cause on failure.
+    #[allow(clippy::too_many_arguments)]
     pub fn command(
         &self,
         session: &Session,
@@ -796,9 +832,10 @@ impl Transport {
         command: &serde_json::Value,
         purpose: &str,
         now: i64,
+        elevate: bool,
     ) -> Result<serde_json::Value, ClientError> {
         let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
-        let proof = build_command_proof(session, jti, &body, purpose, now)?;
+        let proof = build_command_proof(session, jti, &body, purpose, now, elevate)?;
         self.post_json(
             "/v1/commands",
             false,
