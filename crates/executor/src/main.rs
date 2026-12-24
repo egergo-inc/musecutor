@@ -81,6 +81,12 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    // Both aws-lc-rs and ring rustls providers are enabled through
+    // dependency feature unification, so rustls cannot pick a
+    // process default itself and panics on first TLS use. Install
+    // aws-lc-rs explicitly; its default key-exchange groups include
+    // X25519MLKEM768.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = Args::parse();
     // Fail at startup, not at first command, if this instance
     // was started as the wrong user.

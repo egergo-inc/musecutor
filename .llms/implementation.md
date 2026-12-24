@@ -194,6 +194,10 @@
   - Privilege elevation is implemented by the optional root helper; the executor itself never switches uid/gid
   - Streaming output semantics are decided (#68): streaming-only, offset-tagged chunks, backpressure without dropping, final frame with totals, audit counts/hash not content, disconnect cancels, channel drop resumes from acknowledged offset
   - Executor dial-out uses `tokio-tungstenite` 0.29.0 with rustls and WebPKI roots
+  - Both aws-lc-rs and ring rustls providers are enabled through dependency feature unification, so rustls cannot determine a process-level CryptoProvider itself and panics on first TLS use (#250)
+  - Executor, server, and client binaries each depend on `rustls` 0.23.49 directly and install `rustls::crypto::aws_lc_rs::default_provider()` as the process default first thing in `main`, before any TLS use
+  - The aws-lc-rs provider is chosen because its default key-exchange groups include X25519MLKEM768
+  - Root helper and keygen binaries make no TLS connections and install no provider
   - Executor `tokio` 1.55.0 features are macros, rt-multi-thread, net, time, sync, process, and io-util
   - Router sets no explicit global body limit or request timeout layer
   - UI session cookie is `musecutor_session`, scoped to `/ui`, Secure, HttpOnly, SameSite=Lax, set by the `tower-sessions` layer
