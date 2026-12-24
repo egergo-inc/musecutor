@@ -19,7 +19,28 @@
   - Server core lives in `crates/server/src/lib.rs`
   - Server HTTP routing uses `axum` 0.8.9 on `tokio` 1.55.0
   - Session-request routes are `POST /v1/session-requests` and `POST /v1/session-requests/{request_id}/poll`
-  - Server binary reads its configuration from environment variables
+  - Server binary configuration is one clap derive struct, `Args` in `crates/server/src/main.rs`
+  - Server dependency `clap` is pinned exactly at 4.6.7 with `derive` and `env` features
+  - Server configuration precedence is command-line flag over environment variable over default
+  - Server environment variable names are unchanged from the manual `env::var` parsing clap replaced
+  - Server flags are the long forms of the field names, such as `--bind`, `--db`, and `--allowed-machines`
+  - Every server field sets `hide_env_values`, so `--help` documents environment names and defaults but never current environment values
+  - Server secret fields are `MUSECUTOR_MASTER_TOKEN_SHA384_HEX`, `MUSECUTOR_DISCORD_WEBHOOK_URL`, and `MUSECUTOR_OIDC_CLIENT_SECRET`
+  - Server secret fields are environment-only and are rejected when supplied as command-line arguments
+  - Clap has no environment-only argument (a flagless field becomes a positional argument), so secret fields carry a hidden flag and parsing rejects values whose clap value source is the command line
+  - Server secret flags do not appear in `--help` and positional arguments are rejected
+  - Master-token hash field parses through a clap `value_parser` requiring exactly 96 hex digits
+  - A malformed master-token hash fails startup with a configuration error that does not echo the rejected value
+  - A missing `MUSECUTOR_MASTER_TOKEN_SHA384_HEX` fails startup naming the variable
+  - Allowed machines and users parse through clap `value_delimiter` on commas, then entries are trimmed and empties dropped, as before
+  - Executor allowlist field parses through a clap `value_parser` into `ExecutorAllowlist`; malformed allowlist config fails startup before the store opens
+  - Server defaults are bind `127.0.0.1:8125`, database `musecutor.sqlite3`, and `iss` `musecutor`, as before
+  - Issuer signing is enabled only when kid and both issuer seed files are all set, as before
+  - Approval UI OIDC is enabled only when issuer, client id, and redirect URI are all set, as before
+  - Unreadable or wrong-length channel private key file disables the channel key, as before
+  - Server binary tests verify secret flags are rejected without echoing values, malformed hash errors do not echo the value, help hides secret flags and environment values, list flags trim entries, and positional arguments are rejected
+  - Client and root helper binaries still parse configuration manually; clap adoption for them is the #230 remainder in `plan.md`
+  - `musecutor-keygen` argument parsing is unchanged by the server clap adoption
   - Process hardening and supervision are external to this repo; requirements are stated in `architecture.md`
   - Approval UI core lives in `musecutor_server::ui`
   - Application sessions use `tower-sessions` 0.15.0 with its in-memory store
@@ -177,7 +198,7 @@
   - Executor audit log defaults to `musecutor-audit.jsonl`; the helper socket is optional and its presence enables sudo sessions
   - Coordinator public key is a typed 32-byte field whose `value_parser` requires exactly 64 hex digits; malformed hex fails at parse time
   - Executor configuration carries no secret values: the channel private key stays in its file and only the path is configured, and the coordinator key is public, so no executor field is env-only or `hide_env_values`
-  - Server, client, and root helper still parse configuration manually; their clap conversion is the #230 remainder in `plan.md`
+  - Client and root helper still parse configuration manually; their clap conversion is the #230 remainder in `plan.md`
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a library crate plus a binary for the agent-VM client
