@@ -529,6 +529,50 @@ pub fn validate_execution_identity(
     }
 }
 
+/// Drain one ready nonblocking pipe, bounded per round.
+fn drain<R: std::io::Read>(
+    pipe: &mut Option<R>,
+    output: &mut Vec<u8>,
+    events: Option<nix::poll::PollFlags>,
+) {
+    let Some(events) = events else { return };
+    if events.is_empty() {
+        return;
+    }
+    let Some(reader) = pipe.as_mut() else { return };
+    let mut closed = false;
+    // Bounded per round so a flooding stream cannot
+    // starve the other stream or the deadline check.
+    for _ in 0..16 {
+        let mut buffer = [0_u8; 8192];
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(read) => output.extend_from_slice(&buffer[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    if events.contains(nix::poll::PollFlags::POLLHUP) && !closed {
+        // Writer closed; one last nonblocking drain above
+        // already ran, so EOF is next or data is gone.
+        let mut buffer = [0_u8; 8192];
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => closed = true,
+            Ok(read) => output.extend_from_slice(&buffer[..read]),
+        }
+    }
+    if closed {
+        *pipe = None;
+    }
+}
+
 /// Execute a verified command as the current user. Identity was
 /// validated by [`validate_execution_identity`]; this core never
 /// switches uid/gid.
@@ -539,9 +583,12 @@ pub fn validate_execution_identity(
 /// above the cap, and [`ExecutorError::Unauthorized`] when spawning
 /// fails.
 pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
-    use std::io::Read;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
     let (program, args) = spec.argv.split_first().ok_or(ExecutorError::Policy)?;
     if spec.timeout_secs > MAX_TIMEOUT_SECS {
@@ -562,34 +609,88 @@ pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(|_| ExecutorError::Unauthorized)?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    // Drain both pipes from this one thread with poll(2) over
+    // nonblocking fds, as std itself does internally for two
+    // pipes: reading only after exit deadlocks once output
+    // exceeds the pipe buffer, stalling until the timeout kill.
+    for fd in [
+        stdout_pipe.as_ref().map(AsRawFd::as_raw_fd),
+        stderr_pipe.as_ref().map(AsRawFd::as_raw_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|_| ExecutorError::Unauthorized)?;
+        let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+        fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|_| ExecutorError::Unauthorized)?;
+    }
     let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().map_err(|_| ExecutorError::Unauthorized)?;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+    let mut status = None;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(found) => status = found,
+                Err(_) => return Err(ExecutorError::Unauthorized),
             }
-            Err(_) => return Err(ExecutorError::Unauthorized),
+            if status.is_none() && Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                status = Some(child.wait().map_err(|_| ExecutorError::Unauthorized)?);
+            }
         }
-    };
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
+        if stdout_pipe.is_none() && stderr_pipe.is_none() {
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let mut poll_fds = Vec::new();
+        if let Some(pipe) = &stdout_pipe {
+            poll_fds.push(PollFd::new(pipe.as_fd(), PollFlags::POLLIN));
+        }
+        if let Some(pipe) = &stderr_pipe {
+            poll_fds.push(PollFd::new(pipe.as_fd(), PollFlags::POLLIN));
+        }
+        // Wake periodically to check exit and the deadline even
+        // when the child is silent.
+        let ready = match poll(&mut poll_fds, PollTimeout::from(10_u16)) {
+            Ok(ready) => ready,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return Err(ExecutorError::Unauthorized),
+        };
+        let mut revents = poll_fds
+            .iter()
+            .map(|fd| fd.revents().unwrap_or_else(PollFlags::empty));
+        let stdout_ready = stdout_pipe
+            .as_ref()
+            .map(|_| revents.next().unwrap_or_else(PollFlags::empty));
+        let stderr_ready = stderr_pipe
+            .as_ref()
+            .map(|_| revents.next().unwrap_or_else(PollFlags::empty));
+        drop(poll_fds);
+        if ready == 0 {
+            // Child exited and nothing is buffered: any writer
+            // left is a grandchild holding the pipe; do not hang
+            // on it past the command's own lifetime.
+            if status.is_some() {
+                break;
+            }
+            continue;
+        }
+        drain(&mut stdout_pipe, &mut stdout, stdout_ready);
+        drain(&mut stderr_pipe, &mut stderr, stderr_ready);
     }
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
+    let status = status.ok_or(ExecutorError::Unauthorized)?;
     Ok(CommandOutput {
         exit_code: status.code(),
-        stdout,
-        stderr,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
         timed_out,
     })
 }
@@ -628,6 +729,21 @@ mod execute_tests {
             validate_execution_identity(false, "musecutor-no-such-user", root),
             Err(ExecutorError::Policy)
         );
+    }
+
+    #[test]
+    fn large_output_does_not_deadlock() {
+        // 1 MiB on each stream, far beyond the pipe buffer.
+        let out = execute(&spec(&[
+            "sh",
+            "-c",
+            "head -c 1048576 /dev/zero | tr '\\0' a; head -c 1048576 /dev/zero | tr '\\0' b >&2",
+        ]))
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout.len(), 1_048_576);
+        assert_eq!(out.stderr.len(), 1_048_576);
     }
 
     #[test]
