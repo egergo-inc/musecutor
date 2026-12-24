@@ -57,7 +57,7 @@
   - Decided (#68): backpressure never drops; bounded queues at executor and coordinator stop pipe reads when full and the command blocks on write, with the timeout applying while blocked
   - Decided (#68): client disconnect cancels and kills the process group, with no detached execution in v1; channel drop lets the command run to timeout and resumes from the last acknowledged offset per stream
   - Decided (#68): audit records byte counts and output hash, not output content; no full-output retention for replay and no disk spool
-  - Implemented: protocol stream frame types, the executor tokio streaming core, and the coordinator pending-stream relay registry; relay wiring into the channel handler and HTTP route, client receive, and dial-out wiring are not implemented yet
+  - Implemented: protocol stream frame types, the executor tokio streaming core, and the coordinator pending-stream relay registry wired into the channel handler with stream-ack replies; HTTP route relay, client receive, and dial-out wiring are not implemented yet
   - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
 - Server routes
   - Public API routes accept master-token session requests

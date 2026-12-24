@@ -50,6 +50,8 @@ pub struct AppState {
     pub channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
     /// Pending command result waiters.
     pub pending_results: Arc<Mutex<crate::pending_results::PendingResults>>,
+    /// Pending streamed-command relay queues (#68).
+    pub pending_streams: Arc<crate::pending_streams::PendingStreams>,
     /// Trusted proxies whose forwarded-IP headers are honoured
     /// for requestor-IP recording; empty trusts none.
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
@@ -737,6 +739,61 @@ fn drain_dispatch(
     }
 }
 
+/// Offer one executor stream frame to the pending-stream relay
+/// and return the frame to send back, if any (#68/#181).
+///
+/// Queued, duplicate, gap, and malformed chunks are answered
+/// with a stream ack at the receiver state, so the executor
+/// drops duplicates and resumes from the gap after a channel
+/// drop. An unknown command is never acknowledged. A relay
+/// consumer that is gone (client disconnect) answers with the
+/// highest-priority cancel frame. The final frame records the
+/// audit report (deduped by `command_id`, like results) and
+/// is answered with the result ack so the executor may drop
+/// its buffer, whether or not a relay was still registered.
+async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<ChannelFrame> {
+    use crate::pending_streams::{FinalOutcome, RelayOutcome};
+
+    match frame {
+        ChannelFrame::Stream { command_id, chunk } => {
+            match state.pending_streams.offer_chunk(&command_id, chunk).await {
+                RelayOutcome::Queued { ack }
+                | RelayOutcome::Duplicate { ack }
+                | RelayOutcome::Gap { ack }
+                | RelayOutcome::Malformed { ack } => {
+                    Some(ChannelFrame::StreamAck { command_id, ack })
+                }
+                RelayOutcome::UnknownCommand => None,
+                RelayOutcome::ReceiverGone => Some(ChannelFrame::Cancel { command_id }),
+            }
+        }
+        ChannelFrame::StreamFinal {
+            command_id,
+            stream_final,
+            audit,
+        } => {
+            let _outcome: FinalOutcome = state
+                .pending_streams
+                .offer_final(&command_id, stream_final, audit.clone())
+                .await;
+            if let Ok(mut store) = state.store.lock() {
+                let _ = store.record_audit(
+                    &command_id,
+                    &audit.jti,
+                    &audit.machine,
+                    &audit.user,
+                    audit.sudo,
+                    &audit.purpose,
+                    &audit.command,
+                    audit.at,
+                );
+            }
+            Some(ChannelFrame::Ack { command_id })
+        }
+        _ => None,
+    }
+}
+
 /// Executor channel endpoint: WebSocket upgrade carrying Noise XK
 /// handshake and encrypted frames. Handshake wiring lands next;
 /// for now the socket accepts and closes cleanly.
@@ -931,6 +988,11 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                         let ack = ChannelFrame::Ack { command_id };
                         outbound.push(frame_priority(&ack), ack);
                     }
+                    frame @ (ChannelFrame::Stream { .. } | ChannelFrame::StreamFinal { .. }) => {
+                        if let Some(reply) = handle_stream_frame(&state, frame).await {
+                            outbound.push(frame_priority(&reply), reply);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1069,6 +1131,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn stream_frames_relay_ack_and_final() {
+        use musecutor_protocol::channel::AuditReport;
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let mut events = state.pending_streams.register("c1").unwrap();
+        let chunk = || ChannelFrame::Stream {
+            command_id: "c1".to_owned(),
+            chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hello"),
+        };
+        // Queued chunk and its duplicate resend are both
+        // acknowledged at the advanced offset; only one event
+        // is relayed.
+        for _ in 0..2 {
+            let reply = handle_stream_frame(&state, chunk()).await;
+            let Some(ChannelFrame::StreamAck { command_id, ack }) = reply else {
+                panic!("stream ack expected");
+            };
+            assert_eq!(command_id, "c1");
+            assert_eq!(ack.next_offset, 5);
+        }
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_streams::StreamEvent::Chunk(_))
+        ));
+        // Unknown commands are never acknowledged.
+        let unknown = ChannelFrame::Stream {
+            command_id: "nope".to_owned(),
+            chunk: StreamChunk::new(OutputStream::Stdout, 0, b"x"),
+        };
+        assert!(handle_stream_frame(&state, unknown).await.is_none());
+        // The final frame relays, records audit, and is acked.
+        let reply = handle_stream_frame(
+            &state,
+            ChannelFrame::StreamFinal {
+                command_id: "c1".to_owned(),
+                stream_final: StreamFinal {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    stdout_bytes: 5,
+                    stderr_bytes: 0,
+                    stdout_sha384_hex: "ab".to_owned(),
+                    stderr_sha384_hex: "cd".to_owned(),
+                },
+                audit: AuditReport {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                    sudo: false,
+                    purpose: "Test.".to_owned(),
+                    command: "true".to_owned(),
+                    at: 0,
+                },
+            },
+        )
+        .await;
+        assert!(matches!(reply, Some(ChannelFrame::Ack { .. })));
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_streams::StreamEvent::Final { complete: true, .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn create_requires_bearer_and_accepts_valid() {
         let state = AppState {
             config: Arc::new(config()),
@@ -1092,6 +1219,7 @@ pub(crate) mod tests {
             pending_results: Arc::new(
                 Mutex::new(crate::pending_results::PendingResults::default()),
             ),
+            pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         };
         let app = router(state);
@@ -1301,6 +1429,7 @@ pub(crate) mod tests {
             pending_results: Arc::new(
                 Mutex::new(crate::pending_results::PendingResults::default()),
             ),
+            pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         }
     }
