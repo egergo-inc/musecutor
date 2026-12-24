@@ -1,0 +1,33 @@
+# SWAG vhost sample for musecutor.egergo.com (#19/#150).
+# Adapt to the taipei SWAG conventions before use; not deployed.
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name musecutor.*;
+
+    include /config/nginx/ssl.conf;
+    client_max_body_size 0;
+
+    location / {
+        include /config/nginx/resolver.conf;
+        set $upstream_app musecutor;
+        set $upstream_port 8125;
+        set $upstream_proto http;
+        include /config/nginx/proxy.conf;
+    }
+
+    # Long-lived executor channel: timeouts must far exceed the
+    # ping interval or idle channels drop and reconnect (#150).
+    location /v1/channel {
+        include /config/nginx/resolver.conf;
+        set $upstream_app musecutor;
+        set $upstream_port 8125;
+        set $upstream_proto http;
+        include /config/nginx/proxy.conf;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

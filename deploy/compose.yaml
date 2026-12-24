@@ -8,21 +8,22 @@ services:
     environment:
       MUSECUTOR_BIND: 0.0.0.0:8125
       MUSECUTOR_DB: /data/musecutor.db
-      # Fill in at deployment; secrets via env file, never committed.
+      # Fill in at deployment from server.env.example; secrets via env file, never committed.
       # MUSECUTOR_MASTER_TOKEN_SHA384_HEX: ""
       # MUSECUTOR_ALLOWED_MACHINES: moshke,taipei
       # MUSECUTOR_ALLOWED_USERS: egergo
       # MUSECUTOR_ISSUER_KID: issuer-1
       # MUSECUTOR_ISSUER_ED25519_SEED_FILE: /secrets/issuer-ed25519.seed
       # MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE: /secrets/issuer-ml-dsa-65.seed
-      # MUSECUTOR_OIDC_ISSUER: https://authelia.egergo.com
+      # MUSECUTOR_OIDC_ISSUER: https://idp.example.com
       # MUSECUTOR_OIDC_CLIENT_ID: musecutor
       # MUSECUTOR_OIDC_CLIENT_SECRET: ""
       # MUSECUTOR_OIDC_REDIRECT_URI: https://musecutor.egergo.com/ui/callback
-      # MUSECUTOR_OIDC_TWO_FACTOR_ACR: urn:authelia:level:two_factor
+      # MUSECUTOR_OIDC_TWO_FACTOR_ACR: <provider-acr-value>
       # MUSECUTOR_DISCORD_WEBHOOK_URL: ""
       # MUSECUTOR_APPROVAL_BASE: https://musecutor.egergo.com
-      # MUSECUTOR_EXECUTORS: moshke=http://moshke:8126
+      # MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE: /secrets/channel-private.key
+      # MUSECUTOR_EXECUTOR_ALLOWLIST: taipei=<(taipei,egergo)-instance-public-hex> # per-instance format lands with #195
     volumes:
       - ./data:/data
       - ./secrets:/secrets:ro
