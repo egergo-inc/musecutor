@@ -72,6 +72,9 @@
   - Command route returns the result and audit report when the executor replies within that wait
   - Command route returns `202` with `dispatched: true` when no result arrives within that wait
   - Command route returns `503` with `executor_offline` when no matching instance is connected
+  - Command route logs one timing line per verified-or-rejected command request: outcome (`completed`, `accepted_no_result`, `executor_offline`, `verify_failed`, `registry_missing`) and stage durations in milliseconds for token verification, registry lookup and exact matching, proof verification, nonce check-and-record (a subset of proof verification, also reported separately), dispatch wait for the executor result, and total server-side handling
+  - Command timing lines carry durations and outcome only, never token, proof, purpose, or command material; stages never reached report zero
+  - Tests verify timed verification reports stage durations with nonce inside proof verification on success and replay failure, and the timing line format carries every stage
   - Approval page renders through `minijinja` 3.1.0 with HTML auto-escaping
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration

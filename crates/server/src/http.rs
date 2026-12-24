@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Form, Path, Query, State};
@@ -212,8 +212,42 @@ pub struct CommandBody {
     pub command: serde_json::Value,
 }
 
+/// One timing log line for a command request: stage durations
+/// and outcome only, never token, proof, purpose, or command
+/// material. `proof_verify_ms` includes `nonce_ms`.
+fn command_timing_line(
+    outcome: &str,
+    timing: crate::proxy::CommandTiming,
+    dispatch_wait: Duration,
+    total: Duration,
+) -> String {
+    format!(
+        "command timing outcome={outcome} token_verify_ms={:.3} registry_ms={:.3} \
+         proof_verify_ms={:.3} nonce_ms={:.3} dispatch_wait_ms={:.3} total_ms={:.3}",
+        timing.token_verify.as_secs_f64() * 1000.0,
+        timing.registry.as_secs_f64() * 1000.0,
+        timing.proof_verify.as_secs_f64() * 1000.0,
+        timing.nonce.as_secs_f64() * 1000.0,
+        dispatch_wait.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0,
+    )
+}
+
+fn log_command_timing(
+    outcome: &str,
+    timing: crate::proxy::CommandTiming,
+    dispatch_wait: Duration,
+    started: Instant,
+) {
+    eprintln!(
+        "{}",
+        command_timing_line(outcome, timing, dispatch_wait, started.elapsed())
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+    let started = Instant::now();
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
     };
@@ -226,9 +260,9 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     let Ok(command_json) = serde_json::to_vec(&parsed.command) else {
         return error_response(ServerError::Malformed);
     };
-    let result = {
+    let (result, timing) = {
         let mut store = state.store.lock().expect("store mutex poisoned");
-        crate::proxy::verify_command(
+        crate::proxy::verify_command_timed(
             &mut store,
             issuer,
             &crate::proxy::CommandRequest {
@@ -243,13 +277,17 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     };
     let claims = match result {
         Ok(claims) => claims,
-        Err(err) => return error_response(err),
+        Err(err) => {
+            log_command_timing("verify_failed", timing, Duration::ZERO, started);
+            return error_response(err);
+        }
     };
     let record = {
         let store = state.store.lock().expect("store mutex poisoned");
         store.registry_record(&claims.jti)
     };
     let Ok(Some(record)) = record else {
+        log_command_timing("registry_missing", timing, Duration::ZERO, started);
         return error_response(ServerError::Store);
     };
     let forward = musecutor_protocol::channel::CommandRequest {
@@ -288,12 +326,14 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Err(_) => false,
     };
     if dispatched {
+        let dispatch_started = Instant::now();
         if let Some(receiver) = receiver {
             let waited = tokio::task::spawn_blocking(move || {
                 receiver.recv_timeout(std::time::Duration::from_secs(130))
             })
             .await;
             if let Ok(Ok((response, audit))) = waited {
+                log_command_timing("completed", timing, dispatch_started.elapsed(), started);
                 return (
                     StatusCode::OK,
                     Json(serde_json::json!({"response": response, "audit": audit})),
@@ -301,6 +341,12 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
                     .into_response();
             }
         }
+        log_command_timing(
+            "accepted_no_result",
+            timing,
+            dispatch_started.elapsed(),
+            started,
+        );
         return (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
@@ -316,6 +362,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     if let Ok(mut pending) = state.pending_results.lock() {
         pending.cancel(&command_id);
     }
+    log_command_timing("executor_offline", timing, Duration::ZERO, started);
     // Executor offline: fail fast, no stale queue.
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -969,6 +1016,26 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(seen.len(), 64 * 64);
+    }
+
+    #[test]
+    fn command_timing_line_carries_stages_and_no_secrets() {
+        let line = super::command_timing_line(
+            "completed",
+            crate::proxy::CommandTiming {
+                token_verify: std::time::Duration::from_micros(1500),
+                registry: std::time::Duration::from_micros(250),
+                proof_verify: std::time::Duration::from_micros(2000),
+                nonce: std::time::Duration::from_micros(100),
+            },
+            std::time::Duration::from_millis(42),
+            std::time::Duration::from_millis(50),
+        );
+        assert_eq!(
+            line,
+            "command timing outcome=completed token_verify_ms=1.500 registry_ms=0.250 \
+             proof_verify_ms=2.000 nonce_ms=0.100 dispatch_wait_ms=42.000 total_ms=50.000"
+        );
     }
 
     #[test]
