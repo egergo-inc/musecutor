@@ -43,8 +43,6 @@ impl Principal {
 pub struct Session {
     /// Authenticated principal.
     pub principal: Principal,
-    /// CSRF token required on action POSTs.
-    pub csrf_token: String,
     /// Expiry time, Unix seconds.
     pub expires_at: i64,
 }
@@ -79,7 +77,6 @@ impl Sessions {
         let token = random_token()?;
         let session = Session {
             principal,
-            csrf_token: random_token()?,
             expires_at: now + SESSION_TTL_SECS,
         };
         self.by_token.insert(token.clone(), session);
@@ -278,40 +275,22 @@ pub struct ApprovalIntent {
     pub sudo: bool,
 }
 
-/// Check a presented CSRF token against the session.
-///
-/// # Errors
-///
-/// Returns [`ServerError::Unauthorized`] on mismatch.
-pub fn check_csrf(session: &Session, presented: &str) -> Result<(), ServerError> {
-    let mut diff = session.csrf_token.len() ^ presented.len();
-    for (a, b) in session.csrf_token.bytes().zip(presented.bytes()) {
-        diff |= usize::from(a ^ b);
-    }
-    if diff == 0 {
-        Ok(())
-    } else {
-        Err(ServerError::Unauthorized)
-    }
-}
-
-/// Validate an approve action: CSRF, pending state, narrowing only,
+/// Validate an approve action: pending state, narrowing only,
 /// and fresh second factor when the effective scope has sudo.
+/// CSRF is verified by the `axum_csrf` layer in the HTTP handler.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] for CSRF failure, non-pending request,
-/// widening, or missing fresh second factor.
+/// Returns [`ServerError`] for non-pending request, widening, or
+/// missing fresh second factor.
 pub fn approve(
     store: &mut Store,
     session: &Session,
-    csrf: &str,
     request_id: &str,
     ttl_secs: i64,
     sudo: bool,
     now: i64,
 ) -> Result<ApprovalIntent, ServerError> {
-    check_csrf(session, csrf)?;
     let request = store
         .get_request(request_id, now)?
         .ok_or(ServerError::Malformed)?;
@@ -331,19 +310,13 @@ pub fn approve(
     })
 }
 
-/// Apply a deny action after CSRF validation.
+/// Apply a deny action. CSRF is verified by the `axum_csrf`
+/// layer in the HTTP handler.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] for CSRF failure or storage failure.
-pub fn deny(
-    store: &mut Store,
-    session: &Session,
-    csrf: &str,
-    request_id: &str,
-    now: i64,
-) -> Result<bool, ServerError> {
-    check_csrf(session, csrf)?;
+/// Returns [`ServerError`] for storage failure.
+pub fn deny(store: &mut Store, request_id: &str, now: i64) -> Result<bool, ServerError> {
     store.deny_request(request_id, now)
 }
 
@@ -406,33 +379,12 @@ mod tests {
             .create(principal(&["admins"], &["pwd", "totp"], NOW), NOW)
             .unwrap();
         let session = sessions.get(&token, NOW).unwrap().clone();
-        let intent = approve(
-            &mut store,
-            &session,
-            &session.csrf_token.clone(),
-            "req-1",
-            900,
-            false,
-            NOW,
-        )
-        .unwrap();
+        let intent = approve(&mut store, &session, "req-1", 900, false, NOW).unwrap();
         assert_eq!(intent.ttl_secs, 900);
         assert!(!intent.sudo);
         assert_eq!(
-            approve(
-                &mut store,
-                &session,
-                &session.csrf_token.clone(),
-                "req-1",
-                7200,
-                true,
-                NOW,
-            ),
+            approve(&mut store, &session, "req-1", 7200, true, NOW,),
             Err(ServerError::Policy)
-        );
-        assert_eq!(
-            approve(&mut store, &session, "wrong", "req-1", 900, false, NOW),
-            Err(ServerError::Unauthorized)
         );
     }
 
@@ -445,15 +397,7 @@ mod tests {
             .unwrap();
         let session = sessions.get(&token, NOW).unwrap().clone();
         assert_eq!(
-            approve(
-                &mut store,
-                &session,
-                &session.csrf_token.clone(),
-                "req-1",
-                1800,
-                true,
-                NOW,
-            ),
+            approve(&mut store, &session, "req-1", 1800, true, NOW,),
             Err(ServerError::Unauthorized)
         );
     }

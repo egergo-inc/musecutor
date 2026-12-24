@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_csrf::CsrfToken;
 use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::pop::ProofOfPossession;
 use serde::{Deserialize, Serialize};
@@ -290,22 +291,34 @@ fn session_from_cookie(state: &AppState, headers: &HeaderMap) -> Option<crate::u
     sessions.get(token, now()).cloned()
 }
 
+/// Authenticity token for forms, or empty on the (unreachable)
+/// HMAC failure; verification will then fail closed.
+fn csrf_form_token(token: &CsrfToken) -> String {
+    token.authenticity_token().unwrap_or_default()
+}
+
+fn csrf_ok(token: &CsrfToken, presented: &str) -> bool {
+    token.verify(presented).is_ok()
+}
+
 async fn ui_request_page(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
     headers: HeaderMap,
+    csrf: CsrfToken,
 ) -> Response {
-    let Some(session) = session_from_cookie(&state, &headers) else {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     match store.get_request(&request_id, now()) {
-        Ok(Some(request)) => {
-            axum::response::Html(crate::ui::render_pending(&request, &session.csrf_token))
-                .into_response()
-        }
+        Ok(Some(request)) => (
+            csrf.clone(),
+            axum::response::Html(crate::ui::render_pending(&request, &csrf_form_token(&csrf))),
+        )
+            .into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "no such request").into_response(),
         Err(err) => error_response(err),
     }
@@ -327,11 +340,15 @@ async fn ui_approve(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
     headers: HeaderMap,
+    csrf: CsrfToken,
     Form(form): Form<ApproveForm>,
 ) -> Response {
     let Some(session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
+    if !csrf_ok(&csrf, &form.csrf) {
+        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+    }
     let Some(issuer) = &state.issuer_signing else {
         return error_response(ServerError::Store);
     };
@@ -355,7 +372,6 @@ async fn ui_approve(
     let intent = match crate::ui::approve(
         &mut store,
         &session,
-        &form.csrf,
         &request_id,
         form.ttl_secs,
         form.sudo.is_some(),
@@ -380,16 +396,20 @@ async fn ui_deny(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
     headers: HeaderMap,
+    csrf: CsrfToken,
     Form(form): Form<DenyForm>,
 ) -> Response {
-    let Some(session) = session_from_cookie(&state, &headers) else {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
+    if !csrf_ok(&csrf, &form.csrf) {
+        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+    }
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     let request = store.get_request(&request_id, now()).ok().flatten();
-    match crate::ui::deny(&mut store, &session, &form.csrf, &request_id, now()) {
+    match crate::ui::deny(&mut store, &request_id, now()) {
         Ok(_) => {
             if let (Some(notifier), Some(request)) = (&state.notifier, request)
                 && let Some(message_id) = &request.discord_message_id
@@ -475,14 +495,15 @@ struct LogoutForm {
 async fn ui_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
+    csrf: CsrfToken,
     Form(form): Form<LogoutForm>,
 ) -> Response {
     // Logout is state-changing: require the session CSRF token
     // like every other UI POST.
-    let Some(session) = session_from_cookie(&state, &headers) else {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
-    if crate::ui::check_csrf(&session, &form.csrf).is_err() {
+    if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
     if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
@@ -503,35 +524,50 @@ async fn ui_logout(
         .into_response()
 }
 
-async fn ui_pending(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(session) = session_from_cookie(&state, &headers) else {
+async fn ui_pending(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    csrf: CsrfToken,
+) -> Response {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
     let Ok(mut store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     match store.list_pending(now()) {
-        Ok(requests) => axum::response::Html(crate::ui::render_pending_list(
-            &requests,
-            &session.csrf_token,
-        ))
-        .into_response(),
+        Ok(requests) => (
+            csrf.clone(),
+            axum::response::Html(crate::ui::render_pending_list(
+                &requests,
+                &csrf_form_token(&csrf),
+            )),
+        )
+            .into_response(),
         Err(err) => error_response(err),
     }
 }
 
-async fn ui_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(session) = session_from_cookie(&state, &headers) else {
+async fn ui_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    csrf: CsrfToken,
+) -> Response {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
     let Ok(store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     match store.list_sessions(200) {
-        Ok(sessions) => {
-            axum::response::Html(crate::ui::render_sessions(&sessions, &session.csrf_token))
-                .into_response()
-        }
+        Ok(sessions) => (
+            csrf.clone(),
+            axum::response::Html(crate::ui::render_sessions(
+                &sessions,
+                &csrf_form_token(&csrf),
+            )),
+        )
+            .into_response(),
         Err(err) => error_response(err),
     }
 }
@@ -545,12 +581,13 @@ async fn ui_revoke(
     State(state): State<AppState>,
     Path(jti): Path<String>,
     headers: HeaderMap,
+    csrf: CsrfToken,
     Form(form): Form<RevokeForm>,
 ) -> Response {
-    let Some(session) = session_from_cookie(&state, &headers) else {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
-    if crate::ui::check_csrf(&session, &form.csrf_token).is_err() {
+    if !csrf_ok(&csrf, &form.csrf_token) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
     let Ok(mut store) = state.store.lock() else {
@@ -562,15 +599,18 @@ async fn ui_revoke(
     }
 }
 
-async fn ui_audit(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(session) = session_from_cookie(&state, &headers) else {
+async fn ui_audit(State(state): State<AppState>, headers: HeaderMap, csrf: CsrfToken) -> Response {
+    let Some(_session) = session_from_cookie(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "login required").into_response();
     };
     let Ok(store) = state.store.lock() else {
         return error_response(ServerError::Store);
     };
     match store.recent_audit(200) {
-        Ok(entries) => axum::response::Html(crate::ui::render_audit(&entries, &session.csrf_token))
+        Ok(entries) => (
+            csrf.clone(),
+            axum::response::Html(crate::ui::render_audit(&entries, &csrf_form_token(&csrf))),
+        )
             .into_response(),
         Err(err) => error_response(err),
     }
@@ -774,6 +814,15 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/sessions/{jti}/revoke", post(ui_revoke))
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
+        .layer(axum_csrf::CsrfLayer::new(
+            axum_csrf::CsrfConfig::default()
+                .with_cookie_name("musecutor_csrf")
+                .with_cookie_path("/")
+                .with_secure(true)
+                .with_http_only(true)
+                .with_cookie_same_site(axum_csrf::SameSite::Lax)
+                .with_prefix_with_host(true),
+        ))
         .with_state(state)
 }
 
@@ -846,5 +895,135 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn ui_csrf_double_submit() {
+        let ui_sessions = Arc::new(Mutex::new(crate::ui::Sessions::default()));
+        let (session_cookie, _) = ui_sessions
+            .lock()
+            .unwrap()
+            .create(
+                crate::ui::Principal {
+                    subject: "admin".to_owned(),
+                    groups: std::collections::HashSet::from(["admins".to_owned()]),
+                    auth_time: now(),
+                    amr: std::collections::HashSet::from(["pwd".to_owned()]),
+                },
+                now(),
+            )
+            .unwrap();
+        let app = router(test_state(ui_sessions));
+        let session_header = format!("musecutor_session={session_cookie}");
+        // GET page sets the __Host- CSRF cookie and embeds the
+        // authenticity token in the logout form.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/audit")
+                    .header("cookie", &session_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let csrf_cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with("__Host-musecutor_csrf="))
+            .expect("csrf cookie set")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        let form_token = html
+            .split("name=csrf value='")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("form token embedded")
+            // minijinja HTML-escapes base64 punctuation in the
+            // attribute; a browser submits the unescaped value.
+            .replace("&#x2f;", "/")
+            .replace("&#x2F;", "/")
+            .replace("&#x2b;", "+")
+            .replace("&#x2B;", "+");
+        let logout = |cookie: String, form: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::post("/ui/logout")
+                        .header("cookie", cookie)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        // Bad token rejected even with both cookies.
+        assert_eq!(
+            logout(
+                format!("{session_header}; {csrf_cookie}"),
+                "csrf=wrong".to_owned()
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        // Matching double-submit token logs out.
+        assert_eq!(
+            logout(
+                format!("{session_header}; {csrf_cookie}"),
+                format!("csrf={}", urlencoding(&form_token))
+            )
+            .await,
+            StatusCode::SEE_OTHER
+        );
+    }
+
+    fn test_state(ui_sessions: Arc<Mutex<crate::ui::Sessions>>) -> AppState {
+        AppState {
+            config: Arc::new(config()),
+            store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
+            notifier: None,
+            approval_base: "https://musecutor.example".to_owned(),
+            issuer: None,
+            ui_sessions,
+            issuer_signing: None,
+            iss: "musecutor".to_owned(),
+            oidc: None,
+            oidc_client_secret: None,
+            pending_auths: Arc::new(Mutex::new(crate::oidc::PendingAuths::default())),
+            channel_private_key: None,
+            executor_allowlist: Arc::new(
+                musecutor_protocol::allowlist::ExecutorAllowlist::default(),
+            ),
+            channel_registry: Arc::new(Mutex::new(
+                crate::channel_registry::ChannelRegistry::default(),
+            )),
+            pending_results: Arc::new(
+                Mutex::new(crate::pending_results::PendingResults::default()),
+            ),
+        }
+    }
+
+    fn urlencoding(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect()
     }
 }

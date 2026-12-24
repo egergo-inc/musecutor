@@ -74,7 +74,7 @@
   - Session cookie uses `Secure`
   - Session cookie uses `HttpOnly`
   - Session cookie uses `SameSite=Lax`
-  - Approve and deny POSTs require a CSRF token
+  - Every UI action POST (approve, deny, revoke, logout) requires an `axum_csrf` authenticity token verified against the `__Host-` CSRF cookie
   - Sudo approval requires fresh second factor
   - Sudo approval checks fresh `auth_time`
   - Sudo approval checks second-factor claims
