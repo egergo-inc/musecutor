@@ -89,7 +89,10 @@
   - Pending request lifetime is 5 minutes
   - Create rate limit is one attempt per 10 seconds
   - Multiple pending requests may exist
-  - Requestor IP is stored with each session request
+  - Resolved client IP is stored as requestor IP with each session request
+  - Immediate peer IP is stored with each session request, kept where it differs from the resolved client IP
+  - Forwarded-IP headers are honoured only from explicitly configured trusted proxies; default trusts none
+  - No proxy product is assumed; deployment supplies the trusted-proxy list as configuration
   - Seen proof nonces are stored in SQLite
   - Approved-session registry records are stored
   - Registry record key is `jti`

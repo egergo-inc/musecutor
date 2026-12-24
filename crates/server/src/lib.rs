@@ -168,8 +168,11 @@ pub struct StoredRequest {
     pub created_at: i64,
     /// Pending expiry time, Unix seconds.
     pub expires_at: i64,
-    /// Requestor IP as seen by the server, if known.
+    /// Resolved client IP (see [`client_ip`]), if known.
     pub requestor_ip: Option<String>,
+    /// Immediate TCP peer IP, kept where it differs from the
+    /// resolved client IP (a trusted proxy hop).
+    pub peer_ip: Option<String>,
     /// Discord message identifier for status edits, if notified.
     pub discord_message_id: Option<String>,
 }
@@ -318,6 +321,9 @@ const MIGRATIONS: &[&str] = &[
      CREATE UNIQUE INDEX IF NOT EXISTS audit_entries_command_id
          ON audit_entries (command_id)
          WHERE command_id IS NOT NULL AND command_id <> '';",
+    // v5: immediate peer IP beside the resolved requestor IP
+    // (#224 trusted forwarded-IP resolution).
+    "ALTER TABLE session_requests ADD COLUMN peer_ip TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -432,6 +438,7 @@ impl Store {
         master_token: &str,
         request: &SessionRequest,
         requestor_ip: Option<&str>,
+        peer_ip: Option<&str>,
         now: i64,
     ) -> Result<StoredRequest, ServerError> {
         if !config.master_token_ok(master_token) {
@@ -482,14 +489,15 @@ impl Store {
             created_at: now,
             expires_at: now + PENDING_EXPIRY_SECS,
             requestor_ip: requestor_ip.map(str::to_owned),
+            peer_ip: peer_ip.map(str::to_owned),
             discord_message_id: None,
         };
         let inserted = self.conn.execute(
             "INSERT INTO session_requests
              (request_id, machine, user, sudo, ttl_secs, purpose,
               ed25519_public_key, ml_dsa_65_public_key, status,
-              created_at, expires_at, requestor_ip)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              created_at, expires_at, requestor_ip, peer_ip)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 stored.request_id,
                 stored.machine,
@@ -503,6 +511,7 @@ impl Store {
                 stored.created_at,
                 stored.expires_at,
                 stored.requestor_ip,
+                stored.peer_ip,
             ],
         );
         match inserted {
@@ -528,7 +537,7 @@ impl Store {
             .prepare(
                 "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
                         ed25519_public_key, ml_dsa_65_public_key, status,
-                        created_at, expires_at, requestor_ip, discord_message_id
+                        created_at, expires_at, requestor_ip, peer_ip, discord_message_id
                  FROM session_requests WHERE status = 'pending'
                  ORDER BY created_at DESC",
             )
@@ -549,7 +558,8 @@ impl Store {
                     created_at: row.get(9)?,
                     expires_at: row.get(10)?,
                     requestor_ip: row.get(11)?,
-                    discord_message_id: row.get(12)?,
+                    peer_ip: row.get(12)?,
+                    discord_message_id: row.get(13)?,
                 })
             })
             .map_err(|_| ServerError::Store)?;
@@ -572,7 +582,7 @@ impl Store {
             .query_row(
                 "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
                         ed25519_public_key, ml_dsa_65_public_key, status,
-                        created_at, expires_at, requestor_ip, discord_message_id
+                        created_at, expires_at, requestor_ip, peer_ip, discord_message_id
                  FROM session_requests WHERE request_id = ?1",
                 params![request_id],
                 |row| {
@@ -590,7 +600,8 @@ impl Store {
                         created_at: row.get(9)?,
                         expires_at: row.get(10)?,
                         requestor_ip: row.get(11)?,
-                        discord_message_id: row.get(12)?,
+                        peer_ip: row.get(12)?,
+                        discord_message_id: row.get(13)?,
                     })
                 },
             )
@@ -1144,32 +1155,51 @@ pub(crate) mod tests {
     fn creates_pending_request_and_expires_it() {
         let mut store = Store::in_memory().unwrap();
         let stored = store
-            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .create_request(
+                &config(),
+                TOKEN,
+                &request(false, None),
+                Some("203.0.113.9"),
+                Some("10.0.0.1"),
+                NOW,
+            )
             .unwrap();
         assert_eq!(stored.ttl_secs, DEFAULT_TTL_SECS);
         assert_eq!(stored.status, RequestStatus::Pending);
+        // Resolved client IP and immediate peer IP both persist.
+        assert_eq!(stored.requestor_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(stored.peer_ip.as_deref(), Some("10.0.0.1"));
         let fetched = store
             .get_request("req-1", NOW + PENDING_EXPIRY_SECS + 1)
             .unwrap()
             .unwrap();
         assert_eq!(fetched.status, RequestStatus::Expired);
+        assert_eq!(fetched.requestor_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(fetched.peer_ip.as_deref(), Some("10.0.0.1"));
     }
 
     #[test]
     fn rejects_wrong_master_token_and_policy_violations() {
         let mut store = Store::in_memory().unwrap();
         assert_eq!(
-            store.create_request(&config(), "wrong", &request(false, None), None, NOW),
+            store.create_request(&config(), "wrong", &request(false, None), None, None, NOW),
             Err(ServerError::Unauthorized)
         );
         assert_eq!(
-            store.create_request(&config(), TOKEN, &request(true, Some(3600)), None, NOW),
+            store.create_request(
+                &config(),
+                TOKEN,
+                &request(true, Some(3600)),
+                None,
+                None,
+                NOW
+            ),
             Err(ServerError::Ttl)
         );
         let mut bad = request(false, None);
         bad.body.machine = "unknown".to_owned();
         assert_eq!(
-            store.create_request(&config(), TOKEN, &bad, Some("192.0.2.1"), NOW + 60),
+            store.create_request(&config(), TOKEN, &bad, Some("192.0.2.1"), None, NOW + 60),
             Err(ServerError::Policy)
         );
     }
@@ -1178,7 +1208,7 @@ pub(crate) mod tests {
     fn multiple_pending_and_no_denial_cooldown() {
         let mut store = Store::in_memory().unwrap();
         store
-            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
             .unwrap();
         let mut second = request(false, None);
         second.body.request_id = "req-2".to_owned();
@@ -1198,7 +1228,7 @@ pub(crate) mod tests {
         // A second pending request is allowed.
         assert!(
             store
-                .create_request(&config(), TOKEN, &second, Some("192.0.2.2"), NOW + 60)
+                .create_request(&config(), TOKEN, &second, Some("192.0.2.2"), None, NOW + 60)
                 .is_ok()
         );
         assert!(store.deny_request("req-1", NOW + 120).unwrap());
@@ -1210,7 +1240,7 @@ pub(crate) mod tests {
         let mut req = request(false, None);
         req.body.sudo = true;
         assert_eq!(
-            store.create_request(&config(), TOKEN, &req, None, NOW),
+            store.create_request(&config(), TOKEN, &req, None, None, NOW),
             Err(ServerError::Malformed)
         );
     }
@@ -1237,6 +1267,9 @@ pub fn issuer_signing_key(
         ml_dsa_65: ml_dsa::SigningKey::new(&Seed::from(ml_seed)),
     })
 }
+
+/// Trusted forwarded-IP resolution for client-IP logging.
+pub mod client_ip;
 
 /// Live executor channel registry.
 pub mod channel_registry;

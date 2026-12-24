@@ -102,7 +102,12 @@
   - Decided: the server has no failed-authentication rate limit
   - The master token is 32 random bytes, so online guessing is infeasible and a failed-authentication limit buys no guessing resistance
   - A global failed-authentication limit would be a lockout denial-of-service against the legitimate client
-  - A per-IP failed-authentication limit would need trusted forwarded-header handling to know the client IP behind a reverse proxy (#224)
+  - Trusted forwarded-IP handling (#224) resolves the client IP behind a reverse proxy for requestor-IP recording; it does not add a per-IP failed-authentication limit
+  - `X-Forwarded-For` from an untrusted peer is ignored, so a direct client cannot spoof its recorded requestor IP
+  - A trusted peer's `X-Forwarded-For` chain is walked right to left skipping trusted hops; the first untrusted entry is the client and entries left of it are disregarded
+  - Malformed `X-Forwarded-For` from a trusted peer fails safe to the peer address, never to a header-chosen value, and is logged as malformed
+  - RFC 7239 `Forwarded` is not supported; only `X-Forwarded-For` is parsed
+  - Client-IP tests cover no trust configured, trusted single hop, multi-hop mixed trust, spoofed headers from an untrusted peer, and malformed headers
   - Reverse-proxy rate limiting of failed authentication remains a deployment choice outside this repo
   - Approval spam stays bounded by the post-authentication create rate limit
 - Proof-of-possession strictness

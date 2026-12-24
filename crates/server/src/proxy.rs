@@ -106,7 +106,7 @@ mod tests {
     fn verified_command_and_replay_rejection() {
         let mut store = Store::in_memory().unwrap();
         store
-            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
             .unwrap();
         let intent = ApprovalIntent {
             request_id: "req-1".to_owned(),
@@ -191,7 +191,7 @@ mod tests {
     fn approved() -> (Store, String, String) {
         let mut store = Store::in_memory().unwrap();
         store
-            .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
             .unwrap();
         let intent = ApprovalIntent {
             request_id: "req-1".to_owned(),

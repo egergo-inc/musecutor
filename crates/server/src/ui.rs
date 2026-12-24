@@ -141,7 +141,8 @@ const APPROVAL_TEMPLATE: &str = "<!doctype html><title>Approve session</title>\
     <dt>TTL seconds</dt><dd>{{ ttl_secs }}</dd>\
     <dt>Purpose</dt><dd>{{ purpose }}</dd>\
     <dt>Session key fingerprint</dt><dd>{{ fingerprint }}</dd>\
-    <dt>Requestor IP</dt><dd>{{ requestor_ip }}</dd></dl>\
+    <dt>Requestor IP</dt><dd>{{ requestor_ip }}</dd>\
+    <dt>Peer IP</dt><dd>{{ peer_ip }}</dd></dl>\
     <form method=\"post\" action=\"/ui/requests/{{ request_id }}/approve\">\
     <input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_token }}\">\
     <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{{ ttl_secs }}\"></label>\
@@ -166,6 +167,7 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
             purpose => &request.purpose,
             fingerprint => fingerprint(request),
             requestor_ip => request.requestor_ip.as_deref().unwrap_or("unknown"),
+            peer_ip => request.peer_ip.as_deref().unwrap_or("unknown"),
             request_id => &request.request_id,
             csrf_token => csrf_token,
         ),
@@ -355,7 +357,7 @@ mod tests {
     fn store_with_pending(sudo: bool) -> Store {
         let mut store = Store::in_memory().unwrap();
         store
-            .create_request(&config(), TOKEN, &request(sudo, None), None, NOW)
+            .create_request(&config(), TOKEN, &request(sudo, None), None, None, NOW)
             .unwrap();
         store
     }

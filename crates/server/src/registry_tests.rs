@@ -19,7 +19,7 @@ fn issuer() -> IssuerSigningKey {
 fn approve_mints_polls_and_revokes() {
     let mut store = Store::in_memory().unwrap();
     store
-        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     let intent = ApprovalIntent {
         request_id: "req-1".to_owned(),
@@ -94,7 +94,14 @@ fn poll_proof(nonce: u8) -> musecutor_protocol::pop::ProofOfPossession {
 fn approval_narrows_sudo_and_ttl_in_record_and_claims() {
     let mut store = Store::in_memory().unwrap();
     store
-        .create_request(&config(), TOKEN, &request(true, Some(1800)), None, NOW)
+        .create_request(
+            &config(),
+            TOKEN,
+            &request(true, Some(1800)),
+            None,
+            None,
+            NOW,
+        )
         .unwrap();
     // Approver turns sudo off and shortens the TTL: both the registry
     // record and the minted claims must carry the narrowed scope.
@@ -128,7 +135,14 @@ fn approval_narrows_sudo_and_ttl_in_record_and_claims() {
 fn failed_approval_leaves_no_record_and_request_pending() {
     let mut store = Store::in_memory().unwrap();
     store
-        .create_request(&config(), TOKEN, &request(false, Some(900)), None, NOW)
+        .create_request(
+            &config(),
+            TOKEN,
+            &request(false, Some(900)),
+            None,
+            None,
+            NOW,
+        )
         .unwrap();
     // Widening sudo, widening TTL, and a non-positive TTL all fail
     // without writing a registry record or flipping the request.
@@ -163,7 +177,7 @@ fn failed_approval_leaves_no_record_and_request_pending() {
 fn denied_and_expired_requests_cannot_be_approved() {
     let mut denied = Store::in_memory().unwrap();
     denied
-        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     assert!(denied.deny_request("req-1", NOW).unwrap());
     assert_eq!(
@@ -174,7 +188,7 @@ fn denied_and_expired_requests_cannot_be_approved() {
 
     let mut expired = Store::in_memory().unwrap();
     expired
-        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     assert_eq!(
         expired.approve_and_mint(
@@ -193,7 +207,7 @@ fn denied_and_expired_requests_cannot_be_approved() {
 fn approval_rolls_back_when_registry_insert_conflicts() {
     let mut store = Store::in_memory().unwrap();
     store
-        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     // A pre-existing record for the same request makes the registry
     // insert fail inside the approval transaction.
@@ -242,7 +256,7 @@ fn approval_rolls_back_when_registry_insert_conflicts() {
 fn revoked_session_returns_no_token_on_poll() {
     let mut store = Store::in_memory().unwrap();
     store
-        .create_request(&config(), TOKEN, &request(false, None), None, NOW)
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     let (jti, token) = store
         .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)

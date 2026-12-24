@@ -77,16 +77,23 @@ impl Notifier for DiscordNotifier {
 }
 
 /// Session-request ping: machine, user, sudo, purpose, approval
-/// link, and requestor IP. No token, no approval capability.
+/// link, resolved requestor IP, and the immediate peer IP where
+/// it differs (a trusted proxy hop). No token, no approval
+/// capability.
 #[must_use]
 pub fn session_request_message(request: &StoredRequest, approval_base: &str) -> String {
+    let via_peer = match (&request.requestor_ip, &request.peer_ip) {
+        (Some(client), Some(peer)) if client != peer => format!(" via peer {peer}"),
+        _ => String::new(),
+    };
     format!(
-        "musecutor session request: {}@{} sudo={} ttl={}s from {}\nPurpose: {}\nApprove: {}/ui/requests/{}",
+        "musecutor session request: {}@{} sudo={} ttl={}s from {}{}\nPurpose: {}\nApprove: {}/ui/requests/{}",
         request.user,
         request.machine,
         request.sudo,
         request.ttl_secs,
         request.requestor_ip.as_deref().unwrap_or("unknown"),
+        via_peer,
         request.purpose,
         approval_base.trim_end_matches('/'),
         request.request_id,
@@ -132,6 +139,7 @@ mod tests {
             created_at: 0,
             expires_at: 300,
             requestor_ip: Some("192.0.2.1".to_owned()),
+            peer_ip: Some("10.0.0.1".to_owned()),
             discord_message_id: None,
         };
         let message = session_request_message(&request, "https://musecutor.example/");
@@ -139,5 +147,7 @@ mod tests {
         assert!(message.contains("sudo=true"));
         assert!(message.contains("Restart the stuck service."));
         assert!(message.contains("https://musecutor.example/ui/requests/req-1"));
+        // Resolved client IP leads; the differing peer stays visible.
+        assert!(message.contains("from 192.0.2.1 via peer 10.0.0.1"));
     }
 }

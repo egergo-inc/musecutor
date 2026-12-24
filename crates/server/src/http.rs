@@ -48,6 +48,9 @@ pub struct AppState {
     pub channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
     /// Pending command result waiters.
     pub pending_results: Arc<Mutex<crate::pending_results::PendingResults>>,
+    /// Trusted proxies whose forwarded-IP headers are honoured
+    /// for requestor-IP recording; empty trusts none.
+    pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -99,6 +102,27 @@ async fn create(
     let Some(token) = bearer(&headers) else {
         return error_response(ServerError::Unauthorized);
     };
+    // Resolve the client IP through the trusted-proxy list:
+    // forwarded headers from an untrusted peer are ignored, so a
+    // direct client cannot spoof its recorded requestor IP.
+    let forwarded_for: Vec<Option<&str>> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|value| value.to_str().ok())
+        .collect();
+    let resolved = state.trusted_proxies.resolve(addr.ip(), &forwarded_for);
+    if resolved.malformed_forwarded_for {
+        eprintln!(
+            "malformed X-Forwarded-For from trusted peer {}; recording peer as requestor IP",
+            resolved.peer_ip
+        );
+    }
+    eprintln!(
+        "session request from client_ip={} peer_ip={}",
+        resolved.client_ip, resolved.peer_ip
+    );
+    let client_ip = resolved.client_ip.to_string();
+    let peer_ip = resolved.peer_ip.to_string();
     let result = state
         .store
         .lock()
@@ -108,7 +132,8 @@ async fn create(
                 &state.config,
                 token,
                 &request,
-                Some(&addr.ip().to_string()),
+                Some(&client_ip),
+                Some(&peer_ip),
                 now(),
             )
         });
@@ -864,6 +889,7 @@ pub(crate) mod tests {
             pending_results: Arc::new(
                 Mutex::new(crate::pending_results::PendingResults::default()),
             ),
+            trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
@@ -1025,6 +1051,7 @@ pub(crate) mod tests {
             pending_results: Arc::new(
                 Mutex::new(crate::pending_results::PendingResults::default()),
             ),
+            trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         }
     }
 
