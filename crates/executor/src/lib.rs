@@ -134,30 +134,41 @@ pub fn append_audit(path: &std::path::Path, entry: &AuditEntry) -> Result<(), Ex
     file.sync_all().map_err(|_| ExecutorError::Unauthorized)
 }
 
-/// Handle one forwarded command end to end: verify token and
-/// proof against local policy, append the audit entry (failure
-/// blocks execution), execute, and build the response plus audit
-/// report for the server.
-///
-/// # Errors
-///
-/// Returns [`ExecutorError`] on verification, policy, audit, or
-/// command-spec failure. Nothing executes on error.
+/// A command that passed verification and local policy, with its
+/// audit entry built but not yet appended. Shared by the captured
+/// and streaming handlers so both enforce identical checks.
+struct PreparedCommand {
+    claims: Claims,
+    spec: CommandSpec,
+    entry: AuditEntry,
+}
+
+impl PreparedCommand {
+    fn audit_report(&self) -> musecutor_protocol::channel::AuditReport {
+        musecutor_protocol::channel::AuditReport {
+            jti: self.entry.jti.clone(),
+            machine: self.entry.machine.clone(),
+            user: self.entry.user.clone(),
+            sudo: self.entry.sudo,
+            purpose: self.entry.purpose.clone(),
+            command: self.entry.command.clone(),
+            at: self.entry.at,
+        }
+    }
+}
+
+/// Verify one forwarded command and build its audit entry.
+/// Nothing executes and nothing is audit-logged here; callers
+/// append the audit entry before executing, and audit failure
+/// blocks execution.
 #[allow(clippy::too_many_arguments)]
-pub fn handle_command(
+fn prepare_command(
     policy: &Policy,
     issuer: &IssuerVerifyingKey,
-    audit_path: &std::path::Path,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     nonces: &mut dyn NonceStore,
-) -> Result<
-    (
-        musecutor_protocol::channel::CommandResponse,
-        musecutor_protocol::channel::AuditReport,
-    ),
-    ExecutorError,
-> {
+) -> Result<PreparedCommand, ExecutorError> {
     use base64ct::{Base64UrlUnpadded, Encoding};
     let ed_key = Base64UrlUnpadded::decode_vec(&request.session_ed25519_public_key)
         .map_err(|_| ExecutorError::Unauthorized)?;
@@ -191,26 +202,88 @@ pub fn handle_command(
         &claims.scope.user,
         current_ids(),
     )?;
-    append_audit(audit_path, &entry)?;
-    let output = execute(&spec)?;
+    Ok(PreparedCommand {
+        claims,
+        spec,
+        entry,
+    })
+}
+
+/// Handle one forwarded command end to end: verify token and
+/// proof against local policy, append the audit entry (failure
+/// blocks execution), execute, and build the response plus audit
+/// report for the server.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError`] on verification, policy, audit, or
+/// command-spec failure. Nothing executes on error.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_command(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    audit_path: &std::path::Path,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    nonces: &mut dyn NonceStore,
+) -> Result<
+    (
+        musecutor_protocol::channel::CommandResponse,
+        musecutor_protocol::channel::AuditReport,
+    ),
+    ExecutorError,
+> {
+    let prepared = prepare_command(policy, issuer, request, now, nonces)?;
+    append_audit(audit_path, &prepared.entry)?;
+    let output = execute(&prepared.spec)?;
     Ok((
         musecutor_protocol::channel::CommandResponse {
-            jti: claims.jti.clone(),
+            jti: prepared.claims.jti.clone(),
             exit_code: output.exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
             timed_out: output.timed_out,
         },
-        musecutor_protocol::channel::AuditReport {
-            jti: entry.jti,
-            machine: entry.machine,
-            user: entry.user,
-            sudo: entry.sudo,
-            purpose: entry.purpose,
-            command: entry.command,
-            at: entry.at,
-        },
+        prepared.audit_report(),
     ))
+}
+
+/// Handle one forwarded command with streaming output (#68):
+/// the same verification, local policy, execution-identity, and
+/// audit-before-execution rules as [`handle_command`], then the
+/// tokio streaming core emits offset-tagged chunks into the
+/// caller's bounded queue and this returns the final frame plus
+/// audit report. The dial-out loop does not call this yet; wiring
+/// it (task per command, cancel/ack frames, priority writer) is
+/// the #223/#68 remainder, as is recording the final frame's
+/// byte counts and hashes in the audit entry.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError`] on verification, policy, audit, or
+/// command-spec failure. Nothing executes and no chunk is queued
+/// on error.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_command_streaming(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    audit_path: &std::path::Path,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    nonces: &mut dyn NonceStore,
+    chunks: tokio::sync::mpsc::Sender<musecutor_protocol::stream::StreamChunk>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<
+    (
+        musecutor_protocol::stream::StreamFinal,
+        musecutor_protocol::channel::AuditReport,
+    ),
+    ExecutorError,
+> {
+    let prepared = prepare_command(policy, issuer, request, now, nonces)?;
+    append_audit(audit_path, &prepared.entry)?;
+    let stream_final = stream_exec::execute_streaming(&prepared.spec, chunks, cancel).await?;
+    Ok((stream_final, prepared.audit_report()))
 }
 
 /// Verify one command at the executor, independently of the proxy.
@@ -471,6 +544,133 @@ mod tests {
             Err(ExecutorError::Policy)
         );
     }
+    fn streaming_request() -> (String, musecutor_protocol::channel::CommandRequest) {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+
+        // Execution identity must be this process user.
+        let me = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .unwrap()
+            .unwrap()
+            .name;
+        let claims = Claims {
+            iss: "musecutor".to_owned(),
+            aud: "host-b".to_owned(),
+            scope: Scope {
+                machine: "host-b".to_owned(),
+                user: me.clone(),
+                sudo: false,
+            },
+            iat: NOW,
+            exp: NOW + 900,
+            jti: "jti-1".to_owned(),
+            cnf: Cnf::from(session().verifying_key().public_key().thumbprint()),
+        };
+        let command = serde_json::json!({
+            "argv": ["sh", "-c", "printf out; printf err >&2"],
+            "cwd": null,
+            "env": [],
+            "timeout_secs": 10
+        });
+        let body = serde_json::to_vec(&command).unwrap();
+        let proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            &body,
+            NOW,
+            &[42; 16],
+            "Stream a greeting.",
+        )
+        .unwrap();
+        let public = session().verifying_key().public_key();
+        let request = musecutor_protocol::channel::CommandRequest {
+            token: sign_claims(&issuer(), &claims).unwrap(),
+            session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
+            session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
+            proof,
+            command,
+        };
+        (me, request)
+    }
+
+    #[tokio::test]
+    async fn streaming_handler_verifies_audits_and_streams() {
+        use musecutor_protocol::stream::OutputStream;
+
+        let (me, request) = streaming_request();
+        let mut instance = policy(false);
+        instance.user = Some(me);
+        let audit_path = std::env::temp_dir().join(format!(
+            "musecutor-streaming-handler-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (stream_final, audit) = handle_command_streaming(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut MemoryNonceStore::default(),
+            chunk_tx,
+            cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream_final.exit_code, Some(0));
+        assert_eq!(stream_final.stdout_bytes, 3);
+        assert_eq!(stream_final.stderr_bytes, 3);
+        assert_eq!(audit.purpose, "Stream a greeting.");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        while let Ok(chunk) = chunk_rx.try_recv() {
+            match chunk.stream {
+                OutputStream::Stdout => stdout.extend(chunk.data_bytes().unwrap()),
+                OutputStream::Stderr => stderr.extend(chunk.data_bytes().unwrap()),
+            }
+        }
+        assert_eq!(stdout, b"out");
+        assert_eq!(stderr, b"err");
+        // Audit entry was appended before execution.
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(logged.contains("Stream a greeting."), "{logged}");
+        let _ = std::fs::remove_file(&audit_path);
+
+        // A replayed proof is refused and queues nothing.
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut nonces = MemoryNonceStore::default();
+        let first = handle_command_streaming(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut nonces,
+            chunk_tx.clone(),
+            cancel_rx.clone(),
+        )
+        .await;
+        assert!(first.is_ok());
+        let replay = handle_command_streaming(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut nonces,
+            chunk_tx,
+            cancel_rx,
+        )
+        .await;
+        assert_eq!(replay.unwrap_err(), ExecutorError::Unauthorized);
+        while chunk_rx.try_recv().is_ok() {}
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
     #[test]
     fn pop_negative_cases_do_not_burn_the_nonce() {
         let body = br#"{"argv":["true"]}"#;
