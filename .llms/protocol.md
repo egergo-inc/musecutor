@@ -172,7 +172,7 @@
   - Proof signing input is domain `musecutor/pop/v1` plus zero byte plus payload JSON
   - Body hash is SHA-384 of the exact request body
   - Nonce is at least 16 bytes
-  - Proof freshness window is verifier-chosen maximum age
+  - Proof freshness window is 60 seconds maximum age at every verifier (coordinator, executor, root helper), `MAX_PROOF_AGE_SECS` in the protocol crate
   - Proof future clock-skew allowance is 60 seconds
   - Nonce is recorded only after purpose, freshness, body, and both signatures pass
   - Forged proofs cannot burn a nonce

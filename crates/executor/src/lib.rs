@@ -15,12 +15,15 @@ pub mod user_lookup;
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
-use musecutor_protocol::pop::{NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop};
+use musecutor_protocol::pop::{
+    MAX_PROOF_AGE_SECS, NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop,
+};
 use musecutor_protocol::types::Claims;
 use serde::{Deserialize, Serialize};
 
-/// Maximum proof-of-possession age accepted by the executor.
-pub const POP_MAX_AGE_SECS: i64 = 5 * 60;
+/// Maximum proof-of-possession age accepted by the executor and
+/// root helper; the protocol-wide freshness window.
+pub const POP_MAX_AGE_SECS: i64 = MAX_PROOF_AGE_SECS;
 
 /// Build the hybrid issuer verifying key from raw public-key bytes
 /// (Ed25519 32 bytes, ML-DSA-65 1952 bytes). Executors hold only
