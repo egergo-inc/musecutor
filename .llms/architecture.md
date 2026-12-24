@@ -49,6 +49,7 @@
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
   - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
   - Buffered results resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
+  - A result too large for one frame is bounded before buffering (output dropped with an explicit marker, audit report kept) until #68 streaming semantics are decided; it never resend-loops
   - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
 - Server routes
   - Public API routes accept master-token session requests

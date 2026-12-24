@@ -76,6 +76,10 @@
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
   - Channel registry holds one live connection per `(machine, user)` instance with its advertised elevation availability, reconnect supersedes only that instance
   - Executor result buffer is memory-only until coordinator ack
+  - A result whose serialized frame exceeds the 32 KiB cap is bounded before buffering or sending: captured output is dropped, stderr carries an explicit dropped-output marker, and exit status, timeout flag, and audit report are kept so the coordinator waiter completes and server-side audit is recorded (#202 interim, streaming semantics remain `undecided` in #68)
+  - An oversized buffered result found on reconnect resend is replaced in the buffer by its bounded form, so resends cannot fail encrypt and tear the channel down in a loop
+  - If the audit report alone overflows the frame, its command and then purpose are truncated with a marker in the sent report; the executor-local audit log remains untruncated ground truth
+  - Tests cover small results unchanged, oversized output dropped to a fitting frame, JSON-escaping inflation bounding, and oversized audit command truncation
   - Executor allowlist config is `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form, with per-instance rotation overlap
   - Executor channel endpoint is `GET /v1/channel` WebSocket upgrade
   - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, stream, file, ping, pong
