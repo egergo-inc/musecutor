@@ -1,24 +1,118 @@
 //! Agent-VM client binary.
 //!
-//! `musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS]
-//! --session-file <path> <purpose...>` creates a session request,
-//! polls until approval, denial, or timeout, writes the minted
-//! token and the session seeds to the session file (mode `0600`,
-//! never overwritten), and prints only non-secret metadata
-//! (machine, user, expiry, `jti`) as JSON. Seed material never
-//! reaches stdout, stderr, or any log. `run-command` reads the
-//! session file back and refuses group/other-readable files.
-//! Configuration: `MUSECUTOR_BASE_URL` and `MUSECUTOR_BEARER_TOKEN`
-//! from the environment. How the bearer value was obtained is the
-//! caller's business; this binary sends it as-is.
+//! `musecutor-client start-session <machine> <user> [--sudo]
+//! [--ttl SECS] --session-file <path> <purpose...>` creates a
+//! session request, polls until approval, denial, or timeout,
+//! writes the minted token and the session seeds to the session
+//! file (mode `0600`, never overwritten), and prints only
+//! non-secret metadata (machine, user, expiry, `jti`) as JSON.
+//! Seed material never reaches stdout, stderr, or any log.
+//! `run-command` reads the session file back and refuses
+//! group/other-readable files.
+//!
+//! Configuration is one clap derive struct: `--base-url` or
+//! `MUSECUTOR_BASE_URL` names the coordinator, and the bearer
+//! value is environment-only (`MUSECUTOR_BEARER_TOKEN`), never a
+//! command-line argument, because argv is world-readable. How
+//! the bearer value was obtained is the caller's business; this
+//! binary sends it as-is.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use musecutor_client::{
     Session, Transport, build_session_request, create_session_file, read_session_file,
     token_metadata, write_session_file,
 };
+
+/// Agent-VM client for requesting sessions and running commands.
+///
+/// The bearer value is read only from `MUSECUTOR_BEARER_TOKEN`;
+/// it has no flag and is rejected on the command line.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Coordinator base URL.
+    #[arg(long, env = "MUSECUTOR_BASE_URL", hide_env_values = true)]
+    base_url: Option<String>,
+
+    /// Bearer value for session-request create and poll.
+    /// Environment only, never a command-line argument.
+    #[arg(
+        long,
+        hide = true,
+        env = "MUSECUTOR_BEARER_TOKEN",
+        hide_env_values = true
+    )]
+    bearer_token: Option<String>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Request a session and poll until it is approved or denied.
+    StartSession {
+        /// Machine the session is scoped to.
+        machine: String,
+        /// Unix user the session is scoped to.
+        user: String,
+        /// Request sudo capability for the session.
+        #[arg(long)]
+        sudo: bool,
+        /// Requested session lifetime in seconds.
+        #[arg(long = "ttl", value_name = "SECS")]
+        ttl_secs: Option<i64>,
+        /// Session file to create with mode `0600`; never
+        /// overwritten, and there is no default path.
+        #[arg(long, value_name = "PATH")]
+        session_file: PathBuf,
+        /// One-sentence purpose shown to the approver.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+    },
+    /// Run one command in an approved session.
+    RunCommand {
+        /// Session file written by `start-session`.
+        session_file: PathBuf,
+        /// One-sentence purpose recorded in the audit log.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+        /// Command and arguments, after `--`.
+        #[arg(last = true, required = true, num_args = 1..)]
+        argv: Vec<String>,
+    },
+}
+
+/// Parse configuration, rejecting the bearer value supplied on
+/// the command line.
+///
+/// Clap has no environment-only argument: a field without a flag
+/// becomes a positional argument, which would still accept the
+/// secret through argv. The bearer field therefore carries a
+/// hidden flag that exists only so the environment can fill it,
+/// and a value whose source is the command line is refused here
+/// without echoing it.
+fn parse_args_from<I, T>(itr: I) -> Result<Args, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut command = Args::command();
+    let matches = command.try_get_matches_from_mut(itr)?;
+    if matches.value_source("bearer_token") == Some(clap::parser::ValueSource::CommandLine) {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "MUSECUTOR_BEARER_TOKEN must be set via the environment, \
+             not a command-line argument\n",
+        ));
+    }
+    Args::from_arg_matches(&matches)
+}
 
 fn now() -> i64 {
     SystemTime::now()
@@ -26,22 +120,13 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "usage: musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS] --session-file <path> <purpose...>\n       musecutor-client run-command <session.json> <purpose...> -- <argv...>"
-    );
-    ExitCode::FAILURE
-}
-
-fn run_command(args: &[String]) -> ExitCode {
-    // run-command <session.json> <purpose...> -- <argv...>
-    let Some(separator) = args.iter().position(|arg| arg == "--") else {
-        return usage();
-    };
-    if separator < 3 || separator + 1 >= args.len() {
-        return usage();
-    }
-    let session_file = match read_session_file(std::path::Path::new(&args[1])) {
+fn run_command(
+    base_url: Option<String>,
+    session_file_path: &std::path::Path,
+    purpose: &[String],
+    argv: &[String],
+) -> ExitCode {
+    let session_file = match read_session_file(session_file_path) {
         Ok(session_file) => session_file,
         Err(musecutor_client::ClientError::Io) => {
             eprintln!("cannot read session file, or its permissions are too open");
@@ -62,7 +147,7 @@ fn run_command(args: &[String]) -> ExitCode {
         eprintln!("session file seeds are invalid");
         return ExitCode::FAILURE;
     };
-    let Ok(base_url) = std::env::var("MUSECUTOR_BASE_URL") else {
+    let Some(base_url) = base_url else {
         eprintln!("MUSECUTOR_BASE_URL must be set");
         return ExitCode::FAILURE;
     };
@@ -70,9 +155,9 @@ fn run_command(args: &[String]) -> ExitCode {
         base_url,
         bearer_token: String::new(),
     };
-    let purpose = args[2..separator].join(" ");
+    let purpose = purpose.join(" ");
     let command = serde_json::json!({
-        "argv": args[separator + 1..],
+        "argv": argv,
         "cwd": null,
         "env": [],
         "timeout_secs": 120,
@@ -87,54 +172,46 @@ fn run_command(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("run-command") => run_command(&args),
-        Some("start-session") if args.len() >= 4 => start_session(&args),
-        _ => usage(),
+    let args = parse_args_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    match args.command {
+        Command::RunCommand {
+            session_file,
+            purpose,
+            argv,
+        } => run_command(args.base_url, &session_file, &purpose, &argv),
+        Command::StartSession {
+            machine,
+            user,
+            sudo,
+            ttl_secs,
+            session_file,
+            purpose,
+        } => start_session(
+            args.base_url,
+            args.bearer_token,
+            &machine,
+            &user,
+            sudo,
+            ttl_secs,
+            &session_file,
+            &purpose,
+        ),
     }
 }
 
-fn start_session(args: &[String]) -> ExitCode {
-    let machine = &args[1];
-    let user = &args[2];
-    let mut sudo = false;
-    let mut ttl_secs: Option<i64> = None;
-    let mut session_file_path: Option<std::path::PathBuf> = None;
-    let mut purpose_parts: Vec<&str> = Vec::new();
-    let mut rest = args[3..].iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--sudo" => sudo = true,
-            "--session-file" => {
-                let Some(value) = rest.next() else {
-                    return usage();
-                };
-                if session_file_path.is_some() {
-                    return usage();
-                }
-                session_file_path = Some(std::path::PathBuf::from(value));
-            }
-            "--ttl" => {
-                let Some(value) = rest.next().and_then(|v| v.parse().ok()) else {
-                    return usage();
-                };
-                ttl_secs = Some(value);
-            }
-            other => purpose_parts.push(other),
-        }
-    }
-    if purpose_parts.is_empty() {
-        return usage();
-    }
-    let Some(session_file_path) = session_file_path else {
-        return usage();
-    };
+#[allow(clippy::too_many_arguments)]
+fn start_session(
+    base_url: Option<String>,
+    bearer_token: Option<String>,
+    machine: &str,
+    user: &str,
+    sudo: bool,
+    ttl_secs: Option<i64>,
+    session_file_path: &std::path::Path,
+    purpose_parts: &[String],
+) -> ExitCode {
     let purpose = purpose_parts.join(" ");
-    let (Ok(base_url), Ok(bearer_token)) = (
-        std::env::var("MUSECUTOR_BASE_URL"),
-        std::env::var("MUSECUTOR_BEARER_TOKEN"),
-    ) else {
+    let (Some(base_url), Some(bearer_token)) = (base_url, bearer_token) else {
         eprintln!("MUSECUTOR_BASE_URL and MUSECUTOR_BEARER_TOKEN must be set");
         return ExitCode::FAILURE;
     };
@@ -154,13 +231,13 @@ fn start_session(args: &[String]) -> ExitCode {
     };
     // Reserve the 0600 session file before asking for approval, so
     // a taken or unwritable path fails before approval is spent.
-    let Ok(session_file) = create_session_file(&session_file_path) else {
+    let Ok(session_file) = create_session_file(session_file_path) else {
         eprintln!("cannot create session file; refusing to overwrite");
         return ExitCode::FAILURE;
     };
     let discard_session_file = |file: std::fs::File| {
         drop(file);
-        let _ = std::fs::remove_file(&session_file_path);
+        let _ = std::fs::remove_file(session_file_path);
     };
     if transport.create_request(&request).is_err() {
         discard_session_file(session_file);
@@ -172,7 +249,7 @@ fn start_session(args: &[String]) -> ExitCode {
         &session,
         &purpose,
         session_file,
-        &session_file_path,
+        session_file_path,
     )
 }
 
@@ -223,4 +300,128 @@ fn poll_for_token(
     discard_session_file(session_file);
     eprintln!("approval timed out");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::{Args, Command, parse_args_from};
+
+    #[test]
+    fn parses_start_session_shape() {
+        let args = parse_args_from([
+            "musecutor-client",
+            "--base-url",
+            "https://example.invalid",
+            "start-session",
+            "host-a",
+            "alice",
+            "--sudo",
+            "--ttl",
+            "600",
+            "--session-file",
+            "session.json",
+            "inspect",
+            "the",
+            "service",
+        ])
+        .expect("start-session parses");
+        assert_eq!(args.base_url.as_deref(), Some("https://example.invalid"));
+        let Command::StartSession {
+            machine,
+            user,
+            sudo,
+            ttl_secs,
+            session_file,
+            purpose,
+        } = args.command
+        else {
+            panic!("expected start-session");
+        };
+        assert_eq!(machine, "host-a");
+        assert_eq!(user, "alice");
+        assert!(sudo);
+        assert_eq!(ttl_secs, Some(600));
+        assert_eq!(session_file, std::path::PathBuf::from("session.json"));
+        assert_eq!(purpose, ["inspect", "the", "service"]);
+    }
+
+    #[test]
+    fn parses_run_command_argv_after_separator() {
+        let args = parse_args_from([
+            "musecutor-client",
+            "run-command",
+            "session.json",
+            "check",
+            "disk",
+            "--",
+            "df",
+            "-h",
+            "/",
+        ])
+        .expect("run-command parses");
+        let Command::RunCommand {
+            session_file,
+            purpose,
+            argv,
+        } = args.command
+        else {
+            panic!("expected run-command");
+        };
+        assert_eq!(session_file, std::path::PathBuf::from("session.json"));
+        assert_eq!(purpose, ["check", "disk"]);
+        assert_eq!(argv, ["df", "-h", "/"]);
+    }
+
+    #[test]
+    fn start_session_requires_session_file_and_purpose() {
+        assert!(
+            parse_args_from([
+                "musecutor-client",
+                "start-session",
+                "host-a",
+                "alice",
+                "purpose",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args_from([
+                "musecutor-client",
+                "start-session",
+                "host-a",
+                "alice",
+                "--session-file",
+                "session.json",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bearer_on_command_line_is_rejected_without_echo() {
+        let Err(error) = parse_args_from([
+            "musecutor-client",
+            "--bearer-token",
+            "secret-value",
+            "run-command",
+            "session.json",
+            "purpose",
+            "--",
+            "true",
+        ]) else {
+            panic!("bearer flag must be rejected");
+        };
+        let rendered = error.to_string();
+        assert!(rendered.contains("MUSECUTOR_BEARER_TOKEN"));
+        assert!(!rendered.contains("secret-value"));
+    }
+
+    #[test]
+    fn help_hides_bearer_flag_and_lists_base_url_env() {
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("MUSECUTOR_BASE_URL"));
+        assert!(!help.contains("--bearer-token"));
+    }
 }

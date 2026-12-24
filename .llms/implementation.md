@@ -39,7 +39,7 @@
   - Approval UI OIDC is enabled only when issuer, client id, and redirect URI are all set, as before
   - Unreadable or wrong-length channel private key file disables the channel key, as before
   - Server binary tests verify secret flags are rejected without echoing values, malformed hash errors do not echo the value, help hides secret flags and environment values, list flags trim entries, and positional arguments are rejected
-  - Client and root helper binaries still parse configuration manually; clap adoption for them is the #230 remainder in `plan.md`
+  - Client binary configuration is one clap derive struct in `crates/client/src/main.rs`; root helper clap adoption is the #230 remainder in `plan.md`
   - `musecutor-keygen` argument parsing is unchanged by the server clap adoption
   - Process hardening and supervision are external to this repo; requirements are stated in `architecture.md`
   - Approval UI core lives in `musecutor_server::ui`
@@ -198,7 +198,12 @@
   - Executor audit log defaults to `musecutor-audit.jsonl`; the helper socket is optional and its presence enables sudo sessions
   - Coordinator public key is a typed 32-byte field whose `value_parser` requires exactly 64 hex digits; malformed hex fails at parse time
   - Executor configuration carries no secret values: the channel private key stays in its file and only the path is configured, and the coordinator key is public, so no executor field is env-only or `hide_env_values`
-  - Client and root helper still parse configuration manually; their clap conversion is the #230 remainder in `plan.md`
+  - Client dependency `clap` is pinned exactly at 4.6.7 with `derive` and `env` features
+  - Client `--base-url` flag overrides `MUSECUTOR_BASE_URL`; the field sets `hide_env_values`, so `--help` never shows the current environment value
+  - Client bearer value is environment-only (`MUSECUTOR_BEARER_TOKEN`): hidden flag, `hide_env_values`, and parsing rejects a command-line source without echoing the value, as with server secrets
+  - Client subcommands keep their shapes: `start-session <machine> <user> [--sudo] [--ttl SECS] --session-file <path> <purpose...>` and `run-command <session.json> <purpose...> -- <argv...>`
+  - Client config tests verify both subcommand shapes including argv flags after `--`, missing session-file/purpose rejection, bearer-on-command-line rejection without echo, and help hiding the bearer flag
+  - Root helper still parses configuration manually; its clap conversion is the #230 remainder in `plan.md`
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a library crate plus a binary for the agent-VM client
@@ -312,7 +317,7 @@
   - Wrapper fetches the surrogate via `dynamic_credentials.py` using `MUSECUTOR_CREDENTIAL_NAME`
   - Wrapper requires bearer-header placement for the credential
   - Wrapper sets `MUSECUTOR_BEARER_TOKEN` in the client environment and execs the client
-  - Rust client reads `MUSECUTOR_BASE_URL` and `MUSECUTOR_BEARER_TOKEN` from its environment
+  - Rust client reads `MUSECUTOR_BASE_URL` (or `--base-url`) and the environment-only `MUSECUTOR_BEARER_TOKEN`
   - Rust client sends the bearer value as given and does not know where it came from
   - Authd socket details are external to this repo and appear in neither the client nor the wrapper
   - External vault substitution is intended to swap the surrogate for the real token only on approved egress to the registered public host

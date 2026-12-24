@@ -12,6 +12,7 @@
   - Coordinator holds no SSH private keys to target hosts
   - Executor does not trust server-asserted scope without token verification
   - Server secret configuration is environment-only and is never accepted as a command-line argument, because argv is world-readable
+  - Client bearer configuration is environment-only and is never accepted as a command-line argument, because argv is world-readable
   - Server `--help` never shows environment values
   - Server configuration errors never echo a rejected secret value
   - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
