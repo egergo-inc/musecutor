@@ -162,12 +162,15 @@ fn run_command(
         "env": [],
         "timeout_secs": 120,
     });
-    if let Ok(response) = transport.command(&session, &token, &jti, &command, &purpose, now()) {
-        println!("{response}");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("command failed");
-        ExitCode::FAILURE
+    match transport.command(&session, &token, &jti, &command, &purpose, now()) {
+        Ok(response) => {
+            println!("{response}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("command failed: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -245,9 +248,9 @@ fn start_session(
         drop(file);
         let _ = std::fs::remove_file(session_file_path);
     };
-    if transport.create_request(&request).is_err() {
+    if let Err(error) = transport.create_request(&request) {
         discard_session_file(session_file);
-        eprintln!("session request failed");
+        eprintln!("session request failed: {error}");
         return ExitCode::FAILURE;
     }
     poll_for_token(
@@ -273,34 +276,37 @@ fn poll_for_token(
     eprintln!("request {} pending approval", session.request_id);
     for _ in 0..60 {
         std::thread::sleep(Duration::from_secs(5));
-        if let Ok(outcome) = transport.poll(session, purpose, now()) {
-            if let Some(token) = outcome.token {
-                if let Ok(metadata) = write_session_file(&mut session_file, session, &token) {
-                    // Metadata only: no token, no seeds, ever.
-                    println!(
-                        "{}",
-                        serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_owned())
-                    );
-                    return ExitCode::SUCCESS;
+        match transport.poll(session, purpose, now()) {
+            Ok(outcome) => {
+                if let Some(token) = outcome.token {
+                    if let Ok(metadata) = write_session_file(&mut session_file, session, &token) {
+                        // Metadata only: no token, no seeds, ever.
+                        println!(
+                            "{}",
+                            serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_owned())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    discard_session_file(session_file);
+                    eprintln!("cannot write session file");
+                    return ExitCode::FAILURE;
                 }
+                let status = outcome
+                    .request
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending");
+                if status != "pending" {
+                    discard_session_file(session_file);
+                    eprintln!("request {status}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(error) => {
                 discard_session_file(session_file);
-                eprintln!("cannot write session file");
+                eprintln!("poll failed: {error}");
                 return ExitCode::FAILURE;
             }
-            let status = outcome
-                .request
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("pending");
-            if status != "pending" {
-                discard_session_file(session_file);
-                eprintln!("request {status}");
-                return ExitCode::FAILURE;
-            }
-        } else {
-            discard_session_file(session_file);
-            eprintln!("poll failed");
-            return ExitCode::FAILURE;
         }
     }
     discard_session_file(session_file);
