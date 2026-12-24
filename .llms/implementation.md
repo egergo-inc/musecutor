@@ -77,6 +77,12 @@
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
   - Executor dial-out handles dispatch, buffers result until ack
+  - Executor dial-out runs one blocking task per dispatched command (captured execution and helper forwarding are blocking), at most 4 concurrently; dispatches beyond the limit are refused and logged, never queued unboundedly
+  - A long command does not stall the executor channel loop: ping, ack, and further dispatches are handled while commands run
+  - Executor dial-out splits the socket after welcome: a reader task decrypts inbound frames into a bounded queue (16), the channel loop is the only writer, and the Noise transport is shared under a mutex locked per frame
+  - Command outcomes return on a bounded queue (16) that lives across connections; a command finishing while disconnected buffers its result on the next connection and it resends with the unacked set
+  - The executor nonce store is shared across command tasks and connections under a mutex, so replay checks hold under concurrency and reconnect
+  - Test `command_tasks_run_concurrently_and_refuse_over_limit` verifies a slow command occupies its slot without blocking the spawner, over-limit dispatch is refused, and the slot frees when the outcome arrives
   - Protocol `split_chunks` helper splits payloads into 18 KiB raw chunks so encoded frames fit the cap
   - Client `file_chunks` helper splits file bytes into 256 KiB raw chunks
   - Neither chunk helper is called by the client transport, server channel handler, or executor dial-out loop
@@ -115,7 +121,7 @@
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
   - Buffered execution (the captured-output path still used by dial-out and the root helper) drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`); output beyond the pipe buffer does not deadlock
-  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop and dial-out wiring remain
+  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop and one-task-per-command dial-out dispatch are done; priority writer, streaming dispatch wiring, and transfer IO remain
   - README summarizes design and components
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
