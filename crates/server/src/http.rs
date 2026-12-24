@@ -9,7 +9,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_csrf::CsrfToken;
 use base64ct::{Base64UrlUnpadded, Encoding};
+use musecutor_protocol::channel::ChannelFrame;
 use musecutor_protocol::pop::ProofOfPossession;
+use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use serde::{Deserialize, Serialize};
 
 use crate::{Config, PollOutcome, ServerError, SessionRequest, Store};
@@ -623,6 +625,20 @@ async fn ui_audit(
     }
 }
 
+/// Move everything dispatch already queued into the priority
+/// backlog. Called before choosing each frame to write and
+/// again after every send, so a control frame (cancel, stream
+/// ack, pong) that arrived while a bulk frame was being
+/// written is chosen before bulk frames queued earlier (#223).
+fn drain_dispatch(
+    queue: &mut PriorityQueue<ChannelFrame>,
+    receiver: &std::sync::mpsc::Receiver<ChannelFrame>,
+) {
+    while let Ok(frame) = receiver.try_recv() {
+        queue.push(frame_priority(&frame), frame);
+    }
+}
+
 /// Executor channel endpoint: WebSocket upgrade carrying Noise XK
 /// handshake and encrypted frames. Handshake wiring lands next;
 /// for now the socket accepts and closes cleanly.
@@ -632,7 +648,6 @@ async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respons
 
 #[allow(clippy::too_many_lines)]
 async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
-    use musecutor_protocol::channel::ChannelFrame;
     use musecutor_protocol::noise_channel as noise;
 
     let Some(private_key) = state.channel_private_key.clone() else {
@@ -745,12 +760,22 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
     // when the `Notify` wins is safe: it is a stream
     // `poll_next`, and the previous 100 ms timeout cancelled
     // it on every idle iteration.
+    // Outbound frames wait in a priority backlog, mirroring
+    // the executor writer: control first, then stream chunks,
+    // results and stream finals, dispatch, file chunks, FIFO
+    // within a class. The backlog re-drains after every send,
+    // so control arriving mid-write jumps queued bulk; a frame
+    // already being written is never preempted.
+    let mut outbound = PriorityQueue::default();
     'pump: loop {
-        while let Ok(frame) = receiver.try_recv() {
+        drain_dispatch(&mut outbound, &receiver);
+        while let Some(frame) = outbound.pop() {
             let Ok(json) = serde_json::to_vec(&frame) else {
+                drain_dispatch(&mut outbound, &receiver);
                 continue;
             };
             let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+                drain_dispatch(&mut outbound, &receiver);
                 continue;
             };
             if socket
@@ -760,6 +785,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
             {
                 break 'pump;
             }
+            drain_dispatch(&mut outbound, &receiver);
         }
         let message = tokio::select! {
             () = notify.notified() => continue 'pump,
@@ -776,11 +802,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                 match frame {
                     ChannelFrame::Ping { sequence } => {
                         let pong = ChannelFrame::Pong { sequence };
-                        if let Ok(json) = serde_json::to_vec(&pong)
-                            && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
-                        {
-                            let _ = socket.send(Message::Binary(ciphertext.into())).await;
-                        }
+                        outbound.push(frame_priority(&pong), pong);
                     }
                     ChannelFrame::Result {
                         command_id,
@@ -805,11 +827,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                             );
                         }
                         let ack = ChannelFrame::Ack { command_id };
-                        if let Ok(json) = serde_json::to_vec(&ack)
-                            && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
-                        {
-                            let _ = socket.send(Message::Binary(ciphertext.into())).await;
-                        }
+                        outbound.push(frame_priority(&ack), ack);
                     }
                     _ => {}
                 }
@@ -864,6 +882,36 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::tests::{TOKEN, config, request};
+
+    #[test]
+    fn dispatch_drain_orders_control_before_bulk() {
+        // Queued bulk-first, as a backlog behind a blocked send
+        // would accumulate: the drain must hand the pump
+        // control first, then stream, FIFO within a class.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(ChannelFrame::Stream {
+                command_id: "c1".to_owned(),
+                chunk: musecutor_protocol::stream::StreamChunk::new(
+                    musecutor_protocol::stream::OutputStream::Stdout,
+                    0,
+                    b"x",
+                ),
+            })
+            .unwrap();
+        sender
+            .send(ChannelFrame::Cancel {
+                command_id: "c1".to_owned(),
+            })
+            .unwrap();
+        sender.send(ChannelFrame::Ping { sequence: 7 }).unwrap();
+        let mut queue = PriorityQueue::default();
+        drain_dispatch(&mut queue, &receiver);
+        assert!(matches!(queue.pop(), Some(ChannelFrame::Cancel { .. })));
+        assert!(matches!(queue.pop(), Some(ChannelFrame::Ping { .. })));
+        assert!(matches!(queue.pop(), Some(ChannelFrame::Stream { .. })));
+        assert!(queue.is_empty());
+    }
 
     #[tokio::test]
     async fn create_requires_bearer_and_accepts_valid() {
