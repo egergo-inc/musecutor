@@ -18,7 +18,7 @@
   - #203 executor and helper nonce persistence, or explicit acceptance recorded
   - #22 remainder: security re-review before first production use and after #68/#58, beyond verifier-policy negative tests (#205) and proof-of-possession negative tests (#206)
 - Parents
-  - #15 channel parent, covered by #147 #148 #149 #150 #158
-  - #100 reverse-connect parent, covered by #147 #148 #149
+  - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
+  - #100 reverse-connect parent, covered by #147 #148 #149 #209
   - #14 execution and sudo parent, covered by #151 #152
   - #23 roadmap points at this plan
