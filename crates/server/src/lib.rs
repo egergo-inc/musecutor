@@ -11,7 +11,8 @@ use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerSigningKey, sign_claims};
 use musecutor_protocol::pop::{
-    MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, validate_purpose, verify_pop,
+    MAX_PROOF_AGE_SECS, MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, validate_purpose,
+    verify_pop,
 };
 use musecutor_protocol::types::{Claims, Cnf, HybridPublicKey, Scope};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -29,8 +30,9 @@ pub const SUDO_MAX_TTL_SECS: i64 = 30 * 60;
 pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
 /// Minimum interval between accepted create attempts.
 pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
-/// Maximum proof-of-possession age for session requests.
-pub const POP_MAX_AGE_SECS: i64 = 5 * 60;
+/// Maximum proof-of-possession age for session requests; the
+/// protocol-wide freshness window, same at every verifier.
+pub const POP_MAX_AGE_SECS: i64 = MAX_PROOF_AGE_SECS;
 
 /// Server configuration. The master token itself is never stored; only
 /// its SHA-384 hash.
@@ -388,7 +390,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM seen_nonces WHERE seen_at < ?1",
-                params![now - POP_MAX_AGE_SECS - 60],
+                params![now - POP_MAX_AGE_SECS - musecutor_protocol::pop::MAX_CLOCK_SKEW_SECS],
             )
             .map_err(|_| ServerError::Store)?;
         let inserted = self.conn.execute(
