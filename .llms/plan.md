@@ -15,7 +15,6 @@
   - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
   - #21 external first-host rollout, handled outside this repo; revocation tested live before second host
   - #202 oversized result frame handling, decided with #68 streaming semantics
-  - #203 executor and helper nonce persistence, or explicit acceptance recorded
   - #22 remainder: security re-review before first production use and after #68/#58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158

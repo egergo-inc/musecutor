@@ -6,17 +6,21 @@
 //! signatures, proof of possession, nonce, expiry, `sudo: true`,
 //! elevate flag, and `claims.user` in
 //! `MUSECUTOR_SUDO_ALLOWED_USERS` are all required. Environment:
-//! machine, sudo allowlist, issuer public keys, audit log, plus
-//! `MUSECUTOR_HELPER_SOCKET`.
+//! machine, sudo allowlist, issuer public keys, audit log,
+//! `MUSECUTOR_HELPER_SOCKET`, and optional
+//! `MUSECUTOR_NONCE_STORE` (persistent nonce-store file, default
+//! `musecutor-helper-nonces.log` in the working directory; set it
+//! to a helper-owned path on persistent storage, never shared
+//! with an executor instance).
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
 
+use musecutor_executor::nonce_store::FileNonceStore;
 use musecutor_executor::{Policy, handle_command, issuer_verifying_key};
 use musecutor_protocol::helper::{HelperReply, HelperRequest};
-use musecutor_protocol::pop::MemoryNonceStore;
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -66,6 +70,22 @@ fn main() -> ExitCode {
     let audit_log = std::path::PathBuf::from(
         std::env::var("MUSECUTOR_AUDIT_LOG").unwrap_or_else(|_| "musecutor-audit.jsonl".to_owned()),
     );
+    let nonce_store_path = std::env::var_os("MUSECUTOR_NONCE_STORE").map_or_else(
+        || std::path::PathBuf::from("musecutor-helper-nonces.log"),
+        std::path::PathBuf::from,
+    );
+    // Fail at startup, not at first command, if seen nonces cannot
+    // be persisted across a restart.
+    let mut nonces = match FileNonceStore::open(&nonce_store_path) {
+        Ok(nonces) => nonces,
+        Err(err) => {
+            eprintln!(
+                "cannot open nonce store {}: {err}",
+                nonce_store_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let socket_path = std::env::var("MUSECUTOR_HELPER_SOCKET")
         .unwrap_or_else(|_| "/run/musecutor/helper.sock".to_owned());
     let _ = std::fs::remove_file(&socket_path);
@@ -73,7 +93,6 @@ fn main() -> ExitCode {
         eprintln!("cannot bind helper socket");
         return ExitCode::FAILURE;
     };
-    let mut nonces = MemoryNonceStore::default();
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let mut reader = BufReader::new(match stream.try_clone() {

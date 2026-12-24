@@ -15,9 +15,10 @@ landed; re-review before first production use and after #68/#58.
   replay across restarts, body hash binding.
   - Verified: purpose/freshness/body-hash in `verify_pop`;
     coordinator nonces persist in SQLite `seen_nonces`.
-  - Finding: executor and helper nonce stores are in-memory
-    only; restart inside the freshness window forgets them.
-    Filed as #203.
+  - Fixed (#203): executor and helper nonce stores are
+    file-backed (append plus fsync, expired entries pruned),
+    so restart inside the freshness window keeps replay
+    rejection.
 - Registry: approval transaction atomicity, revocation immediacy,
   exact claim matching.
   - Verified by registry tests; revocation is a status flip

@@ -146,6 +146,7 @@
   - Proof freshness window is verifier-chosen maximum age
   - Proof future clock-skew allowance is 60 seconds
   - Nonce is recorded only after purpose, freshness, body, and both signatures pass
+  - Executor and helper record the nonce durably before execution; replay is rejected across process restarts inside the freshness window
   - Forged proofs cannot burn a nonce
 - Execution authorization
   - Valid dual-signed JWT is required

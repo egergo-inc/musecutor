@@ -78,7 +78,7 @@
   - Executor verifies expiry
   - Executor verifies session-key binding
   - Executor verifies both proof-of-possession signatures again
-  - Executor verifies nonce is not replayed
+  - Executor verifies nonce is not replayed, including nonces recorded before an executor restart
   - Executor verifies proof freshness
   - Executor verifies body hash matches the received body
   - Executor enforces local policy

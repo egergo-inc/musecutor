@@ -132,7 +132,10 @@ pub trait NonceStore {
     fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool;
 }
 
-/// In-memory [`NonceStore`] for tests and single-process verifiers.
+/// In-memory [`NonceStore`] for tests and verifiers with their own
+/// durable store behind the trait. Executor and helper use the
+/// file-backed store instead: in-memory alone forgets seen nonces
+/// on restart inside the proof freshness window.
 #[derive(Default)]
 pub struct MemoryNonceStore {
     seen: HashSet<(String, Vec<u8>)>,

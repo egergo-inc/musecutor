@@ -91,6 +91,8 @@
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs
+  - Executor and helper nonce recording is durable (append plus fsync) before execution, so a restart inside the 5-minute proof freshness window does not forget seen nonces
+  - Nonce-store failure fails closed: startup refusal or command rejection, never silent in-memory fallback
   - Stale proofs are rejected before execution
 - JWS verifier strictness
   - RFC 7515 at-least-one-signature default is overridden

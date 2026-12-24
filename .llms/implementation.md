@@ -138,6 +138,18 @@
   - JWS signing and verification live in `crates/protocol/src/jws.rs`
   - Proof of possession lives in `crates/protocol/src/pop.rs`
   - Nonce replay storage is a protocol trait implemented by each verifier
+  - Executor and root helper use `musecutor_executor::nonce_store::FileNonceStore`, implemented with std only (`OpenOptions` append, `write_all`, `sync_all`, atomic rename compaction); no new dependency
+  - Nonce store path is `MUSECUTOR_NONCE_STORE` configuration for both executor and helper
+  - Default nonce store path is `musecutor-executor-nonces.log` for the executor and `musecutor-helper-nonces.log` for the helper, in the working directory
+  - Deployed nonce store path must be per-instance, never shared between executor instances or with the helper, and on storage that survives restart; the working-directory default only persists where the working directory does
+  - Nonce store file is created mode 0600 on Unix; its parent directory must already exist
+  - A nonce is appended and fsynced before it is reported as new, hence before the command it authorizes executes
+  - Nonce store record is one line: expiry Unix seconds, tab, unpadded base64url `jti`, tab, unpadded base64url nonce
+  - Nonce retention is proof maximum age plus future clock-skew allowance plus 60 seconds margin, derived from those constants
+  - Expired nonce entries are pruned by atomic compaction (temp file in same directory, fsync, rename, directory fsync) on open and when a later record finds expired entries
+  - A complete unparseable nonce-store line refuses startup; an incomplete trailing line is a torn pre-fsync append whose proof never executed and is discarded on open
+  - Nonce-store I/O failure at startup refuses startup; I/O failure while recording rejects the command and never falls back to in-memory-only
+  - In-memory `MemoryNonceStore` remains for tests and verifiers with their own durable store (coordinator SQLite); executor and helper do not use it
   - `Cargo.lock` is committed
   - `/target` is gitignored
 - Toolchain and lints
@@ -275,7 +287,7 @@
   - Command timeout defaults to 120 seconds, capped at 3600, kill on expiry
   - Sudo mechanism is an optional root helper: network executor running as `claims.user` plus tiny no-network root helper over a Unix socket; helper-drops-for-all is rejected
   - Root helper re-verifies both signatures and proof of possession itself
-  - Root helper owns the nonce replay store and authoritative audit log
+  - Root helper owns its persistent nonce replay store and authoritative audit log; the executor owns a separate persistent store for non-elevated commands
   - No sudo binary and no stored password; approval with fresh second factor is the authentication
   - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession, and the flag controls helper use
   - Unflagged commands run as the executor process user; `claims.user` must equal it or the command is refused before spawn, with no uid/gid switching

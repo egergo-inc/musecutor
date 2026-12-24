@@ -41,8 +41,10 @@ pub fn needs_helper(request: &musecutor_protocol::channel::CommandRequest) -> bo
     request.proof.payload.elevate
 }
 
-/// Run the dial-out loop forever.
-pub async fn run(config: DialOutConfig) {
+/// Run the dial-out loop forever. `nonces` is the executor's
+/// persistent nonce store, opened by the caller so a store that
+/// cannot be opened fails startup instead of the loop.
+pub async fn run(config: DialOutConfig, mut nonces: crate::nonce_store::FileNonceStore) {
     let mut backoff = Backoff::default();
     let (changed_tx, mut changed_rx) = tokio::sync::mpsc::channel::<()>(1);
     tokio::spawn(crate::network_watch::watch(move || {
@@ -50,9 +52,9 @@ pub async fn run(config: DialOutConfig) {
     }));
     // Buffer and nonce store live across connections: unacked
     // results resend on reconnect, and a proof replayed on a new
-    // connection is still a replay.
+    // connection is still a replay. The nonce store is also
+    // file-backed, so replay stays rejected across restarts.
     let mut buffer = crate::result_buffer::ResultBuffer::default();
-    let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
     loop {
         match connect_once(&config, &mut buffer, &mut nonces).await {
             Ok(()) => backoff.reset(),
@@ -72,7 +74,7 @@ pub async fn run(config: DialOutConfig) {
 async fn connect_once(
     config: &DialOutConfig,
     buffer: &mut crate::result_buffer::ResultBuffer,
-    nonces: &mut musecutor_protocol::pop::MemoryNonceStore,
+    nonces: &mut crate::nonce_store::FileNonceStore,
 ) -> Result<(), String> {
     let (mut socket, _) = tokio_tungstenite::connect_async(&config.url)
         .await

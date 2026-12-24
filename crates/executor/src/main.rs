@@ -6,8 +6,11 @@
 //! files, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`,
 //! `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`,
 //! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, optional
-//! `MUSECUTOR_HELPER_SOCKET`. Without a helper socket the
-//! instance refuses `sudo: true` sessions.
+//! `MUSECUTOR_HELPER_SOCKET`, optional `MUSECUTOR_NONCE_STORE`
+//! (persistent nonce-store file, default
+//! `musecutor-executor-nonces.log` in the working directory; set
+//! it to a per-instance path on persistent storage). Without a
+//! helper socket the instance refuses `sudo: true` sessions.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -101,9 +104,25 @@ fn main() -> ExitCode {
         audit_log: Arc::new(std::path::PathBuf::from(audit_log)),
         helper_socket,
     };
+    let nonce_store_path = std::env::var_os("MUSECUTOR_NONCE_STORE").map_or_else(
+        || std::path::PathBuf::from("musecutor-executor-nonces.log"),
+        std::path::PathBuf::from,
+    );
+    // Fail at startup, not at first command, if seen nonces cannot
+    // be persisted across a restart.
+    let nonces = match musecutor_executor::nonce_store::FileNonceStore::open(&nonce_store_path) {
+        Ok(nonces) => nonces,
+        Err(err) => {
+            eprintln!(
+                "cannot open nonce store {}: {err}",
+                nonce_store_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
     };
-    runtime.block_on(musecutor_executor::dial_out::run(config));
+    runtime.block_on(musecutor_executor::dial_out::run(config, nonces));
     ExitCode::SUCCESS
 }

@@ -88,6 +88,8 @@
   - Multiple pending requests may exist
   - Requestor IP is stored with each session request
   - Seen proof nonces are stored in SQLite
+  - Executor seen proof nonces are stored in its per-instance append-only nonce-store file
+  - Root helper seen proof nonces are stored in its own helper-owned append-only nonce-store file
   - Approved-session registry records are stored
   - Registry record key is `jti`
   - Registry record contains approved request hash
