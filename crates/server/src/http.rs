@@ -74,6 +74,24 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Mint a unique command identifier for one dispatch.
+///
+/// `command_id` is the application dedup key for pending-result
+/// waiters, executor result buffering, and audit recording, so
+/// two commands in one session must never share one. The `jti`
+/// prefix keeps correlation with the session; 128 random bits
+/// (same pattern as `jti` minting) make concurrent dispatches
+/// in the same second distinct. Fails closed when randomness
+/// is unavailable.
+fn new_command_id(jti: &str) -> Result<String, ServerError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| ServerError::Store)?;
+    Ok(format!(
+        "{jti}-{}",
+        Base64UrlUnpadded::encode_string(&bytes)
+    ))
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
@@ -243,7 +261,10 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
             &record.ml_dsa_65_public_key,
         ),
     };
-    let command_id = format!("{}-{}", claims.jti, now);
+    let command_id = match new_command_id(&claims.jti) {
+        Ok(command_id) => command_id,
+        Err(err) => return error_response(err),
+    };
     let receiver = match state.pending_results.lock() {
         Ok(mut pending) => Some(pending.register(&command_id)),
         Err(_) => None,
@@ -890,6 +911,30 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::tests::{TOKEN, config, request};
+
+    #[test]
+    fn concurrent_command_ids_in_one_session_are_unique() {
+        // Same session, minted concurrently (the same-second
+        // dispatch case): every identifier must be distinct,
+        // or pending-result waiters and audit dedup cross-talk.
+        let handles: Vec<_> = (0..64)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..64)
+                        .map(|_| new_command_id("session-jti").unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for handle in handles {
+            for command_id in handle.join().unwrap() {
+                assert!(command_id.starts_with("session-jti-"));
+                assert!(seen.insert(command_id));
+            }
+        }
+        assert_eq!(seen.len(), 64 * 64);
+    }
 
     #[test]
     fn dispatch_drain_orders_control_before_bulk() {

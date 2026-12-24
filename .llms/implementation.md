@@ -88,6 +88,8 @@
   - Neither chunk helper is called by the client transport, server channel handler, or executor dial-out loop
   - Result frames record audit server-side and get Ack reply
   - Result and audit dedup is by `command_id` application key, not envelope sequence numbers
+  - The coordinator mints a unique `command_id` per dispatch: session `jti` prefix plus 128 random bits, unpadded base64url, same pattern as `jti` minting; concurrent commands in one session never share an identifier, and dispatch fails closed when randomness is unavailable
+  - Test `concurrent_command_ids_in_one_session_are_unique` verifies identifiers minted concurrently for one session are all distinct and carry the session prefix
   - Chunk dedup by stream byte offset is consumed by the coordinator pending-stream relay registry (#181); file-offset dedup remains tracked by #181 with #58
   - A resent result for an already-recorded `command_id` does not duplicate the audit entry; Ack is sent either way
   - Channel frame types include stream chunks, stream finals, cancel, stream acks, and file chunks
