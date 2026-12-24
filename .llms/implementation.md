@@ -279,7 +279,9 @@
   - Surrogate never travels through argv
   - Surrogate never appears in wrapper or client logs
 - Open implementation details
-  - Idle timeout is `undecided`; #12 is closed and no plan line tracks it
+  - Decided 2026-12-24: there is no session idle timeout
+  - Absolute TTL bounds the approved window: 30 minutes default, 2 hours maximum, sudo capped at 30 minutes
+  - Idle expiry is rejected because it adds registry state and a second clock for marginal gain
   - Hybrid `cnf` thumbprint is SHA-384 over domain-separated labeled keys
   - Discord webhook URL is runtime configuration, never committed
   - Discord request message carries scope, purpose, requestor IP, and approval link, never a token
@@ -305,7 +307,10 @@
   - Executor identity is `(machine, user)`; each instance runs as the user it executes as, with its own Noise key, state, and audit log; coordinator routes by that identity
   - Root helper is a separate privileged process; supervision of both is external to this repo
   - Executor audit log is append-only JSON lines with fsync
-  - Executor audit-log retention is `undecided`; #13 is closed and no plan line tracks it
+  - Decided 2026-12-24: no audit-log retention or pruning in code
+  - Code never deletes audit history
+  - Audit entries are the accountability record
+  - Audit-log rotation and backup are deployment-owned, outside this repo
   - Commands are synchronous request/response end to end
   - Command streaming output semantics are `undecided` (#68)
   - Command cancellation semantics are `undecided` (#14)
