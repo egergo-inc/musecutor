@@ -166,6 +166,7 @@
   - Protocol dependency `serde_json` handles JWS and claims JSON
   - Protocol dependency `ed25519-dalek` is pinned exactly at 3.0.0
   - JWS signing and verification live in `crates/protocol/src/jws.rs`
+  - JWS verifier negative tests live in the `jws.rs` test module and mint correctly dual-signed invalid payloads through a test-only payload signer
   - Proof of possession lives in `crates/protocol/src/pop.rs`
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed

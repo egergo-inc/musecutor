@@ -99,6 +99,9 @@
   - Strict Ed25519 verification rejects weak-key and malleability cases
   - Both signature halves are always evaluated, even when the first fails
   - Verification timing does not reveal which signature half failed
+  - Every combination of failing halves collapses to the same signature error in tests; unconditional evaluation itself is by construction (two bindings combined with bitwise `&`), not a timing test
+  - Header parameters cannot redirect key selection on either entry, tested with realistic `jku`/`x5u` URLs, embedded `jwk`, and `crit` values
+  - Unknown claims fields were accepted before #205 despite the unknown-fields rule; the verifier now rejects unknown and duplicate claims fields, including inside `cnf`
 - Hybrid key binding
   - Domain separation prevents thumbprint reuse in another protocol
   - Algorithm labels prevent key-position confusion

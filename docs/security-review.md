@@ -8,9 +8,16 @@ landed; re-review before first production use and after #68/#58.
   unprotected headers, claims read only after both verify, both
   halves always evaluated.
   - Verified: negative tests in `crates/protocol/src/jws.rs`
-    cover signature count, unprotected header, extra fields,
-    forbidden header parameters, wrong alg/kid, tampered payload
-    and signatures.
+    cover zero/single/three signatures, unprotected headers and
+    forbidden header parameters on either entry, alg confusion,
+    wrong/missing kid and typ on either entry, malformed, swapped
+    and foreign signatures, duplicate JSON keys, and claims being
+    decoded only after both signatures verify (#205).
+  - Finding fixed in #205: unknown claims fields (including inside
+    `cnf`) were accepted in a correctly dual-signed payload,
+    contrary to the unknown-fields rule; the verifier now decodes
+    claims through a strict shape rejecting unknown and duplicate
+    fields.
 - Proof of possession: purpose mandatory, freshness window, nonce
   replay across restarts, body hash binding.
   - Verified: purpose/freshness/body-hash in `verify_pop`;

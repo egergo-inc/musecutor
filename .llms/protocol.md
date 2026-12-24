@@ -121,6 +121,19 @@
   - `jti` is 16 random bytes, unpadded base64url, generated at approval
   - Both signature halves are always evaluated, even when the first fails
   - Verification timing does not reveal which signature half failed
+  - Negative tests in `crates/protocol/src/jws.rs` cover zero, single-half, and three-signature tokens
+  - Negative tests cover wrong, empty, missing, and non-string `kid` on either entry
+  - Negative tests cover `jku`, `x5u`, `jwk`, `crit`, `x5c`, and `x5t` on either entry
+  - Negative tests cover unprotected `header`, extra entry fields, and missing entry fields on either entry
+  - Negative tests cover `alg` confusion (`none`, symmetric and RSA/ECDSA algorithms, other ML-DSA parameter sets, case and whitespace variants, duplicate and swapped algorithm labels) on either entry
+  - Negative tests cover wrong or missing `typ` on either entry
+  - Negative tests cover empty, padded, invalid-base64url, truncated, and extended signatures on either entry
+  - Negative tests cover swapped signatures and one half transplanted from different keys under the same `kid`
+  - Negative tests cover duplicate JSON keys in the protected header, token object, and signature entry
+  - Negative tests prove invalid or non-JSON claims fail as signature errors until both signatures verify, then reach claims decoding and validation
+  - Entry order is not significant; a reordered dual-signature token verifies
+  - Unknown or duplicate claims fields, including inside `cnf`, are rejected in a correctly dual-signed payload
+  - Claims are decoded through a strict shadow shape in the verifier because flattened `Scope` cannot combine with serde `deny_unknown_fields`
 - Proof of possession
   - Session request is dual-signed by the ephemeral session private keys
   - Poll request is dual-signed by the ephemeral session private keys
