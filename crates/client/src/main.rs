@@ -1,8 +1,13 @@
 //! Agent-VM client binary.
 //!
 //! `musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS]
-//! <purpose...>` creates a session request, polls until approval,
-//! denial, or timeout, and prints the minted token as JSON.
+//! --session-file <path> <purpose...>` creates a session request,
+//! polls until approval, denial, or timeout, writes the minted
+//! token and the session seeds to the session file (mode `0600`,
+//! never overwritten), and prints only non-secret metadata
+//! (machine, user, expiry, `jti`) as JSON. Seed material never
+//! reaches stdout, stderr, or any log. `run-command` reads the
+//! session file back and refuses group/other-readable files.
 //! Configuration: `MUSECUTOR_BASE_URL` and `MUSECUTOR_BEARER_TOKEN`
 //! from the environment. How the bearer value was obtained is the
 //! caller's business; this binary sends it as-is.
@@ -10,7 +15,10 @@
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use musecutor_client::{Session, Transport, build_session_request};
+use musecutor_client::{
+    Session, Transport, build_session_request, create_session_file, read_session_file,
+    token_metadata, write_session_file,
+};
 
 fn now() -> i64 {
     SystemTime::now()
@@ -20,23 +28,9 @@ fn now() -> i64 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS] <purpose...>\n       musecutor-client run-command <session.json> <purpose...> -- <argv...>"
+        "usage: musecutor-client start-session <machine> <user> [--sudo] [--ttl SECS] --session-file <path> <purpose...>\n       musecutor-client run-command <session.json> <purpose...> -- <argv...>"
     );
     ExitCode::FAILURE
-}
-
-fn decode_seed(text: &str) -> Option<[u8; 32]> {
-    use base64ct::{Base64UrlUnpadded, Encoding};
-    Base64UrlUnpadded::decode_vec(text).ok()?.try_into().ok()
-}
-
-fn token_jti(token: &str) -> Option<String> {
-    use base64ct::{Base64UrlUnpadded, Encoding};
-    let value: serde_json::Value = serde_json::from_str(token).ok()?;
-    let payload = value.get("payload")?.as_str()?;
-    let claims: serde_json::Value =
-        serde_json::from_slice(&Base64UrlUnpadded::decode_vec(payload).ok()?).ok()?;
-    claims.get("jti")?.as_str().map(str::to_owned)
 }
 
 fn run_command(args: &[String]) -> ExitCode {
@@ -47,38 +41,31 @@ fn run_command(args: &[String]) -> ExitCode {
     if separator < 3 || separator + 1 >= args.len() {
         return usage();
     }
-    let Ok(text) = std::fs::read_to_string(&args[1]) else {
-        eprintln!("cannot read session file");
+    let session_file = match read_session_file(std::path::Path::new(&args[1])) {
+        Ok(session_file) => session_file,
+        Err(musecutor_client::ClientError::Io) => {
+            eprintln!("cannot read session file, or its permissions are too open");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {
+            eprintln!("session file is not a valid session file");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Ok(metadata) = token_metadata(&session_file.token) else {
+        eprintln!("cannot read token metadata");
         return ExitCode::FAILURE;
     };
-    let Ok(session_json) = serde_json::from_str::<serde_json::Value>(&text) else {
-        eprintln!("session file is not JSON");
-        return ExitCode::FAILURE;
-    };
-    let (Some(request_id), Some(token), Some(ed_seed), Some(ml_seed)) = (
-        session_json.get("request_id").and_then(|v| v.as_str()),
-        session_json.get("token").and_then(|v| v.as_str()),
-        session_json
-            .get("ed25519_seed")
-            .and_then(|v| v.as_str())
-            .and_then(decode_seed),
-        session_json
-            .get("ml_dsa_65_seed")
-            .and_then(|v| v.as_str())
-            .and_then(decode_seed),
-    ) else {
-        eprintln!("session file missing fields");
-        return ExitCode::FAILURE;
-    };
-    let Some(jti) = token_jti(token) else {
-        eprintln!("cannot read token jti");
+    let token = session_file.token.clone();
+    let jti = metadata.jti;
+    let Ok(session) = session_file.session() else {
+        eprintln!("session file seeds are invalid");
         return ExitCode::FAILURE;
     };
     let Ok(base_url) = std::env::var("MUSECUTOR_BASE_URL") else {
         eprintln!("MUSECUTOR_BASE_URL must be set");
         return ExitCode::FAILURE;
     };
-    let session = Session::from_seeds(request_id.to_owned(), ed_seed, ml_seed);
     let transport = Transport {
         base_url,
         bearer_token: String::new(),
@@ -90,7 +77,7 @@ fn run_command(args: &[String]) -> ExitCode {
         "env": [],
         "timeout_secs": 120,
     });
-    if let Ok(response) = transport.command(&session, token, &jti, &command, &purpose, now()) {
+    if let Ok(response) = transport.command(&session, &token, &jti, &command, &purpose, now()) {
         println!("{response}");
         ExitCode::SUCCESS
     } else {
@@ -101,21 +88,33 @@ fn run_command(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("run-command") {
-        return run_command(&args);
+    match args.first().map(String::as_str) {
+        Some("run-command") => run_command(&args),
+        Some("start-session") if args.len() >= 4 => start_session(&args),
+        _ => usage(),
     }
-    if args.first().map(String::as_str) != Some("start-session") || args.len() < 4 {
-        return usage();
-    }
+}
+
+fn start_session(args: &[String]) -> ExitCode {
     let machine = &args[1];
     let user = &args[2];
     let mut sudo = false;
     let mut ttl_secs: Option<i64> = None;
+    let mut session_file_path: Option<std::path::PathBuf> = None;
     let mut purpose_parts: Vec<&str> = Vec::new();
     let mut rest = args[3..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--sudo" => sudo = true,
+            "--session-file" => {
+                let Some(value) = rest.next() else {
+                    return usage();
+                };
+                if session_file_path.is_some() {
+                    return usage();
+                }
+                session_file_path = Some(std::path::PathBuf::from(value));
+            }
             "--ttl" => {
                 let Some(value) = rest.next().and_then(|v| v.parse().ok()) else {
                     return usage();
@@ -128,6 +127,9 @@ fn main() -> ExitCode {
     if purpose_parts.is_empty() {
         return usage();
     }
+    let Some(session_file_path) = session_file_path else {
+        return usage();
+    };
     let purpose = purpose_parts.join(" ");
     let (Ok(base_url), Ok(bearer_token)) = (
         std::env::var("MUSECUTOR_BASE_URL"),
@@ -150,23 +152,57 @@ fn main() -> ExitCode {
         eprintln!("request construction failed");
         return ExitCode::FAILURE;
     };
+    // Reserve the 0600 session file before asking for approval, so
+    // a taken or unwritable path fails before approval is spent.
+    let Ok(session_file) = create_session_file(&session_file_path) else {
+        eprintln!("cannot create session file; refusing to overwrite");
+        return ExitCode::FAILURE;
+    };
+    let discard_session_file = |file: std::fs::File| {
+        drop(file);
+        let _ = std::fs::remove_file(&session_file_path);
+    };
     if transport.create_request(&request).is_err() {
+        discard_session_file(session_file);
         eprintln!("session request failed");
         return ExitCode::FAILURE;
     }
+    poll_for_token(
+        &transport,
+        &session,
+        &purpose,
+        session_file,
+        &session_file_path,
+    )
+}
+
+fn poll_for_token(
+    transport: &Transport,
+    session: &Session,
+    purpose: &str,
+    mut session_file: std::fs::File,
+    session_file_path: &std::path::Path,
+) -> ExitCode {
+    let discard_session_file = |file: std::fs::File| {
+        drop(file);
+        let _ = std::fs::remove_file(session_file_path);
+    };
     eprintln!("request {} pending approval", session.request_id);
     for _ in 0..60 {
         std::thread::sleep(Duration::from_secs(5));
-        if let Ok(outcome) = transport.poll(&session, &purpose, now()) {
+        if let Ok(outcome) = transport.poll(session, purpose, now()) {
             if let Some(token) = outcome.token {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "request_id": session.request_id,
-                        "token": token,
-                    })
-                );
-                return ExitCode::SUCCESS;
+                if let Ok(metadata) = write_session_file(&mut session_file, session, &token) {
+                    // Metadata only: no token, no seeds, ever.
+                    println!(
+                        "{}",
+                        serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_owned())
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                discard_session_file(session_file);
+                eprintln!("cannot write session file");
+                return ExitCode::FAILURE;
             }
             let status = outcome
                 .request
@@ -174,14 +210,17 @@ fn main() -> ExitCode {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("pending");
             if status != "pending" {
+                discard_session_file(session_file);
                 eprintln!("request {status}");
                 return ExitCode::FAILURE;
             }
         } else {
+            discard_session_file(session_file);
             eprintln!("poll failed");
             return ExitCode::FAILURE;
         }
     }
+    discard_session_file(session_file);
     eprintln!("approval timed out");
     ExitCode::FAILURE
 }
