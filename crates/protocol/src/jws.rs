@@ -14,7 +14,7 @@ use ml_dsa::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::types::{Claims, ClaimsError};
+use crate::types::{Claims, ClaimsError, Cnf, Scope};
 
 const ALG_EDDSA: &str = "EdDSA";
 const ALG_ML_DSA_65: &str = "ML-DSA-65";
@@ -71,6 +71,51 @@ struct SignatureEntry {
 struct GeneralJws {
     payload: String,
     signatures: Vec<SignatureEntry>,
+}
+
+/// Strict claims shape for verification: exactly the claims in
+/// `.llms/protocol.md`, no unknown or duplicate fields. `Claims` itself
+/// flattens `Scope`, and serde cannot combine `flatten` with
+/// `deny_unknown_fields`, so the verifier decodes through this shadow
+/// shape and converts. Decoding happens only after both signatures pass.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictClaims {
+    iss: String,
+    aud: String,
+    machine: String,
+    user: String,
+    sudo: bool,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    cnf: StrictCnf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCnf {
+    hybrid_thumbprint: String,
+}
+
+impl From<StrictClaims> for Claims {
+    fn from(strict: StrictClaims) -> Self {
+        Self {
+            iss: strict.iss,
+            aud: strict.aud,
+            scope: Scope {
+                machine: strict.machine,
+                user: strict.user,
+                sudo: strict.sudo,
+            },
+            iat: strict.iat,
+            exp: strict.exp,
+            jti: strict.jti,
+            cnf: Cnf {
+                hybrid_thumbprint: strict.cnf.hybrid_thumbprint,
+            },
+        }
+    }
 }
 
 /// Why signing or verification failed.
@@ -215,7 +260,9 @@ pub fn verify_claims(key: &IssuerVerifyingKey, token: &str) -> Result<Claims, Jw
 
     // Claims are decoded only after both signatures verify.
     let payload_bytes = unb64(&jws.payload)?;
-    let claims: Claims = serde_json::from_slice(&payload_bytes).map_err(|_| JwsError::Malformed)?;
+    let claims: Claims = serde_json::from_slice::<StrictClaims>(&payload_bytes)
+        .map_err(|_| JwsError::Malformed)?
+        .into();
     claims.validate().map_err(JwsError::Claims)?;
     Ok(claims)
 }
@@ -257,8 +304,13 @@ mod tests {
     }
 
     fn token_value() -> Value {
-        let key = issuer();
-        serde_json::from_str(&sign_claims(&key, &claims()).unwrap()).unwrap()
+        // Cached: ML-DSA signing per mutated copy would dominate the suite.
+        static TOKEN: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        TOKEN
+            .get_or_init(|| {
+                serde_json::from_str(&sign_claims(&issuer(), &claims()).unwrap()).unwrap()
+            })
+            .clone()
     }
 
     fn verify_value(value: &Value) -> Result<Claims, JwsError> {
@@ -266,6 +318,59 @@ mod tests {
             &issuer().verifying_key(),
             &serde_json::to_string(value).unwrap(),
         )
+    }
+
+    fn header_value(value: &Value, index: usize) -> Value {
+        let protected = value["signatures"][index]["protected"].as_str().unwrap();
+        serde_json::from_slice(&unb64(protected).unwrap()).unwrap()
+    }
+
+    fn set_header(value: &mut Value, index: usize, header: &Value) {
+        value["signatures"][index]["protected"] =
+            Value::String(b64(&serde_json::to_vec(header).unwrap()));
+    }
+
+    fn set_header_field(value: &mut Value, index: usize, field: &str, field_value: Value) {
+        let mut header = header_value(value, index);
+        header[field] = field_value;
+        set_header(value, index, &header);
+    }
+
+    fn remove_header_field(value: &mut Value, index: usize, field: &str) {
+        let mut header = header_value(value, index);
+        header.as_object_mut().unwrap().remove(field);
+        set_header(value, index, &header);
+    }
+
+    /// Dual-sign an arbitrary payload, bypassing `sign_claims` validation,
+    /// so tests can mint correctly signed but structurally invalid claims.
+    fn sign_payload(payload: &[u8]) -> Value {
+        let key = issuer();
+        let payload = b64(payload);
+        let ed_protected = protected_header(ALG_EDDSA, &key.kid).unwrap();
+        let ed_signature = key.ed25519.sign(&signing_input(&ed_protected, &payload));
+        let ml_protected = protected_header(ALG_ML_DSA_65, &key.kid).unwrap();
+        let ml_signature = key
+            .ml_dsa_65
+            .expanded_key()
+            .sign_deterministic(&signing_input(&ml_protected, &payload), b"")
+            .unwrap();
+        serde_json::json!({
+            "payload": payload,
+            "signatures": [
+                {"protected": ed_protected, "signature": b64(&ed_signature.to_bytes())},
+                {"protected": ml_protected, "signature": b64(ml_signature.encode().as_slice())},
+            ],
+        })
+    }
+
+    fn other_issuer() -> IssuerSigningKey {
+        // Same `kid` as `issuer()`, different key material in both halves.
+        IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[8; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([10; 32])),
+        }
     }
 
     #[test]
@@ -358,5 +463,398 @@ mod tests {
             value["signatures"][index]["signature"] = Value::String(b64(&signature));
             assert_eq!(verify_value(&value), Err(JwsError::Signature));
         }
+    }
+    #[test]
+    fn accepts_reordered_signature_entries() {
+        let mut value = token_value();
+        value["signatures"].as_array_mut().unwrap().reverse();
+        assert_eq!(verify_value(&value).unwrap(), claims());
+    }
+
+    #[test]
+    fn rejects_zero_and_single_signature_tokens() {
+        for keep in [None, Some(0), Some(1)] {
+            let mut value = token_value();
+            let entries = value["signatures"].as_array().unwrap().clone();
+            value["signatures"] = Value::Array(match keep {
+                Some(index) => vec![entries[index].clone()],
+                None => Vec::new(),
+            });
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::SignatureCount),
+                "keep={keep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_kid_on_either_entry() {
+        for index in [0, 1] {
+            for kid in ["other", "", "Issuer-1", "issuer-1 "] {
+                let mut value = token_value();
+                set_header_field(&mut value, index, "kid", Value::String(kid.to_owned()));
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::KeyId),
+                    "index={index} kid={kid:?}"
+                );
+            }
+            let mut value = token_value();
+            remove_header_field(&mut value, index, "kid");
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+
+            let mut value = token_value();
+            set_header_field(&mut value, index, "kid", serde_json::json!(1));
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_forbidden_header_parameters_on_either_entry() {
+        // Realistic shapes: key-redirecting URLs, an embedded key, and a
+        // critical-extension list, on the ML-DSA entry as well as EdDSA.
+        let params = [
+            (
+                "jku",
+                serde_json::json!("https://attacker.example/jwks.json"),
+            ),
+            (
+                "x5u",
+                serde_json::json!("https://attacker.example/cert.pem"),
+            ),
+            (
+                "jwk",
+                serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "AAAA"}),
+            ),
+            ("crit", serde_json::json!(["exp"])),
+            ("x5c", serde_json::json!(["MIIB"])),
+            ("x5t", serde_json::json!("AAAA")),
+        ];
+        for index in [0, 1] {
+            for (param, param_value) in &params {
+                let mut value = token_value();
+                set_header_field(&mut value, index, param, param_value.clone());
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Malformed),
+                    "index={index} param={param}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unprotected_header_and_entry_shape_changes_on_either_entry() {
+        for index in [0, 1] {
+            let mut value = token_value();
+            value["signatures"][index]["header"] = serde_json::json!({"kid": "issuer-1"});
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+
+            let mut value = token_value();
+            value["signatures"][index]["extra"] = serde_json::json!(true);
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+
+            for field in ["protected", "signature"] {
+                let mut value = token_value();
+                value["signatures"][index]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Malformed),
+                    "index={index} field={field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_alg_confusion() {
+        for index in [0, 1] {
+            for alg in [
+                "none",
+                "HS256",
+                "RS256",
+                "ES256",
+                "ML-DSA-44",
+                "ML-DSA-87",
+                "eddsa",
+                "EdDSA ",
+                "",
+            ] {
+                let mut value = token_value();
+                set_header_field(&mut value, index, "alg", Value::String(alg.to_owned()));
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Algorithm),
+                    "index={index} alg={alg:?}"
+                );
+            }
+            let mut value = token_value();
+            remove_header_field(&mut value, index, "alg");
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+
+            let mut value = token_value();
+            set_header_field(&mut value, index, "alg", serde_json::json!(null));
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+        }
+
+        // Duplicate ML-DSA-65 entries (duplicate EdDSA is covered above).
+        let mut value = token_value();
+        set_header_field(
+            &mut value,
+            0,
+            "alg",
+            Value::String(ALG_ML_DSA_65.to_owned()),
+        );
+        assert_eq!(verify_value(&value), Err(JwsError::Algorithm));
+
+        // Swapped algorithm labels: each signature is then checked as the
+        // other algorithm and must not verify.
+        let mut value = token_value();
+        set_header_field(
+            &mut value,
+            0,
+            "alg",
+            Value::String(ALG_ML_DSA_65.to_owned()),
+        );
+        set_header_field(&mut value, 1, "alg", Value::String(ALG_EDDSA.to_owned()));
+        assert_eq!(verify_value(&value), Err(JwsError::Signature));
+    }
+
+    #[test]
+    fn rejects_wrong_typ_on_either_entry() {
+        for index in [0, 1] {
+            for typ in ["jwt", "at+jwt", "JOSE", ""] {
+                let mut value = token_value();
+                set_header_field(&mut value, index, "typ", Value::String(typ.to_owned()));
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Malformed),
+                    "index={index} typ={typ:?}"
+                );
+            }
+            let mut value = token_value();
+            remove_header_field(&mut value, index, "typ");
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_signature_encodings_on_either_entry() {
+        for index in [0, 1] {
+            let original = token_value()["signatures"][index]["signature"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut truncated = unb64(&original).unwrap();
+            truncated.pop();
+            let mut extended = unb64(&original).unwrap();
+            extended.push(0);
+            for signature in [
+                String::new(),
+                "!!!".to_owned(),
+                format!("{original}="),
+                b64(&truncated),
+                b64(&extended),
+            ] {
+                let mut value = token_value();
+                value["signatures"][index]["signature"] = Value::String(signature);
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Signature),
+                    "index={index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_swapped_and_foreign_signatures() {
+        // Signatures swapped between the two entries.
+        let mut value = token_value();
+        let ed_signature = value["signatures"][0]["signature"].clone();
+        let ml_signature = value["signatures"][1]["signature"].clone();
+        value["signatures"][0]["signature"] = ml_signature;
+        value["signatures"][1]["signature"] = ed_signature;
+        assert_eq!(verify_value(&value), Err(JwsError::Signature));
+
+        // One half transplanted from a token minted by different keys
+        // under the same `kid`: neither half alone is sufficient.
+        let foreign: Value =
+            serde_json::from_str(&sign_claims(&other_issuer(), &claims()).unwrap()).unwrap();
+        for index in [0, 1] {
+            let mut value = token_value();
+            value["signatures"][index]["signature"] =
+                foreign["signatures"][index]["signature"].clone();
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Signature),
+                "index={index}"
+            );
+        }
+    }
+
+    #[test]
+    fn either_half_failing_is_the_same_signature_error() {
+        // Both halves are evaluated unconditionally in `verify_claims`
+        // (two bindings combined with bitwise `&`); that is not observable
+        // through the API without a timing test, so this pins the
+        // observable part: every failure combination, including a
+        // malformed second half behind a failing first half, collapses to
+        // the same `Signature` error and never to a claims error.
+        for tamper in [[true, false], [false, true], [true, true]] {
+            let mut value = token_value();
+            for (index, do_tamper) in tamper.iter().enumerate() {
+                if *do_tamper {
+                    let mut signature =
+                        unb64(value["signatures"][index]["signature"].as_str().unwrap()).unwrap();
+                    signature[10] ^= 1;
+                    value["signatures"][index]["signature"] = Value::String(b64(&signature));
+                }
+            }
+            assert_eq!(verify_value(&value), Err(JwsError::Signature), "{tamper:?}");
+        }
+
+        let mut value = token_value();
+        let mut signature = unb64(value["signatures"][0]["signature"].as_str().unwrap()).unwrap();
+        signature[10] ^= 1;
+        value["signatures"][0]["signature"] = Value::String(b64(&signature));
+        value["signatures"][1]["signature"] = Value::String("!!!".to_owned());
+        assert_eq!(verify_value(&value), Err(JwsError::Signature));
+    }
+
+    #[test]
+    fn claims_are_checked_only_after_both_signatures_verify() {
+        let mut invalid = claims();
+        invalid.aud = "host-a".to_owned();
+        let invalid_json = serde_json::to_vec(&invalid).unwrap();
+
+        // Correctly dual-signed but structurally invalid claims reach the
+        // claims check; a non-JSON payload reaches claims decoding.
+        assert_eq!(
+            verify_value(&sign_payload(&invalid_json)),
+            Err(JwsError::Claims(ClaimsError::AudienceMismatch))
+        );
+        assert_eq!(
+            verify_value(&sign_payload(b"not json")),
+            Err(JwsError::Malformed)
+        );
+        assert_eq!(
+            verify_value(&sign_payload(br#"{"iss":"musecutor"}"#)),
+            Err(JwsError::Malformed)
+        );
+
+        // The same payloads without valid signatures must fail as
+        // `Signature`, proving claims are not decoded or validated first:
+        // swap in the invalid payload under the original signatures, and
+        // tamper one signature half at a time over the invalid payload.
+        for payload in [&invalid_json[..], b"not json".as_slice()] {
+            let mut value = token_value();
+            value["payload"] = Value::String(b64(payload));
+            assert_eq!(verify_value(&value), Err(JwsError::Signature));
+
+            for index in [0, 1] {
+                let mut value = sign_payload(payload);
+                let mut signature =
+                    unb64(value["signatures"][index]["signature"].as_str().unwrap()).unwrap();
+                signature[10] ^= 1;
+                value["signatures"][index]["signature"] = Value::String(b64(&signature));
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Signature),
+                    "index={index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_claims_fields_in_dual_signed_payload() {
+        let mut payload: Value = serde_json::to_value(claims()).unwrap();
+        payload["admin"] = serde_json::json!(true);
+        let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+
+        let mut payload: Value = serde_json::to_value(claims()).unwrap();
+        payload["cnf"]["extra"] = serde_json::json!(true);
+        let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+    }
+
+    #[test]
+    fn rejects_duplicate_json_keys() {
+        // Duplicate `alg` in a protected header, where the second value
+        // would change which algorithm the entry claims.
+        let mut value = token_value();
+        let header = br#"{"alg":"EdDSA","alg":"ML-DSA-65","kid":"issuer-1","typ":"JWT"}"#;
+        value["signatures"][0]["protected"] = Value::String(b64(header));
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+
+        // Duplicate `payload` and duplicate entry fields in the token
+        // object itself need raw JSON, since `Value` collapses duplicates.
+        let token = serde_json::to_string(&token_value()).unwrap();
+        let payload = token_value()["payload"].as_str().unwrap().to_owned();
+        let duplicate_payload = token.replacen(
+            &format!(r#""payload":"{payload}""#),
+            &format!(r#""payload":"{payload}","payload":"{payload}""#),
+            1,
+        );
+        assert_eq!(
+            verify_claims(&issuer().verifying_key(), &duplicate_payload),
+            Err(JwsError::Malformed)
+        );
+
+        let signature = token_value()["signatures"][0]["signature"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let duplicate_signature = token.replacen(
+            &format!(r#""signature":"{signature}""#),
+            &format!(r#""signature":"{signature}","signature":"{signature}""#),
+            1,
+        );
+        assert_eq!(
+            verify_claims(&issuer().verifying_key(), &duplicate_signature),
+            Err(JwsError::Malformed)
+        );
+    }
+    #[test]
+    fn rejects_duplicate_claims_keys_in_dual_signed_payload() {
+        let payload = serde_json::to_string(&claims()).unwrap();
+        let duplicate = payload.replacen(r#""sudo":true"#, r#""sudo":false,"sudo":true"#, 1);
+        assert_ne!(duplicate, payload);
+        let value = sign_payload(duplicate.as_bytes());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
     }
 }
