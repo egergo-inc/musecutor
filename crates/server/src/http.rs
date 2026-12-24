@@ -670,6 +670,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
     {
         let _ = store.record_audit(
             "",
+            "",
             &machine,
             &user,
             false,
@@ -721,7 +722,10 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                             pending.complete(&command_id, (response, audit.clone()));
                         }
                         if let Ok(mut store) = state.store.lock() {
+                            // Duplicate resent results dedup by
+                            // command_id; Ack is sent either way.
                             let _ = store.record_audit(
+                                &command_id,
                                 &audit.jti,
                                 &audit.machine,
                                 &audit.user,

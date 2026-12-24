@@ -48,6 +48,8 @@
   - Executor dial-out handles dispatch, buffers result until ack
   - Stream/file chunks carry 18 KiB raw so encoded frames fit cap
   - Result frames record audit server-side and get Ack reply
+  - Dedup is by application key, not envelope sequence numbers: `command_id` for results and audit, stream sequence and file offset for chunks when #68/#58 land
+  - A resent result for an already-recorded `command_id` does not duplicate the audit entry; Ack is sent either way
   - Channel frames include stream and file chunks, file lowest priority
   - Channel reconnect supersede is audit-logged server-side
   - Channel frame priority is control, then result, then dispatch

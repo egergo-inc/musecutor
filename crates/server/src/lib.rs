@@ -307,6 +307,13 @@ const MIGRATIONS: &[&str] = &[
         command TEXT NOT NULL,
         at INTEGER NOT NULL
     );",
+    // v4: application-key dedup for resent results (#181). The
+    // command_id is the dedup key; entries without one (channel
+    // reconnect notices) are never deduplicated.
+    "ALTER TABLE audit_entries ADD COLUMN command_id TEXT;
+     CREATE UNIQUE INDEX IF NOT EXISTS audit_entries_command_id
+         ON audit_entries (command_id)
+         WHERE command_id IS NOT NULL AND command_id <> '';",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -882,12 +889,17 @@ impl Store {
 
     /// Store one audit entry reported by an executor.
     ///
+    /// `command_id` is the application dedup key (#181): a
+    /// resent result for an already-recorded command is ignored
+    /// and returns `false`. An empty `command_id` never dedups.
+    ///
     /// # Errors
     ///
     /// Returns [`ServerError::Store`] on database failure.
     #[allow(clippy::too_many_arguments)]
     pub fn record_audit(
         &mut self,
+        command_id: &str,
         jti: &str,
         machine: &str,
         user: &str,
@@ -895,16 +907,26 @@ impl Store {
         purpose: &str,
         command: &str,
         at: i64,
-    ) -> Result<(), ServerError> {
-        self.conn
+    ) -> Result<bool, ServerError> {
+        let changed = self
+            .conn
             .execute(
-                "INSERT INTO audit_entries
-                 (jti, machine, user, sudo, purpose, command, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![jti, machine, user, i64::from(sudo), purpose, command, at],
+                "INSERT OR IGNORE INTO audit_entries
+                 (command_id, jti, machine, user, sudo, purpose, command, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    command_id,
+                    jti,
+                    machine,
+                    user,
+                    i64::from(sudo),
+                    purpose,
+                    command,
+                    at
+                ],
             )
             .map_err(|_| ServerError::Store)?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// List recent audit entries, newest first.
@@ -1032,6 +1054,34 @@ pub(crate) mod tests {
             HashSet::from(["host-b".to_owned()]),
             HashSet::from(["carol".to_owned()]),
         )
+    }
+
+    #[test]
+    fn audit_dedups_by_command_id() {
+        let mut store = Store::in_memory().unwrap();
+        let record = |store: &mut Store, command_id: &str| {
+            store
+                .record_audit(
+                    command_id,
+                    "jti-1",
+                    "host-a",
+                    "alice",
+                    false,
+                    "Check uptime.",
+                    "uptime",
+                    NOW,
+                )
+                .unwrap()
+        };
+        assert!(record(&mut store, "cmd-1"));
+        // Resent result for the same command: ignored.
+        assert!(!record(&mut store, "cmd-1"));
+        // Same session, different command: recorded.
+        assert!(record(&mut store, "cmd-2"));
+        // Entries without a command_id never dedup.
+        assert!(record(&mut store, ""));
+        assert!(record(&mut store, ""));
+        assert_eq!(store.recent_audit(10).unwrap().len(), 4);
     }
 
     pub(crate) fn session() -> SessionSigningKey {

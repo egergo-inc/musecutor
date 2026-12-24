@@ -48,7 +48,7 @@
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
   - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
-  - Buffered results are resumable by sequence offset on reconnect
+  - Buffered results resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
   - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
 - Server routes
   - Public API routes accept master-token session requests
