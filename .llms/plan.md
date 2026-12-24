@@ -7,7 +7,7 @@
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
   - #9 remainder: verify provider second-factor enrollment (external to this repo)
-  - #223 remainder: wire the tokio streaming core into the executor dial-out loop (one task per command, bounded queues, priority writer), move transfer IO onto tokio, and make the root helper a synchronous poll(2) loop via nix with no runtime
+  - #223 remainder: wire the tokio streaming core into the executor dial-out loop (one task per command, bounded queues, priority writer) and move transfer IO onto tokio (root helper synchronous poll(2) loop done)
   - #230 remainder: clap derive + env for client and root helper binaries (executor and server done; secrets env-only with `hide_env_values` and never CLI arguments, one PR per binary rewriting this line to the remainder)
   - #181 remainder: implement chunk dedup by stream byte offset and file offset in the #68/#58 wiring (offset-tagged stream frame types landed; no dedup consumer yet)
   - #68 remainder: wire streaming end to end — dial-out dispatch, cancel, stream ack and resume from acknowledged offset, coordinator incremental relay over chunked HTTP, client incremental receive, audit byte-count/hash recording, and deletion of the captured-output Result path
