@@ -165,6 +165,12 @@
   - Workflow runs Clippy with warnings denied
   - Workflow runs `cargo test` on the workspace with all features
   - Workflow runs tests with `--locked`
+  - Workflow audit job pins `cargo-audit` at version 0.23.0
+  - Workflow audit job restores the `cargo-audit` binary with `actions/cache/restore@v6`
+  - `cargo-audit` cache key includes runner OS, runner architecture, and the pinned version
+  - Workflow installs `cargo-audit` from source with `--locked` only on a cache miss
+  - Workflow saves the installed `cargo-audit` binary with `actions/cache/save@v6` before auditing, so a failing audit does not discard the cache
+  - Workflow runs `cargo audit` unchanged after restoring or installing `cargo-audit`
 - ML-DSA implementation
   - Chosen crate is RustCrypto `ml-dsa`
   - Chosen version is pinned exactly as `=0.1.3`
