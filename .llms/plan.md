@@ -9,8 +9,8 @@
   - #147 executor dial-out remainder: dispatch handling in frame pump
   - #148 remainder: resume buffered results by sequence offset on reconnect
   - #158 reconnect immediately on network state change
-  - #151 remainder: wire forwarding into dispatch by elevate flag
-  - #152 per-command elevation wiring and dropped-privilege execution as claims.user
+  - #151 remainder: root helper binary, socket server, re-verification, nonce store, audit
+  - #152 remainder: elevation wiring, dropped-privilege execute_as
   - #9 approval UI remainder: tower-sessions and axum_csrf adoption
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
