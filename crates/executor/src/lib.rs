@@ -7,9 +7,9 @@ use std::collections::HashSet;
 
 pub mod backoff;
 pub mod dial_out;
-pub mod helper_client;
 pub mod network_watch;
 pub mod result_buffer;
+pub mod user_lookup;
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
