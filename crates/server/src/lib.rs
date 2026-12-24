@@ -220,6 +220,8 @@ pub struct RegistryRecord {
     pub user: String,
     /// Whether root execution was approved.
     pub sudo: bool,
+    /// One-sentence purpose from the approved request.
+    pub purpose: String,
     /// Hybrid session-key thumbprint from the token `cnf` claim.
     pub cnf_thumbprint: String,
     /// Raw Ed25519 session public key.
@@ -822,10 +824,15 @@ impl Store {
     pub fn registry_record(&self, jti: &str) -> Result<Option<RegistryRecord>, ServerError> {
         self.conn
             .query_row(
-                "SELECT jti, request_id, request_hash, machine, user, sudo,
-                        cnf_thumbprint, ed25519_public_key,
-                        ml_dsa_65_public_key, status, issued_at, expires_at
-                 FROM approved_sessions WHERE jti = ?1",
+                "SELECT a.jti, a.request_id, a.request_hash, a.machine,
+                        a.user, a.sudo, COALESCE(r.purpose, ''),
+                        a.cnf_thumbprint, a.ed25519_public_key,
+                        a.ml_dsa_65_public_key, a.status, a.issued_at,
+                        a.expires_at
+                 FROM approved_sessions a
+                 LEFT JOIN session_requests r
+                   ON r.request_id = a.request_id
+                 WHERE a.jti = ?1",
                 params![jti],
                 |row| {
                     Ok(RegistryRecord {
@@ -835,12 +842,13 @@ impl Store {
                         machine: row.get(3)?,
                         user: row.get(4)?,
                         sudo: row.get(5)?,
-                        cnf_thumbprint: row.get(6)?,
-                        ed25519_public_key: row.get(7)?,
-                        ml_dsa_65_public_key: row.get(8)?,
-                        status: row.get(9)?,
-                        issued_at: row.get(10)?,
-                        expires_at: row.get(11)?,
+                        purpose: row.get(6)?,
+                        cnf_thumbprint: row.get(7)?,
+                        ed25519_public_key: row.get(8)?,
+                        ml_dsa_65_public_key: row.get(9)?,
+                        status: row.get(10)?,
+                        issued_at: row.get(11)?,
+                        expires_at: row.get(12)?,
                     })
                 },
             )
@@ -857,10 +865,15 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT jti, request_id, request_hash, machine, user, sudo,
-                        cnf_thumbprint, ed25519_public_key,
-                        ml_dsa_65_public_key, status, issued_at, expires_at
-                 FROM approved_sessions ORDER BY issued_at DESC LIMIT ?1",
+                "SELECT a.jti, a.request_id, a.request_hash, a.machine,
+                        a.user, a.sudo, COALESCE(r.purpose, ''),
+                        a.cnf_thumbprint, a.ed25519_public_key,
+                        a.ml_dsa_65_public_key, a.status, a.issued_at,
+                        a.expires_at
+                 FROM approved_sessions a
+                 LEFT JOIN session_requests r
+                   ON r.request_id = a.request_id
+                 ORDER BY a.issued_at DESC LIMIT ?1",
             )
             .map_err(|_| ServerError::Store)?;
         let rows = stmt
@@ -872,12 +885,13 @@ impl Store {
                     machine: row.get(3)?,
                     user: row.get(4)?,
                     sudo: row.get::<_, i64>(5)? != 0,
-                    cnf_thumbprint: row.get(6)?,
-                    ed25519_public_key: row.get(7)?,
-                    ml_dsa_65_public_key: row.get(8)?,
-                    status: row.get(9)?,
-                    issued_at: row.get(10)?,
-                    expires_at: row.get(11)?,
+                    purpose: row.get(6)?,
+                    cnf_thumbprint: row.get(7)?,
+                    ed25519_public_key: row.get(8)?,
+                    ml_dsa_65_public_key: row.get(9)?,
+                    status: row.get(10)?,
+                    issued_at: row.get(11)?,
+                    expires_at: row.get(12)?,
                 })
             })
             .map_err(|_| ServerError::Store)?;

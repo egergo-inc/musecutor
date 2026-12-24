@@ -170,7 +170,12 @@ fn failed_approval_leaves_no_record_and_request_pending() {
     store
         .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
         .unwrap();
-    assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+    let sessions = store.list_sessions(10).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0].purpose,
+        "Check host-b uptime before deciding on a reboot."
+    );
 }
 
 #[test]

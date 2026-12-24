@@ -159,7 +159,9 @@
   - Repository contains no deployment files or processes and assumes no reverse proxy, container runtime, or process supervisor
   - Keygen writes issuer seeds and the master token to 0600 files
   - Keygen prints public-key fingerprints and the master-token hash, never the master token
-  - Sessions page lists and revokes approved sessions
+  - Sessions page lists and revokes approved sessions, showing each session's purpose from its approved request
+- Registry records carry the approved request's purpose, joined from `session_requests` on `request_id` with an empty purpose when the request row is absent; no schema migration
+- Sessions-page test verifies the purpose column renders HTML-escaped, and the registry test verifies `list_sessions` returns the request purpose
   - Executor binary reverse-connects to the coordinator; it serves no `POST /command` listener
   - Verified commands forward over the channel to the `(machine, user)` instance named by the claims
   - Client `run-command` signs from seeds read from the session file written by `start-session`, so the two client halves compose through that file alone
