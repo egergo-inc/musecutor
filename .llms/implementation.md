@@ -134,7 +134,12 @@
   - Server stores reported audit entries for the UI
   - Client binary starts a session and polls for approval
   - Executor audit entries append as JSON lines with fsync
-  - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_results
+  - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_results, client_ip
+  - Trusted-proxy config is `MUSECUTOR_TRUSTED_PROXIES`, comma-separated addresses and CIDR ranges; unset or empty trusts none and forwarded headers are ignored
+  - Malformed `MUSECUTOR_TRUSTED_PROXIES` fails server startup rather than silently widening or narrowing trust
+  - Client-IP resolution lives in `musecutor_server::client_ip`; the create route logs resolved client IP and peer IP, and logs malformed forwarded headers from trusted peers
+  - Session-request schema migration v5 adds `peer_ip` beside `requestor_ip`
+  - Approval page shows requestor IP and peer IP
   - Client transport attaches the bearer credential only to create and poll
   - Issuer signing key loads from seed files named in the environment
   - Approval UI page, approve, deny, pending, sessions, audit, revoke, and logout routes require the session cookie
@@ -291,7 +296,7 @@
   - Idle expiry is rejected because it adds registry state and a second clock for marginal gain
   - Hybrid `cnf` thumbprint is SHA-384 over domain-separated labeled keys
   - Discord webhook URL is runtime configuration, never committed
-  - Discord request message carries scope, purpose, requestor IP, and approval link, never a token
+  - Discord request message carries scope, purpose, resolved requestor IP, peer IP where it differs, and approval link, never a token
   - Discord mint message carries scope, `jti`, and expiry, never a token
   - Enrolled provider second factor is unverified (#9)
   - Intended ceremony generates issuer keys where the server will run, by `musecutor-keygen`, so seeds never transit (#20)

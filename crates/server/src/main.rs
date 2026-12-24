@@ -3,7 +3,10 @@
 //! Configuration comes from the environment:
 //! `MUSECUTOR_BIND`, `MUSECUTOR_DB`, `MUSECUTOR_MASTER_TOKEN_SHA384_HEX`,
 //! `MUSECUTOR_ALLOWED_MACHINES`, and `MUSECUTOR_ALLOWED_USERS`
-//! (comma-separated allowlists).
+//! (comma-separated allowlists), plus optional
+//! `MUSECUTOR_TRUSTED_PROXIES` (comma-separated proxy addresses
+//! and CIDR ranges whose `X-Forwarded-For` headers are honoured
+//! for requestor-IP recording; unset trusts none).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -115,6 +118,12 @@ async fn main() {
         pending_results: Arc::new(Mutex::new(
             musecutor_server::pending_results::PendingResults::default(),
         )),
+        trusted_proxies: Arc::new(
+            musecutor_server::client_ip::TrustedProxies::parse(
+                &std::env::var("MUSECUTOR_TRUSTED_PROXIES").unwrap_or_default(),
+            )
+            .expect("parse MUSECUTOR_TRUSTED_PROXIES"),
+        ),
     });
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
