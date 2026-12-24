@@ -9,7 +9,7 @@
   - Scope cannot widen after approval
   - Purpose is mandatory accountability text
   - Purpose truth is not machine-verifiable
-  - Host-a holds no SSH private keys to target hosts
+  - Coordinator holds no SSH private keys to target hosts
   - Executor does not trust server-asserted scope without token verification
 - Compromise levels
   - Master-token leak
@@ -22,7 +22,7 @@
     - Attacker can mint validly signed JWTs
     - Attacker has no approved registry record
     - Proxy refuses unapproved `jti`
-    - Executor refuses direct connections outside the host-a server channel
+    - Executor refuses direct connections outside the coordinator server channel
     - Main impact is inert forged tokens
   - Database write alone
     - Attacker can insert an approved registry record
@@ -34,14 +34,14 @@
     - Attacker does not learn ephemeral session private keys
     - Attacker does not learn issuer private keys from the database
     - Main impact is metadata disclosure
-  - Full host-a server RCE
+  - Full coordinator server RCE
     - Attacker reaches issuer keys
     - Attacker reaches approved-session registry
     - Attacker reaches proxy identity
     - Attacker can mint arbitrary sessions
     - Recovery requires issuer-key rotation on every executor
     - This is the accepted cost of merging coordinator and session manager
-  - Host-a root compromise
+  - Coordinator root compromise
     - Server separation does not survive host root compromise
     - Recovery requires host recovery and issuer-key rotation
   - OIDC provider compromise
@@ -59,12 +59,12 @@
     - Mitigation is registry revocation
     - Mitigation is executor local policy
 - Rejected alternatives
-  - Host-a SSH jump host
-    - Rejected because stored SSH keys would make host-a a skeleton key
+  - Coordinator SSH jump host
+    - Rejected because stored SSH keys would make the coordinator host a skeleton key
   - Separate coordinator and session manager
     - Rejected as too paranoid for this home system
     - Rejected because shared-store mailbox protocol adds its own bug surface
-    - Rejected because host-a root collapses the separation anyway
+    - Rejected because root on the coordinator host collapses the separation anyway
   - Registry-only sessions
     - Rejected because database write alone would execute
     - Rejected because executors would trust server-asserted scope

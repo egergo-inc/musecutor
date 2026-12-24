@@ -15,7 +15,7 @@ locally before executing.
 
 ## Components
 
-- `crates/server` — coordinator on host-a: public session API,
+- `crates/server` — coordinator server: public session API,
   approval UI, issuer, registry, command proxy, audit store.
 - `crates/executor` — per-host executor: verification, policy,
   execution, append-only audit log.
@@ -25,6 +25,7 @@ locally before executing.
   possession, channel messages.
 
 Design and implementation truth lives in `.llms/` (unordered
-dashed lists, updated with every change). Deployment draft in
-`deploy/`. Not yet deployed; see open issues for the channel
-authentication, sudo mechanism, and vault-substitution spike.
+dashed lists, updated with every change). This repo is
+deployment-agnostic: it contains no deployment files or
+processes and assumes no reverse proxy, container runtime, or
+process supervisor. Deployment is handled outside the repo.

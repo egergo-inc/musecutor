@@ -12,10 +12,10 @@
   - #181 frame sequence numbers and dedup design, before #68/#58 implementation
   - #68 undecided streaming semantics, then streaming output end to end
   - #58 undecided file-transfer semantics, then chunked upload/download with per-chunk proof
-  - #150 channel deployment checks: reverse proxy timeouts and rate limits, X25519MLKEM768, snow audit status
+  - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)
   - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
-  - #19 production host-a deployment: compose, reverse proxy, OIDC client, Discord, key mounts
-  - #21 host-a executor rollout, revocation tested live before second host
+  - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
+  - #21 external first-host rollout, handled outside this repo; revocation tested live before second host
   - #22 security review pass against the threat model
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158

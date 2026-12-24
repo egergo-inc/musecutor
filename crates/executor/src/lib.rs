@@ -1,7 +1,7 @@
 //! Per-host executor verification, local policy, and audit.
 //!
 //! The executor independently verifies the capability token and proof
-//! of possession; it never trusts scope asserted by the host-a server.
+//! of possession; it never trusts scope asserted by the coordinator server.
 
 use std::collections::HashSet;
 

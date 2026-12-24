@@ -1215,7 +1215,7 @@ pub(crate) fn session_verifying_key(ed: &[u8], ml: &[u8]) -> Option<SessionVerif
     })
 }
 
-/// Command-proxy verification: the host-a server checks the capability
+/// Command-proxy verification: the coordinator server checks the capability
 /// token, the approved-session registry, and proof of possession
 /// before anything reaches an executor.
 pub mod proxy;

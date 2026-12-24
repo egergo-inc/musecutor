@@ -256,7 +256,7 @@ mod tests {
     }
 }
 
-/// HTTP transport to the host-a server. The bearer credential is
+/// HTTP transport to the coordinator server. The bearer credential is
 /// attached only to session-request create/poll calls, never to
 /// command calls, and redirects are never followed on authenticated
 /// requests.

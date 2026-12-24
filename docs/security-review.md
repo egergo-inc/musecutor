@@ -1,6 +1,6 @@
 # Security review checklist (#22)
 
-Not yet performed. Review before first deployment, and after
+Not yet performed. Review before first production use, and after
 channel authentication (#15/#100) and sudo mechanism (#14) land.
 
 - Token verification: exactly two signatures, expected kid, no
@@ -19,7 +19,7 @@ channel authentication (#15/#100) and sudo mechanism (#14) land.
   receiver (traversal, symlink, overwrite).
 - Channel: authentication both directions, executor-initiated
   reconnect, coordinator compromise blast radius.
-- Deployment: container hardening, seed file permissions, backup
-  encryption, Discord webhook secrecy, log contents (no tokens).
+- Runtime environment: process hardening, seed file permissions,
+  backup encryption, Discord webhook secrecy, log contents (no tokens).
 - Dependencies: ml-dsa unaudited status, cargo audit, pinned
   versions.
