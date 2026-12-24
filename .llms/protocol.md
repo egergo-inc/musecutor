@@ -152,7 +152,23 @@
   - Empty purpose is rejected
   - Purpose is single-line
   - Purpose is at most 280 characters
-  - Proof payload serializes as JSON with exactly the seven named fields
+  - Proof payload serializes as JSON with exactly the seven named fields, plus `elevate` when true
+  - A proof payload without a purpose field does not deserialize
+  - Purpose longer than 280 characters is rejected at verification, not only at signing
+  - Purpose of exactly 280 characters is accepted
+  - Proof exactly at the verifier maximum age is accepted
+  - Proof one second older than the verifier maximum age is rejected
+  - Proof exactly 60 seconds in the future is accepted
+  - Proof more than 60 seconds in the future is rejected
+  - Tampering with method, path, `jti`, body hash, or `elevate` after signing invalidates both signatures
+  - A proof signed by a different session key is rejected
+  - A proof verified against a hybrid key with either half swapped is rejected
+  - Replay scope is the (`jti`, nonce) pair
+  - Reusing a nonce under the same `jti` is rejected even for a different validly signed proof
+  - The same nonce under a different `jti` is not a replay
+  - Executor rejects a validly signed proof whose `jti` differs from the token `jti`
+  - Executor rejects presented session keys whose thumbprint differs from token `cnf`, including either half swapped
+  - Refused proofs (wrong `jti`, elevate without sudo, wrong body, empty purpose, stale, future, wrong key) do not record the nonce
   - Proof signing input is domain `musecutor/pop/v1` plus zero byte plus payload JSON
   - Body hash is SHA-384 of the exact request body
   - Nonce is at least 16 bytes

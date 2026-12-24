@@ -320,17 +320,28 @@ mod tests {
     }
 
     fn proof() -> ProofOfPossession {
+        proof_at(NOW, &[5; 16])
+    }
+
+    fn proof_at(iat: i64, nonce: &[u8]) -> ProofOfPossession {
         sign_pop(
             &session(),
             "jti-1",
             "POST",
             "/v1/commands",
             BODY,
-            NOW,
-            &[5; 16],
+            iat,
+            nonce,
             "Check host-b uptime before deciding on a reboot.",
         )
         .unwrap()
+    }
+
+    fn other_session() -> SessionSigningKey {
+        SessionSigningKey {
+            ed25519: EdSigningKey::from_bytes(&[13; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([14; 32])),
+        }
     }
 
     #[test]
@@ -395,6 +406,242 @@ mod tests {
         // Neither failure recorded the nonce.
         assert_eq!(
             verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn purpose_rejected_at_verification() {
+        let key = session().verifying_key();
+        // Signing refuses an over-long purpose; exactly the cap is fine.
+        let at_cap = "x".repeat(MAX_PURPOSE_CHARS);
+        let signed = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            BODY,
+            NOW,
+            &[6; 16],
+            &at_cap,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_pop(
+                &key,
+                &signed,
+                BODY,
+                NOW,
+                300,
+                &mut MemoryNonceStore::default()
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            sign_pop(
+                &session(),
+                "jti-1",
+                "POST",
+                "/v1/commands",
+                BODY,
+                NOW,
+                &[6; 16],
+                &"x".repeat(MAX_PURPOSE_CHARS + 1),
+            ),
+            Err(PopError::Purpose)
+        );
+        // A proof carrying an unacceptable purpose is refused at
+        // verification even before its (now invalid) signatures.
+        for purpose in [
+            String::new(),
+            "   ".to_owned(),
+            "two\nlines".to_owned(),
+            "two\rlines".to_owned(),
+            "x".repeat(MAX_PURPOSE_CHARS + 1),
+        ] {
+            let mut tampered = proof();
+            tampered.payload.purpose = purpose;
+            assert_eq!(
+                verify_pop(
+                    &key,
+                    &tampered,
+                    BODY,
+                    NOW,
+                    300,
+                    &mut MemoryNonceStore::default(),
+                ),
+                Err(PopError::Purpose)
+            );
+        }
+        // A payload with no purpose field at all does not deserialize.
+        let mut value = serde_json::to_value(proof()).unwrap();
+        value["payload"].as_object_mut().unwrap().remove("purpose");
+        assert!(serde_json::from_value::<ProofOfPossession>(value).is_err());
+    }
+
+    #[test]
+    fn freshness_window_edges_are_inclusive() {
+        let key = session().verifying_key();
+        // Exactly max-age old and exactly the skew allowance ahead pass.
+        for (iat, nonce) in [(NOW - 300, [7; 16]), (NOW + MAX_CLOCK_SKEW_SECS, [8; 16])] {
+            assert_eq!(
+                verify_pop(
+                    &key,
+                    &proof_at(iat, &nonce),
+                    BODY,
+                    NOW,
+                    300,
+                    &mut MemoryNonceStore::default(),
+                ),
+                Ok(())
+            );
+        }
+        // One second beyond either edge is stale, and the refusal
+        // does not burn the nonce: the same proof passes in-window.
+        for iat in [NOW - 301, NOW + MAX_CLOCK_SKEW_SECS + 1] {
+            let proof = proof_at(iat, &[9; 16]);
+            let mut store = MemoryNonceStore::default();
+            assert_eq!(
+                verify_pop(&key, &proof, BODY, NOW, 300, &mut store),
+                Err(PopError::Stale)
+            );
+            assert_eq!(verify_pop(&key, &proof, BODY, iat, 300, &mut store), Ok(()));
+        }
+    }
+
+    #[test]
+    fn signed_fields_cannot_be_tampered() {
+        let key = session().verifying_key();
+        let other_body = b"{\"command\":\"reboot\"}";
+        // Rebinding the hash to another body breaks the signatures,
+        // even when the presented body matches the tampered hash.
+        let mut rebound = proof();
+        rebound.payload.body_sha384 = b64(&Sha384::digest(other_body));
+        assert_eq!(
+            verify_pop(
+                &key,
+                &rebound,
+                other_body,
+                NOW,
+                300,
+                &mut MemoryNonceStore::default(),
+            ),
+            Err(PopError::Signature)
+        );
+        // Method, path, jti, and the elevate flag are inside both
+        // signatures: flipping any of them is a signature failure.
+        let mut tampered = proof();
+        tampered.payload.method = "GET".to_owned();
+        let mut tampered_path = proof();
+        tampered_path.payload.path = "/v1/other".to_owned();
+        let mut tampered_jti = proof();
+        tampered_jti.payload.jti = "jti-2".to_owned();
+        let mut elevated_in_transit = proof();
+        elevated_in_transit.payload.elevate = true;
+        let mut de_elevated = sign_pop_elevated(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            BODY,
+            NOW,
+            &[5; 16],
+            "Restart the service.",
+            true,
+        )
+        .unwrap();
+        de_elevated.payload.elevate = false;
+        for proof in [
+            tampered,
+            tampered_path,
+            tampered_jti,
+            elevated_in_transit,
+            de_elevated,
+        ] {
+            assert_eq!(
+                verify_pop(
+                    &key,
+                    &proof,
+                    BODY,
+                    NOW,
+                    300,
+                    &mut MemoryNonceStore::default(),
+                ),
+                Err(PopError::Signature)
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_session_key_halves_are_rejected() {
+        let correct = session().verifying_key();
+        let other = other_session().verifying_key();
+        let wrong_keys = [
+            SessionVerifyingKey {
+                ed25519: other.ed25519,
+                ml_dsa_65: session().verifying_key().ml_dsa_65,
+            },
+            SessionVerifyingKey {
+                ed25519: correct.ed25519,
+                ml_dsa_65: other.ml_dsa_65,
+            },
+            other_session().verifying_key(),
+        ];
+        // Either half wrong (or both) fails: the rule is AND.
+        let mut store = MemoryNonceStore::default();
+        for key in &wrong_keys {
+            assert_eq!(
+                verify_pop(key, &proof(), BODY, NOW, 300, &mut store),
+                Err(PopError::Signature)
+            );
+        }
+        // Forged-key attempts did not burn the nonce.
+        assert_eq!(
+            verify_pop(&correct, &proof(), BODY, NOW, 300, &mut store),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nonce_replay_is_scoped_to_jti() {
+        let key = session().verifying_key();
+        let mut store = MemoryNonceStore::default();
+        assert_eq!(
+            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
+            Ok(())
+        );
+        // A different, validly signed proof reusing the nonce under
+        // the same jti is still a replay.
+        let reused = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            b"other body",
+            NOW,
+            &[5; 16],
+            "A second command reusing the nonce.",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_pop(&key, &reused, b"other body", NOW, 300, &mut store),
+            Err(PopError::Replay)
+        );
+        // The same nonce under a different jti is a different
+        // session's proof, not a replay of this one.
+        let other_jti = sign_pop(
+            &session(),
+            "jti-2",
+            "POST",
+            "/v1/commands",
+            BODY,
+            NOW,
+            &[5; 16],
+            "Check host-b uptime before deciding on a reboot.",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_pop(&key, &other_jti, BODY, NOW, 300, &mut store),
             Ok(())
         );
     }

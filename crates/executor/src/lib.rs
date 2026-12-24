@@ -298,6 +298,13 @@ mod tests {
         }
     }
 
+    fn other_session() -> SessionSigningKey {
+        SessionSigningKey {
+            ed25519: EdSigningKey::from_bytes(&[13; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([14; 32])),
+        }
+    }
+
     fn token(sudo: bool, machine: &str) -> String {
         let claims = Claims {
             iss: "musecutor".to_owned(),
@@ -458,6 +465,185 @@ mod tests {
             verify(&helper_policy(&["egergo"]), false, &elevated),
             Err(ExecutorError::Policy)
         );
+    }
+    #[test]
+    fn pop_negative_cases_do_not_burn_the_nonce() {
+        let body = br#"{"argv":["true"]}"#;
+        let public = session().verifying_key().public_key();
+        let plain = |jti: &str, iat: i64, nonce: &[u8]| {
+            sign_pop(
+                &session(),
+                jti,
+                "POST",
+                "/v1/commands",
+                body,
+                iat,
+                nonce,
+                "Check the host is alive.",
+            )
+            .unwrap()
+        };
+        let mut nonces = MemoryNonceStore::default();
+        let mut verify = |sudo: bool, proof: &ProofOfPossession, presented: &[u8], now: i64| {
+            verify_command(
+                &policy(true),
+                &issuer().verifying_key(),
+                &token(sudo, "host-b"),
+                &public.ed25519,
+                &*public.ml_dsa_65,
+                proof,
+                presented,
+                now,
+                &mut nonces,
+            )
+            .map(|claims| claims.scope.user)
+        };
+
+        // A validly signed proof for another session's jti is refused
+        // against this token; the correct proof may reuse the nonce.
+        assert_eq!(
+            verify(false, &plain("jti-2", NOW, &[10; 16]), body, NOW),
+            Err(ExecutorError::Unauthorized)
+        );
+        let correct = plain("jti-1", NOW, &[10; 16]);
+        assert!(verify(false, &correct, body, NOW).is_ok());
+        // Replaying that accepted proof is refused.
+        assert_eq!(
+            verify(false, &correct, body, NOW),
+            Err(ExecutorError::Unauthorized)
+        );
+
+        // Elevate without sudo scope is refused by a plain executor
+        // instance too, not only by the helper.
+        let elevated = sign_pop_elevated(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            body,
+            NOW,
+            &[11; 16],
+            "Restart the service.",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            verify(false, &elevated, body, NOW),
+            Err(ExecutorError::Policy)
+        );
+        assert!(verify(false, &plain("jti-1", NOW, &[11; 16]), body, NOW).is_ok());
+
+        // Body-hash binding: the proof does not authorize another body.
+        let bound = plain("jti-1", NOW, &[12; 16]);
+        assert_eq!(
+            verify(false, &bound, br#"{"argv":["false"]}"#, NOW),
+            Err(ExecutorError::Unauthorized)
+        );
+        assert!(verify(false, &bound, body, NOW).is_ok());
+
+        // Mandatory purpose is enforced at the executor, not only by
+        // the signing client.
+        let mut purposeless = plain("jti-1", NOW, &[13; 16]);
+        let original = purposeless.clone();
+        purposeless.payload.purpose = String::new();
+        assert_eq!(
+            verify(false, &purposeless, body, NOW),
+            Err(ExecutorError::Unauthorized)
+        );
+        assert!(verify(false, &original, body, NOW).is_ok());
+
+        // Freshness edges use the executor's maximum proof age:
+        // exactly that old passes, one second older does not.
+        let aging = plain("jti-1", NOW, &[14; 16]);
+        assert_eq!(
+            verify(false, &aging, body, NOW + POP_MAX_AGE_SECS + 1),
+            Err(ExecutorError::Unauthorized)
+        );
+        assert!(verify(false, &aging, body, NOW + POP_MAX_AGE_SECS).is_ok());
+        // Exactly the clock-skew allowance ahead passes; more does not,
+        // and the refused proof passes once its time arrives.
+        assert!(verify(false, &plain("jti-1", NOW + 60, &[15; 16]), body, NOW).is_ok());
+        let future = plain("jti-1", NOW + 61, &[16; 16]);
+        assert_eq!(
+            verify(false, &future, body, NOW),
+            Err(ExecutorError::Unauthorized)
+        );
+        assert!(verify(false, &future, body, NOW + 61).is_ok());
+    }
+
+    #[test]
+    fn wrong_session_key_is_rejected() {
+        let body = br#"{"argv":["true"]}"#;
+        let public = session().verifying_key().public_key();
+        let other_public = other_session().verifying_key().public_key();
+        let signed_by = |key: &SessionSigningKey, nonce: &[u8]| {
+            sign_pop(
+                key,
+                "jti-1",
+                "POST",
+                "/v1/commands",
+                body,
+                NOW,
+                nonce,
+                "Check the host is alive.",
+            )
+            .unwrap()
+        };
+        let mut nonces = MemoryNonceStore::default();
+        let mut verify = |ed: &[u8], ml: &[u8], proof: &ProofOfPossession| {
+            verify_command(
+                &policy(false),
+                &issuer().verifying_key(),
+                &token(false, "host-b"),
+                ed,
+                ml,
+                proof,
+                body,
+                NOW,
+                &mut nonces,
+            )
+            .map(|claims| claims.scope.user)
+        };
+
+        // Proof signed by another session key, presented with the
+        // bound public keys: signatures do not verify.
+        let forged = signed_by(&other_session(), &[17; 16]);
+        assert_eq!(
+            verify(&public.ed25519, &*public.ml_dsa_65, &forged),
+            Err(ExecutorError::Unauthorized)
+        );
+        // The forged attempt did not burn the nonce.
+        assert!(
+            verify(
+                &public.ed25519,
+                &*public.ml_dsa_65,
+                &signed_by(&session(), &[17; 16]),
+            )
+            .is_ok()
+        );
+
+        // Presenting the other keypair wholesale fails the token
+        // cnf thumbprint binding, even though its proof verifies
+        // under its own keys.
+        assert_eq!(
+            verify(
+                &other_public.ed25519,
+                &*other_public.ml_dsa_65,
+                &signed_by(&other_session(), &[18; 16]),
+            ),
+            Err(ExecutorError::Unauthorized)
+        );
+        // Swapping either half alone also breaks the binding.
+        let correct = signed_by(&session(), &[19; 16]);
+        assert_eq!(
+            verify(&other_public.ed25519, &*public.ml_dsa_65, &correct),
+            Err(ExecutorError::Unauthorized)
+        );
+        assert_eq!(
+            verify(&public.ed25519, &*other_public.ml_dsa_65, &correct),
+            Err(ExecutorError::Unauthorized)
+        );
+        assert!(verify(&public.ed25519, &*public.ml_dsa_65, &correct).is_ok());
     }
 }
 

@@ -92,6 +92,12 @@
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs
   - Stale proofs are rejected before execution
+  - Negative tests cover missing, empty, whitespace-only, multi-line, and over-long purpose at verification
+  - Negative tests cover both freshness-window edges and one second beyond each
+  - Negative tests cover body-hash rebinding and tampering with method, path, `jti`, and `elevate`
+  - Negative tests cover wrong `jti`, wrong session key, and either hybrid key half swapped
+  - Negative tests cover elevate without sudo scope at a plain executor instance and at the helper
+  - Negative tests cover nonce replay under the same `jti` and nonce reuse under a different `jti`
 - JWS verifier strictness
   - RFC 7515 at-least-one-signature default is overridden
   - Duplicate algorithm entries are rejected
