@@ -16,8 +16,26 @@ use tokio::sync::Notify;
 struct Connection {
     generation: u64,
     elevation_available: bool,
+    connected_at: i64,
+    last_seen_at: i64,
     sender: Sender<ChannelFrame>,
     notify: Arc<Notify>,
+}
+
+/// One connected executor instance, for display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectedExecutor {
+    /// Machine name of the instance.
+    pub machine: String,
+    /// User the instance executes as.
+    pub user: String,
+    /// Whether the instance advertises a root helper.
+    pub elevation_available: bool,
+    /// When this connection registered, Unix seconds.
+    pub connected_at: i64,
+    /// When a frame was last received on this connection,
+    /// Unix seconds; registration counts as seen.
+    pub last_seen_at: i64,
 }
 
 /// Connected executors by `(machine, user)` identity.
@@ -38,6 +56,7 @@ impl ChannelRegistry {
         machine: &str,
         user: &str,
         elevation_available: bool,
+        now: i64,
         sender: Sender<ChannelFrame>,
         notify: Arc<Notify>,
     ) -> (u64, Option<Sender<ChannelFrame>>) {
@@ -50,6 +69,8 @@ impl ChannelRegistry {
                 Connection {
                     generation,
                     elevation_available,
+                    connected_at: now,
+                    last_seen_at: now,
                     sender,
                     notify,
                 },
@@ -103,6 +124,38 @@ impl ChannelRegistry {
         }
     }
 
+    /// Record a received frame on the current connection,
+    /// advancing its last-seen time. Stale generations and
+    /// unknown instances are ignored.
+    pub fn touch(&mut self, machine: &str, user: &str, generation: u64, now: i64) {
+        if let Some(connection) = self
+            .connections
+            .get_mut(&(machine.to_owned(), user.to_owned()))
+            && connection.generation == generation
+        {
+            connection.last_seen_at = now;
+        }
+    }
+
+    /// Snapshot of connected instances, sorted by machine
+    /// then user for stable display.
+    #[must_use]
+    pub fn connected(&self) -> Vec<ConnectedExecutor> {
+        let mut executors: Vec<ConnectedExecutor> = self
+            .connections
+            .iter()
+            .map(|((machine, user), connection)| ConnectedExecutor {
+                machine: machine.clone(),
+                user: user.clone(),
+                elevation_available: connection.elevation_available,
+                connected_at: connection.connected_at,
+                last_seen_at: connection.last_seen_at,
+            })
+            .collect();
+        executors.sort_by(|a, b| (&a.machine, &a.user).cmp(&(&b.machine, &b.user)));
+        executors
+    }
+
     /// Whether an instance currently has a live connection.
     #[must_use]
     pub fn is_connected(&self, machine: &str, user: &str) -> bool {
@@ -134,7 +187,7 @@ mod tests {
         let mut registry = ChannelRegistry::default();
         let (tx1, rx1) = mpsc::channel();
         let (gen1, previous) =
-            registry.register("host-a", "alice", true, tx1, Arc::new(Notify::new()));
+            registry.register("host-a", "alice", true, 100, tx1, Arc::new(Notify::new()));
         assert!(previous.is_none());
         assert!(registry.is_connected("host-a", "alice"));
         registry
@@ -144,7 +197,7 @@ mod tests {
 
         let (tx2, _rx2) = mpsc::channel();
         let (gen2, previous) =
-            registry.register("host-a", "alice", false, tx2, Arc::new(Notify::new()));
+            registry.register("host-a", "alice", false, 100, tx2, Arc::new(Notify::new()));
         assert!(previous.is_some());
         // Stale unregister must not remove the new connection.
         assert!(!registry.unregister("host-a", "alice", gen1));
@@ -163,10 +216,17 @@ mod tests {
         let mut registry = ChannelRegistry::default();
         let (tx_alice, rx_alice) = mpsc::channel();
         let (tx_bob, _rx_bob) = mpsc::channel();
-        registry.register("host-a", "alice", true, tx_alice, Arc::new(Notify::new()));
+        registry.register(
+            "host-a",
+            "alice",
+            true,
+            100,
+            tx_alice,
+            Arc::new(Notify::new()),
+        );
         // Bob connecting does not supersede alice.
         let (_, previous) =
-            registry.register("host-a", "bob", false, tx_bob, Arc::new(Notify::new()));
+            registry.register("host-a", "bob", false, 100, tx_bob, Arc::new(Notify::new()));
         assert!(previous.is_none());
         assert!(registry.is_connected("host-a", "alice"));
         assert!(registry.elevation_available("host-a", "alice"));
@@ -192,7 +252,7 @@ mod tests {
         let mut registry = ChannelRegistry::default();
         let (tx1, _rx1) = mpsc::channel();
         let notify1 = Arc::new(Notify::new());
-        registry.register("host-a", "alice", true, tx1, Arc::clone(&notify1));
+        registry.register("host-a", "alice", true, 100, tx1, Arc::clone(&notify1));
 
         // No dispatch yet: no permit, the pump would wait.
         let waiting = notify1.notified();
@@ -220,7 +280,7 @@ mod tests {
         let (tx2, _rx2) = mpsc::channel();
         let notify2 = Arc::new(Notify::new());
         let (gen2, previous) =
-            registry.register("host-a", "alice", true, tx2, Arc::clone(&notify2));
+            registry.register("host-a", "alice", true, 100, tx2, Arc::clone(&notify2));
         assert!(previous.is_some());
         registry
             .dispatch("host-a", "alice", ChannelFrame::Ping { sequence: 3 })
@@ -242,5 +302,40 @@ mod tests {
         let offline = notify2.notified();
         tokio::pin!(offline);
         assert!(!offline.as_mut().enable());
+    }
+    #[test]
+    fn connected_snapshot_tracks_since_and_last_seen() {
+        let mut registry = ChannelRegistry::default();
+        assert_eq!(registry.connected().len(), 0);
+        let (tx_bob, _rx_bob) = mpsc::channel();
+        registry.register("host-b", "bob", false, 200, tx_bob, Arc::new(Notify::new()));
+        let (tx_alice, _rx_alice) = mpsc::channel();
+        let (generation, _) = registry.register(
+            "host-a",
+            "alice",
+            true,
+            100,
+            tx_alice,
+            Arc::new(Notify::new()),
+        );
+        // Sorted by machine then user; registration counts as seen.
+        let snapshot = registry.connected();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].machine, "host-a");
+        assert_eq!(snapshot[0].connected_at, 100);
+        assert_eq!(snapshot[0].last_seen_at, 100);
+        assert!(snapshot[0].elevation_available);
+        assert_eq!(snapshot[1].machine, "host-b");
+        // Received frames advance last-seen only for the
+        // current generation.
+        registry.touch("host-a", "alice", generation + 99, 300);
+        assert_eq!(registry.connected()[0].last_seen_at, 100);
+        registry.touch("host-a", "alice", generation, 300);
+        let snapshot = registry.connected();
+        assert_eq!(snapshot[0].connected_at, 100);
+        assert_eq!(snapshot[0].last_seen_at, 300);
+        // Unregister removes the instance from the snapshot.
+        assert!(registry.unregister("host-a", "alice", generation));
+        assert_eq!(registry.connected().len(), 1);
     }
 }

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use musecutor_protocol::types::HybridPublicKey;
 use serde::{Deserialize, Serialize};
 
+use crate::channel_registry::ConnectedExecutor;
 use crate::{AuditRecord, RegistryRecord, RequestStatus, ServerError, Store, StoredRequest};
 
 /// Application session lifetime in seconds.
@@ -177,7 +178,7 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
 
 const AUDIT_TEMPLATE: &str = r"<!doctype html>
 <title>musecutor audit</title>
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
 <tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th></tr>
 {% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td></tr>
@@ -210,7 +211,7 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Status<th>Expires<th></tr>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Status<th>Expires<th></tr>\
 {% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. All values
@@ -242,7 +243,7 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String 
 }
 
 const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
 {% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}'>Review</a></tr>{% endfor %}</table>";
 
 /// Render the pending-requests page. All values are HTML-escaped.
@@ -274,6 +275,45 @@ pub fn render_pending_list(requests: &[StoredRequest], csrf_token: &str) -> Stri
     env.render_str(
         PENDING_TEMPLATE,
         minijinja::context!(requests => rows, csrf_token => csrf_token),
+    )
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+}
+
+const EXECUTORS_TEMPLATE: &str = "<!doctype html><title>musecutor executors</title>\
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Connected since<th>Last seen</tr>\
+{% for e in executors %}<tr><td>{{ e.machine }}<td>{{ e.user }}<td>{{ e.elevation_available }}<td>{{ e.connected_at }}<td>{{ e.last_seen_at }}</tr>{% endfor %}</table>{% else %}<p>No executors connected.</p>{% endif %}";
+
+/// Render the connected-executors page. Timestamps are Unix
+/// seconds, matching the other UI pages. All values are
+/// HTML-escaped by the template engine.
+#[must_use]
+pub fn render_executors(executors: &[ConnectedExecutor], csrf_token: &str) -> String {
+    let mut env = minijinja::Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+    let rows: Vec<minijinja::Value> = executors
+        .iter()
+        .map(|executor| {
+            minijinja::Value::from_pairs([
+                ("machine", minijinja::Value::from(executor.machine.clone())),
+                ("user", minijinja::Value::from(executor.user.clone())),
+                (
+                    "elevation_available",
+                    minijinja::Value::from(executor.elevation_available),
+                ),
+                (
+                    "connected_at",
+                    minijinja::Value::from(executor.connected_at),
+                ),
+                (
+                    "last_seen_at",
+                    minijinja::Value::from(executor.last_seen_at),
+                ),
+            ])
+        })
+        .collect();
+    env.render_str(
+        EXECUTORS_TEMPLATE,
+        minijinja::context!(executors => rows, csrf_token => csrf_token),
     )
     .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
 }
@@ -388,6 +428,7 @@ mod tests {
             render_audit(&[], "tok123"),
             render_pending_list(&[], "tok123"),
             render_sessions(&[], "tok123"),
+            render_executors(&[], "tok123"),
         ] {
             assert!(html.contains("action=/ui/logout"), "{html}");
             assert!(html.contains("name=csrf value='tok123'"), "{html}");
@@ -453,6 +494,25 @@ mod tests {
         assert!(page.contains("/ui/requests/req-1/approve"));
         assert!(page.contains("/ui/requests/req-1/deny"));
         assert!(page.contains("csrf-1"));
+    }
+
+    #[test]
+    fn executors_page_lists_instances_and_empty_state() {
+        let empty = render_executors(&[], "tok123");
+        assert!(empty.contains("No executors connected."), "{empty}");
+        let executors = [ConnectedExecutor {
+            machine: "host-a".to_owned(),
+            user: "alice".to_owned(),
+            elevation_available: true,
+            connected_at: 100,
+            last_seen_at: 300,
+        }];
+        let page = render_executors(&executors, "tok123");
+        assert!(page.contains("host-a"), "{page}");
+        assert!(page.contains("alice"), "{page}");
+        assert!(page.contains("<td>100"), "{page}");
+        assert!(page.contains("<td>300"), "{page}");
+        assert!(!page.contains("No executors connected."), "{page}");
     }
 
     #[test]

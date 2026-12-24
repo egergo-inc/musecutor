@@ -654,6 +654,28 @@ async fn ui_audit(
     }
 }
 
+async fn ui_executors(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+) -> Response {
+    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
+        return login_redirect();
+    };
+    let executors = match state.channel_registry.lock() {
+        Ok(registry) => registry.connected(),
+        Err(_) => return error_response(ServerError::Store),
+    };
+    (
+        csrf.clone(),
+        axum::response::Html(crate::ui::render_executors(
+            &executors,
+            &csrf_form_token(&csrf),
+        )),
+    )
+        .into_response()
+}
+
 /// Move everything dispatch already queued into the priority
 /// backlog. Called before choosing each frame to write and
 /// again after every send, so a control frame (cancel, stream
@@ -758,6 +780,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
             &machine,
             &user,
             elevation_available,
+            now(),
             sender,
             Arc::clone(&notify),
         ),
@@ -822,6 +845,9 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         };
         match message {
             Some(Ok(Message::Binary(data))) => {
+                if let Ok(mut registry) = state.channel_registry.lock() {
+                    registry.touch(&machine, &user, generation, now());
+                }
                 let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
                     break;
                 };
@@ -892,6 +918,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/requests/{request_id}/approve", post(ui_approve))
         .route("/ui/requests/{request_id}/deny", post(ui_deny))
         .route("/ui/audit", get(ui_audit))
+        .route("/ui/executors", get(ui_executors))
         .route("/ui/sessions", get(ui_sessions))
         .route("/ui/pending", get(ui_pending))
         .route("/ui/logout", post(ui_logout))
@@ -1144,6 +1171,7 @@ pub(crate) mod tests {
             "/ui/pending",
             "/ui/sessions",
             "/ui/audit",
+            "/ui/executors",
             "/ui/requests/some-request",
         ] {
             let response = app
