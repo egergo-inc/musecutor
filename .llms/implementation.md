@@ -95,10 +95,10 @@
   - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
   - Channel reconnect supersede is audit-logged server-side
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
-  - Executor channel writer is a dedicated tokio task, the only writer to the socket sink once connected; the channel loop queues outbound frames and WebSocket pongs on a bounded queue (16) and never writes inline
+  - Executor channel writer is a dedicated tokio task, the only writer to the socket sink once connected; the channel loop queues outbound frames, WebSocket pings, and WebSocket pongs on a bounded queue (16) and never writes inline
   - Executor priority writer drains the outbound queue into a protocol `PriorityQueue` backlog after every send and writes the soonest frame: control first, then stream chunks, results and stream finals, dispatch, file chunks, FIFO within a class; a frame already being written is never preempted and nothing is dropped, producers backpressure on the bounded queue
   - Hello, welcome, and the unacked-result resend are direct writes before the socket split, with the dial-out task the only writer by construction
-  - Priority queue tests verify lowest-priority-first with FIFO within a class and reopening a drained class; executor writer test verifies a backlog of result, stream chunk, and pongs drains as pongs, stream, result
+  - Priority queue tests verify lowest-priority-first with FIFO within a class and reopening a drained class; executor writer test verifies a backlog of result, stream chunk, ping, and pongs drains as ping, pongs, stream, result
   - Server channel pump holds outbound frames in a protocol `PriorityQueue` backlog mirroring the executor writer: dispatch drains into it before each write and re-drains after every send, so control arriving mid-write jumps queued bulk; pong and result ack queue through the same backlog instead of writing inline; a frame already being written is never preempted
   - Test `dispatch_drain_orders_control_before_bulk` verifies a bulk-first dispatch backlog drains as cancel, ping, stream chunk
   - Command route dispatches only over the channel; there is no HTTP forwarding to executors
@@ -106,6 +106,7 @@
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
   - Noise frames cap plaintext at 32 KiB
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
+  - Executor sends a WebSocket keepalive ping every 30 seconds while connected (first ping 30 seconds after connect, missed ticks delay instead of bursting), queued control-class through the priority writer; the server channel pump answers each ping with a pong carrying the same payload, so an idle channel is not cut by reverse-proxy idle timeouts (#268)
   - Channel registry holds one live connection per `(machine, user)` instance with its advertised elevation availability, reconnect supersedes only that instance
   - Server channel frame pump drains the dispatch queue, then waits in `tokio::select!` on the socket receive or a per-connection `tokio::sync::Notify`; there is no polling timeout
   - Registry dispatch queues the frame, then signals that connection's `Notify` with `notify_one`; a dispatch racing the drain stores a permit the next wait consumes, and several dispatches coalesce into one wakeup that drains the whole queue

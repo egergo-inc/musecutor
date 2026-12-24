@@ -840,6 +840,14 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                     _ => {}
                 }
             }
+            Some(Ok(Message::Ping(payload))) => {
+                // Answer executor keepalive pings so neither
+                // direction of the channel idles out at a
+                // reverse proxy.
+                if socket.send(Message::Pong(payload)).await.is_err() {
+                    break;
+                }
+            }
             Some(Ok(Message::Close(_)) | Err(_)) | None => break,
             Some(Ok(_)) => {}
         }

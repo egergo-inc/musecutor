@@ -64,6 +64,12 @@ const INBOUND_QUEUE_CAPACITY: usize = 16;
 /// never drops a frame.
 const OUTBOUND_QUEUE_CAPACITY: usize = 16;
 
+/// WebSocket keepalive ping interval while connected. Well
+/// under common reverse-proxy idle timeouts (minutes), so an
+/// idle channel is never cut for inactivity; the coordinator
+/// answers each ping with a pong.
+const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// One finished command: identifier plus handler outcome.
 type CommandOutcome = (
     String,
@@ -79,6 +85,8 @@ enum Outbound {
     /// WebSocket pong payload answering a peer ping; control
     /// class, like a channel pong frame.
     WsPong(Vec<u8>),
+    /// WebSocket keepalive ping; control class.
+    WsPing,
 }
 
 impl Outbound {
@@ -86,7 +94,7 @@ impl Outbound {
     fn priority(&self) -> u8 {
         match self {
             Self::Frame(frame) => frame_priority(frame),
-            Self::WsPong(_) => 0,
+            Self::WsPong(_) | Self::WsPing => 0,
         }
     }
 }
@@ -402,6 +410,10 @@ async fn writer_task(
                 .send(Message::Pong(payload.into()))
                 .await
                 .map_err(|err| err.to_string()),
+            Outbound::WsPing => sink
+                .send(Message::Ping(Vec::new().into()))
+                .await
+                .map_err(|err| err.to_string()),
         };
         if sent.is_err() {
             return;
@@ -437,8 +449,16 @@ async fn channel_loop(
     outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
     inbound_rx: &mut tokio::sync::mpsc::Receiver<Inbound>,
 ) -> Result<(), String> {
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+        KEEPALIVE_INTERVAL,
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = keepalive.tick() => {
+                queue_outbound(outbound_tx, Outbound::WsPing).await?;
+            }
             inbound = inbound_rx.recv() => {
                 match inbound {
                     Some(Inbound::WsPing(payload)) => {
@@ -810,8 +830,8 @@ mod tests {
     async fn writer_backlog_writes_control_before_bulk() {
         // Backlog accumulated while the writer was blocked on a
         // send: a result and a stream chunk queued before the
-        // pongs. Draining into the priority backlog must write
-        // both pongs first (FIFO among control), then the
+        // ping/pongs. Draining into the priority backlog must write
+        // ping and both pongs first (FIFO among control), then the
         // stream chunk, then the result.
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Outbound>(8);
         let result = buffered("ok".to_owned(), String::new(), "true".to_owned());
@@ -833,6 +853,7 @@ mod tests {
                     ),
                 },
             )),
+            Outbound::WsPing,
             Outbound::WsPong(b"peer".to_vec()),
             Outbound::Frame(Box::new(musecutor_protocol::channel::ChannelFrame::Pong {
                 sequence: 7,
@@ -845,6 +866,7 @@ mod tests {
         let mut kinds = Vec::new();
         while let Some(item) = queue.pop() {
             kinds.push(match item {
+                Outbound::WsPing => "ws-ping",
                 Outbound::WsPong(_) => "ws-pong",
                 Outbound::Frame(frame) => match *frame {
                     musecutor_protocol::channel::ChannelFrame::Pong { .. } => "pong",
@@ -854,6 +876,6 @@ mod tests {
                 },
             });
         }
-        assert_eq!(kinds, ["ws-pong", "pong", "stream", "result"]);
+        assert_eq!(kinds, ["ws-ping", "ws-pong", "pong", "stream", "result"]);
     }
 }
