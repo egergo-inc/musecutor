@@ -17,6 +17,7 @@
   - #21 external first-host rollout, handled outside this repo; revocation tested live before second host
   - #202 remainder: the bounded captured-result interim stays until the #68 wiring deletes the whole-output Result frame
   - #254 remainder: verify the latest-main release-binaries artifact from the first push to `main` after the workflow change lands, then close the issue and drop this line (per-commit artifacts are exercised on pull requests; the latest-main steps do not run there)
+  - #258: glibc floor check for release binaries — decide the floor value (and whether the build image must be pinned older to meet it), then fail CI before artifact upload when any packaged binary requires a newer glibc
   - #22 remainder: security re-review before first production use and after #68/#58, beyond verifier-policy negative tests (#205), proof-of-possession negative tests (#206), and registry revocation, exact-matching, and approval-atomicity tests (#221)
   - #252 remainder: elevated-command end-to-end once the client gains an elevate flag, and `wss://` TLS end-to-end (localhost all-binaries harness landed)
 - Parents
