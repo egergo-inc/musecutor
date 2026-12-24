@@ -171,6 +171,14 @@
   - `crates/executor` is package `musecutor-executor`
   - `musecutor-executor` is a library crate plus binaries for per-host execution
   - Executor binaries are `musecutor-executor`, `musecutor-channel-keygen`, and `musecutor-root-helper`
+  - Executor binary configuration is one clap derive struct in `crates/executor/src/main.rs`; CLI flag overrides environment variable overrides default (#230)
+  - Executor dependency `clap` is pinned exactly at 4.6.7 with `derive` and `env` features
+  - Executor environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`, `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`
+  - Executor audit log defaults to `musecutor-audit.jsonl`; the helper socket is optional and its presence enables sudo sessions
+  - Coordinator public key is a typed 32-byte field whose `value_parser` requires exactly 64 hex digits; malformed hex fails at parse time
+  - Executor configuration carries no secret values: the channel private key stays in its file and only the path is configured, and the coordinator key is public, so no executor field is env-only or `hide_env_values`
+  - Server, client, and root helper still parse configuration manually; their clap conversion is the #230 remainder in `plan.md`
+  - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a library crate plus a binary for the agent-VM client
   - All packages share workspace version 0.1.0
