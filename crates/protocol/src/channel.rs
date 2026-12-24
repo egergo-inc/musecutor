@@ -107,6 +107,10 @@ pub enum ChannelFrame {
     Hello {
         /// Machine name this executor serves.
         machine: String,
+        /// Unix user this instance executes as.
+        user: String,
+        /// Whether a root helper is configured for elevation.
+        elevation_available: bool,
         /// Executor software version.
         version: String,
     },
@@ -171,6 +175,8 @@ mod frame_tests {
     fn frames_round_trip_and_reject_unknown() {
         let frame = ChannelFrame::Hello {
             machine: "host-a".to_owned(),
+            user: "alice".to_owned(),
+            elevation_available: true,
             version: "0.1.0".to_owned(),
         };
         let json = serde_json::to_string(&frame).unwrap();
