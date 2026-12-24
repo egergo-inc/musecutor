@@ -271,7 +271,7 @@
   - Workflow runs on pushes to `main`
   - Workflow runs on pull requests
   - Workflow permissions are contents read only
-  - Workflow runs group by commit and are never cancelled, so no intermediate main or pull-request commit is skipped; the cost is a full check plus release build on every pull-request push
+  - Main workflow runs group by commit and are never cancelled, so no intermediate main commit is skipped; pull-request runs group by ref and superseded runs are cancelled
   - Workflow job runs on `ubuntu-latest`
   - Workflow uses `actions/checkout@v6`
   - Workflow uses `actions-rust-lang/setup-rust-toolchain@v2`
@@ -292,9 +292,9 @@
   - Release binaries are stored by a separate release job in the same workflow, not a separate workflow
   - Release job needs the check job, so release binaries are built and stored only after format, Clippy, and tests pass
   - Check and release jobs share one Rust cache through the toolchain action's `cache-shared-key: check-release`; the release job restores the cache the check job saved
-  - Release build and per-commit artifact upload run on pushes to `main` and on pull requests; only the latest-main upload is restricted to `main`
+  - Release job runs only on pushes to `main`; pull requests run no release job and store no artifacts, because the optimized build on every pull-request push made pull-request CI too slow
   - Release build runs `cargo build --release --locked --workspace`
-  - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>` and every pull-request commit stores one named `musecutor-binaries-pr-<pull request number>-<commit sha>`; concurrency grouping by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
+  - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>`; concurrency grouping main runs by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
   - The newest main commit also stores the same package under the stable name `musecutor-binaries-latest-main`; before that upload the release job re-reads the `main` head and skips the latest-main upload when a newer commit has landed, so a slow older run cannot claim the stable name after a newer commit exists
   - Each release artifact contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`
   - Each release artifact contains `SHA256SUMS` with the SHA-256 of every binary in it
