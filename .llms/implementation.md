@@ -132,7 +132,9 @@
   - Streaming core chunk size is the protocol `CHUNK_RAW_BYTES` (18 KiB raw) and the recommended queue capacity is `STREAM_CHUNK_QUEUE_CAPACITY` (8 chunks)
   - Streaming core tests verify contiguous per-stream offsets, binary safety, large output through a 2-chunk queue, a full queue blocking the command until drained, timeout killing the whole process group, timeout while blocked on a full queue, cancel and receiver-drop killing the command, and empty-argv/long-timeout refusal
   - The previous synchronous sink-based `execute_streaming` and its `OutputChunk` type are deleted
-  - Executor dial-out loop still uses captured-output execution, not the streaming core; wiring it is the #68/#223 remainder
+  - Executor library `handle_command_streaming` shares verification, local policy, execution-identity, and audit-before-execution preparation with captured `handle_command`, then runs the streaming core and returns the final frame plus audit report
+  - Streaming handler test verifies a signed command streams stdout/stderr chunks with final byte totals, the audit entry is appended, and a replayed proof is refused
+  - Executor dial-out loop still uses captured-output execution, not the streaming handler; wiring it is the #68/#223 remainder
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
   - Repository contains no deployment files or processes and assumes no reverse proxy, container runtime, or process supervisor
