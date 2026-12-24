@@ -161,8 +161,11 @@
   - Keygen writes issuer seeds and the master token to 0600 files
   - Keygen prints public-key fingerprints and the master-token hash, never the master token
   - Sessions page lists and revokes approved sessions, showing each session's purpose from its approved request
-- Registry records carry the approved request's purpose, joined from `session_requests` on `request_id` with an empty purpose when the request row is absent; no schema migration
-- Sessions-page test verifies the purpose column renders HTML-escaped, and the registry test verifies `list_sessions` returns the request purpose
+  - Executors page (`/ui/executors`) lists connected executor instances sorted by machine then user: machine, user, elevation availability, connected-since and last-seen Unix-second timestamps, with an explicit empty state when none are connected (#267)
+  - Channel registry records connected-since at registration and last-seen at registration and on every received channel frame; stale generations cannot advance last-seen, and unregistered instances leave the snapshot
+  - UI navigation on pending, sessions, audit, and executors pages links all four pages
+  - Registry records carry the approved request's purpose, joined from `session_requests` on `request_id` with an empty purpose when the request row is absent; no schema migration
+  - Sessions-page test verifies the purpose column renders HTML-escaped, and the registry test verifies `list_sessions` returns the request purpose
   - Executor binary reverse-connects to the coordinator; it serves no `POST /command` listener
   - Verified commands forward over the channel to the `(machine, user)` instance named by the claims
   - Client `run-command` signs from seeds read from the session file written by `start-session`, so the two client halves compose through that file alone
@@ -194,7 +197,7 @@
   - Approval page shows requestor IP and peer IP
   - Client transport attaches the bearer credential only to create and poll
   - Issuer signing key loads from seed files named in the environment
-  - Approval UI page, approve, deny, pending, sessions, audit, revoke, and logout routes require the session cookie
+  - Approval UI page, approve, deny, pending, sessions, audit, executors, revoke, and logout routes require the session cookie
   - Unauthenticated requests to those UI routes redirect with 303 See Other to `/ui/login`, which starts the OIDC flow, instead of returning a plain 401 body; a test verifies the redirect on every UI page and POST route (#262)
   - Login and callback routes do not require an existing session cookie
   - Executor execution is argv-form with a timeout cap; the wired path still captures output, and the library streaming core streams it
