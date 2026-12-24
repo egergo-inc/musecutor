@@ -43,7 +43,9 @@ jobs:
     # fetching binaries from main commits.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: check
-    runs-on: ubuntu-latest
+    # Pinned to the glibc floor release: binaries built on a newer
+    # runner can require newer GLIBC symbol versions than 2.35.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -56,6 +58,19 @@ jobs:
           mkdir dist
           cp target/release/musecutor-server target/release/musecutor-executor target/release/musecutor-client target/release/musecutor-keygen target/release/musecutor-channel-keygen target/release/musecutor-root-helper dist/
           cd dist && sha256sum musecutor-* > SHA256SUMS
+      - name: Check glibc floor of release binaries
+        run: |
+          floor=2.35
+          fail=0
+          for bin in dist/musecutor-*; do
+            required=$(objdump -T "$bin" | { grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true; } | sed 's/^GLIBC_//' | sort -V | tail -n 1)
+            echo "$bin requires GLIBC_${required:-none} (floor $floor)"
+            if [ -n "$required" ] && [ "$(printf '%s\n%s\n' "$floor" "$required" | sort -V | tail -n 1)" != "$floor" ]; then
+              echo "::error::$bin requires GLIBC_$required, above the $floor floor"
+              fail=1
+            fi
+          done
+          exit "$fail"
       - name: Upload per-commit release binaries
         uses: actions/upload-artifact@v7
         with:
