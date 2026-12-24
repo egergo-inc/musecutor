@@ -128,9 +128,88 @@ pub struct StreamAck {
     pub next_offset: u64,
 }
 
+/// Outcome of offering one chunk to a [`StreamReceiver`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChunkOutcome {
+    /// Chunk is the next expected bytes; receiver advanced.
+    Accepted,
+    /// Chunk was already received (resend after reconnect);
+    /// receiver unchanged, caller drops it and re-acks.
+    Duplicate,
+    /// Chunk starts past the next expected offset; receiver
+    /// unchanged, caller waits for or re-requests the gap.
+    Gap {
+        /// Offset the receiver is waiting for.
+        expected: u64,
+    },
+    /// Chunk partially overlaps received bytes, is empty, or
+    /// does not decode; a conforming sender never emits it.
+    Malformed,
+}
+
+/// Receiver-side dedup state for one command's two streams
+/// (#181): the next expected byte offset per stream. This is
+/// the application-key dedup the design chose over envelope
+/// sequence numbers; the same offsets are the resume keys
+/// after a channel drop.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamReceiver {
+    stdout_next: u64,
+    stderr_next: u64,
+}
+
+impl StreamReceiver {
+    /// Next expected offset for `stream`; also the ack value.
+    #[must_use]
+    pub const fn next_offset(&self, stream: OutputStream) -> u64 {
+        match stream {
+            OutputStream::Stdout => self.stdout_next,
+            OutputStream::Stderr => self.stderr_next,
+        }
+    }
+
+    /// Acknowledgement frame for `stream` at the current state.
+    #[must_use]
+    pub const fn ack(&self, stream: OutputStream) -> StreamAck {
+        StreamAck {
+            stream,
+            next_offset: self.next_offset(stream),
+        }
+    }
+
+    /// Offer one chunk. Only [`ChunkOutcome::Accepted`]
+    /// advances state, exactly to the chunk's end offset.
+    pub fn accept(&mut self, chunk: &StreamChunk) -> ChunkOutcome {
+        let expected = self.next_offset(chunk.stream);
+        let Some(end) = chunk.next_offset() else {
+            return ChunkOutcome::Malformed;
+        };
+        if end == chunk.offset {
+            return ChunkOutcome::Malformed;
+        }
+        if end <= expected {
+            return ChunkOutcome::Duplicate;
+        }
+        if chunk.offset > expected {
+            return ChunkOutcome::Gap { expected };
+        }
+        if chunk.offset < expected {
+            return ChunkOutcome::Malformed;
+        }
+        match chunk.stream {
+            OutputStream::Stdout => self.stdout_next = end,
+            OutputStream::Stderr => self.stderr_next = end,
+        }
+        ChunkOutcome::Accepted
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OutputStream, StreamAck, StreamChunk, StreamError, StreamFinal};
+    use super::{
+        ChunkOutcome, OutputStream, StreamAck, StreamChunk, StreamError, StreamFinal,
+        StreamReceiver,
+    };
 
     #[test]
     fn chunk_is_binary_safe_and_offset_tagged() {
@@ -193,5 +272,33 @@ mod tests {
             serde_json::from_str::<StreamAck>(r#"{"stream":"stdout","next_offset":10,"extra":1}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn receiver_dedups_gaps_and_acks_per_stream() {
+        let mut receiver = StreamReceiver::default();
+        let first = StreamChunk::new(OutputStream::Stdout, 0, b"hello");
+        assert_eq!(receiver.accept(&first), ChunkOutcome::Accepted);
+        assert_eq!(receiver.accept(&first), ChunkOutcome::Duplicate);
+        let gap = StreamChunk::new(OutputStream::Stdout, 10, b"world");
+        assert_eq!(receiver.accept(&gap), ChunkOutcome::Gap { expected: 5 });
+        let overlap = StreamChunk::new(OutputStream::Stdout, 3, b"lo wo");
+        assert_eq!(receiver.accept(&overlap), ChunkOutcome::Malformed);
+        let empty = StreamChunk::new(OutputStream::Stdout, 5, b"");
+        assert_eq!(receiver.accept(&empty), ChunkOutcome::Malformed);
+        let next = StreamChunk::new(OutputStream::Stdout, 5, b"world");
+        assert_eq!(receiver.accept(&next), ChunkOutcome::Accepted);
+        assert_eq!(
+            receiver.ack(OutputStream::Stdout),
+            StreamAck {
+                stream: OutputStream::Stdout,
+                next_offset: 10
+            }
+        );
+        // Streams advance independently.
+        assert_eq!(receiver.next_offset(OutputStream::Stderr), 0);
+        let err = StreamChunk::new(OutputStream::Stderr, 0, b"e");
+        assert_eq!(receiver.accept(&err), ChunkOutcome::Accepted);
+        assert_eq!(receiver.next_offset(OutputStream::Stdout), 10);
     }
 }
