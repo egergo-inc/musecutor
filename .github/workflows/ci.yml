@@ -31,10 +31,25 @@ jobs:
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
+    env:
+      CARGO_AUDIT_VERSION: "0.23.0"
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Restore cached cargo-audit
+        id: cache-cargo-audit
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
+      - name: Cache cargo-audit
+        if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ steps.cache-cargo-audit.outputs.cache-primary-key }}
       - name: Audit dependencies
         run: cargo audit
