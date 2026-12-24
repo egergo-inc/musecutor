@@ -48,8 +48,13 @@ pub async fn run(config: DialOutConfig) {
     tokio::spawn(crate::network_watch::watch(move || {
         let _ = changed_tx.try_send(());
     }));
+    // Buffer and nonce store live across connections: unacked
+    // results resend on reconnect, and a proof replayed on a new
+    // connection is still a replay.
+    let mut buffer = crate::result_buffer::ResultBuffer::default();
+    let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
     loop {
-        match connect_once(&config).await {
+        match connect_once(&config, &mut buffer, &mut nonces).await {
             Ok(()) => backoff.reset(),
             Err(err) => eprintln!("channel connection failed: {err}"),
         }
@@ -64,7 +69,11 @@ pub async fn run(config: DialOutConfig) {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
+async fn connect_once(
+    config: &DialOutConfig,
+    buffer: &mut crate::result_buffer::ResultBuffer,
+    nonces: &mut musecutor_protocol::pop::MemoryNonceStore,
+) -> Result<(), String> {
     let (mut socket, _) = tokio_tungstenite::connect_async(&config.url)
         .await
         .map_err(|err| err.to_string())?;
@@ -107,8 +116,24 @@ async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
     if !matches!(welcome, ChannelFrame::Welcome { .. }) {
         return Err("expected welcome".to_owned());
     }
-    let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
-    let mut buffer = crate::result_buffer::ResultBuffer::default();
+    // Resend everything the coordinator never acked.
+    let resend: Vec<(String, crate::result_buffer::BufferedResult)> = buffer
+        .pending()
+        .into_iter()
+        .map(|(id, result)| (id.to_owned(), result.clone()))
+        .collect();
+    for (command_id, result) in resend {
+        send_frame(
+            &mut socket,
+            &mut transport,
+            &ChannelFrame::Result {
+                command_id,
+                response: result.response,
+                audit: result.audit,
+            },
+        )
+        .await?;
+    }
     loop {
         let frame = recv_frame(&mut socket, &mut transport).await?;
         match frame {
@@ -139,7 +164,7 @@ async fn connect_once(config: &DialOutConfig) -> Result<(), String> {
                         &config.audit_log,
                         &request,
                         now,
-                        &mut nonces,
+                        nonces,
                     )
                 };
                 match handled {
