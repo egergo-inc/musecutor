@@ -210,8 +210,8 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Status<th>Expires<th></tr>\
-{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Status<th>Expires<th></tr>\
+{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. All values
 /// are HTML-escaped by the template engine.
@@ -228,6 +228,7 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String 
                 ("machine", minijinja::Value::from(session.machine.clone())),
                 ("user", minijinja::Value::from(session.user.clone())),
                 ("sudo", minijinja::Value::from(session.sudo)),
+                ("purpose", minijinja::Value::from(session.purpose.clone())),
                 ("status", minijinja::Value::from(session.status.clone())),
                 ("expires_at", minijinja::Value::from(session.expires_at)),
             ])
@@ -391,6 +392,31 @@ mod tests {
             assert!(html.contains("action=/ui/logout"), "{html}");
             assert!(html.contains("name=csrf value='tok123'"), "{html}");
         }
+    }
+
+    #[test]
+    fn sessions_page_shows_purpose_escaped() {
+        let session = RegistryRecord {
+            jti: "jti-1".to_owned(),
+            request_id: "req-1".to_owned(),
+            request_hash: vec![],
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            purpose: "Check <b>uptime</b> before reboot.".to_owned(),
+            cnf_thumbprint: "thumb".to_owned(),
+            ed25519_public_key: vec![],
+            ml_dsa_65_public_key: vec![],
+            status: "active".to_owned(),
+            issued_at: NOW,
+            expires_at: NOW + 1800,
+        };
+        let html = render_sessions(&[session], "tok123");
+        assert!(html.contains("<th>Purpose"), "{html}");
+        assert!(
+            html.contains("Check &lt;b&gt;uptime&lt;&#x2f;b&gt; before reboot."),
+            "{html}"
+        );
     }
 
     #[test]
