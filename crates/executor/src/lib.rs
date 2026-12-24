@@ -49,16 +49,26 @@ pub fn issuer_verifying_key(
     })
 }
 
-/// Local policy for this host. The executor may refuse `sudo: true`
-/// outright even when a token carries it.
+/// Local policy for one executor instance or the root helper.
+///
+/// An executor runs as the user it executes as: `user` is that
+/// process user and `claims.user` must equal it. The helper has no
+/// instance user; instead it requires elevation and checks
+/// `claims.user` against its root-owned sudo allowlist.
 #[derive(Clone, Debug)]
 pub struct Policy {
     /// This host's machine name; token `aud`/`machine` must equal it.
     pub machine: String,
-    /// Unix users commands may run as.
-    pub allowed_users: HashSet<String>,
-    /// Whether root execution is allowed on this host at all.
+    /// Executor instance user; `None` only for the root helper.
+    pub user: Option<String>,
+    /// Users permitted to elevate; enforced by the root helper.
+    pub sudo_allowed_users: HashSet<String>,
+    /// Whether `sudo: true` sessions are accepted at all. For an
+    /// executor this means a helper socket is configured; hosts
+    /// without a helper refuse sudo sessions.
     pub allow_sudo: bool,
+    /// Whether every command must be elevate-flagged (helper only).
+    pub require_elevate: bool,
 }
 
 /// Why a command was refused.
@@ -171,6 +181,11 @@ pub fn handle_command(
         command: spec.argv.join(" "),
         at: now,
     };
+    validate_execution_identity(
+        request.proof.payload.elevate,
+        &claims.scope.user,
+        current_ids(),
+    )?;
     append_audit(audit_path, &entry)?;
     let output = execute(&spec)?;
     Ok((
@@ -196,7 +211,8 @@ pub fn handle_command(
 /// Verify one command at the executor, independently of the proxy.
 ///
 /// Checks both issuer signatures, expiry, `aud`/`machine` equals this
-/// host, local policy (allowed user, sudo allowed), session-key
+/// host, local policy (instance user or helper sudo allowlist,
+/// sudo/elevate flags), session-key
 /// binding against token `cnf`, and dual-signed proof of possession
 /// with mandatory purpose and replay-checked nonce.
 ///
@@ -223,9 +239,14 @@ pub fn verify_command(
     {
         return Err(ExecutorError::Unauthorized);
     }
-    if !policy.allowed_users.contains(&claims.scope.user)
+    if policy
+        .user
+        .as_deref()
+        .is_some_and(|user| user != claims.scope.user)
         || (claims.scope.sudo && !policy.allow_sudo)
         || (proof.payload.elevate && !claims.scope.sudo)
+        || (policy.require_elevate && !proof.payload.elevate)
+        || (policy.require_elevate && !policy.sudo_allowed_users.contains(&claims.scope.user))
     {
         return Err(ExecutorError::Policy);
     }
@@ -253,7 +274,9 @@ mod tests {
     use ed25519_dalek::SigningKey as EdSigningKey;
     use ml_dsa::{Seed, SigningKey as MlSigningKey};
     use musecutor_protocol::jws::{IssuerSigningKey, sign_claims};
-    use musecutor_protocol::pop::{MemoryNonceStore, SessionSigningKey, sign_pop};
+    use musecutor_protocol::pop::{
+        MemoryNonceStore, SessionSigningKey, sign_pop, sign_pop_elevated,
+    };
     use musecutor_protocol::types::{Cnf, Scope};
 
     use super::*;
@@ -295,8 +318,20 @@ mod tests {
     fn policy(allow_sudo: bool) -> Policy {
         Policy {
             machine: "moshke".to_owned(),
-            allowed_users: HashSet::from(["egergo".to_owned()]),
+            user: Some("egergo".to_owned()),
+            sudo_allowed_users: HashSet::new(),
             allow_sudo,
+            require_elevate: false,
+        }
+    }
+
+    fn helper_policy(allowed: &[&str]) -> Policy {
+        Policy {
+            machine: "moshke".to_owned(),
+            user: None,
+            sudo_allowed_users: allowed.iter().map(|user| (*user).to_owned()).collect(),
+            allow_sudo: true,
+            require_elevate: true,
         }
     }
 
@@ -362,6 +397,68 @@ mod tests {
             Err(ExecutorError::Policy)
         );
     }
+
+    #[test]
+    fn instance_user_and_helper_allowlist_enforced() {
+        let body = br#"{"argv":["true"]}"#;
+        let public = session().verifying_key().public_key();
+        let plain = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            body,
+            NOW,
+            &[2; 16],
+            "Check the host is alive.",
+        )
+        .unwrap();
+        let elevated = sign_pop_elevated(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            body,
+            NOW,
+            &[3; 16],
+            "Restart the service.",
+            true,
+        )
+        .unwrap();
+        let verify = |policy: &Policy, sudo: bool, proof: &ProofOfPossession| {
+            verify_command(
+                policy,
+                &issuer().verifying_key(),
+                &token(sudo, "moshke"),
+                &public.ed25519,
+                &*public.ml_dsa_65,
+                proof,
+                body,
+                NOW,
+                &mut MemoryNonceStore::default(),
+            )
+            .map(|claims| claims.scope.user)
+        };
+        // Executor instance for another user refuses fail-fast.
+        let mut other = policy(true);
+        other.user = Some("shana".to_owned());
+        assert_eq!(verify(&other, false, &plain), Err(ExecutorError::Policy));
+        // Helper accepts only elevate-flagged, allowlisted users.
+        assert!(verify(&helper_policy(&["egergo"]), true, &elevated).is_ok());
+        assert_eq!(
+            verify(&helper_policy(&["shana"]), true, &elevated),
+            Err(ExecutorError::Policy)
+        );
+        assert_eq!(
+            verify(&helper_policy(&["egergo"]), true, &plain),
+            Err(ExecutorError::Policy)
+        );
+        // Elevation without sudo scope is refused everywhere.
+        assert_eq!(
+            verify(&helper_policy(&["egergo"]), false, &elevated),
+            Err(ExecutorError::Policy)
+        );
+    }
 }
 
 /// What to run: argv form only, never a shell string. Callers that
@@ -398,9 +495,54 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Hard cap on command timeout.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
 
-/// Execute a verified command as the current user. Privilege
-/// switching (`sudo: true`, running as `claims.user`) is the root
-/// helper's job under issue #14; this core runs in-process.
+/// Current process uid/gid from /proc/self/status.
+#[must_use]
+pub fn current_ids() -> Option<user_lookup::UserIds> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut uid = None;
+    let mut gid = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next()?.parse().ok();
+        }
+        if let Some(rest) = line.strip_prefix("Gid:") {
+            gid = rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    Some(user_lookup::UserIds {
+        uid: uid?,
+        gid: gid?,
+    })
+}
+
+/// Refuse unless this process already is the execution identity:
+/// root for elevate-flagged commands (the helper), `claims.user`
+/// otherwise (the executor instance). No privilege switching and
+/// no helper-drops-for-all: a mismatch is a routing/config error.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Policy`] on mismatch or unknown user.
+pub fn validate_execution_identity(
+    elevate: bool,
+    claims_user: &str,
+    current: Option<user_lookup::UserIds>,
+) -> Result<(), ExecutorError> {
+    let wanted = if elevate {
+        user_lookup::UserIds { uid: 0, gid: 0 }
+    } else {
+        user_lookup::lookup(claims_user).ok_or(ExecutorError::Policy)?
+    };
+    if current == Some(wanted) {
+        Ok(())
+    } else {
+        Err(ExecutorError::Policy)
+    }
+}
+
+/// Execute a verified command as the current user. Identity was
+/// validated by [`validate_execution_identity`]; this core never
+/// switches uid/gid.
 ///
 /// # Errors
 ///
@@ -474,6 +616,29 @@ mod execute_tests {
             env: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
         }
+    }
+
+    #[test]
+    fn execution_identity_must_already_match() {
+        let root = user_lookup::UserIds { uid: 0, gid: 0 };
+        let other = user_lookup::UserIds {
+            uid: 1000,
+            gid: 1000,
+        };
+        assert!(validate_execution_identity(true, "egergo", Some(root)).is_ok());
+        assert_eq!(
+            validate_execution_identity(true, "egergo", Some(other)),
+            Err(ExecutorError::Policy)
+        );
+        assert!(validate_execution_identity(false, "root", Some(root)).is_ok());
+        assert_eq!(
+            validate_execution_identity(false, "root", Some(other)),
+            Err(ExecutorError::Policy)
+        );
+        assert_eq!(
+            validate_execution_identity(false, "musecutor-no-such-user", Some(root)),
+            Err(ExecutorError::Policy)
+        );
     }
 
     #[test]

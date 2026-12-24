@@ -1,13 +1,14 @@
 //! Per-host executor binary: reverse-connects to coordinator.
 //!
-//! No listening port. Environment: `MUSECUTOR_MACHINE`,
-//! `MUSECUTOR_ALLOWED_USERS`, `MUSECUTOR_ALLOW_SUDO`,
-//! issuer public key files, `MUSECUTOR_AUDIT_LOG`,
-//! `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`,
+//! No listening port. One instance serves one `(machine, user)`
+//! identity and must run as that user. Environment:
+//! `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, issuer public key
+//! files, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`,
+//! `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`,
 //! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, optional
-//! `MUSECUTOR_HELPER_SOCKET` (required for elevated commands).
+//! `MUSECUTOR_HELPER_SOCKET`. Without a helper socket the
+//! instance refuses `sudo: true` sessions.
 
-use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -29,17 +30,23 @@ fn main() -> ExitCode {
         eprintln!("MUSECUTOR_MACHINE must be set");
         return ExitCode::FAILURE;
     };
-    let allowed_users: HashSet<String> = std::env::var("MUSECUTOR_ALLOWED_USERS")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let Ok(user) = std::env::var("MUSECUTOR_USER") else {
+        eprintln!("MUSECUTOR_USER must be set");
+        return ExitCode::FAILURE;
+    };
+    // Fail at startup, not at first command, if systemd started
+    // this instance as the wrong user.
+    if musecutor_executor::user_lookup::lookup(&user) != musecutor_executor::current_ids() {
+        eprintln!("executor process user does not match MUSECUTOR_USER={user}");
+        return ExitCode::FAILURE;
+    }
+    let helper_socket = std::env::var_os("MUSECUTOR_HELPER_SOCKET").map(std::path::PathBuf::from);
     let policy = Policy {
         machine: machine.clone(),
-        allowed_users,
-        allow_sudo: std::env::var("MUSECUTOR_ALLOW_SUDO").is_ok_and(|v| v == "1"),
+        user: Some(user),
+        sudo_allowed_users: std::collections::HashSet::new(),
+        allow_sudo: helper_socket.is_some(),
+        require_elevate: false,
     };
     let (Ok(kid), Ok(ed_path), Ok(ml_path)) = (
         std::env::var("MUSECUTOR_ISSUER_KID"),
@@ -79,9 +86,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     eprintln!(
-        "executor for {} ({} users, sudo={}) dialing {url}",
+        "executor for ({}, {}) elevation={} dialing {url}",
         policy.machine,
-        policy.allowed_users.len(),
+        policy.user.as_deref().unwrap_or_default(),
         policy.allow_sudo
     );
     let config = musecutor_executor::dial_out::DialOutConfig {
@@ -92,7 +99,7 @@ fn main() -> ExitCode {
         policy: Arc::new(policy),
         issuer: Arc::new(issuer),
         audit_log: Arc::new(std::path::PathBuf::from(audit_log)),
-        helper_socket: std::env::var_os("MUSECUTOR_HELPER_SOCKET").map(std::path::PathBuf::from),
+        helper_socket,
     };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
