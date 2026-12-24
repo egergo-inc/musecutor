@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Taipei server: session requests, approval UI, registry, and command proxy"
+description = "Coordinator server: session requests, approval UI, registry, and command proxy"
 
 [lints]
 workspace = true

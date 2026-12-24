@@ -141,7 +141,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(claims.scope.machine, "moshke");
+        assert_eq!(claims.scope.machine, "host-b");
         // Replay of the same proof fails.
         assert!(
             verify_command(

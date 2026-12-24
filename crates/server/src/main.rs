@@ -1,4 +1,4 @@
-//! Taipei server binary: public session-request API.
+//! Coordinator server binary: public session-request API.
 //!
 //! Configuration comes from the environment:
 //! `MUSECUTOR_BIND`, `MUSECUTOR_DB`, `MUSECUTOR_MASTER_TOKEN_SHA384_HEX`,

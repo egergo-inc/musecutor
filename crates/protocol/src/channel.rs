@@ -170,7 +170,7 @@ mod frame_tests {
     #[test]
     fn frames_round_trip_and_reject_unknown() {
         let frame = ChannelFrame::Hello {
-            machine: "taipei".to_owned(),
+            machine: "host-a".to_owned(),
             version: "0.1.0".to_owned(),
         };
         let json = serde_json::to_string(&frame).unwrap();

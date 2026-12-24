@@ -328,7 +328,7 @@ mod tests {
             BODY,
             NOW,
             &[5; 16],
-            "Check moshke uptime before deciding on a reboot.",
+            "Check host-b uptime before deciding on a reboot.",
         )
         .unwrap()
     }

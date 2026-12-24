@@ -9,7 +9,7 @@
   - Scope cannot widen after approval
   - Purpose is mandatory accountability text
   - Purpose truth is not machine-verifiable
-  - Taipei holds no SSH private keys to target hosts
+  - Coordinator holds no SSH private keys to target hosts
   - Executor does not trust server-asserted scope without token verification
 - Compromise levels
   - Master-token leak
@@ -22,7 +22,7 @@
     - Attacker can mint validly signed JWTs
     - Attacker has no approved registry record
     - Proxy refuses unapproved `jti`
-    - Executor refuses direct connections outside the taipei server channel
+    - Executor refuses direct connections outside the coordinator server channel
     - Main impact is inert forged tokens
   - Database write alone
     - Attacker can insert an approved registry record
@@ -34,20 +34,20 @@
     - Attacker does not learn ephemeral session private keys
     - Attacker does not learn issuer private keys from the database
     - Main impact is metadata disclosure
-  - Full taipei server RCE
+  - Full coordinator server RCE
     - Attacker reaches issuer keys
     - Attacker reaches approved-session registry
     - Attacker reaches proxy identity
     - Attacker can mint arbitrary sessions
     - Recovery requires issuer-key rotation on every executor
     - This is the accepted cost of merging coordinator and session manager
-  - Taipei root compromise
+  - Coordinator root compromise
     - Server separation does not survive host root compromise
     - Recovery requires host recovery and issuer-key rotation
-  - Authelia compromise
+  - OIDC provider compromise
     - Attacker may impersonate Gergo in the approval UI
     - Sudo fresh-factor checks reduce session-hijack impact
-    - Recovery requires Authelia credential and session revocation
+    - Recovery requires OIDC provider credential and session revocation
   - Approved-session misuse
     - Approval does not prevent misuse inside the approved scope
     - Mitigation is narrow machine scope
@@ -59,12 +59,12 @@
     - Mitigation is registry revocation
     - Mitigation is executor local policy
 - Rejected alternatives
-  - Taipei SSH jump host
-    - Rejected because stored SSH keys would make taipei a skeleton key
+  - Coordinator SSH jump host
+    - Rejected because stored SSH keys would make the coordinator host a skeleton key
   - Separate coordinator and session manager
     - Rejected as too paranoid for this home system
     - Rejected because shared-store mailbox protocol adds its own bug surface
-    - Rejected because taipei root collapses the separation anyway
+    - Rejected because root on the coordinator host collapses the separation anyway
   - Registry-only sessions
     - Rejected because database write alone would execute
     - Rejected because executors would trust server-asserted scope
@@ -113,6 +113,6 @@
 - Residual classical links
   - Public TLS certificate authentication is classical
   - Hybrid TLS key exchange can protect confidentiality
-  - Authelia approval authentication is classical or symmetric
+  - OIDC provider approval authentication is classical or symmetric
   - Master token is symmetric
   - Registry and audit metadata are not post-quantum protected

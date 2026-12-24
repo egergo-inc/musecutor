@@ -243,9 +243,9 @@ mod tests {
         };
         Claims {
             iss: "musecutor".to_owned(),
-            aud: "moshke".to_owned(),
+            aud: "host-b".to_owned(),
             scope: Scope {
-                machine: "moshke".to_owned(),
+                machine: "host-b".to_owned(),
                 user: "egergo".to_owned(),
                 sudo: true,
             },

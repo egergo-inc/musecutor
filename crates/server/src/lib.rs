@@ -1029,7 +1029,7 @@ pub(crate) mod tests {
     pub(crate) fn config() -> Config {
         Config::new(
             TOKEN,
-            HashSet::from(["moshke".to_owned()]),
+            HashSet::from(["host-b".to_owned()]),
             HashSet::from(["egergo".to_owned()]),
         )
     }
@@ -1046,11 +1046,11 @@ pub(crate) mod tests {
         let verifying = key.verifying_key();
         let body = SessionRequestBody {
             request_id: "req-1".to_owned(),
-            machine: "moshke".to_owned(),
+            machine: "host-b".to_owned(),
             user: "egergo".to_owned(),
             sudo,
             ttl_secs,
-            purpose: "Check moshke uptime before deciding on a reboot.".to_owned(),
+            purpose: "Check host-b uptime before deciding on a reboot.".to_owned(),
             ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
             ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
                 verifying.ml_dsa_65.encode().as_slice(),
@@ -1215,7 +1215,7 @@ pub(crate) fn session_verifying_key(ed: &[u8], ml: &[u8]) -> Option<SessionVerif
     })
 }
 
-/// Command-proxy verification: the taipei server checks the capability
+/// Command-proxy verification: the coordinator server checks the capability
 /// token, the approved-session registry, and proof of possession
 /// before anything reaches an executor.
 pub mod proxy;

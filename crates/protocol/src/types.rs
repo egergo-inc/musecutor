@@ -171,9 +171,9 @@ mod tests {
     fn claims() -> Claims {
         Claims {
             iss: "musecutor".to_owned(),
-            aud: "moshke".to_owned(),
+            aud: "host-b".to_owned(),
             scope: Scope {
-                machine: "moshke".to_owned(),
+                machine: "host-b".to_owned(),
                 user: "egergo".to_owned(),
                 sudo: false,
             },
@@ -188,7 +188,7 @@ mod tests {
     fn claims_json_round_trip_is_flat() {
         let claims = claims();
         let json = serde_json::to_string(&claims).unwrap();
-        assert!(json.contains("\"machine\":\"moshke\""));
+        assert!(json.contains("\"machine\":\"host-b\""));
         assert!(json.contains("\"sudo\":false"));
         assert!(!json.contains("\"scope\""));
         let decoded: Claims = serde_json::from_str(&json).unwrap();
@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn validation_rejects_bad_claims() {
         let mut bad = claims();
-        bad.aud = "taipei".to_owned();
+        bad.aud = "host-a".to_owned();
         assert_eq!(bad.validate(), Err(ClaimsError::AudienceMismatch));
 
         let mut bad = claims();

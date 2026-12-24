@@ -463,8 +463,8 @@ mod tests {
         let mut store = store_with_pending(false);
         let pending = store.pending_request(NOW).unwrap().unwrap();
         let page = render_pending(&pending, "csrf-1");
-        assert!(page.contains("moshke"));
-        assert!(page.contains("Check moshke uptime"));
+        assert!(page.contains("host-b"));
+        assert!(page.contains("Check host-b uptime"));
         assert!(page.contains(&fingerprint(&pending)));
         assert!(page.contains("/ui/requests/req-1/approve"));
         assert!(page.contains("/ui/requests/req-1/deny"));

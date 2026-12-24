@@ -15,7 +15,7 @@
   - Before opening or amending a pull request, re-read `.llms/` on current `main` and re-apply every applicable rule to the change
   - Official methods come first: libc/`nix` over `/proc` parsing or process spawning
 - Files
-  - `architecture.md` describes components, trust boundaries, storage, and deployment shape
+  - `architecture.md` describes components, trust boundaries, storage, and component shape
   - `protocol.md` describes credentials, token format, signatures, claims, and verification policy
   - `flows.md` describes session request, approval, polling, command execution, revocation, and expiry flows
   - `security.md` describes compromise levels, invariants, and rejected alternatives
