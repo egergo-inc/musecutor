@@ -6,6 +6,7 @@
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
 - Remaining, in order
+  - #268 remainder: verify live that the executor channel stays up beyond the reverse-proxy idle timeout on the 30-second WebSocket keepalive ping, then close the issue (executor ping and server pong landed)
   - #264 remainder: verify a session request through TLS-intercepting egress with the merged client, then close the issue (SSL_CERT_FILE roots and transport-error surfacing landed in the client)
   - #9 remainder: verify provider second-factor enrollment (external to this repo)
   - #223 remainder: wire the tokio streaming core into dial-out dispatch, and move transfer IO onto tokio (root helper synchronous poll(2) loop, one-task-per-command dial-out dispatch, and executor and server priority writers done)
