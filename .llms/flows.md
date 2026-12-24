@@ -88,6 +88,9 @@
   - Executor instance refuses commands whose `claims.user` differs from its process user
   - Instance without a root helper refuses sudo sessions outright; helper enforces its root-owned sudo allowlist on elevate-flagged commands
   - Executor executes the command
+  - Intended (#68): executor streams stdout/stderr chunks as produced, tagged by command, stream, and byte offset, and the coordinator relays them incrementally to the client over a chunked HTTP response with the same record framing, binary-safe
+  - Intended (#68): a final frame reports exit status, timeout/cancellation state, and total bytes per stream; audit records byte counts and output hash, not content
+  - Intended (#68): client disconnect makes the coordinator send the highest-priority cancel frame and the executor kills the process group; channel drop resumes from the last acknowledged offset per stream
   - Executor writes command to audit log
   - Executor writes purpose to audit log
   - Executor writes session `jti` to audit log
