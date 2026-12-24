@@ -8,7 +8,10 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::SigningKey as EdSigningKey;
 use ml_dsa::{MlDsa65, Seed, SigningKey as MlSigningKey};
 use musecutor_protocol::pop::{ProofOfPossession, SessionSigningKey, sign_pop};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::Path;
 
 /// Why client construction failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,10 +22,14 @@ pub enum ClientError {
     Invalid,
     /// Serialization failed.
     Serialize,
+    /// Session-file I/O failed, or its permissions are too open.
+    Io,
 }
 
 /// One ephemeral session: hybrid keypair plus request identifier.
-/// Private keys live only in this process and die with it.
+/// The seeds live in this process and, after approval, in the
+/// `0600` session file `start-session` writes; they are never
+/// printed.
 pub struct Session {
     /// Client-chosen unique request identifier; also the proof `jti`
     /// for create and poll.
@@ -84,6 +91,214 @@ impl Session {
             Base64UrlUnpadded::encode_string(&self.ml_seed),
         )
     }
+}
+
+/// Contents of the on-disk session file written by `start-session`
+/// and read by `run-command`. This is credential material: whoever
+/// holds the token plus both seeds can sign proofs for the session
+/// until it expires. It is deliberately not `Debug`, so the seeds
+/// cannot leak through a formatted log line.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionFile {
+    /// Client-chosen unique request identifier.
+    pub request_id: String,
+    /// Minted capability token.
+    pub token: String,
+    /// Unpadded base64url Ed25519 session seed.
+    pub ed25519_seed: String,
+    /// Unpadded base64url ML-DSA-65 session seed.
+    pub ml_dsa_65_seed: String,
+}
+
+impl SessionFile {
+    /// Rebuild the signing session from the stored seeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Invalid`] if either seed is not
+    /// unpadded base64url for exactly 32 bytes.
+    pub fn session(&self) -> Result<Session, ClientError> {
+        Ok(Session::from_seeds(
+            self.request_id.clone(),
+            decode_seed(&self.ed25519_seed).ok_or(ClientError::Invalid)?,
+            decode_seed(&self.ml_dsa_65_seed).ok_or(ClientError::Invalid)?,
+        ))
+    }
+}
+
+fn decode_seed(text: &str) -> Option<[u8; 32]> {
+    Base64UrlUnpadded::decode_vec(text).ok()?.try_into().ok()
+}
+
+/// Non-secret session metadata, the only thing `start-session`
+/// prints. Carries no token and no seed material.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionMetadata {
+    /// Target machine from the token claims.
+    pub machine: String,
+    /// Target Unix user from the token claims.
+    pub user: String,
+    /// Expiry time from the token claims, seconds since the Unix epoch.
+    pub expiry: i64,
+    /// Unique token identifier from the token claims.
+    pub jti: String,
+}
+
+/// Read display metadata from a token's claims payload. This does
+/// not verify the token; verification is the server's and
+/// executor's job, and nothing here grants authority.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Invalid`] if the token or its claims do
+/// not have the expected shape.
+pub fn token_metadata(token: &str) -> Result<SessionMetadata, ClientError> {
+    let value: serde_json::Value = serde_json::from_str(token).map_err(|_| ClientError::Invalid)?;
+    let payload = value
+        .get("payload")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ClientError::Invalid)?;
+    let claims: serde_json::Value = serde_json::from_slice(
+        &Base64UrlUnpadded::decode_vec(payload).map_err(|_| ClientError::Invalid)?,
+    )
+    .map_err(|_| ClientError::Invalid)?;
+    let text = |field: &str| {
+        claims
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or(ClientError::Invalid)
+    };
+    Ok(SessionMetadata {
+        machine: text("machine")?,
+        user: text("user")?,
+        expiry: claims
+            .get("exp")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or(ClientError::Invalid)?,
+        jti: text("jti")?,
+    })
+}
+
+/// Create a new, empty session file with mode exactly `0600`,
+/// refusing to overwrite anything that already exists (including a
+/// symlink). Creating it before the session request is sent means
+/// an unwritable or already-taken path fails before approval is
+/// spent on a session whose seeds could not be stored.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Io`] if the file cannot be created with
+/// owner-only permissions.
+pub fn create_session_file(path: &Path) -> Result<std::fs::File, ClientError> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| ClientError::Io)?;
+    // The creation mode is masked by umask; set it exactly so the
+    // file is 0600 regardless of the caller's umask.
+    if file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .is_err()
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(ClientError::Io);
+    }
+    Ok(file)
+}
+
+/// Write the token and both session seeds as JSON into a file from
+/// [`create_session_file`], returning the metadata that may be
+/// printed. The seeds go to the file and nowhere else.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Invalid`] if the token's claims cannot be
+/// read for metadata (nothing is written in that case), or
+/// [`ClientError::Io`] / [`ClientError::Serialize`] on write failure.
+pub fn write_session_file(
+    file: &mut std::fs::File,
+    session: &Session,
+    token: &str,
+) -> Result<SessionMetadata, ClientError> {
+    let metadata = token_metadata(token)?;
+    let (ed25519_seed, ml_dsa_65_seed) = session.export_seeds();
+    let contents = SessionFile {
+        request_id: session.request_id.clone(),
+        token: token.to_owned(),
+        ed25519_seed,
+        ml_dsa_65_seed,
+    };
+    let json = serde_json::to_vec(&contents).map_err(|_| ClientError::Serialize)?;
+    file.write_all(&json).map_err(|_| ClientError::Io)?;
+    file.write_all(b"\n").map_err(|_| ClientError::Io)?;
+    file.sync_all().map_err(|_| ClientError::Io)?;
+    Ok(metadata)
+}
+
+/// Create a new `0600` session file at `path` and write the token
+/// and seeds into it; see [`create_session_file`] and
+/// [`write_session_file`]. A failed write removes the partial file.
+///
+/// # Errors
+///
+/// Returns the error from creating or writing the file.
+pub fn write_new_session_file(
+    path: &Path,
+    session: &Session,
+    token: &str,
+) -> Result<SessionMetadata, ClientError> {
+    let mut file = create_session_file(path)?;
+    match write_session_file(&mut file, session, token) {
+        Ok(metadata) => Ok(metadata),
+        Err(error) => {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            Err(error)
+        }
+    }
+}
+
+/// Read a session file written by `start-session`. Refuses files
+/// with any group or other permission bits, so a session file that
+/// was copied or chmodded into wider readability is not silently
+/// used.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Io`] if the file cannot be read or its
+/// permissions are too open, and [`ClientError::Invalid`] if its
+/// contents are not a well-formed session file.
+pub fn read_session_file(path: &Path) -> Result<SessionFile, ClientError> {
+    // `symlink_metadata` does not follow links, so a symlink (whose
+    // file type is not a regular file) is refused outright.
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
+    if !metadata.is_file() {
+        return Err(ClientError::Io);
+    }
+    let mut file = std::fs::File::open(path).map_err(|_| ClientError::Io)?;
+    // Check the mode on the opened handle, not the path, so the
+    // file checked is the file read.
+    let metadata = file.metadata().map_err(|_| ClientError::Io)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(ClientError::Io);
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|_| ClientError::Io)?;
+    let contents: SessionFile = serde_json::from_str(&text).map_err(|_| ClientError::Invalid)?;
+    if contents.request_id.is_empty() || contents.token.is_empty() {
+        return Err(ClientError::Invalid);
+    }
+    // Validate the seeds and token shape now, not mid-command.
+    contents.session()?;
+    token_metadata(&contents.token)?;
+    Ok(contents)
 }
 
 /// Session-request fields, matching the server's canonical shape.
@@ -218,6 +433,111 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    fn fixture_token() -> String {
+        let claims = serde_json::json!({
+            "iss": "musecutor",
+            "aud": "host-b",
+            "machine": "host-b",
+            "user": "egergo",
+            "sudo": false,
+            "iat": NOW,
+            "exp": NOW + 1800,
+            "jti": "test-jti",
+            "cnf": { "hybrid_thumbprint": "x" },
+        });
+        serde_json::json!({
+            "payload": Base64UrlUnpadded::encode_string(
+                serde_json::to_vec(&claims).unwrap().as_slice(),
+            ),
+            "signatures": [],
+        })
+        .to_string()
+    }
+
+    fn temp_session_path(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "musecutor-client-{name}-{}-{}.json",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+        ))
+    }
+
+    #[test]
+    fn session_file_is_0600_and_round_trips() {
+        let session = Session::from_seeds("request-1".to_owned(), [7_u8; 32], [9_u8; 32]);
+        let token = fixture_token();
+        let path = temp_session_path("round-trip");
+        let metadata = write_new_session_file(&path, &session, &token).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded = read_session_file(&path).unwrap();
+        assert_eq!(loaded.request_id, "request-1");
+        assert_eq!(loaded.token, token);
+        let (ed_seed, ml_seed) = session.export_seeds();
+        assert_eq!(loaded.ed25519_seed, ed_seed);
+        assert_eq!(loaded.ml_dsa_65_seed, ml_seed);
+        assert_eq!(loaded.session().unwrap().export_seeds(), (ed_seed, ml_seed));
+
+        assert_eq!(
+            metadata,
+            SessionMetadata {
+                machine: "host-b".to_owned(),
+                user: "egergo".to_owned(),
+                expiry: NOW + 1800,
+                jti: "test-jti".to_owned(),
+            }
+        );
+        // The printed metadata must carry no credential material.
+        let printed = serde_json::to_string(&metadata).unwrap();
+        let (ed_seed, ml_seed) = session.export_seeds();
+        assert!(!printed.contains(&ed_seed));
+        assert!(!printed.contains(&ml_seed));
+        assert!(!printed.contains(&token));
+        assert!(!printed.contains("seed"));
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn session_file_refuses_overwrite_and_open_permissions() {
+        let session = Session::from_seeds("request-2".to_owned(), [3_u8; 32], [4_u8; 32]);
+        let token = fixture_token();
+        let path = temp_session_path("refusals");
+        write_new_session_file(&path, &session, &token).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert_eq!(
+            write_new_session_file(&path, &session, &token),
+            Err(ClientError::Io)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_session_file(&path).err(), Some(ClientError::Io));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = temp_session_path("refusals-link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read_session_file(&link).err(), Some(ClientError::Io));
+        std::fs::remove_file(&link).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn token_metadata_rejects_malformed_tokens() {
+        assert_eq!(token_metadata("not json"), Err(ClientError::Invalid));
+        assert_eq!(token_metadata("{}"), Err(ClientError::Invalid));
+        assert_eq!(
+            token_metadata(&serde_json::json!({ "payload": "!!!" }).to_string()),
+            Err(ClientError::Invalid)
+        );
+    }
 
     #[test]
     fn request_and_poll_proofs_verify() {

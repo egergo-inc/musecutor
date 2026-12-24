@@ -26,6 +26,8 @@
     - Requests sessions
     - Polls for approval
     - Sends commands with purpose summaries
+    - Writes token and session seeds only to a `0600` session file, printing metadata only
+    - Stays agnostic to Muse internals; credential acquisition is the caller's wrapper
 - Topology
   - Coordinator server plus per-host executors
   - Coordinator does not SSH-jump to target hosts
