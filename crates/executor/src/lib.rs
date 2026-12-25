@@ -13,6 +13,7 @@ pub mod network_watch;
 pub mod result_buffer;
 pub mod stream_exec;
 pub mod transfer_receiver;
+pub mod transfer_sender;
 pub mod user_lookup;
 
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
