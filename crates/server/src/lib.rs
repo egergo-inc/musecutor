@@ -336,6 +336,9 @@ pub struct AuditRecord {
     /// channel-reconnect notices, pre-migration rows, and the
     /// captured-result path pending deletion.
     pub completion: Option<AuditCompletion>,
+    /// Why the executor rejected the command without running
+    /// it; `None` when it ran or the row predates reporting.
+    pub rejection_reason: Option<String>,
 }
 
 /// SQLite-backed session-request store.
@@ -431,6 +434,10 @@ const MIGRATIONS: &[&str] = &[
     // recording paths delete rows past the freshness window.
     "CREATE INDEX IF NOT EXISTS seen_nonces_seen_at
          ON seen_nonces (seen_at);",
+    // v8: executor rejection reason on coordinator audit
+    // entries (#455): a rejected command is recorded as
+    // rejected with its reason, never as if it ran.
+    "ALTER TABLE audit_entries ADD COLUMN rejection_reason TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1183,6 +1190,7 @@ impl Store {
         command: &str,
         at: i64,
         completion: Option<&AuditCompletion>,
+        rejection_reason: Option<&str>,
     ) -> Result<bool, ServerError> {
         // Byte counts clamp to the SQLite integer range rather
         // than wrapping; a count that large is already a lie,
@@ -1194,9 +1202,9 @@ impl Store {
                 "INSERT OR IGNORE INTO audit_entries
                  (command_id, jti, machine, user, sudo, purpose, command, at,
                   exit_code, timed_out, cancelled, stdout_bytes, stderr_bytes,
-                  stdout_sha384_hex, stderr_sha384_hex)
+                  stdout_sha384_hex, stderr_sha384_hex, rejection_reason)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                         ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                         ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     command_id,
                     jti,
@@ -1213,6 +1221,10 @@ impl Store {
                     completion.map(|completion| bytes(completion.stderr_bytes)),
                     completion.and_then(|completion| completion.stdout_sha384_hex.as_deref()),
                     completion.and_then(|completion| completion.stderr_sha384_hex.as_deref()),
+                    // Executor input: cap the stored reason so
+                    // a hostile or broken executor cannot bloat
+                    // the audit table through this column.
+                    rejection_reason.map(|reason| { reason.chars().take(512).collect::<String>() }),
                 ],
             )
             .map_err(|_| ServerError::Store)?;
@@ -1230,7 +1242,8 @@ impl Store {
             .prepare(
                 "SELECT jti, machine, user, sudo, purpose, command, at,
                         exit_code, timed_out, cancelled, stdout_bytes,
-                        stderr_bytes, stdout_sha384_hex, stderr_sha384_hex
+                        stderr_bytes, stdout_sha384_hex, stderr_sha384_hex,
+                        rejection_reason
                  FROM audit_entries ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|_| ServerError::Store)?;
@@ -1262,6 +1275,7 @@ impl Store {
                     command: row.get(5)?,
                     at: row.get(6)?,
                     completion,
+                    rejection_reason: row.get(14)?,
                 })
             })
             .map_err(|_| ServerError::Store)?;
@@ -1472,6 +1486,7 @@ pub(crate) mod tests {
                     "uptime",
                     NOW,
                     None,
+                    None,
                 )
                 .unwrap()
         };
@@ -1529,6 +1544,7 @@ pub(crate) mod tests {
                     "uptime",
                     NOW,
                     Some(&completion),
+                    Some("audit log write failed: No space left on device"),
                 )
                 .unwrap()
         };
@@ -1538,6 +1554,10 @@ pub(crate) mod tests {
         let entries = store.recent_audit(10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].completion.as_ref(), Some(&completion));
+        assert_eq!(
+            entries[0].rejection_reason.as_deref(),
+            Some("audit log write failed: No space left on device")
+        );
     }
 
     pub(crate) fn session() -> SessionSigningKey {

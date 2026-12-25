@@ -64,7 +64,7 @@ pub enum StreamEvent {
         /// How the command ended and how much it produced.
         stream_final: StreamFinal,
         /// Audit report for the server-side table.
-        audit: AuditReport,
+        audit: Box<AuditReport>,
         /// Whether received bytes match the final totals.
         complete: bool,
     },
@@ -347,7 +347,7 @@ impl PendingStreams {
         };
         permit.send(StreamEvent::Final {
             stream_final,
-            audit,
+            audit: Box::new(audit),
             complete,
         });
         drop(pending);
@@ -374,6 +374,7 @@ mod tests {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
             at: 0,
+            rejection_reason: None,
         }
     }
 

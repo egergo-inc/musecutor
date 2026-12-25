@@ -48,6 +48,11 @@ pub struct AuditReport {
     pub command: String,
     /// Time, Unix seconds.
     pub at: i64,
+    /// Why the executor rejected the command without running
+    /// it; `None` when the command ran. Defaults to `None` so
+    /// reports from executors predating this field still parse.
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
 }
 
 /// One file-transfer chunk. Each chunk is bound to the session by
@@ -268,6 +273,7 @@ mod frame_tests {
                 purpose: "Test.".to_owned(),
                 command: "true".to_owned(),
                 at: 0,
+                rejection_reason: None,
             },
         })
         .unwrap();

@@ -82,12 +82,15 @@ pub struct Policy {
 }
 
 /// Why a command was refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutorError {
     /// Token, proof, or binding verification failed.
     Unauthorized,
     /// Verified claims violate local policy.
     Policy,
+    /// The audit log could not be appended, so the command
+    /// was refused before execution; carries the OS error.
+    Audit(Box<str>),
 }
 
 /// One audit-log entry: who, what scope, which session, stated purpose.
@@ -243,7 +246,7 @@ pub fn append_audit(path: &std::path::Path, entry: &AuditEntry) -> Result<(), Ex
 ///
 /// # Errors
 ///
-/// Returns [`ExecutorError::Unauthorized`] on any I/O or
+/// Returns [`ExecutorError::Audit`] on any I/O or
 /// serialization failure.
 pub fn append_audit_completion(
     path: &std::path::Path,
@@ -315,7 +318,7 @@ impl AuditTransferOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`ExecutorError::Unauthorized`] on any I/O or
+/// Returns [`ExecutorError::Audit`] on any I/O or
 /// serialization failure.
 pub fn append_audit_transfer_outcome(
     path: &std::path::Path,
@@ -340,18 +343,20 @@ fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorE
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| ExecutorError::Unauthorized)?;
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
     if !file
         .metadata()
-        .map_err(|_| ExecutorError::Unauthorized)?
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?
         .is_file()
     {
-        return Err(ExecutorError::Unauthorized);
+        return Err(ExecutorError::Audit("audit log is a symlink".into()));
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|_| ExecutorError::Unauthorized)?;
-    writeln!(file, "{line}").map_err(|_| ExecutorError::Unauthorized)?;
-    file.sync_all().map_err(|_| ExecutorError::Unauthorized)
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
+    writeln!(file, "{line}")
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
+    file.sync_all()
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))
 }
 
 /// A command that passed verification and local policy, with its
@@ -373,6 +378,7 @@ impl PreparedCommand {
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
             at: self.entry.at,
+            rejection_reason: None,
         }
     }
 
@@ -734,6 +740,7 @@ impl PreparedTransfer {
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
             at: self.entry.at,
+            rejection_reason: None,
         }
     }
 }
@@ -2382,17 +2389,17 @@ mod identity_and_audit_tests {
         std::fs::write(&target, "target\n").unwrap();
         let link = dir.join("link.jsonl");
         symlink(&target, &link).unwrap();
-        assert_eq!(
+        assert!(matches!(
             append_audit(&link, &entry).unwrap_err(),
-            ExecutorError::Unauthorized
-        );
+            ExecutorError::Audit(_)
+        ));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "target\n");
 
         // A directory at the audit path is refused as non-regular.
-        assert_eq!(
+        assert!(matches!(
             append_audit(&dir, &entry).unwrap_err(),
-            ExecutorError::Unauthorized
-        );
+            ExecutorError::Audit(_)
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2435,7 +2442,8 @@ pub fn receive_file_chunk(
         .map_err(|_| ExecutorError::Unauthorized)?;
     file.write_all(data)
         .map_err(|_| ExecutorError::Unauthorized)?;
-    file.sync_all().map_err(|_| ExecutorError::Unauthorized)?;
+    file.sync_all()
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
     if chunk.offset + data.len() as u64 != chunk.total_bytes {
         return Ok(false);
     }
