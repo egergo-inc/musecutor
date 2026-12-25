@@ -10,9 +10,9 @@
   - #264 remainder: verify a session request through TLS-intercepting egress with the merged client, then close the issue (SSL_CERT_FILE roots and transport-error surfacing landed in the client)
   - #9 remainder: verify provider second-factor enrollment (external to this repo)
   - #223 remainder: wire the tokio streaming core into dial-out dispatch, and move transfer IO onto tokio (root helper synchronous poll(2) loop, one-task-per-command dial-out dispatch, and executor and server priority writers done)
-  - #181 remainder: file-offset dedup in the #58 wiring (stream receiver dedup by byte offset, the coordinator relay registry, and stream acknowledgement sending from the channel handler landed)
+  - #181 remainder: file-chunk acknowledgement in the #58 wiring (stream receiver dedup by byte offset, the coordinator relay registry, stream acknowledgement sending from the channel handler, and executor upload file-offset dedup landed)
   - #68 remainder: wire streaming end to end — dial-out dispatch to the verified streaming handler, cancel, stream ack and resume from acknowledged offset, relay registration and incremental relay over chunked HTTP in the command route, client incremental receive, audit byte-count/hash recording, and deletion of the captured-output Result path (streaming core, verified handler, coordinator relay registry, and channel-handler relay wiring with stream acks landed)
-  - #58 remainder: transfer routes and channel frames, executor temp-write/hash-check/rename, download streaming with size/hash trailer, client transport, resume by transfer ID and offset, local policy limits, and transfer audit (signed manifest types landed; semantics decided Dec 24, recorded on issue)
+  - #58 remainder: transfer routes and channel frames, download streaming with size/hash trailer, client transport, resume wiring by transfer ID and offset, local policy limits, and transfer audit (signed manifest types and the executor upload receiver landed; semantics decided Dec 24, recorded on issue)
   - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)
   - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
   - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
