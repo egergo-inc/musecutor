@@ -25,7 +25,7 @@
   - #353 e2e: file upload and download byte-exact through real binaries
   - #417 security review: master-token leak remainder: session-request row retention and approval-spam bounds beyond the create rate limit
   - #418 security review: issuer-key leak
-  - #420 security review: database write
+  - #439 security review: database-write revocation, nonce, and audit integrity
   - #423 security review remainder: OIDC provider compromise, configured two-factor `acr` enforcement and review record
   - #427 security review: final re-review gate before production and after #58
 - Parents

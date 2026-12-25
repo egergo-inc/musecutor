@@ -963,6 +963,7 @@ impl Store {
     /// intent widens the request, signing fails, or storage fails.
     pub fn approve_and_mint(
         &mut self,
+        config: &Config,
         intent: &crate::ui::ApprovalIntent,
         issuer: &IssuerSigningKey,
         iss: &str,
@@ -972,11 +973,7 @@ impl Store {
         let request = self
             .get_request(&intent.request_id, now)?
             .ok_or(ServerError::Malformed)?;
-        if request.status != RequestStatus::Pending
-            || intent.ttl_secs <= 0
-            || intent.ttl_secs > request.ttl_secs
-            || (intent.sudo && !request.sudo)
-        {
+        if !approval_within_policy(config, &request, intent, now) {
             return Err(ServerError::Policy);
         }
         let mut jti_bytes = [0_u8; 16];
@@ -1338,6 +1335,42 @@ fn valid_request_id(request_id: &str) -> bool {
         && request_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Whether approval may mint this stored request: pending, and
+/// the stored row still inside the policy intake enforces.
+///
+/// Re-validated at mint time (#420): intake checks ran when the
+/// request was created, but the row is database state, and
+/// database write alone must not be able to plant or widen a
+/// pending request (unknown machine or user, TTL past the caps,
+/// sudo past its cap, malformed purpose, or a pending window
+/// longer than intake ever grants) that approval then mints as
+/// stored. The approver still decides; what they approve can
+/// never exceed intake policy, and the intent cannot widen it.
+fn approval_within_policy(
+    config: &Config,
+    request: &StoredRequest,
+    intent: &crate::ui::ApprovalIntent,
+    now: i64,
+) -> bool {
+    let ttl_cap = if request.sudo {
+        SUDO_MAX_TTL_SECS
+    } else {
+        MAX_TTL_SECS
+    };
+    let pending_window = request.expires_at.checked_sub(request.created_at);
+    request.status == RequestStatus::Pending
+        && config.allowed_machines.contains(&request.machine)
+        && config.allowed_users.contains(&request.user)
+        && request.ttl_secs > 0
+        && request.ttl_secs <= ttl_cap
+        && validate_purpose(&request.purpose).is_ok()
+        && request.created_at <= now
+        && pending_window.is_some_and(|window| window > 0 && window <= PENDING_EXPIRY_SECS)
+        && intent.ttl_secs > 0
+        && intent.ttl_secs <= request.ttl_secs
+        && (!intent.sudo || (request.sudo && intent.ttl_secs <= SUDO_MAX_TTL_SECS))
 }
 
 fn decode_key<const N: usize>(text: &str) -> Result<[u8; N], ServerError> {

@@ -27,7 +27,7 @@ fn approve_mints_polls_and_revokes() {
         sudo: false,
     };
     let (jti, token) = store
-        .approve_and_mint(&intent, &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
         .unwrap();
     let claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
     assert_eq!(claims.jti, jti);
@@ -41,7 +41,7 @@ fn approve_mints_polls_and_revokes() {
     // Second approval of the same request fails.
     assert!(
         store
-            .approve_and_mint(&intent, &issuer(), "musecutor", NOW, None)
+            .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
             .is_err()
     );
 
@@ -106,7 +106,14 @@ fn approval_narrows_sudo_and_ttl_in_record_and_claims() {
     // Approver turns sudo off and shortens the TTL: both the registry
     // record and the minted claims must carry the narrowed scope.
     let (jti, token) = store
-        .approve_and_mint(&intent(600, false), &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(
+            &config(),
+            &intent(600, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None,
+        )
         .unwrap();
     let claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
     assert!(!claims.scope.sudo);
@@ -148,7 +155,7 @@ fn failed_approval_leaves_no_record_and_request_pending() {
     // without writing a registry record or flipping the request.
     for bad in [intent(900, true), intent(901, false), intent(0, false)] {
         assert_eq!(
-            store.approve_and_mint(&bad, &issuer(), "musecutor", NOW, None),
+            store.approve_and_mint(&config(), &bad, &issuer(), "musecutor", NOW, None),
             Err(ServerError::Policy)
         );
     }
@@ -158,7 +165,7 @@ fn failed_approval_leaves_no_record_and_request_pending() {
         sudo: false,
     };
     assert_eq!(
-        store.approve_and_mint(&unknown, &issuer(), "musecutor", NOW, None),
+        store.approve_and_mint(&config(), &unknown, &issuer(), "musecutor", NOW, None),
         Err(ServerError::Malformed)
     );
     assert_eq!(store.list_sessions(10).unwrap().len(), 0);
@@ -168,7 +175,14 @@ fn failed_approval_leaves_no_record_and_request_pending() {
     );
     // The request is still approvable exactly once afterwards.
     store
-        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None,
+        )
         .unwrap();
     let sessions = store.list_sessions(10).unwrap();
     assert_eq!(sessions.len(), 1);
@@ -186,7 +200,14 @@ fn denied_and_expired_requests_cannot_be_approved() {
         .unwrap();
     assert!(denied.deny_request("req-1", NOW).unwrap());
     assert_eq!(
-        denied.approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None),
+        denied.approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None
+        ),
         Err(ServerError::Policy)
     );
     assert_eq!(denied.list_sessions(10).unwrap().len(), 0);
@@ -197,6 +218,7 @@ fn denied_and_expired_requests_cannot_be_approved() {
         .unwrap();
     assert_eq!(
         expired.approve_and_mint(
+            &config(),
             &intent(900, false),
             &issuer(),
             "musecutor",
@@ -229,7 +251,14 @@ fn approval_rolls_back_when_registry_insert_conflicts() {
         )
         .unwrap();
     assert_eq!(
-        store.approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None),
+        store.approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None
+        ),
         Err(ServerError::Store)
     );
     // Atomicity: the request was not flipped to approved and no second
@@ -247,7 +276,14 @@ fn approval_rolls_back_when_registry_insert_conflicts() {
         )
         .unwrap();
     let (jti, _token) = store
-        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None,
+        )
         .unwrap();
     assert_eq!(store.list_sessions(10).unwrap().len(), 1);
     assert_eq!(
@@ -264,7 +300,14 @@ fn revoked_session_returns_no_token_on_poll() {
         .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     let (jti, token) = store
-        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None,
+        )
         .unwrap();
     let outcome = store
         .poll_request(&config(), TOKEN, "req-1", &poll_proof(11), NOW)
@@ -318,7 +361,14 @@ fn stored_token_is_cleared_on_revoke_and_expiry() {
         .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     let (jti, token) = store
-        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None,
+        )
         .unwrap();
     // While the session is live the file really does carry the
     // token poll returns; the absence assertion below is not
@@ -347,7 +397,14 @@ fn stored_token_is_cleared_on_revoke_and_expiry() {
         .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
         .unwrap();
     let (jti, _token) = store
-        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .approve_and_mint(
+            &config(),
+            &intent(900, false),
+            &issuer(),
+            "musecutor",
+            NOW,
+            None,
+        )
         .unwrap();
     let proof = sign_pop(
         &session(),
@@ -373,4 +430,125 @@ fn stored_token_is_cleared_on_revoke_and_expiry() {
         )
         .unwrap();
     assert_eq!(stored, "");
+}
+
+/// Insert a pending row directly, as database write alone could:
+/// no master token, no proof of possession, no intake policy.
+#[allow(clippy::too_many_arguments)]
+fn plant_pending(
+    store: &Store,
+    machine: &str,
+    user: &str,
+    sudo: bool,
+    ttl_secs: i64,
+    purpose: &str,
+    created_at: i64,
+    expires_at: i64,
+) {
+    let verifying = session().verifying_key();
+    store
+        .conn
+        .execute(
+            "INSERT INTO session_requests
+             (request_id, machine, user, sudo, ttl_secs, purpose,
+              ed25519_public_key, ml_dsa_65_public_key, status,
+              created_at, expires_at)
+             VALUES ('req-1', ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+            params![
+                machine,
+                user,
+                sudo,
+                ttl_secs,
+                purpose,
+                verifying.ed25519.to_bytes().as_slice(),
+                verifying.ml_dsa_65.encode().as_slice(),
+                created_at,
+                expires_at,
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn approval_refuses_planted_request_outside_policy() {
+    // Database write alone (#420) can plant or widen a pending
+    // row, bypassing intake. Approval must re-validate the
+    // stored row, so none of these mint even when the approver
+    // approves exactly what the row asks for.
+    let cases: [(&str, &str, bool, i64, &str, i64, i64); 7] = [
+        (
+            "host-x",
+            "carol",
+            false,
+            900,
+            "Planted request.",
+            NOW,
+            NOW + 300,
+        ),
+        (
+            "host-b",
+            "root",
+            false,
+            900,
+            "Planted request.",
+            NOW,
+            NOW + 300,
+        ),
+        (
+            "host-b",
+            "carol",
+            false,
+            MAX_TTL_SECS + 1,
+            "Planted request.",
+            NOW,
+            NOW + 300,
+        ),
+        (
+            "host-b",
+            "carol",
+            true,
+            SUDO_MAX_TTL_SECS + 1,
+            "Planted request.",
+            NOW,
+            NOW + 300,
+        ),
+        ("host-b", "carol", false, 900, "", NOW, NOW + 300),
+        (
+            "host-b",
+            "carol",
+            false,
+            900,
+            "Planted request.",
+            NOW,
+            NOW + PENDING_EXPIRY_SECS + 1,
+        ),
+        (
+            "host-b",
+            "carol",
+            false,
+            900,
+            "Planted request.",
+            NOW + 60,
+            NOW + 60 + PENDING_EXPIRY_SECS,
+        ),
+    ];
+    for (machine, user, sudo, ttl_secs, purpose, created_at, expires_at) in cases {
+        let mut store = Store::in_memory().unwrap();
+        plant_pending(
+            &store, machine, user, sudo, ttl_secs, purpose, created_at, expires_at,
+        );
+        assert_eq!(
+            store.approve_and_mint(
+                &config(),
+                &intent(ttl_secs, sudo),
+                &issuer(),
+                "musecutor",
+                NOW,
+                None
+            ),
+            Err(ServerError::Policy),
+            "planted {machine}/{user} sudo={sudo} ttl={ttl_secs} must not mint"
+        );
+        assert_eq!(store.list_sessions(10).unwrap().len(), 0);
+    }
 }
