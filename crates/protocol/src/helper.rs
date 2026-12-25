@@ -4,11 +4,17 @@
 //! to the root helper, which re-verifies both signatures and
 //! proof of possession itself, owns the nonce store and the
 //! authoritative audit log, and executes as root. Messages are
-//! newline-delimited JSON, one request per connection.
+//! newline-delimited JSON, one request per connection. A
+//! captured execution answers one reply; a streaming execution
+//! (#68) answers zero or more chunk replies in offset order
+//! per stream, then exactly one stream-final reply. Closing
+//! the connection before the final reply is the executor's
+//! cancellation signal to the helper.
 
 use serde::{Deserialize, Serialize};
 
 use crate::channel::{AuditReport, CommandRequest, CommandResponse};
+use crate::stream::{StreamChunk, StreamFinal};
 
 /// Request from executor to root helper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,6 +40,23 @@ pub enum HelperReply {
         /// Audit report.
         audit: AuditReport,
     },
+    /// One streamed output chunk of a running elevated
+    /// command (#68); the same offset-tagged chunk the
+    /// executor forwards on the channel, so no re-chunking
+    /// or re-offsetting happens at the executor.
+    StreamChunk {
+        /// The output chunk.
+        chunk: StreamChunk,
+    },
+    /// Streaming execution finished: sent after every chunk
+    /// reply, with the totals the executor checks against
+    /// the chunks it received.
+    StreamFinal {
+        /// How the command ended and how much it produced.
+        stream_final: StreamFinal,
+        /// Audit report.
+        audit: AuditReport,
+    },
     /// Verification or policy rejection; nothing executed.
     Rejected {
         /// Coarse reason, no oracle detail.
@@ -46,6 +69,8 @@ pub enum HelperReply {
 #[cfg(test)]
 mod tests {
     use super::{HelperReply, HelperRequest};
+    use crate::channel::AuditReport;
+    use crate::stream::{OutputStream, StreamChunk, StreamFinal};
 
     #[test]
     fn round_trip_and_reject_unknown() {
@@ -59,6 +84,52 @@ mod tests {
         assert!(matches!(
             serde_json::from_str::<HelperReply>(&json).unwrap(),
             HelperReply::Pong
+        ));
+    }
+
+    #[test]
+    fn streaming_replies_round_trip_and_reject_unknown_fields() {
+        let chunk = HelperReply::StreamChunk {
+            chunk: StreamChunk::new(OutputStream::Stderr, 7, b"hi"),
+        };
+        let json = serde_json::to_string(&chunk).unwrap();
+        assert!(json.contains(r#""type":"stream_chunk""#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<HelperReply>(&json).unwrap(),
+            HelperReply::StreamChunk { .. }
+        ));
+        assert!(
+            serde_json::from_str::<HelperReply>(
+                r#"{"type":"stream_chunk","chunk":{"stream":"stdout","offset":0,"data":"aGk"},"extra":1}"#
+            )
+            .is_err()
+        );
+
+        let final_reply = HelperReply::StreamFinal {
+            stream_final: StreamFinal {
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes: 2,
+                stderr_bytes: 0,
+                stdout_sha384_hex: "ab".to_owned(),
+                stderr_sha384_hex: "cd".to_owned(),
+            },
+            audit: AuditReport {
+                jti: "j".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "alice".to_owned(),
+                sudo: true,
+                purpose: "Test.".to_owned(),
+                command: "true".to_owned(),
+                at: 0,
+            },
+        };
+        let json = serde_json::to_string(&final_reply).unwrap();
+        assert!(json.contains(r#""type":"stream_final""#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<HelperReply>(&json).unwrap(),
+            HelperReply::StreamFinal { .. }
         ));
     }
 }
