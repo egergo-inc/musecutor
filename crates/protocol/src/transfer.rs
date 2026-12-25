@@ -621,6 +621,65 @@ mod tests {
     }
 
     #[test]
+    fn malformed_signature_encodings_on_either_half_are_rejected() {
+        // Mirrors the JWS verifier negatives (#205): every malformed
+        // encoding on either half collapses to the same signature
+        // error, so the response does not reveal which half failed.
+        for half in [0, 1] {
+            let original = if half == 0 {
+                signed(&upload()).ed25519_signature
+            } else {
+                signed(&upload()).ml_dsa_65_signature
+            };
+            let mut truncated = unb64(&original).unwrap();
+            truncated.pop();
+            let mut extended = unb64(&original).unwrap();
+            extended.push(0);
+            for signature in [
+                String::new(),
+                "!!!".to_owned(),
+                format!("{original}="),
+                b64(&truncated),
+                b64(&extended),
+            ] {
+                let mut tampered = signed(&upload());
+                if half == 0 {
+                    tampered.ed25519_signature = signature;
+                } else {
+                    tampered.ml_dsa_65_signature = signature;
+                }
+                assert_eq!(
+                    verify(&tampered),
+                    Err(TransferManifestError::Signature),
+                    "half={half}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swapped_and_transplanted_signature_halves_are_rejected() {
+        // Halves swapped between the two fields.
+        let mut swapped = signed(&upload());
+        std::mem::swap(
+            &mut swapped.ed25519_signature,
+            &mut swapped.ml_dsa_65_signature,
+        );
+        assert_eq!(verify(&swapped), Err(TransferManifestError::Signature));
+        // One half transplanted from a manifest over the identical
+        // payload signed by a different session key: neither half
+        // alone is sufficient, the combination rule is AND.
+        let foreign = sign_transfer_manifest(&other_session(), &upload()).unwrap();
+        let mut ed_transplanted = signed(&upload());
+        ed_transplanted.ed25519_signature = foreign.ed25519_signature;
+        let mut ml_transplanted = signed(&upload());
+        ml_transplanted.ml_dsa_65_signature = foreign.ml_dsa_65_signature;
+        for tampered in [ed_transplanted, ml_transplanted] {
+            assert_eq!(verify(&tampered), Err(TransferManifestError::Signature));
+        }
+    }
+
+    #[test]
     fn scope_mismatch_is_refused() {
         let signed = signed(&upload());
         let key = session().verifying_key();

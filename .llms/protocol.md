@@ -165,6 +165,7 @@
   - Tampering with method, path, `jti`, body hash, or `elevate` after signing invalidates both signatures
   - A proof signed by a different session key is rejected
   - A proof verified against a hybrid key with either half swapped is rejected
+  - Negative tests cover empty, padded, invalid-base64url, truncated, and extended proof signature encodings on either half, swapped signature halves, and either half transplanted from another session key over the same payload, all collapsing to the same signature error without burning the nonce (#345)
   - Replay scope is the (`jti`, nonce) pair
   - Reusing a nonce under the same `jti` is rejected even for a different validly signed proof
   - The same nonce under a different `jti` is not a replay
@@ -222,6 +223,7 @@
   - Implemented behaviour: executor verifies JWT, session-key binding, and manifest before opening an upload; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
   - Implemented behaviour: coordinator registry and manifest verification on the transfer routes, before relay registration and dispatch
   - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, and mandatory purpose
+  - Negative tests cover empty, padded, invalid-base64url, truncated, and extended manifest signature encodings on either half, swapped signature halves, and either half transplanted from another session key over the same manifest, all collapsing to the same signature error (#345)
   - Transfer start frame carries the capability token, the dual-signed manifest, and the session public keys, exactly as a command dispatch does; the coordinator is a courier, never an authority on scope
   - Transfer chunk frames carry only transfer ID, byte offset, and unpadded base64url data; authentication is the signed manifest, and the offset is the dedup and resume key
   - Chunk data decodes to at most 18 KiB raw bytes so the enclosing frame fits the frame cap; oversized or undecodable chunk data is refused by the payload type
