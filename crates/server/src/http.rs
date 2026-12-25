@@ -1980,11 +1980,29 @@ const SMALL_JSON_BODY_LIMIT: usize = 32 * 1024;
 /// TTL and a sudo flag (#363).
 const UI_FORM_BODY_LIMIT: usize = 4 * 1024;
 
+/// Body cap for the command and transfer-start routes
+/// (#384): a capability token, a dual-signed proof or
+/// manifest, and the command argv or transfer purpose.
+/// The signed material is several KiB of base64url; 128
+/// KiB leaves generous argv headroom while refusing an
+/// unauthenticated caller a large buffered body before
+/// verification runs.
+const SIGNED_ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
+
+/// Body cap for one windowed upload chunk batch (#384):
+/// `TRANSFER_BATCH_CHUNKS` chunks at the protocol chunk
+/// size of 18 KiB raw (24 KiB base64url each) plus the
+/// per-batch dual-signed proof, near 800 KiB legitimate;
+/// 1 MiB bounds the buffered body without refusing a
+/// full batch.
+const TRANSFER_BATCH_BODY_LIMIT: usize = 1024 * 1024;
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
-/// Body limits sit on the small routes only; command and
-/// transfer routes stream or accept large bodies and carry
-/// no cap here (#58 design constraint, #363).
+/// Every body-bearing route carries an explicit body cap
+/// sized from its legitimate body (#363, #384); the
+/// channel route is a WebSocket upgrade with its own
+/// wire-frame caps.
 pub fn router(state: AppState) -> Router {
     let session_store = state.session_store.clone();
     Router::new()
@@ -1997,9 +2015,18 @@ pub fn router(state: AppState) -> Router {
             "/v1/session-requests/{request_id}/poll",
             post(poll).layer(DefaultBodyLimit::max(SMALL_JSON_BODY_LIMIT)),
         )
-        .route("/v1/commands", post(command))
-        .route("/v1/transfers", post(transfer_start))
-        .route("/v1/transfers/{transfer_id}/chunks", post(transfer_chunks))
+        .route(
+            "/v1/commands",
+            post(command).layer(DefaultBodyLimit::max(SIGNED_ENVELOPE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/transfers",
+            post(transfer_start).layer(DefaultBodyLimit::max(SIGNED_ENVELOPE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/transfers/{transfer_id}/chunks",
+            post(transfer_chunks).layer(DefaultBodyLimit::max(TRANSFER_BATCH_BODY_LIMIT)),
+        )
         .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
         .route(
@@ -2564,6 +2591,40 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // Oversized command, transfer-start, and chunk-batch
+        // bodies are refused the same way, before any
+        // verification of the (absent) signed material.
+        for (path, limit) in [
+            ("/v1/commands", SIGNED_ENVELOPE_BODY_LIMIT),
+            ("/v1/transfers", SIGNED_ENVELOPE_BODY_LIMIT),
+            ("/v1/transfers/transfer-1/chunks", TRANSFER_BATCH_BODY_LIMIT),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from("x".repeat(limit + 1)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        // A legitimate-size command body still reaches the
+        // handler (malformed signed material, not a size
+        // refusal).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/commands")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         // A legitimate-size create body still reaches the
         // handler (unauthorized without a bearer token, not a
         // size refusal).
