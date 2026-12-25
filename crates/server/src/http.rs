@@ -248,6 +248,117 @@ fn log_command_timing(
 }
 
 #[allow(clippy::too_many_lines)]
+/// Drain one registered stream relay into the captured
+/// response shape the command route still returns (#68
+/// interim): chunks assemble per stream in offset order
+/// (the relay already deduped by offset), and the final
+/// event completes with its exit/timeout state and audit
+/// report. An incomplete final appends an explicit marker
+/// naming the received and total byte counts instead of
+/// silently presenting partial output as whole. Returns
+/// `None` when the relay closes without a final event.
+/// Incremental chunked-HTTP relay to the client replaces
+/// this assembly in the #68 remainder.
+async fn collect_stream(
+    mut events: tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
+) -> Option<(
+    musecutor_protocol::channel::CommandResponse,
+    musecutor_protocol::channel::AuditReport,
+)> {
+    use musecutor_protocol::stream::OutputStream;
+
+    use crate::pending_streams::StreamEvent;
+
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr: Vec<u8> = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            StreamEvent::Chunk(chunk) => {
+                let Ok(bytes) = chunk.data_bytes() else {
+                    continue;
+                };
+                match chunk.stream {
+                    OutputStream::Stdout => stdout.extend_from_slice(&bytes),
+                    OutputStream::Stderr => stderr.extend_from_slice(&bytes),
+                }
+            }
+            StreamEvent::Final {
+                stream_final,
+                audit,
+                complete,
+            } => {
+                let mut stderr_text = String::from_utf8_lossy(&stderr).into_owned();
+                if !complete {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        stderr_text,
+                        "[musecutor: streamed output incomplete: received {} of {} stdout bytes and {} of {} stderr bytes]",
+                        stdout.len(),
+                        stream_final.stdout_bytes,
+                        stderr.len(),
+                        stream_final.stderr_bytes,
+                    );
+                }
+                return Some((
+                    musecutor_protocol::channel::CommandResponse {
+                        jti: audit.jti.clone(),
+                        exit_code: stream_final.exit_code,
+                        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                        stderr: stderr_text,
+                        timed_out: stream_final.timed_out,
+                    },
+                    audit,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Wait for whichever completion the executor sends (#68):
+/// a captured result, or streamed chunks plus a final frame
+/// assembled by [`collect_stream`]. One 130-second deadline
+/// covers both waits; `None` on expiry or when both queues
+/// close without completing.
+async fn wait_completion(
+    receiver: Option<
+        std::sync::mpsc::Receiver<(
+            musecutor_protocol::channel::CommandResponse,
+            musecutor_protocol::channel::AuditReport,
+        )>,
+    >,
+    stream_events: Option<tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>>,
+) -> Option<(
+    musecutor_protocol::channel::CommandResponse,
+    musecutor_protocol::channel::AuditReport,
+)> {
+    let result_wait = async move {
+        match receiver {
+            Some(receiver) => tokio::task::spawn_blocking(move || {
+                receiver.recv_timeout(std::time::Duration::from_secs(130))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok),
+            None => None,
+        }
+    };
+    let stream_wait = async move {
+        match stream_events {
+            Some(events) => collect_stream(events).await,
+            None => None,
+        }
+    };
+    tokio::pin!(result_wait);
+    tokio::pin!(stream_wait);
+    tokio::select! {
+        result = &mut result_wait => result,
+        streamed = &mut stream_wait => streamed,
+        () = tokio::time::sleep(std::time::Duration::from_secs(130)) => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
     let started = Instant::now();
     let Some(issuer) = &state.issuer else {
@@ -309,6 +420,13 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Ok(mut pending) => Some(pending.register(&command_id)),
         Err(_) => None,
     };
+    // Register the stream relay before dispatch too (#68):
+    // a streaming executor's chunks and final frame complete
+    // this route exactly like a captured result, and chunk
+    // acknowledgements flow from the channel handler. The
+    // captured-result waiter stays for executors and the
+    // root helper that still answer with a whole result.
+    let stream_events = state.pending_streams.register(&command_id);
     let frame = musecutor_protocol::channel::ChannelFrame::Dispatch {
         command_id: command_id.clone(),
         request: Box::new(forward),
@@ -329,20 +447,16 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     };
     if dispatched {
         let dispatch_started = Instant::now();
-        if let Some(receiver) = receiver {
-            let waited = tokio::task::spawn_blocking(move || {
-                receiver.recv_timeout(std::time::Duration::from_secs(130))
-            })
-            .await;
-            if let Ok(Ok((response, audit))) = waited {
-                log_command_timing("completed", timing, dispatch_started.elapsed(), started);
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({"response": response, "audit": audit})),
-                )
-                    .into_response();
-            }
+        let completed = wait_completion(receiver, stream_events).await;
+        if let Some((response, audit)) = completed {
+            log_command_timing("completed", timing, dispatch_started.elapsed(), started);
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({"response": response, "audit": audit})),
+            )
+                .into_response();
         }
+        state.pending_streams.cancel(&command_id);
         log_command_timing(
             "accepted_no_result",
             timing,
@@ -364,6 +478,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     if let Ok(mut pending) = state.pending_results.lock() {
         pending.cancel(&command_id);
     }
+    state.pending_streams.cancel(&command_id);
     log_command_timing("executor_offline", timing, Duration::ZERO, started);
     // Executor offline: fail fast, no stale queue.
     (
@@ -1193,6 +1308,94 @@ pub(crate) mod tests {
             events.recv().await,
             Some(crate::pending_streams::StreamEvent::Final { complete: true, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn collect_stream_assembles_chunks_and_marks_incomplete() {
+        use musecutor_protocol::channel::AuditReport;
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        use crate::pending_streams::StreamEvent;
+
+        let audit = || AuditReport {
+            jti: "j".to_owned(),
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            purpose: "Test.".to_owned(),
+            command: "true".to_owned(),
+            at: 0,
+        };
+        let final_frame = |stdout_bytes, stderr_bytes| StreamFinal {
+            exit_code: Some(3),
+            timed_out: false,
+            cancelled: false,
+            stdout_bytes,
+            stderr_bytes,
+            stdout_sha384_hex: "ab".to_owned(),
+            stderr_sha384_hex: "cd".to_owned(),
+        };
+        // Complete stream: chunks assemble per stream, final
+        // exit state and audit carry through.
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamEvent::Chunk(StreamChunk::new(
+            OutputStream::Stdout,
+            0,
+            b"hel",
+        )))
+        .await
+        .unwrap();
+        tx.send(StreamEvent::Chunk(StreamChunk::new(
+            OutputStream::Stderr,
+            0,
+            b"err",
+        )))
+        .await
+        .unwrap();
+        tx.send(StreamEvent::Chunk(StreamChunk::new(
+            OutputStream::Stdout,
+            3,
+            b"lo",
+        )))
+        .await
+        .unwrap();
+        tx.send(StreamEvent::Final {
+            stream_final: final_frame(5, 3),
+            audit: audit(),
+            complete: true,
+        })
+        .await
+        .unwrap();
+        let (response, report) = super::collect_stream(rx).await.expect("final completes");
+        assert_eq!(response.stdout, "hello");
+        assert_eq!(response.stderr, "err");
+        assert_eq!(response.exit_code, Some(3));
+        assert_eq!(report.jti, "j");
+        // Incomplete final: partial output is marked with the
+        // received and total counts, never presented as whole.
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamEvent::Chunk(StreamChunk::new(
+            OutputStream::Stdout,
+            0,
+            b"hel",
+        )))
+        .await
+        .unwrap();
+        tx.send(StreamEvent::Final {
+            stream_final: final_frame(5, 0),
+            audit: audit(),
+            complete: false,
+        })
+        .await
+        .unwrap();
+        let (response, _) = super::collect_stream(rx).await.expect("final completes");
+        assert_eq!(response.stdout, "hel");
+        assert!(response.stderr.contains("streamed output incomplete"));
+        assert!(response.stderr.contains("3 of 5 stdout bytes"));
+        // Relay closing without a final completes nothing.
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        drop(tx);
+        assert!(super::collect_stream(rx).await.is_none());
     }
 
     #[tokio::test]
