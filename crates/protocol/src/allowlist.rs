@@ -34,12 +34,41 @@ impl ExecutorAllowlist {
             if machine.is_empty() || user.is_empty() || user.contains('/') {
                 return Err(entry.trim().to_owned());
             }
+            // Fail closed on an entry naming no key at all:
+            // silently dropping it would start the coordinator
+            // with an instance the operator believes is pinned
+            // but that can never connect, hiding the typo.
+            let mut entry_keys: Vec<[u8; 32]> = Vec::new();
             for hex in list.split(',').filter(|h| !h.trim().is_empty()) {
                 let key = parse_hex_key(hex.trim()).ok_or_else(|| hex.trim().to_owned())?;
-                keys.entry((machine.to_owned(), user.to_owned()))
-                    .or_default()
-                    .push(key);
+                // One static key names one instance. The same
+                // key pinned twice for this instance is a
+                // config typo, and the same key pinned for a
+                // second instance would let that instance's
+                // executor authenticate as either identity,
+                // breaking per-instance separation; both fail
+                // startup instead of being silently accepted.
+                // Distinct keys for one instance stay allowed:
+                // that is rotation overlap.
+                let pinned_elsewhere = keys.iter().any(|(identity, pinned)| {
+                    pinned.contains(&key) && identity != &(machine.to_owned(), user.to_owned())
+                });
+                if entry_keys.contains(&key)
+                    || keys
+                        .get(&(machine.to_owned(), user.to_owned()))
+                        .is_some_and(|pinned| pinned.contains(&key))
+                    || pinned_elsewhere
+                {
+                    return Err(entry.trim().to_owned());
+                }
+                entry_keys.push(key);
             }
+            if entry_keys.is_empty() {
+                return Err(entry.trim().to_owned());
+            }
+            keys.entry((machine.to_owned(), user.to_owned()))
+                .or_default()
+                .extend(entry_keys);
         }
         Ok(Self { keys })
     }
@@ -81,17 +110,37 @@ mod tests {
     fn parse_and_check() {
         let key = "ab".repeat(32);
         let other = "cd".repeat(32);
+        let bob_key = "ef".repeat(32);
+        let host_b_key = "12".repeat(32);
         let list = ExecutorAllowlist::parse(&format!(
-            "host-a/alice={key},{other};host-a/bob={other};host-b/alice={other}"
+            "host-a/alice={key},{other};host-a/bob={bob_key};host-b/alice={host_b_key}"
         ))
         .unwrap();
         assert!(list.allows("host-a", "alice", &[0xab; 32]));
         assert!(list.allows("host-a", "alice", &[0xcd; 32]));
         // Same machine, different user instance: distinct pin.
+        assert!(list.allows("host-a", "bob", &[0xef; 32]));
         assert!(!list.allows("host-a", "bob", &[0xab; 32]));
         assert!(!list.allows("host-b", "alice", &[0xab; 32]));
         assert!(!list.allows("nope", "alice", &[0xab; 32]));
         assert!(ExecutorAllowlist::parse("host-a/alice=xyz").is_err());
+        // An entry naming no key fails closed instead of
+        // silently pinning nothing for that instance.
+        assert!(ExecutorAllowlist::parse("host-a/alice=").is_err());
+        assert!(ExecutorAllowlist::parse("host-a/alice=,,").is_err());
+        assert!(ExecutorAllowlist::parse(&format!("host-a/alice={key};host-a/bob=")).is_err());
+        // The same key twice for one instance is a typo, not
+        // rotation overlap; distinct keys above still parse.
+        assert!(ExecutorAllowlist::parse(&format!("host-a/alice={key},{key}")).is_err());
+        assert!(
+            ExecutorAllowlist::parse(&format!("host-a/alice={key};host-a/alice={key}")).is_err()
+        );
+        // One static key pinned for two instances would let
+        // either executor authenticate as both identities.
+        assert!(ExecutorAllowlist::parse(&format!("host-a/alice={key};host-a/bob={key}")).is_err());
+        assert!(
+            ExecutorAllowlist::parse(&format!("host-a/alice={key};host-b/alice={key}")).is_err()
+        );
         assert!(ExecutorAllowlist::parse("host-a").is_err());
         // Machine-only identity is no longer accepted.
         assert!(ExecutorAllowlist::parse(&format!("host-a={key}")).is_err());
