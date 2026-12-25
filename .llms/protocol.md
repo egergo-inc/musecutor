@@ -182,17 +182,17 @@
   - Implemented behaviour: signed manifest types, signing, and verification in `musecutor_protocol::transfer`
   - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`
   - Implemented behaviour: transfer channel frame types (start, chunk, acknowledgement, trailer, abort) in `musecutor_protocol::channel` with payloads in `musecutor_protocol::transfer`
-  - Implemented behaviour: executor upload channel dispatch verifies and admits a start, acknowledges chunk offsets, lands on a matching trailer, and aborts terminal failures
+  - Implemented behaviour: executor transfer channel dispatch verifies and admits a start, acknowledges upload chunk offsets, lands uploads on a matching trailer, streams download chunks and trailer, tracks download acknowledgements, and aborts terminal failures
   - Implemented behaviour: coordinator pending-transfer relay registry and channel-handler wiring acknowledge download chunks by byte offset and relay upload acknowledgements, trailers, and aborts toward the client
   - Implemented behaviour: client download preparation dual-signs the download manifest and receives chunks into a destination-directory temp file, deduping by byte offset and verifying the trailer size and whole-file SHA-384 before the atomic landing
-  - Intended behaviour: transfer routes, download channel wiring, and client transport are not implemented yet
+  - Intended behaviour: transfer routes and client transport are not implemented yet
   - Authentication is one signed manifest, not per-chunk signatures (decided Dec 24, recorded on #58)
   - Manifest is dual-signed by the ephemeral session private keys; both signatures are required, combination rule is AND
   - Manifest payload contains transfer ID, direction, machine, user, path, and one-sentence purpose
   - Upload manifest additionally contains total size and whole-file SHA-384, both required
   - Upload manifest may contain permission mode; absent mode means the executor umask decides
   - Upload manifest overwrite flag is explicit; absent means false and an existing file is refused
-  - Download manifest contains no size, SHA-384, or mode, and overwrite is false; size and hash are executor-side facts reported in the intended download trailer
+  - Download manifest contains no size, SHA-384, or mode, and overwrite is false; size and hash are executor-side facts reported in the download trailer
   - Direction serializes as `upload` or `download`
   - Transfer ID is unpadded base64url for at least 16 random bytes, client-generated; resume is by transfer ID plus offset
   - Path is one absolute path to a single regular file; relative paths, the root directory, trailing slash, and NUL are rejected
@@ -206,7 +206,7 @@
   - Both signature halves are always evaluated, even when the first fails
   - File transfer as root is refused in v1, including a validly signed root manifest
   - Implemented behaviour: executor verifies JWT, session-key binding, and manifest before opening an upload; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
-  - Intended behaviour: coordinator registry verification on the transfer route and download dispatch
+  - Intended behaviour: coordinator registry verification on the transfer route
   - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, and mandatory purpose
   - Transfer start frame carries the capability token, the dual-signed manifest, and the session public keys, exactly as a command dispatch does; the coordinator is a courier, never an authority on scope
   - Transfer chunk frames carry only transfer ID, byte offset, and unpadded base64url data; authentication is the signed manifest, and the offset is the dedup and resume key

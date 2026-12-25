@@ -1,30 +1,42 @@
-//! Executor upload-transfer channel dispatch (issues #58/#181).
+//! Executor file-transfer channel dispatch (issues #58/#181).
 //!
 //! The dial-out loop feeds `TransferStart`, `TransferChunk`,
-//! `TransferComplete`, and `TransferAbort` frames here. Uploads
-//! are verified and admitted before anything opens, chunks are
-//! acknowledged by next expected offset (accepted, duplicate,
-//! and gap alike), completion lands the file through the upload
-//! receiver, and every terminal outcome appends its audit
-//! record. Download starts are refused as policy until the
-//! download channel wiring lands; no download file opens here.
+//! `TransferAck`, `TransferComplete`, and `TransferAbort`
+//! frames here. Uploads are verified and admitted before
+//! anything opens, chunks are acknowledged by next expected
+//! offset (accepted, duplicate, and gap alike), completion
+//! lands the file through the upload receiver, and every
+//! terminal outcome appends its audit record. Downloads are
+//! verified and admitted the same way, then stream from the
+//! download sender in one task per transfer through the
+//! dial-out loop's bounded frame queue, ending with the
+//! size/SHA-384 trailer; acknowledgements advance the
+//! recorded received offset, and an abort cancels the task.
 //!
-//! Active uploads live across channel reconnects in the
+//! Active transfers live across channel reconnects in the
 //! dial-out loop, so a repeated start for the same verified
-//! manifest after a drop answers with the received offset
-//! instead of double-admitting or re-auditing the transfer.
+//! manifest after a drop resumes instead of double-admitting
+//! or re-auditing: an upload answers with the received
+//! offset, a download keeps streaming into the frame queue
+//! that outlives the connection. Resuming a download from
+//! the acknowledged offset after its task has ended is the
+//! coordinator/client resume wiring remainder (#58/#181).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::channel::ChannelFrame;
 use musecutor_protocol::jws::IssuerVerifyingKey;
 use musecutor_protocol::transfer::{
-    TransferAbortReason, TransferAck, TransferChunk, TransferDirection, TransferRequest,
-    TransferTrailer,
+    TransferAbortReason, TransferAck, TransferChunk, TransferDirection, TransferManifest,
+    TransferRequest, TransferTrailer,
 };
 
 use crate::transfer_policy::{TransferPermit, TransferPolicy};
 use crate::transfer_receiver::{UploadChunkOutcome, UploadError, UploadReceiver};
+use crate::transfer_sender::{DownloadError, DownloadSender};
 use crate::{Policy, PreparedTransfer};
 
 struct ActiveUpload {
@@ -35,11 +47,34 @@ struct ActiveUpload {
     _permit: TransferPermit,
 }
 
-/// Upload transfers currently open on this executor instance,
-/// by transfer ID.
+/// Why a download task should stop, and whether it should
+/// still queue an abort frame: an inbound abort is answered
+/// with silence, a locally detected protocol violation with
+/// the abort frame the caller already returns.
+#[derive(Clone, Copy)]
+struct DownloadCancel {
+    reason: TransferAbortReason,
+    report: bool,
+}
+
+struct ActiveDownload {
+    manifest: TransferManifest,
+    cancel: tokio::sync::watch::Sender<Option<DownloadCancel>>,
+    sent: Arc<AtomicU64>,
+    acknowledged: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum ActiveTransfer {
+    Upload(Box<ActiveUpload>),
+    Download(ActiveDownload),
+}
+
+/// Transfers currently open on this executor instance, by
+/// transfer ID.
 #[derive(Default)]
-pub struct UploadTransfers {
-    active: HashMap<String, ActiveUpload>,
+pub struct Transfers {
+    active: HashMap<String, ActiveTransfer>,
 }
 
 fn ack(transfer_id: &str, next_offset: u64) -> ChannelFrame {
@@ -68,29 +103,197 @@ fn upload_reason(error: UploadError) -> TransferAbortReason {
     }
 }
 
+fn download_reason(error: &DownloadError) -> TransferAbortReason {
+    match error {
+        DownloadError::ChangedDuringRead => TransferAbortReason::ChangedWhileReading,
+        DownloadError::Io(_) => TransferAbortReason::Io,
+        DownloadError::Symlink
+        | DownloadError::NotRegularFile
+        | DownloadError::OffsetBeyondEnd
+        | DownloadError::Incomplete => TransferAbortReason::Policy,
+    }
+}
+
 fn record_outcome(audit_log: &std::path::Path, entry: &crate::AuditTransferOutcome) {
     if crate::append_audit_transfer_outcome(audit_log, entry).is_err() {
         eprintln!("transfer outcome audit append failed; start entry remains the record");
     }
 }
 
-impl UploadTransfers {
-    /// Transfers currently holding an open receiver.
-    #[must_use]
-    pub fn active_count(&self) -> usize {
+/// Trailer for a finished download: the sender reports the
+/// whole-file SHA-384 as hex, the wire trailer carries
+/// unpadded base64url like every other transfer hash.
+fn download_trailer(
+    transfer_id: &str,
+    trailer: &crate::transfer_sender::DownloadTrailer,
+) -> Option<TransferTrailer> {
+    let bytes = (0..trailer.sha384_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(trailer.sha384_hex.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Some(TransferTrailer {
+        transfer_id: transfer_id.to_owned(),
+        size: trailer.size,
+        sha384: Base64UrlUnpadded::encode_string(&bytes),
+    })
+}
+
+/// Cancellation value from the watch channel, defaulting to
+/// an unreported cancellation when the sender dropped
+/// without setting one.
+fn cancel_value(
+    cancel_rx: &tokio::sync::watch::Receiver<Option<DownloadCancel>>,
+) -> DownloadCancel {
+    (*cancel_rx.borrow()).unwrap_or(DownloadCancel {
+        reason: TransferAbortReason::Cancelled,
+        report: false,
+    })
+}
+
+/// Stream one admitted download to completion, abort, or
+/// cancellation. Chunks and the trailer go through the
+/// bounded frame queue, so a slow or dropped channel parks
+/// this task instead of buffering the file; the permit is
+/// held until the task ends, whatever the outcome.
+#[allow(clippy::too_many_arguments)]
+async fn run_download(
+    prepared: PreparedTransfer,
+    mut sender: DownloadSender,
+    permit: TransferPermit,
+    audit_log: std::path::PathBuf,
+    frame_tx: tokio::sync::mpsc::Sender<ChannelFrame>,
+    mut cancel_rx: tokio::sync::watch::Receiver<Option<DownloadCancel>>,
+    sent: Arc<AtomicU64>,
+    now: i64,
+) {
+    let transfer_id = prepared.manifest.transfer_id.clone();
+    let mut sent_offset = 0_u64;
+    let outcome: Result<TransferTrailer, (TransferAbortReason, bool)> = async {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let cancel = cancel_value(&cancel_rx);
+                    return Err((cancel.reason, cancel.report));
+                }
+                chunk = sender.next_chunk() => chunk,
+            };
+            let chunk = match chunk {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => return Err((download_reason(&error), true)),
+            };
+            let next_offset = chunk.offset + u64::try_from(chunk.data.len()).unwrap_or(u64::MAX);
+            if permit.check_streamed(next_offset).is_err() {
+                return Err((TransferAbortReason::Policy, true));
+            }
+            let frame = ChannelFrame::TransferChunk {
+                chunk: TransferChunk::new(transfer_id.clone(), chunk.offset, &chunk.data),
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let cancel = cancel_value(&cancel_rx);
+                    return Err((cancel.reason, cancel.report));
+                }
+                sent_frame = frame_tx.send(frame) => {
+                    if sent_frame.is_err() {
+                        return Err((TransferAbortReason::Io, false));
+                    }
+                }
+            }
+            sent_offset = next_offset;
+            sent.store(sent_offset, Ordering::Relaxed);
+        }
+        let trailer = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                let cancel = cancel_value(&cancel_rx);
+                return Err((cancel.reason, cancel.report));
+            }
+            trailer = sender.finish() => trailer,
+        };
+        match trailer {
+            Ok(trailer) => {
+                download_trailer(&transfer_id, &trailer).ok_or((TransferAbortReason::Io, true))
+            }
+            Err(error) => Err((download_reason(&error), true)),
+        }
+    }
+    .await;
+    match outcome {
+        Ok(trailer) => {
+            let frame = ChannelFrame::TransferComplete {
+                trailer: trailer.clone(),
+            };
+            // The trailer send races cancellation like the
+            // chunk sends: a trailer parked behind a full
+            // queue must not queue after an inbound abort.
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let cancel = cancel_value(&cancel_rx);
+                    record_outcome(
+                        &audit_log,
+                        &prepared.abort_entry(now, cancel.reason, sent_offset),
+                    );
+                    if cancel.report {
+                        let _ = frame_tx.send(abort(&transfer_id, cancel.reason)).await;
+                    }
+                }
+                sent_frame = frame_tx.send(frame) => {
+                    if sent_frame.is_ok() {
+                        if let Ok(entry) = prepared.completion_entry(now, &trailer) {
+                            record_outcome(&audit_log, &entry);
+                        }
+                    } else {
+                        record_outcome(
+                            &audit_log,
+                            &prepared.abort_entry(now, TransferAbortReason::Io, sent_offset),
+                        );
+                    }
+                }
+            }
+        }
+        Err((reason, report)) => {
+            record_outcome(&audit_log, &prepared.abort_entry(now, reason, sent_offset));
+            if report {
+                let _ = frame_tx.send(abort(&transfer_id, reason)).await;
+            }
+        }
+    }
+    drop(permit);
+}
+
+impl Transfers {
+    /// Transfers currently holding an open receiver or a
+    /// running download task. Finished downloads are pruned.
+    pub fn active_count(&mut self) -> usize {
+        self.prune_finished();
         self.active.len()
+    }
+
+    fn prune_finished(&mut self) {
+        self.active.retain(|_, active| match active {
+            ActiveTransfer::Upload(_) => true,
+            ActiveTransfer::Download(download) => !download.task.is_finished(),
+        });
     }
 
     /// Handle one `TransferStart`: verify, admit against the
     /// explicit local limits, append the audit start entry,
-    /// then open the upload receiver and acknowledge the
-    /// received offset (non-zero when a retained temp file
-    /// resumes). Refusals answer `TransferAbort` naming only
-    /// the failure class; a refused start opens nothing and
-    /// writes no audit entry. A repeated start for an active
-    /// transfer with the identical verified manifest is the
-    /// reconnect-resume path and acknowledges the current
-    /// offset without a second admission or audit entry.
+    /// then open the upload receiver or download sender. An
+    /// upload answers with the received offset (non-zero when
+    /// a retained temp file resumes); a download answers
+    /// with no frame and streams chunks plus trailer through
+    /// `frame_tx` from its own task. Refusals answer
+    /// `TransferAbort` naming only the failure class; a
+    /// refused start opens nothing and writes no audit entry
+    /// before the start append. A repeated start for an
+    /// active transfer with the identical verified manifest
+    /// is the reconnect-resume path: an upload acknowledges
+    /// the current offset, a download keeps streaming, and
+    /// neither double-admits nor re-audits.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_start(
         &mut self,
@@ -99,8 +302,10 @@ impl UploadTransfers {
         audit_log: &std::path::Path,
         limits: Option<&TransferPolicy>,
         request: &TransferRequest,
+        frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
         now: i64,
-    ) -> ChannelFrame {
+    ) -> Option<ChannelFrame> {
+        self.prune_finished();
         let transfer_id = request.signed_manifest.manifest.transfer_id.clone();
         let Ok(prepared) = crate::prepare_transfer(
             policy,
@@ -111,63 +316,169 @@ impl UploadTransfers {
             &request.signed_manifest,
             now,
         ) else {
-            return abort(&transfer_id, TransferAbortReason::Policy);
+            return Some(abort(&transfer_id, TransferAbortReason::Policy));
         };
-        if prepared.manifest.direction != TransferDirection::Upload {
-            return abort(&transfer_id, TransferAbortReason::Policy);
-        }
         if let Some(active) = self.active.get(&transfer_id) {
-            return if active.prepared.manifest == prepared.manifest {
-                ack(&transfer_id, active.receiver.received())
-            } else {
-                abort(&transfer_id, TransferAbortReason::Policy)
+            return match active {
+                ActiveTransfer::Upload(upload) if upload.prepared.manifest == prepared.manifest => {
+                    Some(ack(&transfer_id, upload.receiver.received()))
+                }
+                ActiveTransfer::Download(download) if download.manifest == prepared.manifest => {
+                    None
+                }
+                _ => Some(abort(&transfer_id, TransferAbortReason::Policy)),
             };
         }
         let Some(limits) = limits else {
-            return abort(&transfer_id, TransferAbortReason::Policy);
+            return Some(abort(&transfer_id, TransferAbortReason::Policy));
         };
         let Ok(permit) = limits.admit(&prepared.manifest) else {
-            return abort(&transfer_id, TransferAbortReason::Policy);
+            return Some(abort(&transfer_id, TransferAbortReason::Policy));
         };
         if crate::append_audit(audit_log, &prepared.entry).is_err() {
-            return abort(&transfer_id, TransferAbortReason::Io);
+            return Some(abort(&transfer_id, TransferAbortReason::Io));
         }
-        let receiver = match UploadReceiver::open(&prepared.manifest).await {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                let reason = upload_reason(error);
-                record_outcome(audit_log, &prepared.abort_entry(now, reason, 0));
-                return abort(&transfer_id, reason);
+        match prepared.manifest.direction {
+            TransferDirection::Upload => {
+                let receiver = match UploadReceiver::open(&prepared.manifest).await {
+                    Ok(receiver) => receiver,
+                    Err(error) => {
+                        let reason = upload_reason(error);
+                        record_outcome(audit_log, &prepared.abort_entry(now, reason, 0));
+                        return Some(abort(&transfer_id, reason));
+                    }
+                };
+                let next_offset = receiver.received();
+                self.active.insert(
+                    transfer_id.clone(),
+                    ActiveTransfer::Upload(Box::new(ActiveUpload {
+                        prepared,
+                        receiver,
+                        _permit: permit,
+                    })),
+                );
+                Some(ack(&transfer_id, next_offset))
             }
-        };
-        let next_offset = receiver.received();
+            TransferDirection::Download => {
+                self.start_download(prepared, permit, audit_log, frame_tx, now)
+                    .await
+            }
+        }
+    }
+
+    /// Open one admitted download and spawn its streaming
+    /// task. Answers an abort frame on open or cap refusal,
+    /// no frame once streaming.
+    async fn start_download(
+        &mut self,
+        prepared: PreparedTransfer,
+        permit: TransferPermit,
+        audit_log: &std::path::Path,
+        frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+        now: i64,
+    ) -> Option<ChannelFrame> {
+        let transfer_id = prepared.manifest.transfer_id.clone();
+        let sender =
+            match DownloadSender::open(std::path::Path::new(&prepared.manifest.path), 0).await {
+                Ok(sender) => sender,
+                Err(error) => {
+                    let reason = download_reason(&error);
+                    record_outcome(audit_log, &prepared.abort_entry(now, reason, 0));
+                    return Some(abort(&transfer_id, reason));
+                }
+            };
+        // The manifest declares no size, so the cap is
+        // checked against the opened file before any
+        // byte streams; the task re-checks per chunk.
+        if permit.check_streamed(sender.size()).is_err() {
+            record_outcome(
+                audit_log,
+                &prepared.abort_entry(now, TransferAbortReason::Policy, 0),
+            );
+            return Some(abort(&transfer_id, TransferAbortReason::Policy));
+        }
+        let manifest = prepared.manifest.clone();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
+        let sent = Arc::new(AtomicU64::new(0));
+        let acknowledged = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(run_download(
+            prepared,
+            sender,
+            permit,
+            audit_log.to_owned(),
+            frame_tx.clone(),
+            cancel_rx,
+            Arc::clone(&sent),
+            now,
+        ));
         self.active.insert(
-            transfer_id.clone(),
-            ActiveUpload {
-                prepared,
-                receiver,
-                _permit: permit,
-            },
+            transfer_id,
+            ActiveTransfer::Download(ActiveDownload {
+                manifest,
+                cancel: cancel_tx,
+                sent,
+                acknowledged,
+                task,
+            }),
         );
-        ack(&transfer_id, next_offset)
+        None
+    }
+
+    /// Handle one inbound `TransferAck` for a download: the
+    /// acknowledged offset only advances, and never past the
+    /// bytes queued so far. Acknowledgements for uploads and
+    /// unknown transfers are ignored; no frame answers an
+    /// acknowledgement.
+    pub fn handle_ack(&mut self, ack: &TransferAck) {
+        self.prune_finished();
+        if let Some(ActiveTransfer::Download(download)) = self.active.get(&ack.transfer_id) {
+            let sent = download.sent.load(Ordering::Relaxed);
+            if ack.next_offset <= sent {
+                download
+                    .acknowledged
+                    .fetch_max(ack.next_offset, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Acknowledged download offset, when that download is
+    /// still active. Resume wiring reads this after a drop.
+    #[must_use]
+    pub fn acknowledged_offset(&mut self, transfer_id: &str) -> Option<u64> {
+        self.prune_finished();
+        match self.active.get(transfer_id) {
+            Some(ActiveTransfer::Download(download)) => {
+                Some(download.acknowledged.load(Ordering::Relaxed))
+            }
+            _ => None,
+        }
     }
 
     /// Handle one `TransferChunk`: accepted, duplicate, and
     /// gap chunks all answer with the next expected offset
     /// (#181), so the sender resumes from exactly there. A
-    /// malformed or undecodable chunk, or a chunk for an
-    /// unknown transfer, aborts; a malformed chunk on an
-    /// active transfer deletes its temp file and records the
-    /// abort, per the explicit-abort semantics.
+    /// malformed or undecodable chunk, a chunk for an
+    /// unknown transfer, or a chunk naming a download aborts;
+    /// a malformed chunk on an active upload deletes its
+    /// temp file and records the abort, per the
+    /// explicit-abort semantics.
     pub async fn handle_chunk(
         &mut self,
         audit_log: &std::path::Path,
         chunk: &TransferChunk,
         now: i64,
     ) -> ChannelFrame {
+        self.prune_finished();
+        if matches!(
+            self.active.get(&chunk.transfer_id),
+            Some(ActiveTransfer::Download(_))
+        ) {
+            self.cancel_download(&chunk.transfer_id, TransferAbortReason::Policy, false);
+            return abort(&chunk.transfer_id, TransferAbortReason::Policy);
+        }
         let Ok(data) = chunk.data_bytes() else {
             return self
-                .terminate(
+                .terminate_upload(
                     audit_log,
                     &chunk.transfer_id,
                     TransferAbortReason::Policy,
@@ -175,7 +486,7 @@ impl UploadTransfers {
                 )
                 .await;
         };
-        let Some(active) = self.active.get_mut(&chunk.transfer_id) else {
+        let Some(ActiveTransfer::Upload(active)) = self.active.get_mut(&chunk.transfer_id) else {
             return abort(&chunk.transfer_id, TransferAbortReason::Policy);
         };
         match active.receiver.write_chunk(chunk.offset, &data).await {
@@ -188,7 +499,7 @@ impl UploadTransfers {
             ) => ack(&chunk.transfer_id, next_offset),
             Err(error) => {
                 let reason = upload_reason(error);
-                self.terminate(audit_log, &chunk.transfer_id, reason, now)
+                self.terminate_upload(audit_log, &chunk.transfer_id, reason, now)
                     .await
             }
         }
@@ -200,21 +511,30 @@ impl UploadTransfers {
     /// upload answers with the received offset and stays open
     /// for resume; terminal failures abort, delete the temp
     /// file, and record the abort. Success records completion
-    /// and acknowledges the full size.
+    /// and acknowledges the full size. A trailer naming a
+    /// download is a protocol violation and cancels it.
     pub async fn handle_complete(
         &mut self,
         audit_log: &std::path::Path,
         trailer: &TransferTrailer,
         now: i64,
     ) -> ChannelFrame {
-        let Some(active) = self.active.get_mut(&trailer.transfer_id) else {
+        self.prune_finished();
+        if matches!(
+            self.active.get(&trailer.transfer_id),
+            Some(ActiveTransfer::Download(_))
+        ) {
+            self.cancel_download(&trailer.transfer_id, TransferAbortReason::Policy, false);
+            return abort(&trailer.transfer_id, TransferAbortReason::Policy);
+        }
+        let Some(ActiveTransfer::Upload(active)) = self.active.get_mut(&trailer.transfer_id) else {
             return abort(&trailer.transfer_id, TransferAbortReason::Policy);
         };
         let manifest = &active.prepared.manifest;
         if Some(trailer.size) != manifest.size || Some(&trailer.sha384) != manifest.sha384.as_ref()
         {
             return self
-                .terminate(
+                .terminate_upload(
                     audit_log,
                     &trailer.transfer_id,
                     TransferAbortReason::Policy,
@@ -224,7 +544,8 @@ impl UploadTransfers {
         }
         match active.receiver.finish().await {
             Ok(_) => {
-                let Some(active) = self.active.remove(&trailer.transfer_id) else {
+                let Some(ActiveTransfer::Upload(active)) = self.active.remove(&trailer.transfer_id)
+                else {
                     return abort(&trailer.transfer_id, TransferAbortReason::Io);
                 };
                 if let Ok(entry) = active.prepared.completion_entry(now, trailer) {
@@ -235,16 +556,17 @@ impl UploadTransfers {
             Err(UploadError::Incomplete { received, .. }) => ack(&trailer.transfer_id, received),
             Err(error) => {
                 let reason = upload_reason(error);
-                self.terminate(audit_log, &trailer.transfer_id, reason, now)
+                self.terminate_upload(audit_log, &trailer.transfer_id, reason, now)
                     .await
             }
         }
     }
 
-    /// Handle one inbound `TransferAbort`: delete the temp
-    /// file, record the abort with bytes received, and free
-    /// the slot. Unknown transfers are ignored; no frame
-    /// answers an abort.
+    /// Handle one inbound `TransferAbort`: an upload deletes
+    /// its temp file and records the abort with bytes
+    /// received; a download task is cancelled and records
+    /// its own abort with bytes queued. Unknown transfers
+    /// are ignored; no frame answers an abort.
     pub async fn handle_abort(
         &mut self,
         audit_log: &std::path::Path,
@@ -252,22 +574,43 @@ impl UploadTransfers {
         reason: TransferAbortReason,
         now: i64,
     ) {
-        if self.active.contains_key(transfer_id) {
-            let _ = self.terminate(audit_log, transfer_id, reason, now).await;
+        self.prune_finished();
+        match self.active.get(transfer_id) {
+            Some(ActiveTransfer::Upload(_)) => {
+                let _ = self
+                    .terminate_upload(audit_log, transfer_id, reason, now)
+                    .await;
+            }
+            Some(ActiveTransfer::Download(_)) => {
+                self.cancel_download(transfer_id, reason, false);
+            }
+            None => {}
         }
     }
 
-    /// Remove one active transfer terminally: delete its temp
+    fn cancel_download(&mut self, transfer_id: &str, reason: TransferAbortReason, report: bool) {
+        if let Some(ActiveTransfer::Download(download)) = self.active.remove(transfer_id) {
+            let _ = download
+                .cancel
+                .send(Some(DownloadCancel { reason, report }));
+            // The task records the abort outcome and drops the
+            // permit; detaching the handle lets it finish
+            // without the registry holding the slot.
+            drop(download.task);
+        }
+    }
+
+    /// Remove one active upload terminally: delete its temp
     /// file, append the abort audit record, and answer the
     /// abort frame. The permit drops with the entry.
-    async fn terminate(
+    async fn terminate_upload(
         &mut self,
         audit_log: &std::path::Path,
         transfer_id: &str,
         reason: TransferAbortReason,
         now: i64,
     ) -> ChannelFrame {
-        if let Some(active) = self.active.remove(transfer_id) {
+        if let Some(ActiveTransfer::Upload(active)) = self.active.remove(transfer_id) {
             let received = active.receiver.received();
             let _ = active.receiver.abort().await;
             record_outcome(
@@ -383,6 +726,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn upload_dispatch_acks_lands_and_audits() {
         if nix::unistd::getuid().is_root() {
             return;
@@ -398,12 +742,14 @@ mod tests {
         let (request, policy) = make_request(&dir, TransferDirection::Upload);
         let id = request.signed_manifest.manifest.transfer_id.clone();
         let limits = limits();
-        let mut transfers = UploadTransfers::default();
+        let mut transfers = Transfers::default();
+        let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(16);
 
         // No configured limits: refused before audit or open.
         let frame = transfers
-            .handle_start(&policy, &issuer, &audit, None, &request, NOW)
-            .await;
+            .handle_start(&policy, &issuer, &audit, None, &request, &frame_tx, NOW)
+            .await
+            .expect("abort frame");
         assert!(matches!(
             frame,
             ChannelFrame::TransferAbort {
@@ -416,8 +762,17 @@ mod tests {
         // Start acknowledges the resume offset; a gap and a
         // duplicate both answer the expected offset (#181).
         let frame = transfers
-            .handle_start(&policy, &issuer, &audit, Some(&limits), &request, NOW)
-            .await;
+            .handle_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &request,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("ack frame");
         assert_eq!(ack_offset(&frame), 0);
         let gap = TransferChunk::new(id.clone(), 5, &CONTENTS[5..]);
         assert_eq!(
@@ -436,8 +791,17 @@ mod tests {
         // Repeated start (reconnect resume) acks received and
         // writes no second audit entry.
         let frame = transfers
-            .handle_start(&policy, &issuer, &audit, Some(&limits), &request, NOW)
-            .await;
+            .handle_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &request,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("ack frame");
         assert_eq!(ack_offset(&frame), 5);
         assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
 
@@ -471,19 +835,7 @@ mod tests {
             "{logged}"
         );
 
-        // Download starts are policy-refused in this slice and
-        // open nothing; unknown chunks abort.
-        let (download, policy) = make_request(&dir, TransferDirection::Download);
-        let frame = transfers
-            .handle_start(&policy, &issuer, &audit, Some(&limits), &download, NOW)
-            .await;
-        assert!(matches!(
-            frame,
-            ChannelFrame::TransferAbort {
-                reason: TransferAbortReason::Policy,
-                ..
-            }
-        ));
+        // Unknown chunks abort.
         let unknown = TransferChunk::new(id, 0, b"x");
         assert!(matches!(
             transfers.handle_chunk(&audit, &unknown, NOW).await,
@@ -508,10 +860,20 @@ mod tests {
         let (request, policy) = make_request(&dir, TransferDirection::Upload);
         let id = request.signed_manifest.manifest.transfer_id.clone();
         let limits = limits();
-        let mut transfers = UploadTransfers::default();
+        let mut transfers = Transfers::default();
+        let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(16);
         transfers
-            .handle_start(&policy, &issuer, &audit, Some(&limits), &request, NOW)
-            .await;
+            .handle_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &request,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("ack frame");
         let chunk = TransferChunk::new(id.clone(), 0, &CONTENTS[..5]);
         transfers.handle_chunk(&audit, &chunk, NOW).await;
         transfers
@@ -524,6 +886,209 @@ mod tests {
         let logged = std::fs::read_to_string(&audit).unwrap();
         assert!(logged.contains("\"event\":\"transfer_abort\""), "{logged}");
         assert!(logged.contains("\"bytes_transferred\":5"), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn download_dispatch_streams_trailer_and_audits() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-transfer-dispatch-download-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let issuer = issuer().verifying_key();
+        let (request, policy) = make_request(&dir, TransferDirection::Download);
+        let id = request.signed_manifest.manifest.transfer_id.clone();
+        let limits = limits();
+        let mut transfers = Transfers::default();
+        // Capacity 1: the chunk fills the queue and the trailer
+        // parks behind it, so the download task cannot finish
+        // and prune its entry before the acknowledgement
+        // assertions below run.
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
+
+        // No configured limits: refused before audit or open.
+        let frame = transfers
+            .handle_start(&policy, &issuer, &audit, None, &request, &frame_tx, NOW)
+            .await
+            .expect("abort frame");
+        assert!(matches!(
+            frame,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::Policy,
+                ..
+            }
+        ));
+        assert!(!audit.exists());
+
+        // Start answers no frame; chunks and trailer stream
+        // through the frame queue.
+        assert!(
+            transfers
+                .handle_start(
+                    &policy,
+                    &issuer,
+                    &audit,
+                    Some(&limits),
+                    &request,
+                    &frame_tx,
+                    NOW
+                )
+                .await
+                .is_none()
+        );
+        // Repeated start while active neither re-admits nor
+        // re-audits.
+        assert!(
+            transfers
+                .handle_start(
+                    &policy,
+                    &issuer,
+                    &audit,
+                    Some(&limits),
+                    &request,
+                    &frame_tx,
+                    NOW
+                )
+                .await
+                .is_none()
+        );
+        // Acknowledge while the trailer is parked: poll until
+        // the task has queued the chunk (sent offset recorded),
+        // which the parked trailer guarantees happens before
+        // the entry can be pruned.
+        for _ in 0..100 {
+            transfers.handle_ack(&TransferAck {
+                transfer_id: id.clone(),
+                next_offset: u64::try_from(CONTENTS.len()).unwrap(),
+            });
+            if transfers.acknowledged_offset(&id) == Some(u64::try_from(CONTENTS.len()).unwrap()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Acknowledgements never move backwards or past sent.
+        transfers.handle_ack(&TransferAck {
+            transfer_id: id.clone(),
+            next_offset: 0,
+        });
+        transfers.handle_ack(&TransferAck {
+            transfer_id: id.clone(),
+            next_offset: 999,
+        });
+        assert_eq!(
+            transfers.acknowledged_offset(&id),
+            Some(u64::try_from(CONTENTS.len()).unwrap())
+        );
+        let chunk = frame_rx.recv().await.expect("chunk frame");
+        let ChannelFrame::TransferChunk { chunk } = chunk else {
+            panic!("expected transfer chunk, got {chunk:?}");
+        };
+        assert_eq!(chunk.transfer_id, id);
+        assert_eq!(chunk.offset, 0);
+        assert_eq!(chunk.data_bytes().unwrap(), CONTENTS);
+        let complete = frame_rx.recv().await.expect("trailer frame");
+        let ChannelFrame::TransferComplete { trailer } = complete else {
+            panic!("expected transfer complete, got {complete:?}");
+        };
+        assert_eq!(trailer.transfer_id, id);
+        assert_eq!(trailer.size, u64::try_from(CONTENTS.len()).unwrap());
+        assert_eq!(
+            trailer.sha384,
+            Base64UrlUnpadded::encode_string(&Sha384::digest(CONTENTS))
+        );
+        // Completion audit lands after the trailer queues;
+        // poll briefly for the task to finish and prune.
+        for _ in 0..100 {
+            if transfers.active_count() == 0 && limits.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(transfers.active_count(), 0);
+        assert_eq!(limits.active_count(), 0);
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(logged.lines().count(), 2, "{logged}");
+        assert!(
+            logged.contains("\"event\":\"transfer_completion\""),
+            "{logged}"
+        );
+        assert!(logged.contains("\"direction\":\"download\""), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_dispatch_abort_cancels_and_audits() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-transfer-dispatch-download-abort-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let issuer = issuer().verifying_key();
+        let (request, policy) = make_request(&dir, TransferDirection::Download);
+        let id = request.signed_manifest.manifest.transfer_id.clone();
+        let limits = limits();
+        let mut transfers = Transfers::default();
+        // One queue slot: the chunk fills it and the trailer
+        // parks, so the abort lands mid-stream.
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
+        assert!(
+            transfers
+                .handle_start(
+                    &policy,
+                    &issuer,
+                    &audit,
+                    Some(&limits),
+                    &request,
+                    &frame_tx,
+                    NOW
+                )
+                .await
+                .is_none()
+        );
+        // Wait for the chunk to fill the single queue slot;
+        // the trailer then parks behind it. Aborting before
+        // receiving anything makes the outcome deterministic:
+        // receiving the chunk first would free the slot and
+        // let the trailer queue before the abort lands.
+        for _ in 0..100 {
+            if frame_rx.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(frame_rx.len(), 1);
+        transfers
+            .handle_abort(&audit, &id, TransferAbortReason::Cancelled, NOW)
+            .await;
+        assert_eq!(transfers.active_count(), 0);
+        let chunk = frame_rx.recv().await.expect("chunk frame");
+        assert!(matches!(chunk, ChannelFrame::TransferChunk { .. }));
+        // No trailer or abort frame answers an inbound abort;
+        // the task records the abort outcome instead.
+        for _ in 0..100 {
+            if limits.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(limits.active_count(), 0);
+        assert!(frame_rx.try_recv().is_err());
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert!(logged.contains("\"event\":\"transfer_abort\""), "{logged}");
+        assert!(logged.contains("\"bytes_transferred\":15"), "{logged}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
