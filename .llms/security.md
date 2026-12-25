@@ -125,6 +125,7 @@
   - Negative tests cover wrong `jti`, wrong session key, and either hybrid key half swapped
   - Negative tests cover elevate without sudo scope at a plain executor instance and at the helper
   - Negative tests cover nonce replay under the same `jti` and nonce reuse under a different `jti`
+  - Negative tests cover malformed signature encodings (empty, padded, invalid base64url, truncated, extended) on either proof half, swapped halves, and either half transplanted from another session key, all as the same signature error and none burning the nonce (#345)
   - Proof maximum age is 60 seconds plus 60 seconds future clock-skew allowance
 - File-transfer manifest strictness (#58)
   - Every manifest field is inside both signatures, not beside them
@@ -132,6 +133,7 @@
   - A manifest for another machine or user than the session scope is rejected
   - A manifest naming `root` is rejected even when validly signed; the root helper never receives file chunks
   - Either hybrid session-key half swapped is rejected; both halves are always evaluated
+  - Negative tests cover malformed signature encodings (empty, padded, invalid base64url, truncated, extended) on either manifest half, swapped halves, and either half transplanted from another session key over the same manifest, all as the same signature error (#345)
   - Implemented behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename on both the executor upload receiver and the client download receiver, so a tampering coordinator cannot land a wrong file
 - Accepted risk: memory-only executor and helper nonce stores (#203, decided 2026-12-24)
   - Executor and root helper nonce stores are memory-only; a restart forgets seen nonces

@@ -624,6 +624,103 @@ mod tests {
     }
 
     #[test]
+    fn malformed_signature_encodings_on_either_half_are_rejected() {
+        // Mirrors the JWS verifier negatives (#205): every malformed
+        // encoding on either half collapses to the same signature
+        // error, so the response does not reveal which half failed.
+        let key = session().verifying_key();
+        let mut store = MemoryNonceStore::default();
+        for half in [0, 1] {
+            let original = if half == 0 {
+                proof().ed25519_signature
+            } else {
+                proof().ml_dsa_65_signature
+            };
+            let mut truncated = unb64(&original).unwrap();
+            truncated.pop();
+            let mut extended = unb64(&original).unwrap();
+            extended.push(0);
+            for signature in [
+                String::new(),
+                "!!!".to_owned(),
+                format!("{original}="),
+                b64(&truncated),
+                b64(&extended),
+            ] {
+                let mut tampered = proof();
+                if half == 0 {
+                    tampered.ed25519_signature = signature;
+                } else {
+                    tampered.ml_dsa_65_signature = signature;
+                }
+                assert_eq!(
+                    verify_pop(&key, &tampered, BODY, NOW, 300, &mut store),
+                    Err(PopError::Signature),
+                    "half={half}"
+                );
+            }
+        }
+        // None of the refused attempts burned the nonce.
+        assert_eq!(
+            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn swapped_and_transplanted_signature_halves_are_rejected() {
+        let key = session().verifying_key();
+        // Halves swapped between the two fields.
+        let mut swapped = proof();
+        std::mem::swap(
+            &mut swapped.ed25519_signature,
+            &mut swapped.ml_dsa_65_signature,
+        );
+        assert_eq!(
+            verify_pop(
+                &key,
+                &swapped,
+                BODY,
+                NOW,
+                300,
+                &mut MemoryNonceStore::default()
+            ),
+            Err(PopError::Signature)
+        );
+        // One half transplanted from a proof over the identical
+        // payload signed by a different session key: neither half
+        // alone is sufficient, the combination rule is AND.
+        let foreign = sign_pop(
+            &other_session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            BODY,
+            NOW,
+            &[5; 16],
+            "Check host-b uptime before deciding on a reboot.",
+        )
+        .unwrap();
+        let mut ed_transplanted = proof();
+        ed_transplanted.ed25519_signature = foreign.ed25519_signature;
+        let mut ml_transplanted = proof();
+        ml_transplanted.ml_dsa_65_signature = foreign.ml_dsa_65_signature;
+        for tampered in [ed_transplanted, ml_transplanted] {
+            assert_eq!(
+                verify_pop(
+                    &key,
+                    &tampered,
+                    BODY,
+                    NOW,
+                    300,
+                    &mut MemoryNonceStore::default()
+                ),
+                Err(PopError::Signature)
+            );
+        }
+    }
+
+    #[test]
     fn nonce_replay_is_scoped_to_jti() {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
