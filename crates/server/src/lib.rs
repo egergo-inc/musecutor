@@ -1554,9 +1554,6 @@ pub mod client_ip;
 /// Live executor channel registry.
 pub mod channel_registry;
 
-/// Pending command result waiters.
-pub mod pending_results;
-
 /// Pending streamed-command relay queues.
 pub mod pending_streams;
 

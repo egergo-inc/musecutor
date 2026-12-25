@@ -200,7 +200,10 @@ fn recorded_output(bytes: &[u8]) -> (String, bool) {
 }
 
 /// SHA-384 hex of `bytes`, matching the stream final frame.
-fn sha384_hex(bytes: &[u8]) -> String {
+/// Test helper: production hashing is incremental in the
+/// streaming cores.
+#[cfg(test)]
+pub(crate) fn sha384_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha384};
     use std::fmt::Write as _;
     let mut hex = String::new();
@@ -352,10 +355,10 @@ fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorE
 }
 
 /// A command that passed verification and local policy, with its
-/// audit entry built but not yet appended. Shared by the captured
-/// and streaming handlers so both enforce identical checks.
+/// audit entry built but not yet appended. Shared by the tokio
+/// and synchronous streaming handlers so both enforce identical
+/// checks.
 struct PreparedCommand {
-    claims: Claims,
     spec: CommandSpec,
     entry: AuditEntry,
 }
@@ -462,77 +465,7 @@ fn prepare_command(
         &claims.scope.user,
         current_ids(),
     )?;
-    Ok(PreparedCommand {
-        claims,
-        spec,
-        entry,
-    })
-}
-
-/// Handle one forwarded command end to end: verify token and
-/// proof against local policy, append the audit entry (failure
-/// blocks execution), execute, and build the response plus audit
-/// report for the server.
-///
-/// # Errors
-///
-/// Returns [`ExecutorError`] on verification, policy, audit, or
-/// command-spec failure. Nothing executes on error.
-#[allow(clippy::too_many_arguments)]
-pub fn handle_command(
-    policy: &Policy,
-    issuer: &IssuerVerifyingKey,
-    audit_path: &std::path::Path,
-    request: &musecutor_protocol::channel::CommandRequest,
-    now: i64,
-    nonces: &mut dyn NonceStore,
-) -> Result<
-    (
-        musecutor_protocol::channel::CommandResponse,
-        musecutor_protocol::channel::AuditReport,
-    ),
-    ExecutorError,
-> {
-    let prepared = prepare_command(policy, issuer, request, now, nonces)?;
-    append_audit(audit_path, &prepared.entry)?;
-    let output = execute(&prepared.spec)?;
-    // Completion record with output content (#297), like the
-    // streaming handler: failure is logged, not fatal, since
-    // the command already ran under the start entry.
-    let completed_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(prepared.entry.at, |d| {
-            i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
-        });
-    if append_audit_completion(
-        audit_path,
-        &prepared.completion_entry(
-            completed_at,
-            output.exit_code,
-            output.timed_out,
-            false,
-            u64::try_from(output.stdout_raw.len()).unwrap_or(u64::MAX),
-            u64::try_from(output.stderr_raw.len()).unwrap_or(u64::MAX),
-            sha384_hex(&output.stdout_raw),
-            sha384_hex(&output.stderr_raw),
-            &output.stdout_raw,
-            &output.stderr_raw,
-        ),
-    )
-    .is_err()
-    {
-        eprintln!("audit completion append failed; start entry remains the record");
-    }
-    Ok((
-        musecutor_protocol::channel::CommandResponse {
-            jti: prepared.claims.jti.clone(),
-            exit_code: output.exit_code,
-            stdout: output.stdout,
-            stderr: output.stderr,
-            timed_out: output.timed_out,
-        },
-        prepared.audit_report(),
-    ))
+    Ok(PreparedCommand { spec, entry })
 }
 
 /// Spawn the audit-recording tee for one streamed command:
@@ -581,8 +514,8 @@ fn spawn_recording_forwarder(chunks: ChunkSender) -> RecordingForwarder {
 }
 
 /// Handle one forwarded command with streaming output (#68):
-/// the same verification, local policy, execution-identity, and
-/// audit-before-execution rules as [`handle_command`], then the
+/// verification, local policy, execution-identity, and
+/// audit-before-execution, then the
 /// tokio streaming core emits offset-tagged chunks into the
 /// caller's bounded queue and this returns the final frame plus
 /// audit report. After execution a completion record with the
@@ -1838,13 +1771,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn captured_handler_records_binary_output_in_audit() {
+    #[tokio::test]
+    async fn streaming_handler_records_binary_output_in_audit() {
         use base64ct::Encoding as _;
 
-        // Binary stdout/stderr through the captured path: the
-        // completion record holds the exact bytes, where the
-        // response strings are lossy.
+        // Binary stdout/stderr through the streaming handler:
+        // the completion record holds the exact bytes.
         let (me, mut request) = streaming_request();
         let command = serde_json::json!({
             "argv": ["sh", "-c", "printf '\\377\\376out'; printf '\\001err' >&2"],
@@ -1861,25 +1793,34 @@ mod tests {
             &body,
             NOW,
             &[43; 16],
-            "Capture binary output.",
+            "Stream binary output.",
         )
         .unwrap();
         request.command = command;
         let mut instance = policy(false);
         instance.user = Some(me);
-        let audit_path =
-            std::env::temp_dir().join(format!("musecutor-captured-handler-{}", std::process::id()));
+        let audit_path = std::env::temp_dir().join(format!(
+            "musecutor-streaming-binary-handler-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&audit_path);
-        let (response, _audit) = handle_command(
+        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (stream_final, _audit) = handle_command_streaming(
             &instance,
             &issuer().verifying_key(),
             &audit_path,
             &request,
             NOW,
-            &mut MemoryNonceStore::default(),
+            &std::sync::Mutex::new(
+                Box::new(MemoryNonceStore::default()) as Box<dyn NonceStore + Send>
+            ),
+            chunk_tx,
+            cancel_rx,
         )
+        .await
         .unwrap();
-        assert_eq!(response.exit_code, Some(0));
+        assert_eq!(stream_final.exit_code, Some(0));
         let logged = std::fs::read_to_string(&audit_path).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines.len(), 2, "{logged}");
@@ -2106,25 +2047,6 @@ pub struct CommandSpec {
     pub timeout_secs: u64,
 }
 
-/// Captured result of a finished command.
-#[derive(Clone, Debug, Serialize)]
-pub struct CommandOutput {
-    /// Exit code, or `None` when killed by a signal or timeout.
-    pub exit_code: Option<i32>,
-    /// Standard output, lossy UTF-8.
-    pub stdout: String,
-    /// Standard error, lossy UTF-8.
-    pub stderr: String,
-    /// Standard output, exact bytes, for the audit record.
-    #[serde(skip)]
-    pub stdout_raw: Vec<u8>,
-    /// Standard error, exact bytes, for the audit record.
-    #[serde(skip)]
-    pub stderr_raw: Vec<u8>,
-    /// Whether the timeout killed the command.
-    pub timed_out: bool,
-}
-
 /// Default command timeout when the caller does not specify one.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Hard cap on command timeout.
@@ -2173,50 +2095,6 @@ pub(crate) fn kill_process_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Drain one ready nonblocking pipe, bounded per round.
-fn drain<R: std::io::Read>(
-    pipe: &mut Option<R>,
-    output: &mut Vec<u8>,
-    events: Option<nix::poll::PollFlags>,
-) {
-    let Some(events) = events else { return };
-    if events.is_empty() {
-        return;
-    }
-    let Some(reader) = pipe.as_mut() else { return };
-    let mut closed = false;
-    // Bounded per round so a flooding stream cannot
-    // starve the other stream or the deadline check.
-    for _ in 0..16 {
-        let mut buffer = [0_u8; 8192];
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                closed = true;
-                break;
-            }
-            Ok(read) => output.extend_from_slice(&buffer[..read]),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => {
-                closed = true;
-                break;
-            }
-        }
-    }
-    if events.contains(nix::poll::PollFlags::POLLHUP) && !closed {
-        // Writer closed; one last nonblocking drain above
-        // already ran, so EOF is next or data is gone.
-        let mut buffer = [0_u8; 8192];
-        match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => closed = true,
-            Ok(read) => output.extend_from_slice(&buffer[..read]),
-        }
-    }
-    if closed {
-        *pipe = None;
-    }
-}
-
 /// Validate `spec` and spawn it as a process-group leader with
 /// piped stdout/stderr, cleared environment, and null stdin.
 pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, ExecutorError> {
@@ -2245,123 +2123,9 @@ pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, E
     command.spawn().map_err(|_| ExecutorError::Unauthorized)
 }
 
-/// Execute a verified command as the current user. Identity was
-/// validated by [`validate_execution_identity`]; this core never
-/// switches uid/gid.
-///
-/// # Errors
-///
-/// Returns [`ExecutorError::Policy`] for an empty argv or a timeout
-/// above the cap, and [`ExecutorError::Unauthorized`] when spawning
-/// fails.
-pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
-    use std::os::fd::{AsFd, AsRawFd};
-    use std::time::{Duration, Instant};
-
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-
-    let mut child = spawn_command(spec)?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    // Drain both pipes from this one thread with poll(2) over
-    // nonblocking fds, as std itself does internally for two
-    // pipes: reading only after exit deadlocks once output
-    // exceeds the pipe buffer, stalling until the timeout kill.
-    for fd in [
-        stdout_pipe.as_ref().map(AsRawFd::as_raw_fd),
-        stderr_pipe.as_ref().map(AsRawFd::as_raw_fd),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(|_| ExecutorError::Unauthorized)?;
-        let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
-        fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|_| ExecutorError::Unauthorized)?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
-    let mut timed_out = false;
-    let mut status = None;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    loop {
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(found) => status = found,
-                Err(_) => return Err(ExecutorError::Unauthorized),
-            }
-            if status.is_none() && Instant::now() >= deadline {
-                timed_out = true;
-                kill_process_group(&mut child);
-                status = Some(child.wait().map_err(|_| ExecutorError::Unauthorized)?);
-            }
-        }
-        if stdout_pipe.is_none() && stderr_pipe.is_none() {
-            if status.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-        let mut poll_fds = Vec::new();
-        if let Some(pipe) = &stdout_pipe {
-            poll_fds.push(PollFd::new(pipe.as_fd(), PollFlags::POLLIN));
-        }
-        if let Some(pipe) = &stderr_pipe {
-            poll_fds.push(PollFd::new(pipe.as_fd(), PollFlags::POLLIN));
-        }
-        // Wake periodically to check exit and the deadline even
-        // when the child is silent.
-        let ready = match poll(&mut poll_fds, PollTimeout::from(10_u16)) {
-            Ok(ready) => ready,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => return Err(ExecutorError::Unauthorized),
-        };
-        let mut revents = poll_fds
-            .iter()
-            .map(|fd| fd.revents().unwrap_or_else(PollFlags::empty));
-        let stdout_ready = stdout_pipe
-            .as_ref()
-            .map(|_| revents.next().unwrap_or_else(PollFlags::empty));
-        let stderr_ready = stderr_pipe
-            .as_ref()
-            .map(|_| revents.next().unwrap_or_else(PollFlags::empty));
-        drop(poll_fds);
-        if ready == 0 {
-            // Child exited and nothing is buffered: any writer
-            // left is a grandchild holding the pipe; do not hang
-            // on it past the command's own lifetime.
-            if status.is_some() {
-                break;
-            }
-            continue;
-        }
-        drain(&mut stdout_pipe, &mut stdout, stdout_ready);
-        drain(&mut stderr_pipe, &mut stderr, stderr_ready);
-    }
-    let status = status.ok_or(ExecutorError::Unauthorized)?;
-    Ok(CommandOutput {
-        exit_code: status.code(),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        stdout_raw: stdout,
-        stderr_raw: stderr,
-        timed_out,
-    })
-}
-
 #[cfg(test)]
-mod execute_tests {
+mod identity_and_audit_tests {
     use super::*;
-
-    fn spec(argv: &[&str]) -> CommandSpec {
-        CommandSpec {
-            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
-            cwd: None,
-            env: Vec::new(),
-            timeout_secs: DEFAULT_TIMEOUT_SECS,
-        }
-    }
 
     #[test]
     fn execution_identity_must_already_match() {
@@ -2384,71 +2148,6 @@ mod execute_tests {
             validate_execution_identity(false, "musecutor-no-such-user", root),
             Err(ExecutorError::Policy)
         );
-    }
-
-    #[test]
-    fn large_output_does_not_deadlock() {
-        // 1 MiB on each stream, far beyond the pipe buffer.
-        let out = execute(&spec(&[
-            "sh",
-            "-c",
-            "head -c 1048576 /dev/zero | tr '\\0' a; head -c 1048576 /dev/zero | tr '\\0' b >&2",
-        ]))
-        .unwrap();
-        assert_eq!(out.exit_code, Some(0));
-        assert!(!out.timed_out);
-        assert_eq!(out.stdout.len(), 1_048_576);
-        assert_eq!(out.stderr.len(), 1_048_576);
-    }
-
-    #[test]
-    fn runs_argv_and_captures_output() {
-        let out = execute(&spec(&["echo", "hello"])).unwrap();
-        assert_eq!(out.exit_code, Some(0));
-        assert_eq!(out.stdout, "hello\n");
-        assert!(!out.timed_out);
-    }
-
-    #[test]
-    fn empty_argv_and_long_timeout_refused() {
-        assert_eq!(execute(&spec(&[])).unwrap_err(), ExecutorError::Policy);
-        let mut long = spec(&["true"]);
-        long.timeout_secs = MAX_TIMEOUT_SECS + 1;
-        assert_eq!(execute(&long).unwrap_err(), ExecutorError::Policy);
-    }
-
-    #[test]
-    fn timeout_kills_whole_process_group() {
-        let pid_file =
-            std::env::temp_dir().join(format!("musecutor-grandchild-{}", std::process::id()));
-        let _ = std::fs::remove_file(&pid_file);
-        let mut slow = spec(&[
-            "sh",
-            "-c",
-            "sleep 30 & echo $! > \"$1\"; wait",
-            "sh",
-            pid_file.to_str().unwrap(),
-        ]);
-        slow.timeout_secs = 1;
-        let out = execute(&slow).unwrap();
-        assert!(out.timed_out);
-        let grandchild: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let _ = std::fs::remove_file(&pid_file);
-        // Grandchild must be gone, not just the direct child.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match nix::sys::signal::kill(nix::unistd::Pid::from_raw(grandchild), None) {
-                Err(nix::errno::Errno::ESRCH) => break,
-                _ if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                other => panic!("grandchild {grandchild} survived timeout kill: {other:?}"),
-            }
-        }
     }
 
     #[test]
@@ -2510,14 +2209,6 @@ mod execute_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn timeout_kills_command() {
-        let mut slow = spec(&["sleep", "5"]);
-        slow.timeout_secs = 1;
-        let out = execute(&slow).unwrap();
-        assert!(out.timed_out);
     }
 }
 

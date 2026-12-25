@@ -4,32 +4,25 @@
 //! to the root helper, which re-verifies both signatures and
 //! proof of possession itself, owns the nonce store and the
 //! authoritative audit log, and executes as root. Messages are
-//! newline-delimited JSON, one request per connection. A
-//! captured execution answers one reply; a streaming execution
-//! (#68) answers zero or more chunk replies in offset order
-//! per stream, then exactly one stream-final reply. Closing
-//! the connection before the final reply is the executor's
-//! cancellation signal to the helper. The request names the
-//! reply shape explicitly so a captured consumer and a
-//! streaming consumer can coexist until the captured path is
-//! deleted (#68 remainder).
+//! newline-delimited JSON, one request per connection. An
+//! execution (#68) answers zero or more chunk replies in
+//! offset order per stream, then exactly one stream-final
+//! reply; streaming is the only output mode. Closing the
+//! connection before the final reply is the executor's
+//! cancellation signal to the helper. The request tag stays
+//! `execute_streaming`, so a helper that predates streaming
+//! refuses it as unknown instead of answering in a shape the
+//! consumer does not expect.
 
 use serde::{Deserialize, Serialize};
 
-use crate::channel::{AuditReport, CommandRequest, CommandResponse};
+use crate::channel::{AuditReport, CommandRequest};
 use crate::stream::{StreamChunk, StreamFinal};
 
 /// Request from executor to root helper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperRequest {
-    /// Execute one elevated command, answering one captured
-    /// `done` reply. Stays until dial-out consumes the
-    /// streaming replies and the captured path is deleted.
-    Execute {
-        /// The forwarded command, verified again by the helper.
-        request: Box<CommandRequest>,
-    },
     /// Execute one elevated command streaming its output:
     /// zero or more `stream_chunk` replies as output is
     /// produced, then exactly one `stream_final` reply.
@@ -47,13 +40,6 @@ pub enum HelperRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperReply {
-    /// Execution finished.
-    Done {
-        /// Execution result.
-        response: CommandResponse,
-        /// Audit report.
-        audit: AuditReport,
-    },
     /// One streamed output chunk of a running elevated
     /// command (#68); the same offset-tagged chunk the
     /// executor forwards on the channel, so no re-chunking
@@ -96,7 +82,7 @@ mod tests {
         assert!(serde_json::from_str::<HelperRequest>(r#"{"type":"nope"}"#).is_err());
         // The streaming request is its own type tag, so a
         // helper that does not know it refuses rather than
-        // answering captured replies to a streaming consumer.
+        // answering in another shape.
         let streaming = serde_json::from_str::<HelperRequest>(
             r#"{"type":"execute_streaming","request":{"token":"t","session_ed25519_public_key":"AA","session_ml_dsa_65_public_key":"AA","proof":{"payload":{"jti":"j","method":"POST","path":"/v1/commands","body_sha384":"AA","iat":0,"nonce":"AA","purpose":"p","elevate":true},"ed25519_signature":"AA","ml_dsa_65_signature":"AA"},"command":{"argv":["true"]}}}"#,
         )

@@ -1,6 +1,6 @@
 //! Streaming command-output frame types (#68, decided 2026-12-24).
 //!
-//! Streaming is the only intended output mode: the executor emits
+//! Streaming is the only output mode: the executor emits
 //! stdout/stderr chunks as produced, each tagged by its command
 //! (the enclosing channel frame), its stream, and its byte offset
 //! within that stream. The offset is the dedup key (#181): a
@@ -9,7 +9,7 @@
 //! from the last acknowledged offset per stream. A final frame
 //! reports exit status, timeout/cancellation state, and total
 //! bytes per stream; audit records those byte counts and the
-//! per-stream SHA-384 of the output, never the output content.
+//! per-stream SHA-384 of the output, not the output content.
 //! Stdout/stderr interleaving is executor arrival order and is
 //! explicitly approximate.
 

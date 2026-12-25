@@ -599,15 +599,15 @@ mod tests {
                 .unwrap()
                 .contains("3 of 5 stdout bytes")
         );
-        // Captured result record completes whole.
+        // A whole-output result record is not part of the
+        // streaming-only relay and is refused as unknown.
         let body = serde_json::json!({
             "type": "result",
             "response": {"jti": "j", "exit_code": 0, "stdout": "ok", "stderr": "", "timed_out": false},
             "audit": audit,
         })
         .to_string();
-        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
-        assert_eq!(value["response"]["stdout"], "ok");
+        assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
         // Gap offset, error record, and truncation all fail.
         let body = chunk_line(OutputStream::Stdout, 5, b"world");
         assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
@@ -727,28 +727,48 @@ mod tests {
     }
 
     #[test]
-    fn plain_relay_result_record_and_exit_mapping() {
-        use musecutor_protocol::stream::{OutputStream, StreamChunk};
+    fn plain_relay_rejection_final_and_exit_mapping() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
         let chunk_line = |stream, offset, data: &[u8]| {
             serde_json::json!({"type": "chunk", "chunk": StreamChunk::new(stream, offset, data)})
                 .to_string()
-                + "\n"
+                + "
+"
         };
-        // Captured result record writes whole streams; missing
-        // exit code (timeout) maps to 1, never success.
-        let body = serde_json::json!({
-            "type": "result",
-            "response": {"exit_code": null, "stdout": "ok\n", "stderr": "bad\n", "timed_out": true},
-            "audit": {},
-        })
-        .to_string();
+        // A rejection streams its marker as a stderr chunk and
+        // ends with a final carrying no exit code; the missing
+        // code maps to 1, never success.
+        let marker = b"[musecutor: executor policy refused the command; not executed]";
+        let body = [
+            chunk_line(OutputStream::Stderr, 0, marker),
+            serde_json::json!({
+                "type": "final",
+                "stream_final": StreamFinal {
+                    exit_code: None,
+                    timed_out: false,
+                    cancelled: false,
+                    stdout_bytes: 0,
+                    stderr_bytes: u64::try_from(marker.len()).unwrap(),
+                    stdout_sha384_hex: "ab".to_owned(),
+                    stderr_sha384_hex: "cd".to_owned(),
+                },
+                "audit": {},
+                "complete": true,
+            })
+            .to_string(),
+        ]
+        .join(
+            "
+",
+        );
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let outcome =
             stream_command_lines_plain(std::io::Cursor::new(body), &mut out, &mut err).unwrap();
-        assert_eq!(out, b"ok\n");
-        assert_eq!(err, b"bad\n");
-        assert!(outcome.timed_out);
+        assert_eq!(out, [] as [u8; 0]);
+        assert_eq!(err, marker);
+        assert_eq!(outcome.exit_code, None);
+        assert!(!outcome.timed_out);
         assert_eq!(process_exit_code(outcome.exit_code), 1);
         assert_eq!(process_exit_code(Some(0)), 0);
         assert_eq!(process_exit_code(Some(42)), 42);
@@ -991,15 +1011,16 @@ pub struct PollOutcome {
 
 /// Assemble one command's NDJSON relay lines incrementally
 /// (#68): chunk records append per stream at their byte
-/// offset as they arrive, the final record completes with
-/// exit state and audit, and a captured result record (the
-/// elevated helper path) completes whole. The returned shape
-/// is the same `{response, audit}` object the route returned
-/// before incremental relay. An incomplete final appends an
+/// offset as they arrive, and the final record completes
+/// with exit state and audit. Streaming is the only output
+/// mode; a rejection arrives as a stderr marker chunk and a
+/// final with no exit code. The returned shape is the same
+/// `{response, audit}` object the route returned before
+/// incremental relay. An incomplete final appends an
 /// explicit marker naming received and total byte counts
 /// instead of presenting partial output as whole; an error
 /// record, a gap or duplicate offset, or end of body without
-/// a final/result record is a transport error.
+/// a final record is a transport error.
 ///
 /// # Errors
 ///
@@ -1070,12 +1091,6 @@ pub fn assemble_command_lines(
                         "timed_out": stream_final.timed_out,
                     },
                     "audit": audit,
-                }));
-            }
-            Some("result") => {
-                return Ok(serde_json::json!({
-                    "response": value.get("response").cloned().unwrap_or_default(),
-                    "audit": value.get("audit").cloned().unwrap_or_default(),
                 }));
             }
             Some("error") => {
@@ -1200,11 +1215,9 @@ pub fn process_exit_code(exit_code: Option<i32>) -> u8 {
 /// arrives, so output appears as the command produces it,
 /// exactly as if it ran locally; no JSON wrapper is printed.
 /// Offsets are checked per stream like
-/// [`assemble_command_lines`]. A captured `result` record
-/// writes its whole stdout/stderr at once. An incomplete
-/// final appends the same explicit marker to stderr. The
-/// returned outcome carries the exit state for
-/// [`process_exit_code`].
+/// [`assemble_command_lines`]. An incomplete final appends
+/// the same explicit marker to stderr. The returned outcome
+/// carries the exit state for [`process_exit_code`].
 ///
 /// # Errors
 ///
@@ -1275,25 +1288,6 @@ pub fn stream_command_lines_plain(
                 return Ok(PlainOutcome {
                     exit_code: stream_final.exit_code,
                     timed_out: stream_final.timed_out,
-                });
-            }
-            Some("result") => {
-                let response = value.get("response").cloned().unwrap_or_default();
-                if let Some(text) = response.get("stdout").and_then(serde_json::Value::as_str) {
-                    write(stdout, text.as_bytes())?;
-                }
-                if let Some(text) = response.get("stderr").and_then(serde_json::Value::as_str) {
-                    write(stderr, text.as_bytes())?;
-                }
-                return Ok(PlainOutcome {
-                    exit_code: response
-                        .get("exit_code")
-                        .and_then(serde_json::Value::as_i64)
-                        .and_then(|code| i32::try_from(code).ok()),
-                    timed_out: response
-                        .get("timed_out")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
                 });
             }
             Some("error") => {

@@ -361,7 +361,7 @@ mod tests {
                     HelperRequest::Ping => {
                         connection.send(&HelperReply::Pong);
                     }
-                    HelperRequest::Execute { .. } | HelperRequest::ExecuteStreaming { .. } => {
+                    HelperRequest::ExecuteStreaming { .. } => {
                         connection.send(&HelperReply::Rejected {
                             reason: "rejected".to_owned(),
                         });
@@ -462,7 +462,7 @@ mod tests {
                             },
                         }));
                     }
-                    _ => {
+                    HelperRequest::Ping => {
                         connection.send(&HelperReply::Pong);
                     }
                 })
