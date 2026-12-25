@@ -136,6 +136,11 @@
   - Entry order is not significant; a reordered dual-signature token verifies
   - Unknown or duplicate claims fields, including inside `cnf`, are rejected in a correctly dual-signed payload
   - Claims are decoded through a strict shadow shape in the verifier because flattened `Scope` cannot combine with serde `deny_unknown_fields`
+  - Negative tests cover compact, empty, non-JSON, non-object, and trailing-garbage token shapes, plus missing or wrongly typed `payload`, `signatures`, entries, `protected`, and `signature` (#425)
+  - Negative tests cover empty, padded, invalid-base64url, and non-JSON-object protected headers and non-string `typ` and `x5t#S256` on either entry (#425)
+  - Negative tests cover empty, padded, and invalid-base64url payload encodings correctly dual-signed over that payload string, rejected at payload decoding after both signatures verify (#425)
+  - Negative tests cover either signature entry, or both, transplanted from a token over a different payload, so both halves must cover the same payload (#425)
+  - Negative tests cover every missing claims field, wrongly typed claims fields (including string `sudo`, string `iat`, fractional `exp`, and non-object `cnf`), empty required string claims, `exp` at or before `iat`, and padded, invalid, short, and long `cnf` thumbprints in a correctly dual-signed payload, plus duplicate `cnf` and duplicate `hybrid_thumbprint` keys (#425)
 - Proof of possession
   - Session request is dual-signed by the ephemeral session private keys
   - Poll request is dual-signed by the ephemeral session private keys
