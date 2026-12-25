@@ -1400,6 +1400,9 @@ pub mod pending_results;
 /// Pending streamed-command relay queues.
 pub mod pending_streams;
 
+/// Pending file-transfer relay queues.
+pub mod pending_transfers;
+
 /// HTTP routing for the public session-request API.
 pub mod http;
 

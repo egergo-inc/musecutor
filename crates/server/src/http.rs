@@ -52,6 +52,8 @@ pub struct AppState {
     pub pending_results: Arc<Mutex<crate::pending_results::PendingResults>>,
     /// Pending streamed-command relay queues (#68).
     pub pending_streams: Arc<crate::pending_streams::PendingStreams>,
+    /// Pending file-transfer relay queues (#58).
+    pub pending_transfers: Arc<crate::pending_transfers::PendingTransfers>,
     /// Trusted proxies whose forwarded-IP headers are honoured
     /// for requestor-IP recording; empty trusts none.
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
@@ -939,6 +941,64 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
     }
 }
 
+/// Offer one executor transfer frame to the pending-transfer
+/// relay and return the frame to send back, if any (#58/#181).
+///
+/// Queued, duplicate, gap, and malformed download chunks are
+/// answered with a transfer ack at the receiver state, so the
+/// executor drops duplicates and resumes from the gap after a
+/// channel drop. An unknown transfer is never acknowledged.
+/// A relay consumer that is gone (client disconnect) answers
+/// with a cancelled transfer abort. Upload acknowledgements,
+/// completion trailers, and aborts relay toward the client
+/// and need no reply.
+async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<ChannelFrame> {
+    use musecutor_protocol::transfer::{TransferAbortReason, TransferAck};
+
+    use crate::pending_transfers::ChunkOutcome;
+
+    match frame {
+        ChannelFrame::TransferChunk { chunk } => {
+            let transfer_id = chunk.transfer_id.clone();
+            match state.pending_transfers.offer_chunk(chunk).await {
+                ChunkOutcome::Queued { ack }
+                | ChunkOutcome::Duplicate { ack }
+                | ChunkOutcome::Gap { ack }
+                | ChunkOutcome::Malformed { ack } => Some(ChannelFrame::TransferAck {
+                    ack: TransferAck {
+                        transfer_id,
+                        next_offset: ack,
+                    },
+                }),
+                ChunkOutcome::UnknownTransfer => None,
+                ChunkOutcome::ReceiverGone => Some(ChannelFrame::TransferAbort {
+                    transfer_id,
+                    reason: TransferAbortReason::Cancelled,
+                }),
+            }
+        }
+        ChannelFrame::TransferAck { ack } => {
+            let _outcome = state.pending_transfers.offer_ack(ack).await;
+            None
+        }
+        ChannelFrame::TransferComplete { trailer } => {
+            let _outcome = state.pending_transfers.offer_complete(trailer).await;
+            None
+        }
+        ChannelFrame::TransferAbort {
+            transfer_id,
+            reason,
+        } => {
+            let _outcome = state
+                .pending_transfers
+                .offer_abort(&transfer_id, reason)
+                .await;
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Executor channel endpoint: WebSocket upgrade carrying Noise XK
 /// handshake and encrypted frames. Handshake wiring lands next;
 /// for now the socket accepts and closes cleanly.
@@ -1135,6 +1195,14 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                     }
                     frame @ (ChannelFrame::Stream { .. } | ChannelFrame::StreamFinal { .. }) => {
                         if let Some(reply) = handle_stream_frame(&state, frame).await {
+                            outbound.push(frame_priority(&reply), reply);
+                        }
+                    }
+                    frame @ (ChannelFrame::TransferChunk { .. }
+                    | ChannelFrame::TransferAck { .. }
+                    | ChannelFrame::TransferComplete { .. }
+                    | ChannelFrame::TransferAbort { .. }) => {
+                        if let Some(reply) = handle_transfer_frame(&state, frame).await {
                             outbound.push(frame_priority(&reply), reply);
                         }
                     }
@@ -1377,6 +1445,94 @@ pub(crate) mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn transfer_frames_relay_ack_and_terminal() {
+        use musecutor_protocol::transfer::{
+            TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
+        };
+
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let mut events = state.pending_transfers.register("t1").unwrap();
+        let chunk = || ChannelFrame::TransferChunk {
+            chunk: TransferChunk::new("t1".to_owned(), 0, b"hello"),
+        };
+        // Queued chunk and its duplicate resend are both
+        // acknowledged at the advanced offset; only one event
+        // is relayed.
+        for _ in 0..2 {
+            let reply = handle_transfer_frame(&state, chunk()).await;
+            let Some(ChannelFrame::TransferAck { ack }) = reply else {
+                panic!("transfer ack expected");
+            };
+            assert_eq!(ack.transfer_id, "t1");
+            assert_eq!(ack.next_offset, 5);
+        }
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_transfers::TransferEvent::Chunk(_))
+        ));
+        // Unknown transfers are never acknowledged.
+        let unknown = ChannelFrame::TransferChunk {
+            chunk: TransferChunk::new("nope".to_owned(), 0, b"x"),
+        };
+        assert!(handle_transfer_frame(&state, unknown).await.is_none());
+        // Upload acks and the completion trailer relay toward
+        // the client with no reply frame.
+        assert!(
+            handle_transfer_frame(
+                &state,
+                ChannelFrame::TransferAck {
+                    ack: TransferAck {
+                        transfer_id: "t1".to_owned(),
+                        next_offset: 5,
+                    },
+                },
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            handle_transfer_frame(
+                &state,
+                ChannelFrame::TransferComplete {
+                    trailer: TransferTrailer {
+                        transfer_id: "t1".to_owned(),
+                        size: 5,
+                        sha384: "A".repeat(64),
+                    },
+                },
+            )
+            .await
+            .is_none()
+        );
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_transfers::TransferEvent::Ack(_))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_transfers::TransferEvent::Complete(_))
+        ));
+        // A gone relay consumer answers a download chunk with
+        // a cancelled abort.
+        let gone = state.pending_transfers.register("t2").unwrap();
+        drop(gone);
+        let reply = handle_transfer_frame(
+            &state,
+            ChannelFrame::TransferChunk {
+                chunk: TransferChunk::new("t2".to_owned(), 0, b"x"),
+            },
+        )
+        .await;
+        assert!(matches!(
+            reply,
+            Some(ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::Cancelled,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn relay_lines_frame_chunks_final_and_result() {
         use musecutor_protocol::channel::{AuditReport, CommandResponse};
@@ -1467,6 +1623,7 @@ pub(crate) mod tests {
                 Mutex::new(crate::pending_results::PendingResults::default()),
             ),
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
+            pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         };
         let app = router(state);
@@ -1677,6 +1834,7 @@ pub(crate) mod tests {
                 Mutex::new(crate::pending_results::PendingResults::default()),
             ),
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
+            pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         }
     }
