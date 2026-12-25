@@ -1674,7 +1674,13 @@ async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<
 /// handshake and encrypted frames. Handshake wiring lands next;
 /// for now the socket accepts and closes cleanly.
 async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_channel_socket(socket, state))
+    // Cap the WebSocket layer at the largest legitimate Noise
+    // wire frame, not the 64 MiB/16 MiB library defaults, so an
+    // unauthenticated peer cannot make the coordinator buffer a
+    // multi-megabyte message before the handshake (#344).
+    ws.max_message_size(musecutor_protocol::noise_channel::MAX_WIRE_FRAME_BYTES)
+        .max_frame_size(musecutor_protocol::noise_channel::MAX_WIRE_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_channel_socket(socket, state))
 }
 
 #[allow(clippy::too_many_lines)]

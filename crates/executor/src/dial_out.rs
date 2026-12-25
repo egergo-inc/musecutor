@@ -744,10 +744,21 @@ async fn connect_once(
     transfers: &mut crate::transfer_dispatch::Transfers,
 ) -> Result<(), String> {
     let connector = tls_connector()?;
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async_tls_with_config(&config.url, None, false, Some(connector))
-            .await
-            .map_err(|err| err.to_string())?;
+    // Cap the WebSocket layer at the largest legitimate Noise
+    // wire frame, not the 64 MiB/16 MiB library defaults, so a
+    // compromised coordinator cannot make the executor buffer a
+    // multi-megabyte message (#344).
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(noise::MAX_WIRE_FRAME_BYTES))
+        .max_frame_size(Some(noise::MAX_WIRE_FRAME_BYTES));
+    let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+        &config.url,
+        Some(ws_config),
+        false,
+        Some(connector),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
     let coordinator = config
         .coordinator_keys
         .first()

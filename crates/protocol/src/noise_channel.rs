@@ -100,6 +100,20 @@ pub fn into_transport(handshake: HandshakeState) -> Result<TransportState, Chann
 /// to limit head-of-line blocking.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024;
 
+/// `ChaChaPoly` authentication tag appended to every transport
+/// frame.
+const AEAD_TAG_BYTES: usize = 16;
+
+/// Maximum wire frame size: a maximum plaintext frame plus the
+/// 16-byte `ChaChaPoly` tag. Handshake messages are far smaller,
+/// so no legitimate WebSocket message or frame on the channel
+/// ever exceeds this; both ends cap the WebSocket layer at it
+/// instead of the library defaults (64 MiB message, 16 MiB
+/// frame), so an unauthenticated peer cannot make either side
+/// buffer a multi-megabyte message before the handshake and
+/// allowlist checks run (#344).
+pub const MAX_WIRE_FRAME_BYTES: usize = MAX_FRAME_BYTES + AEAD_TAG_BYTES;
+
 /// Encrypt one frame for the transport.
 ///
 /// # Errors
@@ -113,7 +127,7 @@ pub fn encrypt_frame(
     if plaintext.len() > MAX_FRAME_BYTES {
         return Err(ChannelError::Transport);
     }
-    let mut out = vec![0_u8; plaintext.len() + 16];
+    let mut out = vec![0_u8; plaintext.len() + AEAD_TAG_BYTES];
     let written = transport
         .write_message(plaintext, &mut out)
         .map_err(|_| ChannelError::Transport)?;
@@ -141,8 +155,8 @@ pub fn decrypt_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        coordinator_handshake, executor_handshake, generate_static_keypair, into_transport,
-        remote_static,
+        MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, coordinator_handshake, encrypt_frame,
+        executor_handshake, generate_static_keypair, into_transport, remote_static,
     };
 
     #[test]
@@ -170,5 +184,27 @@ mod tests {
         let mut plain = vec![0_u8; 4096];
         let m = responder.read_message(&buf[..n], &mut plain).unwrap();
         assert_eq!(&plain[..m], b"hello");
+    }
+
+    #[test]
+    fn max_plaintext_frame_encrypts_to_exactly_the_wire_cap() {
+        let (exec_priv, _) = generate_static_keypair().unwrap();
+        let (coord_priv, coord_pub) = generate_static_keypair().unwrap();
+        let mut initiator = executor_handshake(&exec_priv, &coord_pub).unwrap();
+        let mut responder = coordinator_handshake(&coord_priv).unwrap();
+        let mut buf = vec![0_u8; 4096];
+        for step in 0..3 {
+            if step % 2 == 0 {
+                let n = initiator.write_message(&[], &mut buf).unwrap();
+                responder.read_message(&buf[..n], &mut []).unwrap();
+            } else {
+                let n = responder.write_message(&[], &mut buf).unwrap();
+                initiator.read_message(&buf[..n], &mut []).unwrap();
+            }
+        }
+        let mut transport = into_transport(initiator).unwrap();
+        let ciphertext = encrypt_frame(&mut transport, &vec![0_u8; MAX_FRAME_BYTES]).unwrap();
+        assert_eq!(ciphertext.len(), MAX_WIRE_FRAME_BYTES);
+        assert!(encrypt_frame(&mut transport, &vec![0_u8; MAX_FRAME_BYTES + 1]).is_err());
     }
 }
