@@ -98,7 +98,9 @@
   - A resent result for an already-recorded `command_id` does not duplicate the audit entry; Ack is sent either way
   - Channel frame types include stream chunks, stream finals, cancel, stream acks, and file chunks
   - Server channel handler offers stream and stream-final frames to the pending-stream relay registry and answers queued, duplicate, gap, and malformed chunks with a stream ack at the receiver state (#181); unknown commands are never acknowledged, a gone relay consumer answers with cancel, and the final frame records audit (deduped by `command_id`) and is answered with the result ack
-  - Server channel handler still ignores cancel, stream-ack, and file frames, and no route registers a relay yet, so streamed frames for unregistered commands are dropped unacknowledged
+  - Server channel handler still ignores cancel, stream-ack, and file frames; streamed frames for unregistered commands are dropped unacknowledged
+  - Command route registers both the captured-result waiter and the pending-stream relay before dispatch, and completes from whichever the executor sends: a whole result, or streamed chunks plus a final frame assembled per stream into the captured response shape (interim until incremental chunked-HTTP relay); an incomplete final appends a marker naming received and total byte counts, one 130-second deadline covers both waits, and timeout or offline dispatch cancels the relay registration so further chunks answer cancel
+  - `collect_stream` test verifies per-stream chunk assembly with final exit state and audit, incomplete-final marking with counts, and relay closing without a final completing nothing
   - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
   - Channel reconnect supersede is audit-logged server-side
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
