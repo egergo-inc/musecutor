@@ -183,6 +183,7 @@
   - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`
   - Implemented behaviour: transfer channel frame types (start, chunk, acknowledgement, trailer, abort) in `musecutor_protocol::channel` with payloads in `musecutor_protocol::transfer`
   - Implemented behaviour: executor upload channel dispatch verifies and admits a start, acknowledges chunk offsets, lands on a matching trailer, and aborts terminal failures
+  - Implemented behaviour: client download preparation dual-signs the download manifest and receives chunks into a destination-directory temp file, deduping by byte offset and verifying the trailer size and whole-file SHA-384 before the atomic landing
   - Intended behaviour: transfer routes, download channel wiring, and client transport are not implemented yet
   - Authentication is one signed manifest, not per-chunk signatures (decided Dec 24, recorded on #58)
   - Manifest is dual-signed by the ephemeral session private keys; both signatures are required, combination rule is AND
