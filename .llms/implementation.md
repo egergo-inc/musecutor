@@ -293,6 +293,10 @@
   - Upload landing fsyncs the temp file, applies a signed mode exactly (temp file `0o600` until then; no mode means creation `0o666` subject to executor umask), then renames atomically with overwrite or hard-links without replacing when overwrite is false, and fsyncs the destination directory
   - Upload receiver tests verify sequential landing with mode and hash, gap/duplicate/inconsistent/partial-overlap handling, retained-temp resume, abort deletion, hash-mismatch temp deletion, explicit overwrite, directory and missing-parent refusal, malformed manifest/chunk refusal, and zero-byte landing
   - Transfer IO in the receiver is tokio `tokio::fs` (#223); download streaming IO remains
+  - Executor library `transfer_policy::TransferPolicy` is the local-policy half of file transfer (#58): explicit `TransferLimits` (maximum file bytes, maximum concurrent transfers) with no invented defaults, admission by verified manifest, and a permit whose drop releases the slot and transfer ID
+  - Upload admission refuses a declared size over the cap before any byte lands and an upload with no declared size as malformed; download admission checks cumulative streamed bytes against the same cap through the permit, since a download manifest declares no size
+  - A transfer ID already holding a slot is refused as already active, so a resume cannot double-admit one transfer; zero maximum concurrency is invalid limits, zero maximum file bytes admits only empty files
+  - Transfer policy tests verify invalid limits, at-cap admission, over-cap refusal holding no slot, missing upload size, concurrency cap, duplicate-ID refusal, drop releasing for resume, and streamed download bytes checked against the cap
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed
   - `/target` is gitignored
