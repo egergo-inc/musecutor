@@ -47,3 +47,17 @@
   - Partial progress rewrites the line to the remainder in the same PR
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Finished lines leave the plan, close their issue, and become spec
+- Commit and PR messages
+  - One template governs every commit message, PR title, and PR body; no other format is used
+  - The PR title and the commit subject are the same line: `area: imperative summary (#task)`, where `#task` is the task issue the PR closes or references
+  - `area` is exactly one of `server`, `executor`, `client`, `protocol`, `helper`, `channel`, `security`, `plan`, `docs`, `ci`, `coordination`
+  - The summary is imperative mood, lowercase after the colon except proper names and identifiers, with no trailing period
+  - The commit message is the title line, a blank line, then the PR body verbatim
+  - The PR body is exactly four sections in this order, each a `##` heading: `## Why`, `## What`, `## Verification`, `## Closes`
+  - `## Why` states the problem or finding that motivates the change, before any solution detail
+  - `## What` lists what changed, one dashed item per change, including `.llms/` and plan-line updates and any finding issues filed
+  - `## Verification` lists the exact checks run and their results, naming where they ran; a check not run or not waited on is stated as such, never implied
+  - `## Closes` contains `Closes #task`, or `Refs #task` when the PR does not finish the task, plus any additional `Refs` lines
+  - Nothing sits outside the four sections: no preamble before `## Why`, no sign-off after `## Closes`
+  - Amending a PR (rebase, fixup, reformat) rewrites title, body, and commit message together so the three never drift
+  - The squash merge uses the PR title and body unchanged, so the landed commit message is the template instance the reviewer approved
