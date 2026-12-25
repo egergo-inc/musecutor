@@ -8,6 +8,8 @@
 //! `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`,
 //! `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`,
 //! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, optional
+//! `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (a second
+//! pinned coordinator key accepted for failover), optional
 //! `MUSECUTOR_HELPER_SOCKET`, and the explicit file-transfer
 //! limits `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` plus
 //! `MUSECUTOR_TRANSFER_MAX_CONCURRENT` (both or neither;
@@ -83,6 +85,15 @@ struct Args {
         value_parser = parse_hex_key
     )]
     coordinator_public_key: [u8; 32],
+    /// Backup pinned coordinator Noise public key, 64 hex
+    /// digits; accepted alongside the primary pin so a
+    /// coordinator key failover needs no executor change.
+    #[arg(
+        long = "coordinator-backup-public-key-hex",
+        env = "MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX",
+        value_parser = parse_hex_key
+    )]
+    coordinator_backup_public_key: Option<[u8; 32]>,
     /// Largest single transferred file, in bytes. Requires the
     /// concurrency limit too; no default is invented.
     #[arg(
@@ -159,6 +170,19 @@ fn valid_port(tail: &str) -> bool {
         .is_some_and(|port| port != 0)
 }
 
+/// Pinned coordinator keys for dial-out: the primary pin plus
+/// the backup pin when configured. A backup pin equal to the
+/// primary is refused: it would silently provide no failover,
+/// which is exactly the misconfiguration pinning a backup is
+/// meant to prevent.
+fn coordinator_keys(args: &Args) -> Option<Vec<[u8; 32]>> {
+    match args.coordinator_backup_public_key {
+        Some(backup) if backup == args.coordinator_public_key => None,
+        Some(backup) => Some(vec![args.coordinator_public_key, backup]),
+        None => Some(vec![args.coordinator_public_key]),
+    }
+}
+
 fn main() -> ExitCode {
     // Both aws-lc-rs and ring rustls providers are enabled through
     // dependency feature unification, so rustls cannot pick a
@@ -167,6 +191,10 @@ fn main() -> ExitCode {
     // X25519MLKEM768.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = Args::parse();
+    let Some(coordinator_keys) = coordinator_keys(&args) else {
+        eprintln!("coordinator backup public key must differ from the primary pin");
+        return ExitCode::FAILURE;
+    };
     // Fail at startup, not at first command, if this instance
     // was started as the wrong user, or as root: a plain
     // executor instance is never root, because root execution
@@ -236,7 +264,7 @@ fn main() -> ExitCode {
         url: args.channel_url,
         machine: args.machine,
         private_key,
-        coordinator_keys: vec![args.coordinator_public_key],
+        coordinator_keys,
         policy: Arc::new(policy),
         issuer: Arc::new(issuer),
         audit_log: Arc::new(args.audit_log),
@@ -254,7 +282,7 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::Args;
+    use super::{Args, coordinator_keys};
 
     fn required() -> Vec<String> {
         [
@@ -292,6 +320,8 @@ mod tests {
             std::path::PathBuf::from("musecutor-audit.jsonl")
         );
         assert_eq!(args.coordinator_public_key, [0xab; 32]);
+        assert_eq!(args.coordinator_backup_public_key, None);
+        assert_eq!(coordinator_keys(&args), Some(vec![[0xab; 32]]));
         assert_eq!(args.transfer_max_file_bytes, None);
         assert_eq!(args.transfer_max_concurrent, None);
     }
@@ -318,6 +348,27 @@ mod tests {
             args.audit_log,
             std::path::PathBuf::from("/var/log/musecutor.jsonl")
         );
+    }
+
+    #[test]
+    fn backup_pin_is_accepted_alongside_primary_and_must_differ() {
+        let mut command_line = required();
+        command_line.extend(
+            ["--coordinator-backup-public-key-hex", &"cd".repeat(32)]
+                .iter()
+                .map(ToString::to_string),
+        );
+        let args = Args::try_parse_from(command_line).expect("backup pin parses");
+        assert_eq!(args.coordinator_backup_public_key, Some([0xcd; 32]));
+        assert_eq!(coordinator_keys(&args), Some(vec![[0xab; 32], [0xcd; 32]]));
+        let mut command_line = required();
+        command_line.extend(
+            ["--coordinator-backup-public-key-hex", &"ab".repeat(32)]
+                .iter()
+                .map(ToString::to_string),
+        );
+        let args = Args::try_parse_from(command_line).expect("duplicate pin parses");
+        assert_eq!(coordinator_keys(&args), None);
     }
 
     #[test]
@@ -383,6 +434,7 @@ mod tests {
             "MUSECUTOR_CHANNEL_URL",
             "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE",
             "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX",
+            "MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX",
         ] {
             assert!(help.contains(name), "help missing {name}");
         }

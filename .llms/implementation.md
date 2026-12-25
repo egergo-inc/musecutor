@@ -312,7 +312,7 @@
   - Executor binaries are `musecutor-executor`, `musecutor-channel-keygen`, and `musecutor-root-helper`
   - Executor binary configuration is one clap derive struct in `crates/executor/src/main.rs`; CLI flag overrides environment variable overrides default (#230)
   - Executor dependency `clap` is pinned exactly at 4.6.7 with `derive` and `env` features
-  - Executor environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`, `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`
+  - Executor environment names are: `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`, `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX`
   - Executor audit log defaults to `musecutor-audit.jsonl`; the helper socket is optional and its presence enables sudo sessions
   - Coordinator public key is a typed 32-byte field whose `value_parser` requires exactly 64 hex digits; malformed hex fails at parse time
   - Executor configuration carries no secret values: the channel private key stays in its file and only the path is configured, and the coordinator key is public, so no executor field is env-only or `hide_env_values`
@@ -565,7 +565,7 @@
   - Ceremony rehearsal script generates a second kid on throwaway keys and checks fingerprints differ
   - Intended ceremony commits issuer public keys to the repo with SHA-384 fingerprints; no issuer public keys are committed yet
   - Intended ceremony pre-generates a coordinator Noise backup keypair pinned on every executor from day one
-  - Executor binary currently configures a single coordinator public key from `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`
+  - Executor binary configures the primary coordinator pin from `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX` and an optional backup pin from `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (#414); both pins reach dial-out, a backup pin equal to the primary refuses startup, and tests verify primary-only, primary-plus-backup, and duplicate-pin refusal
   - Intended ceremony pastes the keygen master token into the vault, then deletes the 0600 file
   - Master-token rotation is a single-hash swap with a brief create/poll failure window
   - Public hostname is a deployment choice outside this repo
