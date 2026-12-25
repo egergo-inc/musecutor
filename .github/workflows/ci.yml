@@ -65,7 +65,10 @@ jobs:
         with:
           cache-shared-key: check-release
       - name: Build release binaries
-        run: cargo build --release --locked --workspace
+        env:
+          MUSECUTOR_GIT_HASH: ${{ github.sha }}
+        run: |
+          MUSECUTOR_GIT_COMMIT_DATE="$(git log -1 --format=%cI)" cargo build --release --locked --workspace
       - name: Package release binaries
         run: |
           mkdir dist

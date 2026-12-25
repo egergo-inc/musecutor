@@ -23,3 +23,4 @@ pub mod priority;
 pub mod stream;
 pub mod transfer;
 pub mod types;
+pub mod version;

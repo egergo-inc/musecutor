@@ -34,7 +34,7 @@ fn now() -> i64 {
 
 /// Root helper configuration.
 #[derive(Debug, Parser)]
-#[command(version, about = "Root helper: re-verifies elevated commands")]
+#[command(name = "musecutor-root-helper", version = musecutor_protocol::version::VERSION_STRING, about = "Root helper: re-verifies elevated commands")]
 struct Args {
     /// Machine this helper serves.
     #[arg(long, env = "MUSECUTOR_MACHINE")]

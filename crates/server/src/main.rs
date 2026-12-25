@@ -32,7 +32,7 @@ use musecutor_server::{Config, Store, issuer_signing_key};
 /// `MUSECUTOR_OIDC_CLIENT_SECRET`) are environment-only: they have
 /// no flag and are rejected on the command line.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = musecutor_protocol::version::VERSION_STRING)]
 struct Args {
     /// Address to bind the public API listener to.
     #[arg(

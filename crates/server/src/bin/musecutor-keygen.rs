@@ -34,6 +34,13 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!(
+            "{}",
+            musecutor_protocol::version::version_line("musecutor-keygen")
+        );
+        return ExitCode::SUCCESS;
+    }
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(kid)) = (args.next(), args.next()) else {
         eprintln!("usage: musecutor-keygen <output-dir> <kid>");

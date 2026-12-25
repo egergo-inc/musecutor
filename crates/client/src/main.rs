@@ -55,7 +55,7 @@ use musecutor_client::{
 /// The bearer value is read only from `MUSECUTOR_BEARER_TOKEN`;
 /// it has no flag and is rejected on the command line.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = musecutor_protocol::version::VERSION_STRING)]
 struct Args {
     /// Coordinator base URL.
     #[arg(
