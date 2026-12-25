@@ -9,6 +9,7 @@
   - A remainder line is split into task issues before any part of it is claimed; the remainder issue itself is not claimable
   - Filing the PR releases the claim; the open PR then holds the task
 - Remaining, in order
+  - #382 remainder: verify live that the merge queue waits for the merge-group check, end-to-end, and audit results before merging (the `merge_group` trigger landed in this change); if a queued pull request still merges in seconds, the required-checks configuration outside this repo is not naming those jobs and needs fixing there
   - #297 remainder: decide whether coordinator/UI audit should also carry output content, and whether the 64 KiB per-stream audit cap should change (executor-local recording and coordinator stream-final completion metadata #367 landed)
   - #268 remainder: verify live that the executor channel stays up beyond the reverse-proxy idle timeout on the 30-second WebSocket keepalive ping, then close the issue (executor ping and server pong landed)
   - #264 remainder: verify a session request through TLS-intercepting egress with the merged client, then close the issue (SSL_CERT_FILE roots and transport-error surfacing landed in the client)
