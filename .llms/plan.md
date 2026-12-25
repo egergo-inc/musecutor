@@ -26,7 +26,10 @@
   - #417 security review: master-token leak remainder: session-request row retention and approval-spam bounds beyond the create rate limit
   - #438 security: issuer-key rotation has no dual-kid overlap or epoch mechanism
   - #439 security review: database-write revocation, nonce, and audit integrity
-  - #423 security review remainder: OIDC provider compromise, configured two-factor `acr` enforcement and review record
+  - #430 approval UI: wire stale-sudo re-authentication through the OIDC provider
+  - #431 approval audit: record approver subject and authentication claims with each approval
+  - #432 decision: accepted second-factor `amr` vocabulary for sudo approval
+  - #433 decision: approver subject allowlist in addition to the admins group
   - #427 security review: final re-review gate before production and after #58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209

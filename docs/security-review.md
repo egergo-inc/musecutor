@@ -76,6 +76,23 @@ landed; re-review before first production use and after #68/#58.
     age and counted as fresh; sudo approval now bounds
     `auth_time` on both sides (-60s skew allowance to the
     5-minute window).
+  - Reviewed #423 (2026-12-25): provider compromise passes
+    every approval check including sudo fresh second factor,
+    because subject, group, `auth_time`, `amr`, and `acr` are
+    all provider-asserted; execution still requires the master
+    token and session-key proof on poll. Evidence and recovery
+    in `.llms/security.md`.
+  - Fixed in #423: a configured two-factor `acr` was
+    requested via `acr_values` but never enforced; sudo
+    approval now requires the exact configured `acr` when
+    one is set, and fresh authorize requests carry
+    `max_age=300`. The far-future `auth_time` bound from
+    the same review is the separate change in #444.
+  - Findings filed from #423: stale-sudo re-authentication not
+    wired (#430), approver attribution not recorded (#431),
+    accepted `amr` vocabulary decision (#432), approver subject
+    allowlist decision (#433), unused duplicate ID-token claims
+    validation (#434).
   - Fixed in #356: the unauthenticated login route inserted one
     in-flight pending-auth entry per hit with no size cap, so a
     login flood inside one 10-minute expiry window grew

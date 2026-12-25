@@ -86,8 +86,9 @@
   - Every UI action POST (approve, deny, revoke, logout) requires an `axum_csrf` authenticity token verified against the `__Host-` CSRF cookie
   - Sudo approval requires fresh second factor
   - Sudo approval checks fresh `auth_time`, bounded on both sides so a far-future `auth_time` fails closed (#423)
-  - Sudo approval checks second-factor claims
-  - Stale sudo authentication re-authenticates through the OIDC provider
+  - Sudo approval checks second-factor `amr` claims
+  - Sudo approval checks the asserted `acr` equals the configured two-factor `acr` when one is configured; requesting `acr_values` alone is not enforcement (#423)
+  - Intended: stale sudo authentication re-authenticates through the OIDC provider; implemented behaviour refuses the approval and no route starts the fresh login yet (#430)
   - Normal approval uses the authenticated UI session alone
 - Storage
   - SQLite store local to the coordinator server

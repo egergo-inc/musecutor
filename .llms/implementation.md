@@ -52,8 +52,10 @@
   - Login route does not call `library_authorize_url`
   - OIDC token exchange and JWKS verification use `openidconnect` 4.1.0 over ureq in the callback route
   - Principal `amr` comes from the standard ID-token claim through the crate's core-claims accessor, not additional claims; `groups` is the only additional claim consumed
-  - Sudo approval freshness is `Principal::has_fresh_second_factor` in `musecutor_server::ui`: `auth_time` age within -60 to 300 seconds with saturating arithmetic (missing `auth_time` maps to 0 and fails, far-future `auth_time` fails), and `amr` containing `totp`, `webauthn`, or `mfa` (#423)
-  - Tests verify sudo approval at both freshness edges for each accepted `amr` value, refusal one second past the window, missing `auth_time`, unrecognised `amr`, and far-future `auth_time` past the 60-second skew allowance (#423)
+  - Principal `acr` comes from the standard ID-token claim through the crate's core-claims accessor, defaulting to absent for sessions stored before it existed (#423)
+  - Sudo approval enforcement is `Principal::has_fresh_second_factor` in `musecutor_server::ui`: `auth_time` age within -60 to 300 seconds with saturating arithmetic (missing `auth_time` maps to 0 and fails, far-future `auth_time` fails), `amr` containing `totp`, `webauthn`, or `mfa`, and asserted `acr` exactly equal to the configured `MUSECUTOR_OIDC_TWO_FACTOR_ACR` when one is configured; the approve handler passes the configured value through (#423)
+  - Fresh-second-factor authorize requests carry `prompt=login`, configured `acr_values`, and `max_age=300` at the sudo freshness window, but no route calls `begin_auth` with fresh second factor yet, so stale sudo approval is refused without a re-authentication path (#430)
+  - Tests verify sudo approval at both freshness edges for each accepted `amr` value, refusal one second past the window, missing `auth_time`, unrecognised `amr`, far-future `auth_time` past the 60-second skew allowance, configured-`acr` refusal when absent or different and approval when exact, and non-sudo approval ignoring second-factor claims (#423)
   - ID-token claims validation is the `openidconnect` crate verifier in `exchange_code` (signature against provider JWKS, issuer, audience, expiry, and nonce); no parallel hand-rolled claims validation exists (#434)
   - Approved-session registry table is `approved_sessions`
   - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo

@@ -29,7 +29,7 @@
   - `MUSECUTOR_BIND` defaults to `127.0.0.1:8125`, `MUSECUTOR_DB` defaults to `musecutor.sqlite3`, and `MUSECUTOR_ISS` defaults to `musecutor`
   - `MUSECUTOR_APPROVAL_BASE` is the public base URL approval links are built from and is required for usable notification links
   - `MUSECUTOR_DISCORD_WEBHOOK_URL` is optional and environment-only; without it no request or mint ping is sent and approval relies on the UI pending page
-  - `MUSECUTOR_OIDC_TWO_FACTOR_ACR` is optional and names the `acr_values` sent when sudo approval forces fresh authentication, for providers that need it
+  - `MUSECUTOR_OIDC_TWO_FACTOR_ACR` is optional; when set, sudo approval requires the ID token's asserted `acr` to equal it exactly, so the provider must assert that value after second-factor authentication (#423)
   - `MUSECUTOR_TRUSTED_PROXIES` lists the proxy addresses and CIDR ranges whose `X-Forwarded-For` headers are honoured for requestor-IP recording; unset trusts none, and only actual proxy hops are listed
   - Coordinator outbound URLs (webhook, approval base, OIDC issuer, OIDC redirect) must be `https://`, with plaintext `http://` accepted only to loopback
   - The coordinator runs as a non-root user that can read its seed and channel key files and write its database directory, and nothing else needs its privileges
@@ -80,7 +80,8 @@
   - The provider supports a confidential client with the authorization code flow and PKCE, `state`, and `nonce`
   - The registered redirect URI is the public callback URL routing to the coordinator's `/ui/callback`, and `MUSECUTOR_OIDC_REDIRECT_URI` carries exactly that value
   - The provider issues ID tokens for scopes `openid`, `profile`, and `groups`, with a `groups` claim; only principals whose groups contain `admins` can use the approval UI
-  - Sudo approval requires `auth_time` within 5 minutes and at most 60 seconds in the future, and an `amr` claim containing `totp`, `webauthn`, or `mfa`; the provider must enroll a second factor and report it that way, and must honour `prompt=login` re-authentication
+  - Sudo approval requires `auth_time` within 5 minutes and at most 60 seconds in the future, an `amr` claim containing `totp`, `webauthn`, or `mfa`, and the configured `acr` when one is set; the provider must enroll a second factor and report it that way (#423)
+  - Intended: the provider honours `prompt=login` with `max_age` re-authentication for stale sudo approval; no route starts that fresh login yet (#430)
 - Storage and durability
   - The coordinator database is a local SQLite file, created and tightened to `0600`, in a directory only the coordinator user writes; schema migrations apply automatically and in order when the store opens
   - Backing up the database file and its journal sidecar is external; losing the database loses pending requests, the approved-session registry, seen nonces, and coordinator audit metadata, and approved sessions then fail registry checks

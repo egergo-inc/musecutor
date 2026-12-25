@@ -51,6 +51,10 @@ pub struct Principal {
     pub auth_time: i64,
     /// Authentication method references, e.g. `pwd`, `totp`, `webauthn`.
     pub amr: HashSet<String>,
+    /// Authentication context class reference (`acr`), when the
+    /// provider asserted one.
+    #[serde(default)]
+    pub acr: Option<String>,
 }
 
 impl Principal {
@@ -60,12 +64,22 @@ impl Principal {
         self.groups.contains(ADMIN_GROUP)
     }
 
-    fn has_fresh_second_factor(&self, now: i64) -> bool {
-        let age = now.saturating_sub(self.auth_time);
-        (-SUDO_AUTH_TIME_FUTURE_SKEW_SECS..=SUDO_FRESH_AUTH_SECS).contains(&age)
+    /// Fresh second factor for sudo approval: `auth_time`
+    /// inside the freshness window (missing `auth_time` maps
+    /// to 0 and fails), a second-factor `amr`
+    /// value, and, when a two-factor `acr` is configured, an
+    /// asserted `acr` exactly equal to it. Requesting
+    /// `acr_values` at login is not enforcement; this check is.
+    /// All three claims are provider-asserted, so this guards a
+    /// hijacked application session or password-only login, not
+    /// a compromised provider (#423).
+    fn has_fresh_second_factor(&self, now: i64, required_acr: Option<&str>) -> bool {
+        (-SUDO_AUTH_TIME_FUTURE_SKEW_SECS..=SUDO_FRESH_AUTH_SECS)
+            .contains(&now.saturating_sub(self.auth_time))
             && (self.amr.contains("totp")
                 || self.amr.contains("webauthn")
                 || self.amr.contains("mfa"))
+            && required_acr.is_none_or(|required| self.acr.as_deref() == Some(required))
     }
 }
 
@@ -433,7 +447,9 @@ pub struct ApprovalIntent {
 }
 
 /// Validate an approve action: pending state, narrowing only,
-/// and fresh second factor when the effective scope has sudo.
+/// and fresh second factor (including the configured
+/// two-factor `acr`, when one is configured) when the
+/// effective scope has sudo.
 /// CSRF is verified by the `axum_csrf` layer in the HTTP handler.
 ///
 /// # Errors
@@ -446,6 +462,7 @@ pub fn approve(
     request_id: &str,
     ttl_secs: i64,
     sudo: bool,
+    required_acr: Option<&str>,
     now: i64,
 ) -> Result<ApprovalIntent, ServerError> {
     let request = store
@@ -457,7 +474,7 @@ pub fn approve(
     if ttl_secs <= 0 || ttl_secs > request.ttl_secs || (sudo && !request.sudo) {
         return Err(ServerError::Policy);
     }
-    if sudo && !session.principal.has_fresh_second_factor(now) {
+    if sudo && !session.principal.has_fresh_second_factor(now, required_acr) {
         return Err(ServerError::Unauthorized);
     }
     Ok(ApprovalIntent {
@@ -488,6 +505,7 @@ mod tests {
             groups: groups.iter().map(|g| (*g).to_owned()).collect(),
             auth_time,
             amr: amr.iter().map(|a| (*a).to_owned()).collect(),
+            acr: None,
         }
     }
 
@@ -690,11 +708,11 @@ mod tests {
     fn approve_narrows_but_never_widens() {
         let mut store = store_with_pending(true);
         let session = session_for(&["admins"], &["pwd", "totp"], NOW);
-        let intent = approve(&mut store, &session, "req-1", 900, false, NOW).unwrap();
+        let intent = approve(&mut store, &session, "req-1", 900, false, None, NOW).unwrap();
         assert_eq!(intent.ttl_secs, 900);
         assert!(!intent.sudo);
         assert_eq!(
-            approve(&mut store, &session, "req-1", 7200, true, NOW,),
+            approve(&mut store, &session, "req-1", 7200, true, None, NOW,),
             Err(ServerError::Policy)
         );
     }
@@ -705,7 +723,7 @@ mod tests {
         // Fresh password-only authentication is not a second factor.
         let session = session_for(&["admins"], &["pwd"], NOW);
         assert_eq!(
-            approve(&mut store, &session, "req-1", 1800, true, NOW),
+            approve(&mut store, &session, "req-1", 1800, true, None, NOW),
             Err(ServerError::Unauthorized)
         );
         // Each accepted second-factor `amr` value approves at
@@ -714,7 +732,7 @@ mod tests {
             for auth_time in [NOW, NOW - SUDO_FRESH_AUTH_SECS] {
                 let session = session_for(&["admins"], &["pwd", amr], auth_time);
                 assert!(
-                    approve(&mut store, &session, "req-1", 1800, true, NOW).is_ok(),
+                    approve(&mut store, &session, "req-1", 1800, true, None, NOW).is_ok(),
                     "{amr} at {auth_time}"
                 );
             }
@@ -728,7 +746,7 @@ mod tests {
         ] {
             let session = session_for(&["admins"], &["pwd", amr], auth_time);
             assert_eq!(
-                approve(&mut store, &session, "req-1", 1800, true, NOW),
+                approve(&mut store, &session, "req-1", 1800, true, None, NOW),
                 Err(ServerError::Unauthorized),
                 "{amr} at {auth_time}"
             );
@@ -741,7 +759,7 @@ mod tests {
             &["pwd", "totp"],
             NOW + SUDO_AUTH_TIME_FUTURE_SKEW_SECS,
         );
-        assert!(approve(&mut store, &session, "req-1", 1800, true, NOW).is_ok());
+        assert!(approve(&mut store, &session, "req-1", 1800, true, None, NOW).is_ok());
         for auth_time in [
             NOW + SUDO_AUTH_TIME_FUTURE_SKEW_SECS + 1,
             NOW + 86_400,
@@ -749,11 +767,37 @@ mod tests {
         ] {
             let session = session_for(&["admins"], &["pwd", "totp"], auth_time);
             assert_eq!(
-                approve(&mut store, &session, "req-1", 1800, true, NOW),
+                approve(&mut store, &session, "req-1", 1800, true, None, NOW),
                 Err(ServerError::Unauthorized),
                 "auth_time {auth_time}"
             );
         }
+    }
+
+    #[test]
+    fn sudo_approval_enforces_configured_acr() {
+        let mut store = store_with_pending(true);
+        let required = Some("urn:example:level:two_factor");
+        // Configured `acr` with none asserted, or a different
+        // one asserted, refuses even with fresh `amr` evidence:
+        // requesting `acr_values` is not enforcement (#423).
+        for acr in [None, Some("urn:example:level:password".to_owned())] {
+            let mut session = session_for(&["admins"], &["pwd", "totp"], NOW);
+            session.principal.acr = acr;
+            assert_eq!(
+                approve(&mut store, &session, "req-1", 1800, true, required, NOW),
+                Err(ServerError::Unauthorized)
+            );
+        }
+        // The exact configured `acr` approves; with none
+        // configured the asserted value is not consulted.
+        let mut session = session_for(&["admins"], &["pwd", "totp"], NOW);
+        session.principal.acr = Some("urn:example:level:two_factor".to_owned());
+        assert!(approve(&mut store, &session, "req-1", 1800, true, required, NOW).is_ok());
+        assert!(approve(&mut store, &session, "req-1", 1800, true, None, NOW).is_ok());
+        // Non-sudo approval never consults second-factor claims.
+        let session = session_for(&["admins"], &["pwd"], 0);
+        assert!(approve(&mut store, &session, "req-1", 1800, false, required, NOW).is_ok());
     }
 
     #[test]
