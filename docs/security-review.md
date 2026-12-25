@@ -67,6 +67,9 @@ landed; re-review before first production use and after #68/#58.
   - Verified: `axum_csrf` double-submit, tower-sessions cookie
     Secure/HttpOnly/SameSite=Lax scoped to `/ui`, login cycles
     the session id, absolute 15-minute expiry checked on load.
+  - Fixed in #362: responses carried no security headers;
+    every response now sends `nosniff`, `no-referrer`, frame
+    denial, and `Cache-Control: no-store`.
   - Open: provider second-factor enrollment unverified (#9
     remainder, external).
   - Fixed in #356: the unauthenticated login route inserted one

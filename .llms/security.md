@@ -102,6 +102,7 @@
   - Proxy tests verify commands verify one second before expiry and are rejected at expiry
   - Error responses carry only a coarse error code
   - Approval page HTML-escapes request fields
+  - Every response carries `nosniff`, `no-referrer`, frame denial (`X-Frame-Options: DENY` plus CSP `frame-ancestors 'none'`), and `Cache-Control: no-store` (#362)
   - CSRF comparison does not early-exit on first differing byte
   - Master-token comparison does not early-exit on first differing digest byte
   - Implemented behaviour: the create rate limit counts only attempts that pass the master-token check, so failed master-token attempts on create and poll are not rate-limited

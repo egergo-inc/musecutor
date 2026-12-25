@@ -1912,6 +1912,41 @@ async fn drain_expired_notifications(
     response
 }
 
+/// Security headers on every response (#362): the approval
+/// UI is a clickjacking target, UI/callback URLs carry
+/// request IDs and OIDC codes a `Referer` could leak, JSON
+/// and NDJSON bodies must not be sniffed as HTML, and poll
+/// responses carry the minted capability token, which no
+/// cache may store.
+async fn security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 pub fn router(state: AppState) -> Router {
@@ -1949,6 +1984,9 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             drain_expired_notifications,
         ))
+        // Outermost, so error and redirect responses from the
+        // inner layers carry the headers too.
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -2412,6 +2450,28 @@ pub(crate) mod tests {
             .await,
             StatusCode::SEE_OTHER
         );
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_security_headers() {
+        let app = router(test_state(tower_sessions::MemoryStore::default()));
+        for path in ["/healthz", "/ui/pending"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let headers = response.headers();
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{path}");
+            assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY", "{path}");
+            assert_eq!(
+                headers[header::CONTENT_SECURITY_POLICY],
+                "frame-ancestors 'none'",
+                "{path}"
+            );
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{path}");
+        }
     }
 
     #[tokio::test]
