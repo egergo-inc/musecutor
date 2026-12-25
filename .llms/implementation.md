@@ -522,6 +522,7 @@
   - Client transport errors preserve the underlying cause: non-success HTTP status with the server error body, or the TLS/IO error text, surfaced by `start-session`, poll, and `run-command` instead of a bare failure line, never containing bearer or token material
   - Client root-certificate tests verify the webpki-only count, that a PEM file adds its certificates on top of the webpki set, and that a certificate-free file is an error
   - Executor channel TLS roots mirror the client: webpki roots from `webpki-root-certs` 1.0.12 plus every PEM certificate in `SSL_CERT_FILE` when set and non-empty, parsed with `rustls-pemfile` 2.2.0 into the rustls root store passed as the WebSocket connector; plain `ws://` ignores the connector
+  - Executor channel URL validation (`parse_channel_url`, #392) runs as the clap value parser for `MUSECUTOR_CHANNEL_URL`, so a refused URL fails argument parsing before any dial-out; a binary test verifies `wss://` and loopback `ws://` parse while non-loopback `ws://`, other schemes, userinfo, query, fragment, empty host, and port 0 are refused
   - An unreadable or certificate-free `SSL_CERT_FILE` fails the executor channel connection loudly with the path and cause; there is no silent fallback to webpki-only roots
   - Executor root-store tests verify the webpki-only count, that a PEM file is accepted on top of the webpki set, and that a certificate-free file is an error
   - Client transport disables redirects
