@@ -14,15 +14,18 @@
 //! A file that changes size or modification time while being read
 //! aborts instead of producing a trailer for bytes that never
 //! coexisted; the caller discards the partial download.
+//!
+//! Transfer IO is tokio (`tokio::fs`), per the #223 event-loop
+//! decision; the root helper never receives file chunks.
 
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use sha2::{Digest, Sha384};
+use tokio::io::AsyncReadExt as _;
 
 /// One offset-tagged chunk of a download. Offsets are contiguous
 /// from the resume offset, so the receiver can dedup by offset.
@@ -97,7 +100,7 @@ impl From<io::Error> for DownloadError {
 /// stayed unchanged for the whole read.
 #[derive(Debug)]
 pub struct DownloadSender {
-    file: File,
+    file: tokio::fs::File,
     size: u64,
     modified: Option<SystemTime>,
     offset: u64,
@@ -116,16 +119,16 @@ impl DownloadSender {
     /// Returns [`DownloadError`] when the path is a link or not a
     /// regular file, the offset is past the end, the file changes
     /// during the prefix read, or opening/reading fails.
-    pub fn open(path: &Path, resume_offset: u64) -> Result<Self, DownloadError> {
-        let link_metadata = std::fs::symlink_metadata(path)?;
+    pub async fn open(path: &Path, resume_offset: u64) -> Result<Self, DownloadError> {
+        let link_metadata = tokio::fs::symlink_metadata(path).await?;
         if link_metadata.file_type().is_symlink() {
             return Err(DownloadError::Symlink);
         }
         if !link_metadata.is_file() {
             return Err(DownloadError::NotRegularFile);
         }
-        let mut file = File::open(path)?;
-        let metadata = file.metadata()?;
+        let mut file = tokio::fs::File::open(path).await?;
+        let metadata = file.metadata().await?;
         if !metadata.is_file() {
             return Err(DownloadError::NotRegularFile);
         }
@@ -143,6 +146,7 @@ impl DownloadSender {
             let want = usize::try_from((resume_offset - prefix_done).min(CHUNK_RAW_BYTES as u64))
                 .unwrap_or(CHUNK_RAW_BYTES);
             file.read_exact(&mut buffer[..want])
+                .await
                 .map_err(|error| map_read_error(&error))?;
             hasher.update(&buffer[..want]);
             prefix_done += want as u64;
@@ -177,7 +181,7 @@ impl DownloadSender {
     ///
     /// Returns [`DownloadError::ChangedDuringRead`] on a short
     /// read and [`DownloadError::Io`] on other read failures.
-    pub fn next_chunk(&mut self) -> Result<Option<DownloadChunk>, DownloadError> {
+    pub async fn next_chunk(&mut self) -> Result<Option<DownloadChunk>, DownloadError> {
         if self.offset >= self.size {
             return Ok(None);
         }
@@ -186,6 +190,7 @@ impl DownloadSender {
         let mut data = vec![0_u8; want];
         self.file
             .read_exact(&mut data)
+            .await
             .map_err(|error| map_read_error(&error))?;
         self.hasher.update(&data);
         let chunk = DownloadChunk {
@@ -206,16 +211,16 @@ impl DownloadSender {
     /// Returns [`DownloadError::Incomplete`] before the last
     /// chunk, [`DownloadError::ChangedDuringRead`] when the file
     /// changed, and [`DownloadError::Io`] on stat/read failure.
-    pub fn finish(mut self) -> Result<DownloadTrailer, DownloadError> {
+    pub async fn finish(mut self) -> Result<DownloadTrailer, DownloadError> {
         if self.offset != self.size {
             return Err(DownloadError::Incomplete);
         }
-        let metadata = self.file.metadata()?;
+        let metadata = self.file.metadata().await?;
         if metadata.len() != self.size || metadata.modified().ok() != self.modified {
             return Err(DownloadError::ChangedDuringRead);
         }
         let mut extra = [0_u8; 1];
-        if self.file.read(&mut extra)? != 0 {
+        if self.file.read(&mut extra).await? != 0 {
             return Err(DownloadError::ChangedDuringRead);
         }
         Ok(DownloadTrailer {
@@ -245,6 +250,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write as _;
     use std::path::PathBuf;
 
@@ -258,68 +264,68 @@ mod tests {
         path
     }
 
-    fn drain(sender: &mut DownloadSender) -> Vec<DownloadChunk> {
+    async fn drain(sender: &mut DownloadSender) -> Vec<DownloadChunk> {
         let mut chunks = Vec::new();
-        while let Some(chunk) = sender.next_chunk().expect("chunk") {
+        while let Some(chunk) = sender.next_chunk().await.expect("chunk") {
             chunks.push(chunk);
         }
         chunks
     }
 
-    #[test]
-    fn streams_offset_chunks_and_whole_file_trailer() {
+    #[tokio::test]
+    async fn streams_offset_chunks_and_whole_file_trailer() {
         let contents: Vec<u8> = (0..CHUNK_RAW_BYTES * 2 + 5)
             .map(|i| u8::try_from(i % 251).expect("byte"))
             .collect();
         let path = temp_file("chunks", &contents);
-        let mut sender = DownloadSender::open(&path, 0).expect("open");
+        let mut sender = DownloadSender::open(&path, 0).await.expect("open");
         assert_eq!(sender.size(), contents.len() as u64);
-        let chunks = drain(&mut sender);
+        let chunks = drain(&mut sender).await;
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].offset, 0);
         assert_eq!(chunks[1].offset, CHUNK_RAW_BYTES as u64);
         assert_eq!(chunks[2].data.len(), 5);
         let joined: Vec<u8> = chunks.into_iter().flat_map(|chunk| chunk.data).collect();
         assert_eq!(joined, contents);
-        let trailer = sender.finish().expect("finish");
+        let trailer = sender.finish().await.expect("finish");
         assert_eq!(trailer.size, contents.len() as u64);
         assert_eq!(trailer.sha384_hex, hex(&Sha384::digest(&contents)));
     }
 
-    #[test]
-    fn resume_hashes_prefix_without_emitting_it() {
+    #[tokio::test]
+    async fn resume_hashes_prefix_without_emitting_it() {
         let contents = b"0123456789abcdef".repeat(64);
         let path = temp_file("resume", &contents);
-        let mut sender = DownloadSender::open(&path, 100).expect("open");
+        let mut sender = DownloadSender::open(&path, 100).await.expect("open");
         assert_eq!(sender.offset(), 100);
-        let chunks = drain(&mut sender);
+        let chunks = drain(&mut sender).await;
         assert_eq!(chunks[0].offset, 100);
         let joined: Vec<u8> = chunks.into_iter().flat_map(|chunk| chunk.data).collect();
         assert_eq!(joined, contents[100..]);
-        let trailer = sender.finish().expect("finish");
+        let trailer = sender.finish().await.expect("finish");
         assert_eq!(trailer.sha384_hex, hex(&Sha384::digest(&contents)));
     }
 
-    #[test]
-    fn empty_file_finishes_with_empty_hash() {
+    #[tokio::test]
+    async fn empty_file_finishes_with_empty_hash() {
         let path = temp_file("empty", b"");
-        let mut sender = DownloadSender::open(&path, 0).expect("open");
-        assert_eq!(sender.next_chunk().expect("chunk"), None);
-        let trailer = sender.finish().expect("finish");
+        let mut sender = DownloadSender::open(&path, 0).await.expect("open");
+        assert_eq!(sender.next_chunk().await.expect("chunk"), None);
+        let trailer = sender.finish().await.expect("finish");
         assert_eq!(trailer.size, 0);
         assert_eq!(trailer.sha384_hex, hex(&Sha384::digest(b"")));
     }
 
-    #[test]
-    fn refuses_directory_symlink_and_offset_past_end() {
+    #[tokio::test]
+    async fn refuses_directory_symlink_and_offset_past_end() {
         let path = temp_file("refuse", b"data");
         let dir = path.parent().expect("parent").to_owned();
         assert!(matches!(
-            DownloadSender::open(&dir, 0),
+            DownloadSender::open(&dir, 0).await,
             Err(DownloadError::NotRegularFile)
         ));
         assert!(matches!(
-            DownloadSender::open(&path, 5),
+            DownloadSender::open(&path, 5).await,
             Err(DownloadError::OffsetBeyondEnd)
         ));
         #[cfg(unix)]
@@ -328,24 +334,27 @@ mod tests {
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&path, &link).expect("symlink");
             assert!(matches!(
-                DownloadSender::open(&link, 0),
+                DownloadSender::open(&link, 0).await,
                 Err(DownloadError::Symlink)
             ));
         }
     }
 
-    #[test]
-    fn finish_before_last_chunk_is_incomplete() {
+    #[tokio::test]
+    async fn finish_before_last_chunk_is_incomplete() {
         let path = temp_file("incomplete", b"data");
-        let sender = DownloadSender::open(&path, 0).expect("open");
-        assert!(matches!(sender.finish(), Err(DownloadError::Incomplete)));
+        let sender = DownloadSender::open(&path, 0).await.expect("open");
+        assert!(matches!(
+            sender.finish().await,
+            Err(DownloadError::Incomplete)
+        ));
     }
 
-    #[test]
-    fn growth_during_read_aborts_at_finish() {
+    #[tokio::test]
+    async fn growth_during_read_aborts_at_finish() {
         let path = temp_file("growth", b"data");
-        let mut sender = DownloadSender::open(&path, 0).expect("open");
-        let _ = drain(&mut sender);
+        let mut sender = DownloadSender::open(&path, 0).await.expect("open");
+        let _ = drain(&mut sender).await;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -353,7 +362,7 @@ mod tests {
         file.write_all(b"more").expect("grow");
         drop(file);
         assert!(matches!(
-            sender.finish(),
+            sender.finish().await,
             Err(DownloadError::ChangedDuringRead)
         ));
     }

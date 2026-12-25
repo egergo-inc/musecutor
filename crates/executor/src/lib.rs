@@ -920,6 +920,7 @@ pub async fn open_transfer(
                 std::path::Path::new(&prepared.manifest.path),
                 resume_offset,
             )
+            .await
             .map_err(TransferOpenError::Download)?,
         ),
     };
@@ -1351,9 +1352,9 @@ mod tests {
         let OpenedTransfer::Download(mut sender) = opened else {
             panic!("expected download sender");
         };
-        let chunk = sender.next_chunk().unwrap().unwrap();
+        let chunk = sender.next_chunk().await.unwrap().unwrap();
         assert_eq!(chunk.data, b"transfer bytes\n");
-        let trailer = sender.finish().unwrap();
+        let trailer = sender.finish().await.unwrap();
         assert_eq!(trailer.size, 15);
         // An abort record carries the reason and bytes moved,
         // and no whole-file hash.

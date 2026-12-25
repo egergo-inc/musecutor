@@ -137,12 +137,12 @@
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
   - Buffered execution (the captured-output path still used by dial-out and the root helper) drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`); output beyond the pipe buffer does not deadlock
-  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, and executor and server priority writers are done; streaming dispatch wiring and download transfer IO remain
+  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, streaming dispatch wiring, executor and server priority writers, and upload and download transfer IO are done
   - README summarizes design and components
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
   - Client library builds file upload chunks; no client transport sends them
-  - Executor library `transfer_sender::DownloadSender` is the download reading half (#58): opens one regular file refusing symlinks and directories, streams offset-tagged chunks at the protocol chunk size, and finishes with a size plus whole-file SHA-384 trailer
+  - Executor library `transfer_sender::DownloadSender` is the download reading half (#58): asynchronous `tokio::fs` IO opens one regular file refusing symlinks and directories, streams offset-tagged chunks at the protocol chunk size, and finishes with a size plus whole-file SHA-384 trailer
   - Download resume re-reads and hashes the prefix before the resume offset without emitting it, so the trailer hash always covers the whole file; an offset past the end is refused
   - A download whose file changes size or modification time while being read, or reads short, aborts as changed instead of producing a trailer; finishing before the last chunk is incomplete
   - Download sender tests verify contiguous chunk offsets and trailer hash, resume prefix hashing, empty file, directory/symlink/offset refusal, incomplete finish, and growth during read aborting
@@ -234,7 +234,7 @@
   - Executor, server, and client binaries each depend on `rustls` 0.23.49 directly and install `rustls::crypto::aws_lc_rs::default_provider()` as the process default first thing in `main`, before any TLS use
   - The aws-lc-rs provider is chosen because its default key-exchange groups include X25519MLKEM768
   - Root helper and keygen binaries make no TLS connections and install no provider
-  - Executor `tokio` 1.55.0 features are macros, rt-multi-thread, net, time, sync, process, and io-util
+  - Executor `tokio` 1.55.0 features are macros, rt-multi-thread, net, time, sync, process, io-util, and fs
   - Router sets no explicit global body limit or request timeout layer
   - UI session cookie is `musecutor_session`, scoped to `/ui`, Secure, HttpOnly, SameSite=Lax, set by the `tower-sessions` layer
   - UI session store expiry is 15 minutes of inactivity; the stored session also carries an absolute 15-minute expiry checked on every load
@@ -299,7 +299,7 @@
   - Upload finish verifies received size and the whole-file SHA-384 before landing; a hash mismatch deletes the temp file, an incomplete finish retains it, and abort deletes it
   - Upload landing fsyncs the temp file, applies a signed mode exactly (temp file `0o600` until then; no mode means creation `0o666` subject to executor umask), then renames atomically with overwrite or hard-links without replacing when overwrite is false, and fsyncs the destination directory
   - Upload receiver tests verify sequential landing with mode and hash, gap/duplicate/inconsistent/partial-overlap handling, retained-temp resume, abort deletion, hash-mismatch temp deletion, explicit overwrite, directory and missing-parent refusal, malformed manifest/chunk refusal, and zero-byte landing
-  - Transfer IO in the receiver is tokio `tokio::fs` (#223); download streaming IO remains
+  - Transfer IO in the upload receiver and download sender is tokio `tokio::fs` (#223)
   - Executor library `transfer_policy::TransferPolicy` is the local-policy half of file transfer (#58): explicit `TransferLimits` (maximum file bytes, maximum concurrent transfers) with no invented defaults, admission by verified manifest, and a permit whose drop releases the slot and transfer ID
   - Upload admission refuses a declared size over the cap before any byte lands and an upload with no declared size as malformed; download admission checks cumulative streamed bytes against the same cap through the permit, since a download manifest declares no size
   - A transfer ID already holding a slot is refused as already active, so a resume cannot double-admit one transfer; zero maximum concurrency is invalid limits, zero maximum file bytes admits only empty files
