@@ -7,9 +7,12 @@ the keygens. Approval goes through the real OIDC flow against a
 stub provider in this harness (discovery, authorize redirect, token
 endpoint, HS256 ID token signed with the test client secret); there
 is no test hook or backdoor in server code. The Discord webhook
-points at the same stub. Plain http/ws on localhost: outer TLS is
-the deployment layer, Noise still runs end to end. A wss:// variant
-is the #252 remainder.
+points at the same stub. The executor channel runs over wss://
+through a TLS-terminating proxy in this harness, presenting a
+throwaway localhost leaf certificate signed by a throwaway harness
+CA the executor trusts through SSL_CERT_FILE; the client and
+browser use plain http on localhost.
+Noise still runs end to end inside the TLS.
 
 Usage: cargo build --workspace --locked && python3 scripts/e2e.py
        [--bin-dir target/debug]
@@ -27,6 +30,8 @@ import json
 import os
 import re
 import socket
+import socketserver
+import ssl
 import stat
 import subprocess
 import sys
@@ -40,6 +45,45 @@ MACHINE = "e2e-host"
 CLIENT_ID = "musecutor-e2e"
 CLIENT_SECRET = "e2e-test-client-secret-not-production"
 KID = "e2e-test"
+# Throwaway harness CA (CA:TRUE, pathlen:0) and localhost leaf
+# certificate (CA:FALSE, SAN IP:127.0.0.1/DNS:localhost, EKU
+# serverAuth) signed by it, plus the leaf key, for the harness TLS
+# proxy. Test-only material, never used outside this harness; the
+# proxy presents the leaf with the CA as its chain and the executor
+# trusts the CA through SSL_CERT_FILE. A CA certificate must not be
+# presented as the end-entity certificate: rustls-webpki rejects
+# that (CaUsedAsEndEntity).
+TLS_CA_CERT_PEM = """-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUBiMe0NMSXlcDBeG11qwzRnFXKzgwCgYIKoZIzj0EAwIw
+IzEhMB8GA1UEAwwYbXVzZWN1dG9yIGUyZSBoYXJuZXNzIENBMB4XDTI2MTIyNTA3
+NDkwN1oXDTM2MTIyMjA3NDkwN1owIzEhMB8GA1UEAwwYbXVzZWN1dG9yIGUyZSBo
+YXJuZXNzIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiDoO6jIopNSNGng4
+cyWnE7KDJBLXt7Wt/hDFsZPyZ7ln1HDRr41a724mFheVCFUfaMnkk+J4Yvb2kWLO
+mydHxqNFMEMwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwHQYD
+VR0OBBYEFJ9skO068ZT0t0DlR9qpq2eavG+bMAoGCCqGSM49BAMCA0gAMEUCIGuN
+MzIaQo9eB5fhMbfBKhzm4kfZMRQd/aP92NZ/GhuDAiEAumzEr3sQwQ82oHcYrkha
+ApU50be3bkNVDRLeDZeEoag=
+-----END CERTIFICATE-----
+"""
+TLS_LEAF_CERT_PEM = """-----BEGIN CERTIFICATE-----
+MIIByzCCAXKgAwIBAgIUWDIcV5yf+AtTQ3I3yzMET950A2owCgYIKoZIzj0EAwIw
+IzEhMB8GA1UEAwwYbXVzZWN1dG9yIGUyZSBoYXJuZXNzIENBMB4XDTI2MTIyNTA3
+NDkwN1oXDTM2MTIyMjA3NDkwN1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYH
+KoZIzj0CAQYIKoZIzj0DAQcDQgAEIyYu06bXsPIpIjdjjv6L7ZTchMn1HPMQRSXe
+T9YXYTESnHpn6Vk7lVvKSGnu1ujfSx1UAUZspwF7QPoiNhSh2qOBkjCBjzAMBgNV
+HRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAa
+BgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwHQYDVR0OBBYEFJ557fcLW0ZZgaUH
+gbh/e6cVmtipMB8GA1UdIwQYMBaAFJ9skO068ZT0t0DlR9qpq2eavG+bMAoGCCqG
+SM49BAMCA0cAMEQCIF8nqnk/jYh9dCvaK5SxPwLV0/YAzBDCKRdL1Ru+kNh/AiAV
+hE21tfCdeb0+En85a8EQtiWTuOCqkte2cfuUAcxKpQ==
+-----END CERTIFICATE-----
+"""
+TLS_LEAF_KEY_PEM = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIBKZ2wx2B5lL1cBfVgctIwkJljQTzrzxM19ziSO24yonoAoGCCqGSM49
+AwEHoUQDQgAEIyYu06bXsPIpIjdjjv6L7ZTchMn1HPMQRSXeT9YXYTESnHpn6Vk7
+lVvKSGnu1ujfSx1UAUZspwF7QPoiNhSh2g==
+-----END EC PRIVATE KEY-----
+"""
 
 
 def check(condition, message):
@@ -209,6 +253,86 @@ class Stub:
         raise AssertionError(f"no stub message containing {needle!r}")
 
 
+class TlsProxy:
+    """TLS-terminating TCP proxy in front of the plain server.
+
+    The executor dials wss:// to this proxy; bytes are forwarded
+    verbatim to the server port, so the WebSocket upgrade and the
+    Noise channel inside it run exactly as through a deployment
+    reverse proxy. Records each TLS connection version so the
+    harness can assert the channel really arrived over TLS.
+    """
+
+    def __init__(self, cert_file, key_file, upstream_port):
+        self.versions = []
+        self.lock = threading.Lock()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert_file, key_file)
+        proxy = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                try:
+                    tls = context.wrap_socket(
+                        self.request, server_side=True
+                    )
+                except (ssl.SSLError, OSError):
+                    return
+                with proxy.lock:
+                    proxy.versions.append(tls.version())
+                try:
+                    upstream = socket.create_connection(
+                        ("127.0.0.1", upstream_port), timeout=30
+                    )
+                except OSError:
+                    tls.close()
+                    return
+                threads = [
+                    threading.Thread(
+                        target=proxy._pump, args=(tls, upstream),
+                        daemon=True,
+                    ),
+                    threading.Thread(
+                        target=proxy._pump, args=(upstream, tls),
+                        daemon=True,
+                    ),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+
+        self.server = socketserver.ThreadingTCPServer(
+            ("127.0.0.1", 0), Handler
+        )
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+
+    @staticmethod
+    def _pump(source, sink):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                sink.sendall(data)
+        except (ssl.SSLError, OSError):
+            pass
+        finally:
+            try:
+                sink.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def shutdown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class Browser:
     """Minimal cookie-keeping HTTP client; redirects are manual.
 
@@ -301,6 +425,7 @@ def main():
 
     stub = Stub()
     processes = []
+    proxies = []
     try:
         with tempfile.TemporaryDirectory(prefix="musecutor-e2e-") as work:
             # --- key ceremony with the real keygens ---
@@ -422,6 +547,21 @@ def main():
                 time.sleep(0.2)
             print("ok: server healthz")
 
+            # --- TLS proxy for the executor channel (wss://) ---
+            tls_ca = os.path.join(work, "tls-ca.pem")
+            tls_chain = os.path.join(work, "tls-leaf-chain.pem")
+            tls_key = os.path.join(work, "tls-leaf-key.pem")
+            with open(tls_ca, "w") as handle:
+                handle.write(TLS_CA_CERT_PEM)
+            with open(tls_chain, "w") as handle:
+                handle.write(TLS_LEAF_CERT_PEM)
+                handle.write(TLS_CA_CERT_PEM)
+            with open(tls_key, "w") as handle:
+                handle.write(TLS_LEAF_KEY_PEM)
+            os.chmod(tls_key, 0o600)
+            tls_proxy = TlsProxy(tls_chain, tls_key, server_port)
+            proxies.append(tls_proxy)
+
             # --- executor as the current user ---
             audit_log = os.path.join(work, "executor-audit.jsonl")
             spawn("executor", [executor_bin], clean_env({
@@ -439,7 +579,9 @@ def main():
                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
                 "MUSECUTOR_AUDIT_LOG": audit_log,
                 "MUSECUTOR_CHANNEL_URL":
-                    f"ws://127.0.0.1:{server_port}/v1/channel",
+                    f"wss://127.0.0.1:{tls_proxy.port}/v1/channel",
+                # Trust the harness CA on top of the webpki roots.
+                "SSL_CERT_FILE": tls_ca,
                 "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE": os.path.join(
                     work, "executor", "channel-private.key"
                 ),
@@ -564,6 +706,15 @@ def main():
             check(
                 result.returncode == 0 and "e2e-hello" in result.stdout,
                 f"run-command echo ({result.stdout.strip()[:200]})",
+            )
+            check(
+                tls_proxy.versions
+                and all(
+                    version and version.startswith("TLSv1.")
+                    for version in tls_proxy.versions
+                ),
+                "executor channel arrived over TLS "
+                f"({tls_proxy.versions})",
             )
             time.sleep(1.1)  # command_id is jti + whole seconds
             result = run_command("E2E whoami check.", ["whoami"])
@@ -720,6 +871,8 @@ def main():
             except subprocess.TimeoutExpired:
                 proc.kill()
             log.close()
+        for proxy in proxies:
+            proxy.shutdown()
         stub.server.shutdown()
 
 
