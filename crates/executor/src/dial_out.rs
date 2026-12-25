@@ -200,7 +200,10 @@ pub async fn run(config: DialOutConfig) {
         )
         .await
         {
-            Ok(()) => backoff.reset(),
+            Ok(()) => {
+                eprintln!("channel disconnected");
+                backoff.reset();
+            }
             Err(err) => eprintln!("channel connection failed: {err}"),
         }
         // Wait out backoff, unless the network changes first.
@@ -331,6 +334,11 @@ async fn connect_once(
     if !matches!(welcome, ChannelFrame::Welcome { .. }) {
         return Err("expected welcome".to_owned());
     }
+    eprintln!(
+        "channel connected for ({}, {})",
+        config.machine,
+        config.policy.user.as_deref().unwrap_or_default()
+    );
     // Commands that finished while disconnected queued their
     // outcomes; buffer them so the resend below carries them.
     while let Ok((command_id, handled)) = outcome_rx.try_recv() {
