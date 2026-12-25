@@ -162,7 +162,7 @@
   - Channel frames are tagged JSON: hello, welcome, dispatch, ack, stream, stream_final, cancel, stream_ack, file, transfer_start, transfer_chunk, transfer_ack, transfer_complete, transfer_abort, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints
   - Noise XK handshake core in protocol crate via snow 0.10.3 pinned
-  - Pinned snow version had a Trail of Bits audit in 2024-03, per upstream README (#150)
+  - Snow audit status is recorded in `security.md` (#411): one Trail of Bits audit in 2024-03 predating the pinned 0.10.3
   - No container or runtime image is defined in this repo
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
