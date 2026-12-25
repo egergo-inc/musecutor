@@ -18,9 +18,12 @@
 //! manifest after a drop resumes instead of double-admitting
 //! or re-auditing: an upload answers with the received
 //! offset, a download keeps streaming into the frame queue
-//! that outlives the connection. Resuming a download from
-//! the acknowledged offset after its task has ended is the
-//! coordinator/client resume wiring remainder (#58/#181).
+//! that outlives the connection. A download start carries
+//! the receiver's resume offset (#349): the sender opens
+//! there, rehashing the prefix without emitting it, so a
+//! download resumed after its task ended streams only the
+//! unacknowledged tail; the coordinator forwards the
+//! client's offset in the start frame.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -167,7 +170,9 @@ async fn run_download(
     now: i64,
 ) {
     let transfer_id = prepared.manifest.transfer_id.clone();
-    let mut sent_offset = 0_u64;
+    // Seeded at the resume offset: acknowledgement caps and
+    // abort byte counts are whole-file positions.
+    let mut sent_offset = sent.load(Ordering::Relaxed);
     let outcome: Result<TransferTrailer, (TransferAbortReason, bool)> = async {
         loop {
             let chunk = tokio::select! {
@@ -293,7 +298,11 @@ impl Transfers {
     /// active transfer with the identical verified manifest
     /// is the reconnect-resume path: an upload acknowledges
     /// the current offset, a download keeps streaming, and
-    /// neither double-admits nor re-audits.
+    /// neither double-admits nor re-audits. `resume_offset`
+    /// is the receiver's durably received count for a
+    /// download; a nonzero value on an upload is refused
+    /// before admission, because the retained temp file is
+    /// the authoritative upload resume state.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_start(
         &mut self,
@@ -302,6 +311,7 @@ impl Transfers {
         audit_log: &std::path::Path,
         limits: Option<&TransferPolicy>,
         request: &TransferRequest,
+        resume_offset: u64,
         frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
         now: i64,
     ) -> Option<ChannelFrame> {
@@ -328,6 +338,9 @@ impl Transfers {
                 }
                 _ => Some(abort(&transfer_id, TransferAbortReason::Policy)),
             };
+        }
+        if resume_offset != 0 && prepared.manifest.direction == TransferDirection::Upload {
+            return Some(abort(&transfer_id, TransferAbortReason::Policy));
         }
         let Some(limits) = limits else {
             return Some(abort(&transfer_id, TransferAbortReason::Policy));
@@ -360,7 +373,7 @@ impl Transfers {
                 Some(ack(&transfer_id, next_offset))
             }
             TransferDirection::Download => {
-                self.start_download(prepared, permit, audit_log, frame_tx, now)
+                self.start_download(prepared, permit, audit_log, resume_offset, frame_tx, now)
                     .await
             }
         }
@@ -374,19 +387,24 @@ impl Transfers {
         prepared: PreparedTransfer,
         permit: TransferPermit,
         audit_log: &std::path::Path,
+        resume_offset: u64,
         frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
         now: i64,
     ) -> Option<ChannelFrame> {
         let transfer_id = prepared.manifest.transfer_id.clone();
-        let sender =
-            match DownloadSender::open(std::path::Path::new(&prepared.manifest.path), 0).await {
-                Ok(sender) => sender,
-                Err(error) => {
-                    let reason = download_reason(&error);
-                    record_outcome(audit_log, &prepared.abort_entry(now, reason, 0));
-                    return Some(abort(&transfer_id, reason));
-                }
-            };
+        let sender = match DownloadSender::open(
+            std::path::Path::new(&prepared.manifest.path),
+            resume_offset,
+        )
+        .await
+        {
+            Ok(sender) => sender,
+            Err(error) => {
+                let reason = download_reason(&error);
+                record_outcome(audit_log, &prepared.abort_entry(now, reason, 0));
+                return Some(abort(&transfer_id, reason));
+            }
+        };
         // The manifest declares no size, so the cap is
         // checked against the opened file before any
         // byte streams; the task re-checks per chunk.
@@ -399,8 +417,8 @@ impl Transfers {
         }
         let manifest = prepared.manifest.clone();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
-        let sent = Arc::new(AtomicU64::new(0));
-        let acknowledged = Arc::new(AtomicU64::new(0));
+        let sent = Arc::new(AtomicU64::new(resume_offset));
+        let acknowledged = Arc::new(AtomicU64::new(resume_offset));
         let task = tokio::spawn(run_download(
             prepared,
             sender,
@@ -747,7 +765,7 @@ mod tests {
 
         // No configured limits: refused before audit or open.
         let frame = transfers
-            .handle_start(&policy, &issuer, &audit, None, &request, &frame_tx, NOW)
+            .handle_start(&policy, &issuer, &audit, None, &request, 0, &frame_tx, NOW)
             .await
             .expect("abort frame");
         assert!(matches!(
@@ -768,6 +786,7 @@ mod tests {
                 &audit,
                 Some(&limits),
                 &request,
+                0,
                 &frame_tx,
                 NOW,
             )
@@ -797,6 +816,7 @@ mod tests {
                 &audit,
                 Some(&limits),
                 &request,
+                0,
                 &frame_tx,
                 NOW,
             )
@@ -869,6 +889,7 @@ mod tests {
                 &audit,
                 Some(&limits),
                 &request,
+                0,
                 &frame_tx,
                 NOW,
             )
@@ -915,7 +936,7 @@ mod tests {
 
         // No configured limits: refused before audit or open.
         let frame = transfers
-            .handle_start(&policy, &issuer, &audit, None, &request, &frame_tx, NOW)
+            .handle_start(&policy, &issuer, &audit, None, &request, 0, &frame_tx, NOW)
             .await
             .expect("abort frame");
         assert!(matches!(
@@ -937,6 +958,7 @@ mod tests {
                     &audit,
                     Some(&limits),
                     &request,
+                    0,
                     &frame_tx,
                     NOW
                 )
@@ -953,6 +975,7 @@ mod tests {
                     &audit,
                     Some(&limits),
                     &request,
+                    0,
                     &frame_tx,
                     NOW
                 )
@@ -1052,6 +1075,7 @@ mod tests {
                     &audit,
                     Some(&limits),
                     &request,
+                    0,
                     &frame_tx,
                     NOW
                 )
@@ -1089,6 +1113,132 @@ mod tests {
         let logged = std::fs::read_to_string(&audit).unwrap();
         assert!(logged.contains("\"event\":\"transfer_abort\""), "{logged}");
         assert!(logged.contains("\"bytes_transferred\":15"), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn download_dispatch_resumes_from_start_offset() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-transfer-dispatch-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let issuer = issuer().verifying_key();
+        let (request, policy) = make_request(&dir, TransferDirection::Download);
+        let id = request.signed_manifest.manifest.transfer_id.clone();
+        let limits = limits();
+        let mut transfers = Transfers::default();
+        // One queue slot parks the trailer behind the chunk, so
+        // the entry cannot prune before the assertions below.
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
+
+        // A resume offset past the end is refused; nothing
+        // streams.
+        let past_end = u64::try_from(CONTENTS.len()).unwrap() + 1;
+        let frame = transfers
+            .handle_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &request,
+                past_end,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("abort frame");
+        assert!(matches!(
+            frame,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::Policy,
+                ..
+            }
+        ));
+        assert!(frame_rx.try_recv().is_err());
+        assert_eq!(transfers.active_count(), 0);
+
+        // Resume at 5: only the tail streams, at its whole-file
+        // offset, and the trailer still covers the whole file.
+        assert!(
+            transfers
+                .handle_start(
+                    &policy,
+                    &issuer,
+                    &audit,
+                    Some(&limits),
+                    &request,
+                    5,
+                    &frame_tx,
+                    NOW,
+                )
+                .await
+                .is_none()
+        );
+        // Acknowledged tracking is seeded at the resume offset:
+        // a regressed acknowledgement moves nothing.
+        transfers.handle_ack(&TransferAck {
+            transfer_id: id.clone(),
+            next_offset: 3,
+        });
+        assert_eq!(transfers.acknowledged_offset(&id), Some(5));
+        let chunk = frame_rx.recv().await.expect("chunk frame");
+        let ChannelFrame::TransferChunk { chunk } = chunk else {
+            panic!("expected transfer chunk, got {chunk:?}");
+        };
+        assert_eq!(chunk.offset, 5);
+        assert_eq!(chunk.data_bytes().unwrap(), &CONTENTS[5..]);
+        let complete = frame_rx.recv().await.expect("trailer frame");
+        let ChannelFrame::TransferComplete { trailer } = complete else {
+            panic!("expected transfer complete, got {complete:?}");
+        };
+        assert_eq!(trailer.size, u64::try_from(CONTENTS.len()).unwrap());
+        assert_eq!(
+            trailer.sha384,
+            Base64UrlUnpadded::encode_string(&Sha384::digest(CONTENTS))
+        );
+
+        for _ in 0..100 {
+            if transfers.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(transfers.active_count(), 0);
+
+        // A nonzero resume offset on an upload start is refused
+        // before admission or audit: the retained temp file is
+        // the authoritative upload resume state.
+        let (upload, policy) = make_request(&dir, TransferDirection::Upload);
+        let frame = transfers
+            .handle_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &upload,
+                5,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("abort frame");
+        assert!(matches!(
+            frame,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::Policy,
+                ..
+            }
+        ));
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert!(!logged.contains("\"direction\":\"upload\""), "{logged}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
