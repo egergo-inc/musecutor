@@ -48,6 +48,8 @@ pub struct AppState {
     pub executor_allowlist: Arc<musecutor_protocol::allowlist::ExecutorAllowlist>,
     /// Live executor connections.
     pub channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
+    /// Cap on concurrent pre-registration channel handshakes.
+    pub channel_handshakes: Arc<ChannelHandshakeGate>,
     /// Pending streamed-command relay queues (#68).
     pub pending_streams: Arc<crate::pending_streams::PendingStreams>,
     /// Pending file-transfer relay queues (#58).
@@ -58,6 +60,49 @@ pub struct AppState {
     /// Trusted proxies whose forwarded-IP headers are honoured
     /// for requestor-IP recording; empty trusts none.
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
+}
+
+/// Maximum concurrent pre-registration channel handshakes.
+///
+/// The channel endpoint is unauthenticated until the Noise XK
+/// exchange and allowlist check complete, so without a cap a
+/// peer can hold arbitrarily many upgraded sockets and
+/// handshake tasks open inside the 15-second handshake
+/// deadline (#365). Registered connections do not consume the
+/// cap: they are already bounded by the allowlist identities
+/// and supersede per identity. 32 concurrent handshakes is
+/// already generous for a handful of executors reconnecting
+/// at once.
+pub const MAX_CONCURRENT_CHANNEL_HANDSHAKES: usize = 32;
+
+/// Admission gate for pre-registration channel handshakes
+/// (#399): a fixed semaphore acquired before the WebSocket
+/// upgrade, so an over-cap attempt is refused without
+/// spawning a handshake task. The permit is held through
+/// registration and released on success, failure, and
+/// deadline expiry alike.
+#[derive(Debug)]
+pub struct ChannelHandshakeGate {
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ChannelHandshakeGate {
+    fn default() -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_CHANNEL_HANDSHAKES,
+            )),
+        }
+    }
+}
+
+impl ChannelHandshakeGate {
+    /// Take one handshake slot, or `None` when the cap is
+    /// already full of in-flight handshakes.
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
+    }
 }
 
 /// Poll request body: dual-signed proof against the stored keys.
@@ -1691,13 +1736,25 @@ async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<
 /// Executor channel endpoint: WebSocket upgrade carrying the
 /// Noise XK handshake and encrypted frames.
 async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    // Cap concurrent pre-registration handshakes before the
+    // upgrade (#399): an over-cap attempt is refused here
+    // instead of spawning another handshake task. The permit
+    // moves into the socket task and is released once the
+    // executor registers, or when the handshake fails.
+    let Some(permit) = state.channel_handshakes.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody { error: "busy" }),
+        )
+            .into_response();
+    };
     // Cap the WebSocket layer at the largest legitimate Noise
     // wire frame, not the 64 MiB/16 MiB library defaults, so an
     // unauthenticated peer cannot make the coordinator buffer a
     // multi-megabyte message before the handshake (#344).
     ws.max_message_size(musecutor_protocol::noise_channel::MAX_WIRE_FRAME_BYTES)
         .max_frame_size(musecutor_protocol::noise_channel::MAX_WIRE_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_channel_socket(socket, state))
+        .on_upgrade(move |socket| handle_channel_socket(socket, state, permit))
 }
 
 /// Pre-registration channel phase: Noise XK, the encrypted
@@ -1788,7 +1845,11 @@ async fn channel_handshake(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
+async fn handle_channel_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
     use musecutor_protocol::noise_channel as noise;
 
     let handshake = tokio::time::timeout(
@@ -1812,6 +1873,10 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         ),
         Err(_) => (0, None),
     };
+    // Registered: the connection is now bounded by its
+    // allowlist identity, so the handshake slot frees for the
+    // next reconnect (#399).
+    drop(permit);
     if superseded.is_some()
         && let Ok(mut store) = state.store.lock()
     {
@@ -2388,6 +2453,74 @@ pub(crate) mod tests {
         assert_eq!(value["complete"], false);
     }
 
+    #[test]
+    fn channel_handshake_gate_caps_and_releases() {
+        let gate = ChannelHandshakeGate::default();
+        let permits: Vec<_> = (0..MAX_CONCURRENT_CHANNEL_HANDSHAKES)
+            .map(|_| gate.try_acquire().expect("under the cap"))
+            .collect();
+        assert!(
+            gate.try_acquire().is_none(),
+            "past the cap is refused, not queued"
+        );
+        drop(permits);
+        assert!(gate.try_acquire().is_some(), "released slots admit again");
+    }
+
+    #[tokio::test]
+    async fn channel_upgrade_refused_when_handshake_cap_full() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = test_state(tower_sessions::MemoryStore::default());
+        // Exhaust the gate the router will consult; the held
+        // permits stand in for in-flight handshakes.
+        let _permits: Vec<_> = (0..MAX_CONCURRENT_CHANNEL_HANDSHAKES)
+            .map(|_| state.channel_handshakes.try_acquire().unwrap())
+            .collect();
+        // A real listener, not `oneshot`: the WebSocket
+        // extractor needs the hyper upgrade extension only a
+        // served connection carries.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /v1/channel HTTP/1.1\r\n\
+                  Host: 127.0.0.1\r\n\
+                  Connection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  \r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                    .await
+                    .expect("response within deadline")
+                    .unwrap();
+            assert!(read > 0, "connection closed without a response");
+            response.extend_from_slice(&buf[..read]);
+        }
+        server.abort();
+        let status_line = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            status_line.contains("503"),
+            "over-cap upgrade refused before upgrade, got: {status_line}"
+        );
+    }
+
     #[tokio::test]
     async fn create_requires_bearer_and_accepts_valid() {
         let state = AppState {
@@ -2413,6 +2546,7 @@ pub(crate) mod tests {
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
+            channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
@@ -2734,6 +2868,7 @@ pub(crate) mod tests {
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
+            channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
         }
     }
 

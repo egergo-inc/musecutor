@@ -128,6 +128,7 @@
   - An unauthenticated peer therefore cannot hold upgraded channel sockets open indefinitely before the allowlist check
   - The registered pump phase has no handshake deadline; the 30-second keepalive ping governs idle liveness there
   - The executor validates its coordinator channel URL at argument parsing (#392): `wss://` is required, plaintext `ws://` is accepted only to a loopback host (`localhost` or a loopback IP literal, resolution not consulted), and userinfo, query, or fragment are refused without echoing the URL, so a misconfiguration fails startup instead of silently dropping the outer TLS layer
+  - Concurrent pre-registration channel handshakes are capped at 32 (`MAX_CONCURRENT_CHANNEL_HANDSHAKES`, #399): the slot is taken before the WebSocket upgrade, an over-cap attempt is refused with 503 instead of spawning a handshake task, and the slot is released once the executor registers or the handshake fails, so registered connections (bounded by allowlist identity) never consume handshake capacity
 - Client relay intake
   - Every coordinator NDJSON relay line the client reads (command assembly, plain relay, transfer records) is capped at 128 KiB (`MAX_RELAY_LINE_BYTES`, #366); an over-cap line is a transport error with allocation bounded by the cap, so a compromised or malfunctioning coordinator cannot make the client buffer an unbounded single line before parsing or offset checks run
   - Tests verify over-cap refusal at the command and transfer consumers and that a line exactly at the cap still parses

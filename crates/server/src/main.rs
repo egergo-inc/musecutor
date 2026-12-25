@@ -431,6 +431,7 @@ async fn main() {
             musecutor_server::client_ip::TrustedProxies::parse(&args.trusted_proxies)
                 .expect("parse MUSECUTOR_TRUSTED_PROXIES"),
         ),
+        channel_handshakes: Arc::new(musecutor_server::http::ChannelHandshakeGate::default()),
     });
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
