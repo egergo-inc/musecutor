@@ -103,8 +103,20 @@ pub struct AuditEntry {
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
-    /// Command as presented, for the audit log.
+    /// Command as presented, for the audit log. Lossy display
+    /// form kept for transfer entries and coordinator reports;
+    /// `argv` below is the exact record for commands.
     pub command: String,
+    /// Exact argv array for a command; empty for a transfer.
+    pub argv: Vec<String>,
+    /// Exact working directory for a command, `None` for the
+    /// executor default and for transfers.
+    pub cwd: Option<String>,
+    /// Exact extra environment pairs for a command, in order;
+    /// empty for a transfer. Recorded verbatim: the audit log
+    /// is owner-only, and a redacted record could not show
+    /// exactly what executed (#429).
+    pub env: Vec<(String, String)>,
     /// Time, Unix seconds.
     pub at: i64,
 }
@@ -153,6 +165,13 @@ pub struct AuditCompletion {
     pub purpose: String,
     /// Command as presented, for the audit log.
     pub command: String,
+    /// Exact argv array, repeated from the start entry (#429).
+    pub argv: Vec<String>,
+    /// Exact working directory, repeated from the start entry.
+    pub cwd: Option<String>,
+    /// Exact extra environment pairs, repeated from the start
+    /// entry.
+    pub env: Vec<(String, String)>,
     /// Completion time, Unix seconds.
     pub at: i64,
     /// Process exit code, if it exited normally.
@@ -400,6 +419,9 @@ impl PreparedCommand {
             sudo: self.entry.sudo,
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
+            argv: self.entry.argv.clone(),
+            cwd: self.entry.cwd.clone(),
+            env: self.entry.env.clone(),
             at,
             exit_code,
             timed_out,
@@ -483,6 +505,9 @@ fn prepare_command(
         sudo: claims.scope.sudo,
         purpose: request.proof.payload.purpose.clone(),
         command: spec.argv.join(" "),
+        argv: spec.argv.clone(),
+        cwd: spec.cwd.clone(),
+        env: spec.env.clone(),
         at: now,
     };
     validate_execution_identity(
@@ -896,6 +921,9 @@ pub fn prepare_transfer(
         sudo: claims.scope.sudo,
         purpose: manifest.purpose.clone(),
         command,
+        argv: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
         at: now,
     };
     Ok(PreparedTransfer {
@@ -1539,6 +1567,9 @@ mod tests {
                 sudo: false,
                 purpose: "Move the report for review.".to_owned(),
                 command: "upload /srv/report.txt (15 bytes)".to_owned(),
+                argv: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
                 at: NOW,
             },
         };
@@ -2299,6 +2330,29 @@ mod identity_and_audit_tests {
     }
 
     #[test]
+    fn audit_records_carry_exact_argv_cwd_and_env() {
+        // ["a b", "c"] and ["a", "b c"] join to the same display
+        // string; the argv array must keep them distinct (#429).
+        let entry = AuditEntry {
+            jti: "jti-1".to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            purpose: "Check exact audit record.".to_owned(),
+            command: "a b c".to_owned(),
+            argv: vec!["a b".to_owned(), "c".to_owned()],
+            cwd: Some("/srv/work dir".to_owned()),
+            env: vec![("MODE".to_owned(), "fast lane".to_owned())],
+            at: 1_800_000_000,
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&entry.to_json_line().unwrap()).unwrap();
+        assert_eq!(value["argv"], serde_json::json!(["a b", "c"]));
+        assert_eq!(value["cwd"], "/srv/work dir");
+        assert_eq!(value["env"], serde_json::json!([["MODE", "fast lane"]]));
+    }
+
+    #[test]
     fn audit_append_is_owner_only_and_refuses_symlink() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
@@ -2312,6 +2366,9 @@ mod identity_and_audit_tests {
             sudo: false,
             purpose: "Check audit permissions.".to_owned(),
             command: "true".to_owned(),
+            argv: vec!["true".to_owned()],
+            cwd: None,
+            env: Vec::new(),
             at: 1_800_000_000,
         };
 
