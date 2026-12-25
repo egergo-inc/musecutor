@@ -12,6 +12,11 @@ use crate::{
 pub const SESSION_TTL_SECS: i64 = 15 * 60;
 /// Maximum age of second-factor authentication for sudo approval.
 pub const SUDO_FRESH_AUTH_SECS: i64 = 5 * 60;
+/// How far in the future `auth_time` may lie before it stops
+/// counting as fresh: small provider/coordinator clock skew is
+/// tolerated, a far-future `auth_time` is malformed or forged
+/// and fails closed instead of reading as a negative age.
+pub const SUDO_AUTH_TIME_FUTURE_SKEW_SECS: i64 = 60;
 /// Group required for approval access.
 pub const ADMIN_GROUP: &str = "admins";
 
@@ -56,7 +61,8 @@ impl Principal {
     }
 
     fn has_fresh_second_factor(&self, now: i64) -> bool {
-        now - self.auth_time <= SUDO_FRESH_AUTH_SECS
+        let age = now.saturating_sub(self.auth_time);
+        (-SUDO_AUTH_TIME_FUTURE_SKEW_SECS..=SUDO_FRESH_AUTH_SECS).contains(&age)
             && (self.amr.contains("totp")
                 || self.amr.contains("webauthn")
                 || self.amr.contains("mfa"))
@@ -679,11 +685,58 @@ mod tests {
     #[test]
     fn sudo_approval_requires_fresh_second_factor() {
         let mut store = store_with_pending(true);
+        // Fresh password-only authentication is not a second factor.
         let session = session_for(&["admins"], &["pwd"], NOW);
         assert_eq!(
-            approve(&mut store, &session, "req-1", 1800, true, NOW,),
+            approve(&mut store, &session, "req-1", 1800, true, NOW),
             Err(ServerError::Unauthorized)
         );
+        // Each accepted second-factor `amr` value approves at
+        // both freshness-window edges.
+        for amr in ["totp", "webauthn", "mfa"] {
+            for auth_time in [NOW, NOW - SUDO_FRESH_AUTH_SECS] {
+                let session = session_for(&["admins"], &["pwd", amr], auth_time);
+                assert!(
+                    approve(&mut store, &session, "req-1", 1800, true, NOW).is_ok(),
+                    "{amr} at {auth_time}"
+                );
+            }
+        }
+        // One second past the window, missing `auth_time` (0),
+        // and an unrecognised `amr` value all fail closed.
+        for (amr, auth_time) in [
+            ("totp", NOW - SUDO_FRESH_AUTH_SECS - 1),
+            ("totp", 0),
+            ("sms", NOW),
+        ] {
+            let session = session_for(&["admins"], &["pwd", amr], auth_time);
+            assert_eq!(
+                approve(&mut store, &session, "req-1", 1800, true, NOW),
+                Err(ServerError::Unauthorized),
+                "{amr} at {auth_time}"
+            );
+        }
+        // A far-future `auth_time` is not a negative age that
+        // reads as fresh forever; only the small clock-skew
+        // allowance passes (#423).
+        let session = session_for(
+            &["admins"],
+            &["pwd", "totp"],
+            NOW + SUDO_AUTH_TIME_FUTURE_SKEW_SECS,
+        );
+        assert!(approve(&mut store, &session, "req-1", 1800, true, NOW).is_ok());
+        for auth_time in [
+            NOW + SUDO_AUTH_TIME_FUTURE_SKEW_SECS + 1,
+            NOW + 86_400,
+            i64::MAX,
+        ] {
+            let session = session_for(&["admins"], &["pwd", "totp"], auth_time);
+            assert_eq!(
+                approve(&mut store, &session, "req-1", 1800, true, NOW),
+                Err(ServerError::Unauthorized),
+                "auth_time {auth_time}"
+            );
+        }
     }
 
     #[test]

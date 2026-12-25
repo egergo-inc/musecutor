@@ -85,7 +85,7 @@
   - Session cookie uses `SameSite=Lax`
   - Every UI action POST (approve, deny, revoke, logout) requires an `axum_csrf` authenticity token verified against the `__Host-` CSRF cookie
   - Sudo approval requires fresh second factor
-  - Sudo approval checks fresh `auth_time`
+  - Sudo approval checks fresh `auth_time`, bounded on both sides so a far-future `auth_time` fails closed (#423)
   - Sudo approval checks second-factor claims
   - Stale sudo authentication re-authenticates through the OIDC provider
   - Normal approval uses the authenticated UI session alone

@@ -78,7 +78,7 @@
   - The provider supports a confidential client with the authorization code flow and PKCE, `state`, and `nonce`
   - The registered redirect URI is the public callback URL routing to the coordinator's `/ui/callback`, and `MUSECUTOR_OIDC_REDIRECT_URI` carries exactly that value
   - The provider issues ID tokens for scopes `openid`, `profile`, and `groups`, with a `groups` claim; only principals whose groups contain `admins` can use the approval UI
-  - Sudo approval requires `auth_time` within 5 minutes and an `amr` claim containing `totp`, `webauthn`, or `mfa`; the provider must enroll a second factor and report it that way, and must honour `prompt=login` re-authentication
+  - Sudo approval requires `auth_time` within 5 minutes and at most 60 seconds in the future, and an `amr` claim containing `totp`, `webauthn`, or `mfa`; the provider must enroll a second factor and report it that way, and must honour `prompt=login` re-authentication
 - Storage and durability
   - The coordinator database is a local SQLite file, created and tightened to `0600`, in a directory only the coordinator user writes; schema migrations apply automatically and in order when the store opens
   - Backing up the database file and its journal sidecar is external; losing the database loses pending requests, the approved-session registry, seen nonces, and coordinator audit metadata, and approved sessions then fail registry checks

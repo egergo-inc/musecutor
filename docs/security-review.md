@@ -72,6 +72,10 @@ landed; re-review before first production use and after #68/#58.
     denial, and `Cache-Control: no-store`.
   - Open: provider second-factor enrollment unverified (#9
     remainder, external).
+  - Fixed in #423: a far-future `auth_time` read as a negative
+    age and counted as fresh; sudo approval now bounds
+    `auth_time` on both sides (-60s skew allowance to the
+    5-minute window).
   - Fixed in #356: the unauthenticated login route inserted one
     in-flight pending-auth entry per hit with no size cap, so a
     login flood inside one 10-minute expiry window grew
