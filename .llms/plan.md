@@ -31,7 +31,6 @@
   - #423 security review: OIDC provider compromise
   - #428 security: cancel in-flight commands and downloads on session revocation
   - #429 security: audit record must carry exact argv, cwd, and env
-  - #426 security review: residual classical links accepted or mitigated
   - #427 security review: final re-review gate before production and after #58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
