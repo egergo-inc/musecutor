@@ -305,9 +305,11 @@ pub async fn run(config: DialOutConfig) {
                 as Box<dyn musecutor_protocol::pop::NonceStore + Send>,
         ));
     let cancels: CancelRegistry = Arc::new(std::sync::Mutex::default());
-    // Active uploads live across connections: a repeated start
-    // after a drop resumes from the received offset (#58/#181).
-    let mut uploads = crate::transfer_dispatch::UploadTransfers::default();
+    // Active transfers live across connections: a repeated
+    // upload start after a drop resumes from the received
+    // offset, a download keeps streaming into the frame queue
+    // below (#58/#181).
+    let mut transfers = crate::transfer_dispatch::Transfers::default();
     let (stream_tx, mut stream_rx) =
         tokio::sync::mpsc::channel::<ChannelFrame>(STREAM_QUEUE_CAPACITY);
     let command_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COMMANDS));
@@ -324,7 +326,7 @@ pub async fn run(config: DialOutConfig) {
             &mut stream_rx,
             &outcome_tx,
             &mut outcome_rx,
-            &mut uploads,
+            &mut transfers,
         )
         .await
         {
@@ -553,7 +555,7 @@ async fn connect_once(
     stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
-    uploads: &mut crate::transfer_dispatch::UploadTransfers,
+    transfers: &mut crate::transfer_dispatch::Transfers,
 ) -> Result<(), String> {
     let connector = tls_connector()?;
     let (mut socket, _) =
@@ -704,7 +706,7 @@ async fn connect_once(
         stream_rx,
         outcome_tx,
         outcome_rx,
-        uploads,
+        transfers,
         &outbound_tx,
         &mut inbound_rx,
     )
@@ -838,7 +840,7 @@ async fn channel_loop(
     stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
-    uploads: &mut crate::transfer_dispatch::UploadTransfers,
+    transfers: &mut crate::transfer_dispatch::Transfers,
     outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
     inbound_rx: &mut tokio::sync::mpsc::Receiver<Inbound>,
 ) -> Result<(), String> {
@@ -952,28 +954,37 @@ async fn channel_loop(
                         }
                     }
                     ChannelFrame::TransferStart { request } => {
-                        let frame = uploads
+                        // Downloads answer no frame here; their
+                        // task streams chunks and trailer
+                        // through the stream queue.
+                        if let Some(frame) = transfers
                             .handle_start(
                                 &config.policy,
                                 &config.issuer,
                                 &config.audit_log,
                                 config.transfer_policy.as_ref(),
                                 &request,
+                                stream_tx,
                                 now_unix(),
                             )
-                            .await;
-                        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
-                            .await?;
+                            .await
+                        {
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                                .await?;
+                        }
+                    }
+                    ChannelFrame::TransferAck { ack } => {
+                        transfers.handle_ack(&ack);
                     }
                     ChannelFrame::TransferChunk { chunk } => {
-                        let frame = uploads
+                        let frame = transfers
                             .handle_chunk(&config.audit_log, &chunk, now_unix())
                             .await;
                         queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
                             .await?;
                     }
                     ChannelFrame::TransferComplete { trailer } => {
-                        let frame = uploads
+                        let frame = transfers
                             .handle_complete(&config.audit_log, &trailer, now_unix())
                             .await;
                         queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
@@ -983,7 +994,7 @@ async fn channel_loop(
                         transfer_id,
                         reason,
                     } => {
-                        uploads
+                        transfers
                             .handle_abort(
                                 &config.audit_log,
                                 &transfer_id,
