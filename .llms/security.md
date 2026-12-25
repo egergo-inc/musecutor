@@ -61,6 +61,7 @@
     - Mitigation is short TTL
     - Mitigation is per-command purpose
     - Mitigation is audit logging
+    - Audit log records capped command output content (#297), so anything a command prints, secrets included, persists in the executor-local log; accepted by the recording decision, mitigated by owner-only log permissions
     - Mitigation is registry revocation
     - Mitigation is executor local policy
 - Rejected alternatives

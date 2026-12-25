@@ -225,7 +225,7 @@
   - Streaming is the only intended output mode; there is no whole-output result frame in the intended design, which deletes #202 rather than capping it
   - Stream chunk type is `musecutor_protocol::stream::StreamChunk` with `stream` (`stdout` or `stderr`), byte `offset` within that stream, and unpadded-base64url `data`; the enclosing channel frame tags the command identifier
   - The per-stream byte offset is the dedup key (#181): duplicates carry an already-seen offset, a gap means wait or declare loss, and stdout/stderr interleaving is executor arrival order, explicitly approximate
-  - Final frame type is `musecutor_protocol::stream::StreamFinal`: exit code, `timed_out`, `cancelled`, total bytes per stream, and per-stream SHA-384 hex for audit without output content
+  - Final frame type is `musecutor_protocol::stream::StreamFinal`: exit code, `timed_out`, `cancelled`, total bytes per stream, and per-stream SHA-384 hex for audit; output content for the audit record (#297) is recorded executor-locally and does not travel in the final frame
   - Channel frames `stream`, `stream_final`, `cancel`, and `stream_ack` carry the chunk, final frame plus audit report, cancellation, and acknowledged next offset respectively; unknown fields are rejected
   - Cancellation is a highest-priority control frame; the final frame reports cancelled with bytes delivered
   - Resume after channel drop starts from the last acknowledged offset per stream (`stream_ack` next offset); executor restart loses queued chunks and the outcome is reported unknown
