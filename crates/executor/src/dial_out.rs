@@ -49,20 +49,33 @@ pub fn needs_helper(request: &musecutor_protocol::channel::CommandRequest) -> bo
 const NO_HELPER_STDERR: &str =
     "[musecutor: no root helper configured; elevated command not executed]";
 
-/// Build the rejection result for an elevated command that
+/// Stderr marker when every concurrency slot is taken and the
+/// dispatch is refused without spawning.
+const CONCURRENCY_STDERR: &str =
+    "[musecutor: executor concurrency limit reached; command not executed]";
+
+/// Stderr marker when token, proof, or binding verification
+/// fails on the executor. Names the class only, never which
+/// check failed.
+const UNAUTHORIZED_STDERR: &str = "[musecutor: executor verification failed; command not executed]";
+
+/// Stderr marker when verified claims violate local policy.
+const POLICY_STDERR: &str = "[musecutor: executor policy refused the command; not executed]";
+
+/// Build the rejection result for a dispatched command that
 /// never executed: no exit code, empty stdout, and an explicit
 /// stderr marker naming the failure class. Returning this as
 /// a normal `Result` frame completes the coordinator waiter
 /// promptly instead of hanging it until its timeout. The
 /// audit report records the attempt from the instance identity
-/// and the coordinator-verified proof fields; the executor
-/// still writes no local audit and consumes no nonce for
-/// elevated commands, and the helper remains authoritative
-/// for executed ones.
+/// and the proof fields; no local audit is written for a
+/// command that never ran, and for elevated commands the
+/// helper remains authoritative for executed ones.
 fn rejection_result(
     policy: &crate::Policy,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
+    sudo: bool,
     stderr: &str,
 ) -> (CommandResponse, AuditReport) {
     let command = serde_json::from_value::<crate::CommandSpec>(request.command.clone())
@@ -79,7 +92,7 @@ fn rejection_result(
             jti: request.proof.payload.jti.clone(),
             machine: policy.machine.clone(),
             user: policy.user.clone().unwrap_or_default(),
-            sudo: true,
+            sudo,
             purpose: request.proof.payload.purpose.clone(),
             command,
             at: now,
@@ -100,15 +113,38 @@ fn forward_or_reject(
     match helper_socket {
         Some(socket) => match crate::helper_client::forward_elevated(socket, request) {
             Ok(done) => done,
-            Err(err) => rejection_result(policy, request, now, err.rejection_stderr()),
+            Err(err) => rejection_result(policy, request, now, true, err.rejection_stderr()),
         },
-        None => rejection_result(policy, request, now, NO_HELPER_STDERR),
+        None => rejection_result(policy, request, now, true, NO_HELPER_STDERR),
+    }
+}
+
+/// Run one unflagged command, converting verification and
+/// policy rejection into a prompt rejection result instead of
+/// an `Err` the channel loop would drop, hanging the
+/// coordinator waiter until its timeout.
+fn handle_or_reject(
+    policy: &crate::Policy,
+    issuer: &musecutor_protocol::jws::IssuerVerifyingKey,
+    audit_log: &std::path::Path,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    nonces: &mut musecutor_protocol::pop::MemoryNonceStore,
+) -> (CommandResponse, AuditReport) {
+    match crate::handle_command(policy, issuer, audit_log, request, now, nonces) {
+        Ok(done) => done,
+        Err(crate::ExecutorError::Unauthorized) => {
+            rejection_result(policy, request, now, false, UNAUTHORIZED_STDERR)
+        }
+        Err(crate::ExecutorError::Policy) => {
+            rejection_result(policy, request, now, false, POLICY_STDERR)
+        }
     }
 }
 
 /// Maximum commands executing at once on this executor instance.
-/// Dispatches beyond the limit are refused (logged) instead of
-/// queueing unboundedly; the coordinator waiter times out.
+/// Dispatches beyond the limit are refused with a prompt
+/// rejection result instead of queueing unboundedly.
 const MAX_CONCURRENT_COMMANDS: usize = 4;
 
 /// Bounded outcome queue between command tasks and the channel
@@ -500,7 +536,7 @@ async fn queue_outbound(
 /// outcomes buffer and queue for the priority writer, ping and
 /// ack are handled inline and never wait behind a running
 /// command.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn channel_loop(
     config: &DialOutConfig,
     buffer: &mut crate::result_buffer::ResultBuffer,
@@ -548,6 +584,11 @@ async fn channel_loop(
                         let audit_log = Arc::clone(&config.audit_log);
                         let helper_socket = config.helper_socket.clone();
                         let nonces = Arc::clone(nonces);
+                        // Kept for the concurrency refusal below:
+                        // spawn_command consumes the request in
+                        // its closure even when it refuses.
+                        let refused = request.clone();
+                        let refused_id = command_id.clone();
                         let accepted = spawn_command(
                             command_slots,
                             outcome_tx,
@@ -564,14 +605,14 @@ async fn channel_loop(
                                     let mut nonces = nonces
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    crate::handle_command(
+                                    Ok(handle_or_reject(
                                         &policy,
                                         &issuer,
                                         &audit_log,
                                         &request,
                                         now,
-                                        &mut *nonces,
-                                    )
+                                        &mut nonces,
+                                    ))
                                 }
                             },
                         );
@@ -580,6 +621,22 @@ async fn channel_loop(
                                 "dispatched command refused: \
                                  concurrency limit reached"
                             );
+                            let rejection = rejection_result(
+                                &config.policy,
+                                &refused,
+                                now,
+                                refused.proof.payload.elevate,
+                                CONCURRENCY_STDERR,
+                            );
+                            if let Some(frame) =
+                                apply_outcome(buffer, refused_id, Ok(rejection))
+                            {
+                                queue_outbound(
+                                    outbound_tx,
+                                    Outbound::Frame(Box::new(frame)),
+                                )
+                                .await?;
+                            }
                         }
                     }
                     ChannelFrame::Ack { command_id } => {
@@ -750,8 +807,9 @@ mod tests {
     use musecutor_protocol::noise_channel::MAX_FRAME_BYTES;
 
     use super::{
-        CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound, apply_outcome,
-        bounded_result, drain_outbound, forward_or_reject, needs_helper, result_frame_len,
+        CONCURRENCY_STDERR, CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound,
+        POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, bounded_result, drain_outbound,
+        forward_or_reject, handle_or_reject, needs_helper, rejection_result, result_frame_len,
         spawn_command,
     };
     use crate::result_buffer::BufferedResult;
@@ -955,6 +1013,68 @@ mod tests {
             "[musecutor: root helper rejected the elevated command; not executed]"
         );
         assert!(audit.sudo);
+    }
+
+    #[test]
+    fn verification_and_policy_rejection_return_rejection_results() {
+        // An unverifiable token and a policy refusal both
+        // complete promptly with a rejection result naming
+        // the class, never an Err the channel loop drops.
+        // The audit path is never touched: nothing executed.
+        let policy = test_policy();
+        let issuer = musecutor_protocol::jws::IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            ml_dsa_65: ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from(
+                [9; 32],
+            )),
+        }
+        .verifying_key();
+        let audit_log = std::path::Path::new("/nonexistent/musecutor-audit.jsonl");
+        let mut request = elevated_request();
+        request.proof.payload.elevate = false;
+        let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
+        let (response, audit) =
+            handle_or_reject(&policy, &issuer, audit_log, &request, 42, &mut nonces);
+        assert_eq!(response.exit_code, None);
+        assert_eq!(response.stdout, "");
+        assert_eq!(response.stderr, UNAUTHORIZED_STDERR);
+        assert!(!audit.sudo);
+        assert_eq!(audit.at, 42);
+        let (response, audit) = rejection_result(&policy, &request, 42, false, POLICY_STDERR);
+        assert_eq!(response.stderr, POLICY_STDERR);
+        assert!(!audit.sudo);
+        let mut buffer = crate::result_buffer::ResultBuffer::default();
+        let frame = apply_outcome(&mut buffer, "c1".to_owned(), Ok((response, audit)))
+            .expect("rejection produces a result frame");
+        assert!(matches!(
+            frame,
+            musecutor_protocol::channel::ChannelFrame::Result { .. }
+        ));
+    }
+
+    #[test]
+    fn concurrency_refusal_rejection_names_limit_and_scope() {
+        let mut request = elevated_request();
+        let (response, audit) = rejection_result(
+            &test_policy(),
+            &request,
+            42,
+            request.proof.payload.elevate,
+            CONCURRENCY_STDERR,
+        );
+        assert_eq!(response.exit_code, None);
+        assert_eq!(response.stderr, CONCURRENCY_STDERR);
+        assert!(audit.sudo);
+        request.proof.payload.elevate = false;
+        let (_, audit) = rejection_result(
+            &test_policy(),
+            &request,
+            42,
+            request.proof.payload.elevate,
+            CONCURRENCY_STDERR,
+        );
+        assert!(!audit.sudo);
     }
 
     #[tokio::test(flavor = "multi_thread")]
