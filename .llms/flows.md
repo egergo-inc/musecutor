@@ -55,7 +55,7 @@
   - Server returns denied status after denial
   - Server returns expired status after pending expiry
   - Server returns the JWT after approval
-  - Poll returns no token before approval or after revocation
+  - Poll returns no token before approval, after revocation, or at or past session expiry; revocation and lazy expiry clear the stored token (#419)
   - Leaked master token alone cannot use the returned JWT
   - Returned JWT is bound to the ephemeral session private keys
   - Client writes the JWT and both ephemeral session seeds to the `--session-file` path, mode `0600`, created before the request and never overwritten

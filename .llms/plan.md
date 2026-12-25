@@ -26,7 +26,6 @@
   - #353 e2e: file upload and download byte-exact through real binaries
   - #417 security review: master-token leak
   - #418 security review: issuer-key leak
-  - #419 security review: database read
   - #420 security review: database write
   - #421 security review: server RCE
   - #423 security review: OIDC provider compromise

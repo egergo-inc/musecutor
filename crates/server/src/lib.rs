@@ -505,6 +505,14 @@ impl Store {
     }
 
     fn init(mut conn: Connection) -> Result<Self, ServerError> {
+        // A database read must not recover deleted or overwritten
+        // content from free pages (#419): secure_delete zeroes it
+        // instead of leaving pruned nonces and cleared session
+        // tokens readable in the raw file. The pragma is
+        // per-connection, so it is set on every open, before any
+        // migration or write runs under it.
+        conn.pragma_update(None, "secure_delete", true)
+            .map_err(|_| ServerError::Store)?;
         migrate(&mut conn)?;
         Ok(Self {
             conn,
@@ -612,6 +620,20 @@ impl Store {
             .execute(
                 "UPDATE session_requests SET status = 'expired'
                  WHERE status = 'pending' AND expires_at <= ?1",
+                params![now],
+            )
+            .map_err(|_| ServerError::Store)?;
+        // The stored minted token exists only so poll can return
+        // it during the session's life; past expiry it is dead
+        // weight a database read would still disclose (#419).
+        // Clear it on the same lazy-expiry touch that flips
+        // pending requests, so no background sweeper is needed:
+        // every create, list, get, poll, and approval passes
+        // through here first.
+        self.conn
+            .execute(
+                "UPDATE approved_sessions SET token = ''
+                 WHERE token <> '' AND expires_at <= ?1",
                 params![now],
             )
             .map_err(|_| ServerError::Store)?;
@@ -866,11 +888,17 @@ impl Store {
         .map_err(|_| ServerError::Malformed)?;
         self.record_nonce(proof, now)?;
         let token = if stored.status == RequestStatus::Approved {
+            // Only a live session's token is returned: revoked
+            // sessions have it cleared at revocation and expired
+            // ones at lazy expiry (#419), and the expiry bound
+            // here keeps poll from handing back a dead token even
+            // if a row somehow still carries one.
             self.conn
                 .query_row(
                     "SELECT token FROM approved_sessions
-                     WHERE request_id = ?1 AND status = 'active'",
-                    params![request_id],
+                     WHERE request_id = ?1 AND status = 'active'
+                       AND expires_at > ?2 AND token <> ''",
+                    params![request_id, now],
                     |row| row.get(0),
                 )
                 .optional()
@@ -1105,10 +1133,15 @@ impl Store {
     ///
     /// Returns [`ServerError::Store`] on storage failure.
     pub fn revoke(&mut self, jti: &str) -> Result<bool, ServerError> {
+        // Clearing the stored token in the same update (#419):
+        // poll already refuses a revoked session's token, so
+        // keeping the minted JWT in the row afterwards only
+        // leaves it for a database read to disclose.
         let changed = self
             .conn
             .execute(
-                "UPDATE approved_sessions SET status = 'revoked'
+                "UPDATE approved_sessions
+                 SET status = 'revoked', token = ''
                  WHERE jti = ?1 AND status = 'active'",
                 params![jti],
             )

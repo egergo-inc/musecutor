@@ -45,6 +45,12 @@
     - Attacker does not learn ephemeral session private keys
     - Attacker does not learn issuer private keys from the database
     - Main impact is metadata disclosure
+    - Walked against the implementation (#419): the store holds no issuer or channel private keys, no master token or its hash (config only, never a table), and no ephemeral session seeds; the session keys in `session_requests` and `approved_sessions` are public keys only
+    - The one credential-shaped value stored is the minted session token in `approved_sessions`, kept only so poll can return it during the session's life; it is bound to the session public keys, so a database-read token without the client-held seeds can neither execute nor poll (#419)
+    - Revocation clears the stored token in the same update that flips the status, lazy expiry clears it at or past session expiry on the touch every create, list, get, poll, and approval passes through, and poll returns a token only for an active, unexpired session (#419)
+    - SQLite `secure_delete` is on for every store connection, so cleared tokens and pruned nonces are zeroed instead of remaining recoverable from free pages in a raw database-file read (#419)
+    - Test evidence (#419): the raw database file contains slices of the minted token while the session is live and none of them after revocation, and a poll at the expiry boundary returns no token with the stored value cleared
+    - Accepted metadata disclosure (#419): purposes, coordinator audit command text with completion counts and hashes (never output content), requestor and peer IPs, Discord message identifiers, and public keys are retained with the request, registry, and audit history; whether coordinator audit should also carry output content stays with #405 and #406
   - Full coordinator server RCE
     - Attacker reaches issuer keys
     - Attacker reaches approved-session registry
