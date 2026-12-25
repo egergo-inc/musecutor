@@ -118,6 +118,10 @@
   - Client-IP tests cover no trust configured, trusted single hop, multi-hop mixed trust, spoofed headers from an untrusted peer, and malformed headers
   - Reverse-proxy rate limiting of failed authentication remains a deployment choice outside this repo
   - Approval spam stays bounded by the post-authentication create rate limit
+- Channel handshake deadline (#365)
+  - The pre-registration channel phase completes within a shared 15-second deadline at both ends or the connection is dropped (coordinator) or the attempt fails into backoff (executor)
+  - An unauthenticated peer therefore cannot hold upgraded channel sockets open indefinitely before the allowlist check
+  - The registered pump phase has no handshake deadline; the 30-second keepalive ping governs idle liveness there
 - Client relay intake
   - Every coordinator NDJSON relay line the client reads (command assembly, plain relay, transfer records) is capped at 128 KiB (`MAX_RELAY_LINE_BYTES`, #366); an over-cap line is a transport error with allocation bounded by the cap, so a compromised or malfunctioning coordinator cannot make the client buffer an unbounded single line before parsing or offset checks run
   - Tests verify over-cap refusal at the command and transfer consumers and that a line exactly at the cap still parses

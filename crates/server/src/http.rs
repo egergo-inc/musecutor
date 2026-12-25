@@ -1670,9 +1670,8 @@ async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<
     }
 }
 
-/// Executor channel endpoint: WebSocket upgrade carrying Noise XK
-/// handshake and encrypted frames. Handshake wiring lands next;
-/// for now the socket accepts and closes cleanly.
+/// Executor channel endpoint: WebSocket upgrade carrying the
+/// Noise XK handshake and encrypted frames.
 async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     // Cap the WebSocket layer at the largest legitimate Noise
     // wire frame, not the 64 MiB/16 MiB library defaults, so an
@@ -1683,55 +1682,63 @@ async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respons
         .on_upgrade(move |socket| handle_channel_socket(socket, state))
 }
 
-#[allow(clippy::too_many_lines)]
-async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
+/// Pre-registration channel phase: Noise XK, the encrypted
+/// Hello, the allowlist check, and the Welcome send. Runs
+/// under `HANDSHAKE_DEADLINE` (#365) so an unauthenticated
+/// peer cannot hold an upgraded socket open indefinitely
+/// before the allowlist check; `None` drops the socket.
+async fn channel_handshake(
+    socket: &mut WebSocket,
+    state: &AppState,
+) -> Option<(
+    musecutor_protocol::noise_channel::TransportState,
+    String,
+    String,
+    bool,
+)> {
     use musecutor_protocol::noise_channel as noise;
 
-    let Some(private_key) = state.channel_private_key.clone() else {
-        return;
-    };
+    let private_key = state.channel_private_key.clone()?;
     let Ok(mut handshake) = noise::coordinator_handshake(&private_key) else {
-        return;
+        return None;
     };
     // XK: read initiator hello, write responder, read initiator static.
     let mut buf = vec![0_u8; 4096];
     for step in 0..3 {
         if step % 2 == 0 {
             let Some(Ok(Message::Binary(data))) = socket.recv().await else {
-                return;
+                return None;
             };
             if handshake.read_message(&data, &mut []).is_err() {
-                return;
+                return None;
             }
         } else {
             let Ok(written) = handshake.write_message(&[], &mut buf) else {
-                return;
+                return None;
             };
             if socket
                 .send(Message::Binary(buf[..written].to_vec().into()))
                 .await
                 .is_err()
             {
-                return;
+                return None;
             }
         }
     }
     if !handshake.is_handshake_finished() {
-        return;
+        return None;
     }
-    let Some(remote) = noise::remote_static(&handshake) else {
-        return;
-    };
+    let remote = noise::remote_static(&handshake)?;
     let Ok(mut transport) = noise::into_transport(handshake) else {
-        return;
+        return None;
     };
     // First encrypted frame must be Hello naming an allowlisted
     // (machine, user) instance.
     let Some(Ok(Message::Binary(data))) = socket.recv().await else {
-        return;
+        return None;
     };
     let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
-        return;
+        return None;
     };
     let Ok(ChannelFrame::Hello {
         machine,
@@ -1740,25 +1747,40 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
         ..
     }) = serde_json::from_slice(&plain)
     else {
-        return;
+        return None;
     };
     if !state.executor_allowlist.allows(&machine, &user, &remote) {
-        return;
+        return None;
     }
     let welcome = ChannelFrame::Welcome { now: now() };
     let Ok(json) = serde_json::to_vec(&welcome) else {
-        return;
+        return None;
     };
     let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
-        return;
+        return None;
     };
     if socket
         .send(Message::Binary(ciphertext.into()))
         .await
         .is_err()
     {
-        return;
+        return None;
     }
+    Some((transport, machine, user, elevation_available))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
+    use musecutor_protocol::noise_channel as noise;
+
+    let handshake = tokio::time::timeout(
+        noise::HANDSHAKE_DEADLINE,
+        channel_handshake(&mut socket, &state),
+    )
+    .await;
+    let Ok(Some((mut transport, machine, user, elevation_available))) = handshake else {
+        return;
+    };
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
     let notify = Arc::new(tokio::sync::Notify::new());
     let (generation, superseded) = match state.channel_registry.lock() {

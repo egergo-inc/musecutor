@@ -730,19 +730,45 @@ fn apply_outcome(
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn connect_once(
-    config: &DialOutConfig,
-    buffer: &mut crate::result_buffer::ResultBuffer,
-    nonces: &Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>>,
-    cancels: &CancelRegistry,
-    command_slots: &Arc<tokio::sync::Semaphore>,
-    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
-    stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
-    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
-    outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
-    transfers: &mut crate::transfer_dispatch::Transfers,
-) -> Result<(), String> {
+/// Connect and complete the pre-registration phase (WebSocket
+/// connect, Noise XK, Hello, Welcome) within `deadline`
+/// (#365). A coordinator or route that stalls inside the
+/// phase fails the attempt so the caller backs off and
+/// retries, instead of wedging the reconnect loop forever.
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_handshake(
+    url: &str,
+    private_key: &[u8; 32],
+    coordinator_keys: &[[u8; 32]],
+    machine: &str,
+    user: &str,
+    elevation_available: bool,
+    deadline: std::time::Duration,
+) -> Result<(Socket, noise::TransportState), String> {
+    tokio::time::timeout(
+        deadline,
+        connect_and_handshake_inner(
+            url,
+            private_key,
+            coordinator_keys,
+            machine,
+            user,
+            elevation_available,
+        ),
+    )
+    .await
+    .map_err(|_| "channel handshake deadline exceeded".to_owned())?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_handshake_inner(
+    url: &str,
+    private_key: &[u8; 32],
+    coordinator_keys: &[[u8; 32]],
+    machine: &str,
+    user: &str,
+    elevation_available: bool,
+) -> Result<(Socket, noise::TransportState), String> {
     let connector = tls_connector()?;
     // Cap the WebSocket layer at the largest legitimate Noise
     // wire frame, not the 64 MiB/16 MiB library defaults, so a
@@ -752,19 +778,18 @@ async fn connect_once(
         .max_message_size(Some(noise::MAX_WIRE_FRAME_BYTES))
         .max_frame_size(Some(noise::MAX_WIRE_FRAME_BYTES));
     let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-        &config.url,
+        url,
         Some(ws_config),
         false,
         Some(connector),
     )
     .await
     .map_err(|err| err.to_string())?;
-    let coordinator = config
-        .coordinator_keys
+    let coordinator = coordinator_keys
         .first()
         .ok_or("no coordinator key pinned")?;
-    let mut handshake = noise::executor_handshake(&config.private_key, coordinator)
-        .map_err(|_| "handshake init failed")?;
+    let mut handshake =
+        noise::executor_handshake(private_key, coordinator).map_err(|_| "handshake init failed")?;
     let mut buf = vec![0_u8; 4096];
     for step in 0..3 {
         if step % 2 == 0 {
@@ -790,9 +815,9 @@ async fn connect_once(
     let mut transport =
         noise::into_transport(handshake).map_err(|_| "transport conversion failed")?;
     let hello = ChannelFrame::Hello {
-        machine: config.machine.clone(),
-        user: config.policy.user.clone().unwrap_or_default(),
-        elevation_available: config.helper_socket.is_some(),
+        machine: machine.to_owned(),
+        user: user.to_owned(),
+        elevation_available,
         version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     send_frame(&mut socket, &mut transport, &hello).await?;
@@ -800,6 +825,32 @@ async fn connect_once(
     if !matches!(welcome, ChannelFrame::Welcome { .. }) {
         return Err("expected welcome".to_owned());
     }
+    Ok((socket, transport))
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn connect_once(
+    config: &DialOutConfig,
+    buffer: &mut crate::result_buffer::ResultBuffer,
+    nonces: &Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>>,
+    cancels: &CancelRegistry,
+    command_slots: &Arc<tokio::sync::Semaphore>,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
+    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
+    outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
+    transfers: &mut crate::transfer_dispatch::Transfers,
+) -> Result<(), String> {
+    let (mut socket, mut transport) = connect_and_handshake(
+        &config.url,
+        &config.private_key,
+        &config.coordinator_keys,
+        &config.machine,
+        config.policy.user.as_deref().unwrap_or_default(),
+        config.helper_socket.is_some(),
+        noise::HANDSHAKE_DEADLINE,
+    )
+    .await?;
     eprintln!(
         "channel connected for ({}, {})",
         config.machine,
@@ -1293,10 +1344,45 @@ mod tests {
 
     use super::{
         CONCURRENCY_STDERR, CommandOutcome, ForwardedOutput, NO_HELPER_STDERR, Outbound, Outcome,
-        POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, drain_outbound,
+        POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, connect_and_handshake, drain_outbound,
         forward_elevated_streaming_or_reject, handle_streaming_or_reject, needs_helper,
         rejection_outcome, root_cert_store, spawn_command,
     };
+
+    #[tokio::test]
+    async fn stalled_handshake_fails_at_the_deadline() {
+        // A peer that accepts TCP then never speaks must fail
+        // the attempt at the deadline (#365), not wedge the
+        // reconnect loop. The listener holds the accepted
+        // socket open for the whole test.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _held = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let (private_key, _) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        let (_, coordinator_key) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        let started = std::time::Instant::now();
+        let result = connect_and_handshake(
+            &format!("ws://{addr}/v1/channel"),
+            &private_key,
+            &[coordinator_key],
+            "host-a",
+            "alice",
+            false,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(
+            result.err().as_deref(),
+            Some("channel handshake deadline exceeded")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     fn audit() -> AuditReport {
         AuditReport {
