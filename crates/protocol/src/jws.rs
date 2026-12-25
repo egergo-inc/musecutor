@@ -364,6 +364,27 @@ mod tests {
         })
     }
 
+    /// Dual-sign an arbitrary payload *string*, so tests can mint a
+    /// correctly signed token whose payload is not unpadded base64url.
+    fn sign_payload_string(payload: &str) -> Value {
+        let key = issuer();
+        let ed_protected = protected_header(ALG_EDDSA, &key.kid).unwrap();
+        let ed_signature = key.ed25519.sign(&signing_input(&ed_protected, payload));
+        let ml_protected = protected_header(ALG_ML_DSA_65, &key.kid).unwrap();
+        let ml_signature = key
+            .ml_dsa_65
+            .expanded_key()
+            .sign_deterministic(&signing_input(&ml_protected, payload), b"")
+            .unwrap();
+        serde_json::json!({
+            "payload": payload,
+            "signatures": [
+                {"protected": ed_protected, "signature": b64(&ed_signature.to_bytes())},
+                {"protected": ml_protected, "signature": b64(ml_signature.encode().as_slice())},
+            ],
+        })
+    }
+
     fn other_issuer() -> IssuerSigningKey {
         // Same `kid` as `issuer()`, different key material in both halves.
         IssuerSigningKey {
@@ -855,6 +876,262 @@ mod tests {
         let duplicate = payload.replacen(r#""sudo":true"#, r#""sudo":false,"sudo":true"#, 1);
         assert_ne!(duplicate, payload);
         let value = sign_payload(duplicate.as_bytes());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+    }
+
+    #[test]
+    fn rejects_compact_and_non_object_token_shapes() {
+        // Compact JWS is not used, and neither is any non-object or
+        // trailing-garbage token shape.
+        let token = serde_json::to_string(&token_value()).unwrap();
+        for bad in [
+            "aaa.bbb.ccc".to_owned(),
+            String::new(),
+            "not json".to_owned(),
+            "[]".to_owned(),
+            "null".to_owned(),
+            "\"token\"".to_owned(),
+            format!("{token} {{}}"),
+            format!("{token} garbage"),
+        ] {
+            assert_eq!(
+                verify_claims(&issuer().verifying_key(), &bad),
+                Err(JwsError::Malformed),
+                "token={bad:.40?}"
+            );
+        }
+
+        // Missing or wrongly typed top-level fields and entries.
+        for field in ["payload", "signatures"] {
+            let mut value = token_value();
+            value.as_object_mut().unwrap().remove(field);
+            assert_eq!(verify_value(&value), Err(JwsError::Malformed), "{field}");
+        }
+        for (field, bad) in [
+            ("payload", serde_json::json!(1)),
+            ("payload", serde_json::json!(null)),
+            ("signatures", serde_json::json!("x")),
+            ("signatures", serde_json::json!({"protected": "x"})),
+        ] {
+            let mut value = token_value();
+            value[field] = bad;
+            assert_eq!(verify_value(&value), Err(JwsError::Malformed), "{field}");
+        }
+        for index in [0, 1] {
+            for bad in [serde_json::json!("x"), serde_json::json!(null)] {
+                let mut value = token_value();
+                value["signatures"][index] = bad;
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Malformed),
+                    "index={index}"
+                );
+            }
+            for field in ["protected", "signature"] {
+                let mut value = token_value();
+                value["signatures"][index][field] = serde_json::json!(1);
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Malformed),
+                    "index={index} field={field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_protected_header_encodings_on_either_entry() {
+        for index in [0, 1] {
+            let original = token_value()["signatures"][index]["protected"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for protected in [
+                String::new(),
+                "!!!".to_owned(),
+                format!("{original}="),
+                b64(b"not json"),
+                b64(b"[]"),
+                b64(b"\"JWT\""),
+                b64(b"null"),
+            ] {
+                let mut value = token_value();
+                value["signatures"][index]["protected"] = Value::String(protected);
+                assert_eq!(
+                    verify_value(&value),
+                    Err(JwsError::Malformed),
+                    "index={index}"
+                );
+            }
+            // Non-string `typ` and the SHA-256 thumbprint header
+            // parameter are rejected like every other extra parameter.
+            let mut value = token_value();
+            set_header_field(&mut value, index, "typ", serde_json::json!(1));
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+            let mut value = token_value();
+            set_header_field(
+                &mut value,
+                index,
+                "x5t#S256",
+                Value::String("AAAA".to_owned()),
+            );
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Malformed),
+                "index={index}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_payload_encoding_even_when_dual_signed() {
+        // Both signatures verify over these payload strings, so the
+        // rejection must come from payload decoding after signature
+        // verification, not from a signature failure.
+        let payload = token_value()["payload"].as_str().unwrap().to_owned();
+        for bad in [
+            String::new(),
+            "!!!".to_owned(),
+            "AB+/".to_owned(),
+            format!("{payload}="),
+        ] {
+            assert_eq!(
+                verify_value(&sign_payload_string(&bad)),
+                Err(JwsError::Malformed),
+                "payload={bad:.40?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_signatures_over_different_payloads() {
+        // Each half is a genuine issuer signature, but over a different
+        // payload than the token carries: both must cover the same one.
+        let mut other = claims();
+        other.jti = "jti-2".to_owned();
+        let other_token: Value =
+            serde_json::from_str(&sign_claims(&issuer(), &other).unwrap()).unwrap();
+        for index in [0, 1] {
+            let mut value = token_value();
+            value["signatures"][index] = other_token["signatures"][index].clone();
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Signature),
+                "index={index}"
+            );
+        }
+        let mut value = token_value();
+        value["signatures"] = other_token["signatures"].clone();
+        assert_eq!(verify_value(&value), Err(JwsError::Signature));
+    }
+
+    #[test]
+    fn rejects_missing_and_wrongly_typed_claims_in_dual_signed_payload() {
+        let base: Value = serde_json::to_value(claims()).unwrap();
+        for field in [
+            "iss", "aud", "machine", "user", "sudo", "iat", "exp", "jti", "cnf",
+        ] {
+            let mut payload = base.clone();
+            payload.as_object_mut().unwrap().remove(field);
+            let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+            assert_eq!(verify_value(&value), Err(JwsError::Malformed), "{field}");
+        }
+        for (field, bad) in [
+            ("iss", serde_json::json!(1)),
+            ("sudo", serde_json::json!("true")),
+            ("sudo", serde_json::json!(1)),
+            ("iat", serde_json::json!("1700000000")),
+            ("exp", serde_json::json!(1_700_001_800.5)),
+            ("jti", serde_json::json!(null)),
+            ("cnf", serde_json::json!("thumbprint")),
+        ] {
+            let mut payload = base.clone();
+            payload[field] = bad;
+            let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+            assert_eq!(verify_value(&value), Err(JwsError::Malformed), "{field}");
+        }
+        let mut payload = base.clone();
+        payload["cnf"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hybrid_thumbprint");
+        let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+
+        let mut payload = base;
+        payload["cnf"]["hybrid_thumbprint"] = serde_json::json!(1);
+        let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+    }
+
+    #[test]
+    fn rejects_structurally_invalid_claims_in_dual_signed_payload() {
+        let base: Value = serde_json::to_value(claims()).unwrap();
+        for field in ["iss", "aud", "machine", "user", "jti"] {
+            let mut payload = base.clone();
+            payload[field] = Value::String(String::new());
+            let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Claims(ClaimsError::EmptyString)),
+                "{field}"
+            );
+        }
+        for exp in [1_700_000_000_i64, 1_699_999_999] {
+            let mut payload = base.clone();
+            payload["exp"] = serde_json::json!(exp);
+            let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Claims(ClaimsError::ExpiryNotAfterIssuedAt)),
+                "exp={exp}"
+            );
+        }
+        let thumbprint = base["cnf"]["hybrid_thumbprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for bad in [
+            "!!!".to_owned(),
+            format!("{thumbprint}="),
+            b64(&[0_u8; 47]),
+            b64(&[0_u8; 49]),
+        ] {
+            let mut payload = base.clone();
+            payload["cnf"]["hybrid_thumbprint"] = Value::String(bad);
+            let value = sign_payload(&serde_json::to_vec(&payload).unwrap());
+            assert_eq!(
+                verify_value(&value),
+                Err(JwsError::Claims(ClaimsError::BadThumbprint))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_cnf_keys_in_dual_signed_payload() {
+        let payload = serde_json::to_string(&claims()).unwrap();
+        let cnf = serde_json::to_string(&claims().cnf).unwrap();
+        let duplicate_cnf = payload.replacen(
+            &format!(r#""cnf":{cnf}"#),
+            &format!(r#""cnf":{cnf},"cnf":{cnf}"#),
+            1,
+        );
+        assert_ne!(duplicate_cnf, payload);
+        let value = sign_payload(duplicate_cnf.as_bytes());
+        assert_eq!(verify_value(&value), Err(JwsError::Malformed));
+
+        let thumbprint = claims().cnf.hybrid_thumbprint;
+        let duplicate_thumbprint = payload.replacen(
+            &format!(r#""hybrid_thumbprint":"{thumbprint}""#),
+            &format!(r#""hybrid_thumbprint":"{thumbprint}","hybrid_thumbprint":"{thumbprint}""#),
+            1,
+        );
+        assert_ne!(duplicate_thumbprint, payload);
+        let value = sign_payload(duplicate_thumbprint.as_bytes());
         assert_eq!(verify_value(&value), Err(JwsError::Malformed));
     }
 }
