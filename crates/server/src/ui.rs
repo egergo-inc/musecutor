@@ -4,7 +4,9 @@ use musecutor_protocol::types::HybridPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::channel_registry::ConnectedExecutor;
-use crate::{AuditRecord, RegistryRecord, RequestStatus, ServerError, Store, StoredRequest};
+use crate::{
+    AuditCompletion, AuditRecord, RegistryRecord, RequestStatus, ServerError, Store, StoredRequest,
+};
 
 /// Application session lifetime in seconds.
 pub const SESSION_TTL_SECS: i64 = 15 * 60;
@@ -200,8 +202,8 @@ const AUDIT_TEMPLATE: &str = r"<!doctype html>
 <title>musecutor audit</title>
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
-<tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th></tr>
-{% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td></tr>
+<tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th><th>Outcome</th><th>Stdout</th><th>Stderr</th></tr>
+{% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td><td>{{ entry.outcome }}</td><td>{{ entry.stdout }}</td><td>{{ entry.stderr }}</td></tr>
 {% endfor %}</table>
 ";
 
@@ -220,6 +222,15 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
                 ("sudo", minijinja::Value::from(entry.sudo)),
                 ("purpose", minijinja::Value::from(entry.purpose.clone())),
                 ("command", minijinja::Value::from(entry.command.clone())),
+                ("outcome", minijinja::Value::from(audit_outcome(entry))),
+                (
+                    "stdout",
+                    minijinja::Value::from(audit_stream_summary(entry, true)),
+                ),
+                (
+                    "stderr",
+                    minijinja::Value::from(audit_stream_summary(entry, false)),
+                ),
             ])
         })
         .collect();
@@ -228,6 +239,55 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
         minijinja::context!(entries => rows, csrf_token => csrf_token),
     )
     .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+}
+
+/// Outcome cell for one audit entry (#367): the exit code when
+/// the command exited, the kill reason when it did not, and an
+/// em dash when the entry carries no completion metadata.
+fn audit_outcome(entry: &AuditRecord) -> String {
+    let Some(completion) = &entry.completion else {
+        return "\u{2014}".to_owned();
+    };
+    let mut outcome = match completion.exit_code {
+        Some(code) => format!("exit {code}"),
+        None => "no exit code".to_owned(),
+    };
+    if completion.timed_out {
+        outcome.push_str(", timed out");
+    }
+    if completion.cancelled {
+        outcome.push_str(", cancelled");
+    }
+    outcome
+}
+
+/// Per-stream cell for one audit entry (#367): byte count and
+/// SHA-384 identity, never output content. An em dash when the
+/// entry carries no completion metadata, and no hash suffix
+/// when the executor's reported hash was dropped as malformed.
+fn audit_stream_summary(entry: &AuditRecord, stdout: bool) -> String {
+    let Some(completion) = &entry.completion else {
+        return "\u{2014}".to_owned();
+    };
+    let (bytes, hash) = stream_parts(completion, stdout);
+    match hash {
+        Some(hash) => format!("{bytes} bytes, sha384 {hash}"),
+        None => format!("{bytes} bytes"),
+    }
+}
+
+fn stream_parts(completion: &AuditCompletion, stdout: bool) -> (u64, Option<&str>) {
+    if stdout {
+        (
+            completion.stdout_bytes,
+            completion.stdout_sha384_hex.as_deref(),
+        )
+    } else {
+        (
+            completion.stderr_bytes,
+            completion.stderr_sha384_hex.as_deref(),
+        )
+    }
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
@@ -526,10 +586,47 @@ mod tests {
                 sudo: false,
                 purpose: "Check uptime before reboot.".to_owned(),
                 command: "uptime".to_owned(),
+                completion: None,
             }],
             "tok123",
         );
         assert!(audit.contains("2023-11-14 22:13:20 UTC"), "{audit}");
+        // No completion metadata: outcome and stream cells are
+        // em dashes, not invented values.
+        assert!(audit.contains("<td>\u{2014}</td>"), "{audit}");
+    }
+
+    #[test]
+    fn audit_page_shows_completion_metadata_without_content() {
+        let hash = "ab".repeat(48);
+        let audit = render_audit(
+            &[AuditRecord {
+                at: NOW,
+                jti: "jti-1".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "carol".to_owned(),
+                sudo: false,
+                purpose: "Check uptime before reboot.".to_owned(),
+                command: "uptime".to_owned(),
+                completion: Some(AuditCompletion {
+                    exit_code: None,
+                    timed_out: true,
+                    cancelled: false,
+                    stdout_bytes: 5,
+                    stderr_bytes: 0,
+                    stdout_sha384_hex: Some(hash.clone()),
+                    stderr_sha384_hex: None,
+                }),
+            }],
+            "tok123",
+        );
+        assert!(audit.contains("<th>Outcome</th>"), "{audit}");
+        assert!(audit.contains("no exit code, timed out"), "{audit}");
+        assert!(
+            audit.contains(&format!("5 bytes, sha384 {hash}")),
+            "{audit}"
+        );
+        assert!(audit.contains("<td>0 bytes</td>"), "{audit}");
     }
 
     #[test]
