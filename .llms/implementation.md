@@ -115,6 +115,7 @@
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
   - Noise frames cap plaintext at 32 KiB
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
+  - Executor logs one line when the channel connects (after the welcome frame, naming machine and user), one when a connection ends cleanly, and the error when a connection fails, so current channel state is readable from its log (#291)
   - Executor sends a WebSocket keepalive ping every 30 seconds while connected (first ping 30 seconds after connect, missed ticks delay instead of bursting), queued control-class through the priority writer; the server channel pump answers each ping with a pong carrying the same payload, so an idle channel is not cut by reverse-proxy idle timeouts (#268)
   - Channel registry holds one live connection per `(machine, user)` instance with its advertised elevation availability, reconnect supersedes only that instance
   - Server channel frame pump drains the dispatch queue, then waits in `tokio::select!` on the socket receive or a per-connection `tokio::sync::Notify`; there is no polling timeout
