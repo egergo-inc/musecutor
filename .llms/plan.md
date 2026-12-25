@@ -24,7 +24,7 @@
   - #414 pin coordinator Noise backup keypair on every executor
   - #416 test revocation live before a second host; first-host rollout itself is external
   - #353 e2e: file upload and download byte-exact through real binaries
-  - #417 security review: master-token leak
+  - #417 security review: master-token leak remainder: session-request row retention and approval-spam bounds beyond the create rate limit
   - #418 security review: issuer-key leak
   - #420 security review: database write
   - #421 security review: server RCE
