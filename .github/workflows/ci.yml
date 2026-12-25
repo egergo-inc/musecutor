@@ -30,6 +30,8 @@ jobs:
           # Shared with the release job, which needs this job and
           # restores the cache this job saves.
           cache-shared-key: check-release
+      - name: Duplicate .llms lines check
+        run: python3 scripts/check-llms-dupes.py
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy

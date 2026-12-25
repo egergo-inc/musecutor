@@ -218,7 +218,6 @@
   - Manifest signing input is domain `musecutor/transfer-manifest/v1` plus zero byte plus manifest JSON
   - Signing refuses a malformed manifest and a `root` user before sending
   - Verification re-checks structure and purpose, refuses `root`, requires machine and user to match the expected session scope, then verifies both signatures
-  - Both signature halves are always evaluated, even when the first fails
   - File transfer as root is refused in v1, including a validly signed root manifest
   - Implemented behaviour: executor verifies JWT, session-key binding, and manifest before opening an upload; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
   - Implemented behaviour: coordinator registry and manifest verification on the transfer routes, before relay registration and dispatch
