@@ -139,6 +139,10 @@
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
   - Client library builds file upload chunks; no client transport sends them
+  - Executor library `transfer_sender::DownloadSender` is the download reading half (#58): opens one regular file refusing symlinks and directories, streams offset-tagged chunks at the protocol chunk size, and finishes with a size plus whole-file SHA-384 trailer
+  - Download resume re-reads and hashes the prefix before the resume offset without emitting it, so the trailer hash always covers the whole file; an offset past the end is refused
+  - A download whose file changes size or modification time while being read, or reads short, aborts as changed instead of producing a trailer; finishing before the last chunk is incomplete
+  - Download sender tests verify contiguous chunk offsets and trailer hash, resume prefix hashing, empty file, directory/symlink/offset refusal, incomplete finish, and growth during read aborting
   - Executor binary has no listening port and no health endpoint
   - Pending page lists requests awaiting approval
   - Server `GET /healthz` answers `ok` without authentication
