@@ -149,6 +149,18 @@ pub enum TerminalOutcome {
     ReceiverGone,
 }
 
+/// Session a download relay was admitted under, so
+/// revoking that session can find and abort it (#428).
+#[derive(Clone, Debug)]
+pub struct RelaySession {
+    /// Approved-session identifier.
+    pub jti: String,
+    /// Executor machine the relay dispatched to.
+    pub machine: String,
+    /// Executor user the relay dispatched to.
+    pub user: String,
+}
+
 struct PendingTransfer {
     next_chunk_offset: u64,
     acked_offset: u64,
@@ -160,12 +172,20 @@ struct PendingTransfer {
     sender: mpsc::Sender<TransferEvent>,
 }
 
+/// One registry entry: the relay queue plus the session it
+/// was admitted under, kept outside the async mutex so
+/// revocation can match it without waiting on a chunk offer.
+struct TransferEntry {
+    session: Option<RelaySession>,
+    pending: Arc<tokio::sync::Mutex<PendingTransfer>>,
+}
+
 /// Relay queues by transfer identifier. Interior locking
 /// keeps registration synchronous while offering a frame may
 /// suspend on a full queue without holding the registry.
 #[derive(Default)]
 pub struct PendingTransfers {
-    entries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<PendingTransfer>>>>,
+    entries: Mutex<HashMap<String, TransferEntry>>,
 }
 
 impl PendingTransfers {
@@ -204,6 +224,27 @@ impl PendingTransfers {
         self.register_with_capacity_at(transfer_id, TRANSFER_RELAY_QUEUE_CAPACITY, resume_offset)
     }
 
+    /// Register a download relay at the client's resume
+    /// offset, admitted under an approved session, so
+    /// session revocation can abort it (#428).
+    ///
+    /// # Errors
+    ///
+    /// Same refusals as [`PendingTransfers::register`].
+    pub fn register_at_for_session(
+        &self,
+        transfer_id: &str,
+        resume_offset: u64,
+        session: RelaySession,
+    ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
+        self.register_inner(
+            transfer_id,
+            TRANSFER_RELAY_QUEUE_CAPACITY,
+            resume_offset,
+            Some(session),
+        )
+    }
+
     /// Register a relay with an explicit queue capacity.
     /// A capacity of zero is treated as one, matching the
     /// bounded-channel minimum.
@@ -228,13 +269,26 @@ impl PendingTransfers {
         capacity: usize,
         resume_offset: u64,
     ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
+        self.register_inner(transfer_id, capacity, resume_offset, None)
+    }
+
+    fn register_inner(
+        &self,
+        transfer_id: &str,
+        capacity: usize,
+        resume_offset: u64,
+        session: Option<RelaySession>,
+    ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
-        let entry = Arc::new(tokio::sync::Mutex::new(PendingTransfer {
-            next_chunk_offset: resume_offset,
-            acked_offset: 0,
-            relay_next_ack: true,
-            sender,
-        }));
+        let entry = TransferEntry {
+            session,
+            pending: Arc::new(tokio::sync::Mutex::new(PendingTransfer {
+                next_chunk_offset: resume_offset,
+                acked_offset: 0,
+                relay_next_ack: true,
+                sender,
+            })),
+        };
         let mut entries = self.entries.lock().expect("pending transfers poisoned");
         if entries.contains_key(transfer_id) {
             return Err(RegisterError::Duplicate);
@@ -261,6 +315,37 @@ impl PendingTransfers {
             .is_some()
     }
 
+    /// Drop every relay admitted under session `jti`,
+    /// closing their event queues, and return each dropped
+    /// relay's `(transfer_id, session)` so the caller can
+    /// dispatch a transfer abort to its executor (#428).
+    /// Relays of other sessions and relays registered
+    /// without a session are untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry lock is poisoned.
+    pub fn cancel_session(&self, jti: &str) -> Vec<(String, RelaySession)> {
+        let mut entries = self.entries.lock().expect("pending transfers poisoned");
+        let ids: Vec<String> = entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.jti == jti)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                entries
+                    .remove(&id)
+                    .and_then(|entry| entry.session.map(|session| (id, session)))
+            })
+            .collect()
+    }
+
     /// Expect one acknowledgement for `transfer_id` to be
     /// relayed even when it does not advance past the last
     /// relayed offset. The transfer route calls this before
@@ -283,14 +368,14 @@ impl PendingTransfers {
             .lock()
             .expect("pending transfers poisoned")
             .get(transfer_id)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.pending))
     }
 
     fn remove_if_same(&self, transfer_id: &str, entry: &Arc<tokio::sync::Mutex<PendingTransfer>>) {
         let mut entries = self.entries.lock().expect("pending transfers poisoned");
         if entries
             .get(transfer_id)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
+            .is_some_and(|current| Arc::ptr_eq(&current.pending, entry))
         {
             entries.remove(transfer_id);
         }

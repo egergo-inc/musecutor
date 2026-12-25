@@ -122,9 +122,29 @@ pub enum FinalOutcome {
     ReceiverGone,
 }
 
+/// Session a relay was admitted under, so revoking that
+/// session can find and cancel its in-flight relays (#428).
+#[derive(Clone, Debug)]
+pub struct RelaySession {
+    /// Approved-session identifier.
+    pub jti: String,
+    /// Executor machine the relay dispatched to.
+    pub machine: String,
+    /// Executor user the relay dispatched to.
+    pub user: String,
+}
+
 struct PendingStream {
     receiver: StreamReceiver,
     sender: mpsc::Sender<StreamEvent>,
+}
+
+/// One registry entry: the relay queue plus the session it
+/// was admitted under, kept outside the async mutex so
+/// revocation can match it without waiting on a chunk offer.
+struct StreamEntry {
+    session: Option<RelaySession>,
+    pending: Arc<tokio::sync::Mutex<PendingStream>>,
 }
 
 /// Relay queues by command identifier. Interior locking
@@ -132,7 +152,7 @@ struct PendingStream {
 /// suspend on a full queue without holding the registry.
 #[derive(Default)]
 pub struct PendingStreams {
-    entries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<PendingStream>>>>,
+    entries: Mutex<HashMap<String, StreamEntry>>,
 }
 
 impl PendingStreams {
@@ -146,6 +166,20 @@ impl PendingStreams {
     /// at the live-relay cap.
     pub fn register(&self, command_id: &str) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
         self.register_with_capacity(command_id, STREAM_RELAY_QUEUE_CAPACITY)
+    }
+
+    /// Register a relay admitted under an approved session,
+    /// so session revocation can cancel it (#428).
+    ///
+    /// # Errors
+    ///
+    /// Same refusals as [`PendingStreams::register`].
+    pub fn register_for_session(
+        &self,
+        command_id: &str,
+        session: RelaySession,
+    ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
+        self.register_inner(command_id, STREAM_RELAY_QUEUE_CAPACITY, Some(session))
     }
 
     /// Register a relay with an explicit queue capacity.
@@ -164,11 +198,23 @@ impl PendingStreams {
         command_id: &str,
         capacity: usize,
     ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
+        self.register_inner(command_id, capacity, None)
+    }
+
+    fn register_inner(
+        &self,
+        command_id: &str,
+        capacity: usize,
+        session: Option<RelaySession>,
+    ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
-        let entry = Arc::new(tokio::sync::Mutex::new(PendingStream {
-            receiver: StreamReceiver::default(),
-            sender,
-        }));
+        let entry = StreamEntry {
+            session,
+            pending: Arc::new(tokio::sync::Mutex::new(PendingStream {
+                receiver: StreamReceiver::default(),
+                sender,
+            })),
+        };
         let mut entries = self.entries.lock().expect("pending streams poisoned");
         if entries.contains_key(command_id) {
             return Err(RegisterError::Duplicate);
@@ -195,19 +241,50 @@ impl PendingStreams {
             .is_some()
     }
 
+    /// Drop every relay admitted under session `jti`,
+    /// closing their event queues, and return each dropped
+    /// relay's `(command_id, session)` so the caller can
+    /// dispatch a cancel frame to its executor (#428).
+    /// Relays of other sessions and relays registered
+    /// without a session are untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registry lock is poisoned.
+    pub fn cancel_session(&self, jti: &str) -> Vec<(String, RelaySession)> {
+        let mut entries = self.entries.lock().expect("pending streams poisoned");
+        let ids: Vec<String> = entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.jti == jti)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                entries
+                    .remove(&id)
+                    .and_then(|entry| entry.session.map(|session| (id, session)))
+            })
+            .collect()
+    }
+
     fn entry(&self, command_id: &str) -> Option<Arc<tokio::sync::Mutex<PendingStream>>> {
         self.entries
             .lock()
             .expect("pending streams poisoned")
             .get(command_id)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.pending))
     }
 
     fn remove_if_same(&self, command_id: &str, entry: &Arc<tokio::sync::Mutex<PendingStream>>) {
         let mut entries = self.entries.lock().expect("pending streams poisoned");
         if entries
             .get(command_id)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
+            .is_some_and(|current| Arc::ptr_eq(&current.pending, entry))
         {
             entries.remove(command_id);
         }

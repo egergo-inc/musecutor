@@ -111,6 +111,10 @@
 - Revocation flow
   - Gergo revokes a session in the UI
   - Server flips the registry record status to revoked
+  - Revocation cancels in-flight work admitted under that `jti` (#428): a `Cancel` frame for each running command relay (the executor kills its process group; elevated commands drop the helper connection), a cancelled transfer abort for each in-flight download and upload relay, and held uploads unregister so no later batch dispatches; the command response body ends promptly with a `session_revoked` error record and the download body ends through its closed relay
+  - Command and transfer starts re-check the registry still active and unexpired while holding the store lock across relay registration and dispatch, and revocation flips and cancels under the same lock, so a start either registers before revocation and is cancelled by it or observes the revoked record and never dispatches (#428)
+  - Session expiry bounds an in-flight download (#428): the download relay aborts on the executor and ends the body with a `session_expired` error record when the session's remaining lifetime runs out; command runtime is already clamped to the remaining lifetime at the executor, and upload batches re-check registry status and expiry at each batch
+  - A batch already dispatching when revocation lands keeps its held-upload lock and is not aborted mid-batch; its next batch re-checks the registry and is refused, and the expiry sweep unregisters it (#428)
   - Proxy refuses later commands for that `jti`
   - Short expiry bounds sessions that are not revoked
   - Issuer-key epoch bump is the emergency revocation mechanism

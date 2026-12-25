@@ -88,7 +88,7 @@
     - Mitigation is executor local policy
     - Reviewed (#424): scope, purpose, audit-before-execution, and local policy are enforced at both the coordinator and the executor/helper on every command and transfer start, and upload batches re-check registry status and expiry at the coordinator
     - A command's runtime is clamped at the executor/helper to the session's remaining lifetime, so a command verified just before expiry cannot run past the approved window up to the 3600-second timeout cap; a requested timeout above the cap is refused, not clamped into acceptance (#424)
-    - Revocation and expiry stop new commands and new upload batches, but do not yet cancel an in-flight command or download; filed as #428
+    - Revocation stops new commands and upload batches and cancels in-flight command relays and download/upload transfers admitted under the session, expiry bounds an in-flight download at the remaining session lifetime, and starts register and dispatch under the store lock revocation flips under so nothing slips past unregistered (#428)
     - The audit command rendering is lossy (`argv` joined with spaces, no `cwd` or `env`), so the audit record does not yet show exactly what executed; filed as #429
     - Accepted: no per-session command count or rate limit inside the TTL; concurrent relays are capped (#396), and sequential volume inside the approved scope is bounded by TTL, purpose, and audit rather than a count
 - Rejected alternatives
