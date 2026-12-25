@@ -14,8 +14,9 @@
 //!
 //! The channel handler offers stream and stream-final
 //! frames to this registry and answers with stream acks
-//! (#181); registering relays from the command route and
-//! draining them over chunked HTTP is the #68 remainder.
+//! (#181); the command route registers relays before
+//! dispatch and drains them incrementally over chunked
+//! NDJSON HTTP (#68).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

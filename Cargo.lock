@@ -1790,6 +1790,7 @@ dependencies = [
  "base64ct",
  "clap",
  "ed25519-dalek",
+ "futures-util",
  "getrandom 0.4.4",
  "minijinja",
  "ml-dsa",
