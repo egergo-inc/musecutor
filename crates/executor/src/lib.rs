@@ -117,6 +117,58 @@ impl AuditEntry {
     }
 }
 
+/// Completion record for one streamed command, appended to the
+/// same audit log after execution (#68). The start entry is
+/// written before execution and remains the record that blocks
+/// execution on audit failure; this second line records how the
+/// command ended and the per-stream byte counts and SHA-384 of
+/// its output, never the output content. The identifying fields
+/// repeat the start entry so each line stands alone.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditCompletion {
+    /// Record kind, always `completion`.
+    pub event: &'static str,
+    /// Token identifier.
+    pub jti: String,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution was approved.
+    pub sudo: bool,
+    /// One-sentence purpose from the proof of possession.
+    pub purpose: String,
+    /// Command as presented, for the audit log.
+    pub command: String,
+    /// Completion time, Unix seconds.
+    pub at: i64,
+    /// Process exit code, if it exited normally.
+    pub exit_code: Option<i32>,
+    /// Whether the timeout killed the command.
+    pub timed_out: bool,
+    /// Whether cancellation killed the command.
+    pub cancelled: bool,
+    /// Total stdout bytes read from the pipe.
+    pub stdout_bytes: u64,
+    /// Total stderr bytes read from the pipe.
+    pub stderr_bytes: u64,
+    /// SHA-384 hex of all stdout bytes, in offset order.
+    pub stdout_sha384_hex: String,
+    /// SHA-384 hex of all stderr bytes, in offset order.
+    pub stderr_sha384_hex: String,
+}
+
+impl AuditCompletion {
+    /// Render as one JSON line for append-only audit logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError::Unauthorized`] if serialization fails.
+    pub fn to_json_line(&self) -> Result<String, ExecutorError> {
+        serde_json::to_string(self).map_err(|_| ExecutorError::Unauthorized)
+    }
+}
+
 /// Append one audit entry as a JSON line, creating the file if
 /// needed, and fsync before returning so the record survives a crash
 /// after execution.
@@ -126,13 +178,33 @@ impl AuditEntry {
 /// Returns [`ExecutorError::Unauthorized`] on any I/O or
 /// serialization failure; callers must not execute when this fails.
 pub fn append_audit(path: &std::path::Path, entry: &AuditEntry) -> Result<(), ExecutorError> {
+    append_audit_line(path, &entry.to_json_line()?)
+}
+
+/// Append one completion record as a JSON line with fsync, like
+/// [`append_audit`]. The command has already run when this is
+/// called, so callers report failure without discarding the
+/// command's final frame.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Unauthorized`] on any I/O or
+/// serialization failure.
+pub fn append_audit_completion(
+    path: &std::path::Path,
+    entry: &AuditCompletion,
+) -> Result<(), ExecutorError> {
+    append_audit_line(path, &entry.to_json_line()?)
+}
+
+fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorError> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|_| ExecutorError::Unauthorized)?;
-    writeln!(file, "{}", entry.to_json_line()?).map_err(|_| ExecutorError::Unauthorized)?;
+    writeln!(file, "{line}").map_err(|_| ExecutorError::Unauthorized)?;
     file.sync_all().map_err(|_| ExecutorError::Unauthorized)
 }
 
@@ -155,6 +227,30 @@ impl PreparedCommand {
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
             at: self.entry.at,
+        }
+    }
+
+    fn completion_entry(
+        &self,
+        stream_final: &musecutor_protocol::stream::StreamFinal,
+        at: i64,
+    ) -> AuditCompletion {
+        AuditCompletion {
+            event: "completion",
+            jti: self.entry.jti.clone(),
+            machine: self.entry.machine.clone(),
+            user: self.entry.user.clone(),
+            sudo: self.entry.sudo,
+            purpose: self.entry.purpose.clone(),
+            command: self.entry.command.clone(),
+            at,
+            exit_code: stream_final.exit_code,
+            timed_out: stream_final.timed_out,
+            cancelled: stream_final.cancelled,
+            stdout_bytes: stream_final.stdout_bytes,
+            stderr_bytes: stream_final.stderr_bytes,
+            stdout_sha384_hex: stream_final.stdout_sha384_hex.clone(),
+            stderr_sha384_hex: stream_final.stderr_sha384_hex.clone(),
         }
     }
 }
@@ -255,10 +351,13 @@ pub fn handle_command(
 /// audit-before-execution rules as [`handle_command`], then the
 /// tokio streaming core emits offset-tagged chunks into the
 /// caller's bounded queue and this returns the final frame plus
-/// audit report. The dial-out loop does not call this yet; wiring
-/// it (task per command, cancel/ack frames, priority writer) is
-/// the #223/#68 remainder, as is recording the final frame's
-/// byte counts and hashes in the audit entry.
+/// audit report. After execution a completion record with the
+/// final frame's byte counts and output hashes (never content)
+/// is appended to the same audit log; its failure is logged but
+/// does not discard the final frame, since the command already
+/// ran under the start entry. The dial-out loop does not call
+/// this yet; wiring it (task per command, cancel/ack frames,
+/// priority writer) is the #223/#68 remainder.
 ///
 /// # Errors
 ///
@@ -285,6 +384,19 @@ pub async fn handle_command_streaming(
     let prepared = prepare_command(policy, issuer, request, now, nonces)?;
     append_audit(audit_path, &prepared.entry)?;
     let stream_final = stream_exec::execute_streaming(&prepared.spec, chunks, cancel).await?;
+    let completed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(prepared.entry.at, |d| {
+            i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
+        });
+    if append_audit_completion(
+        audit_path,
+        &prepared.completion_entry(&stream_final, completed_at),
+    )
+    .is_err()
+    {
+        eprintln!("audit completion append failed; start entry remains the record");
+    }
     Ok((stream_final, prepared.audit_report()))
 }
 
@@ -636,9 +748,30 @@ mod tests {
         }
         assert_eq!(stdout, b"out");
         assert_eq!(stderr, b"err");
-        // Audit entry was appended before execution.
+        // Start entry was appended before execution, and a
+        // completion record after it carries byte counts and
+        // output hashes, not content.
         let logged = std::fs::read_to_string(&audit_path).unwrap();
-        assert!(logged.contains("Stream a greeting."), "{logged}");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        assert!(lines[0].contains("Stream a greeting."), "{logged}");
+        let completion: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(completion["event"], "completion");
+        assert_eq!(completion["jti"], "jti-1");
+        assert_eq!(completion["purpose"], "Stream a greeting.");
+        assert_eq!(completion["exit_code"], 0);
+        assert_eq!(completion["timed_out"], false);
+        assert_eq!(completion["cancelled"], false);
+        assert_eq!(completion["stdout_bytes"], 3);
+        assert_eq!(completion["stderr_bytes"], 3);
+        assert_eq!(
+            completion["stdout_sha384_hex"],
+            stream_final.stdout_sha384_hex
+        );
+        assert_eq!(
+            completion["stderr_sha384_hex"],
+            stream_final.stderr_sha384_hex
+        );
         let _ = std::fs::remove_file(&audit_path);
 
         // A replayed proof is refused and queues nothing.
