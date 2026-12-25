@@ -26,12 +26,16 @@
 //! streams NDJSON chunk records back into the receiver,
 //! and an upload streams windowed, proof-signed chunk
 //! batches to `POST /v1/transfers/{transfer_id}/chunks`
-//! following the executor's acknowledged offset. The
-//! coordinator transfer routes implementing that shape
-//! are a later #58 slice. Upload chunk iteration starts
-//! at any acknowledged offset, and the download receiver
-//! reports its received offset, which are the client
-//! halves of resume by transfer ID plus offset.
+//! following the executor's acknowledged offset.
+//!
+//! Resume is by transfer ID plus offset (#181): either
+//! direction re-prepares under the same transfer ID, an
+//! upload then records the executor's acknowledged next
+//! offset monotonically (stale acknowledgements dedup and
+//! never move the resume point backwards) and yields only
+//! unacknowledged chunks, and a download reopens its
+//! retained temp file and acknowledges its received length
+//! while exact resends dedup against the stored bytes.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
@@ -72,9 +76,35 @@ pub struct UploadParams<'a> {
     /// Whether an existing destination may be replaced.
     /// Default refuse: `false` unless the caller decided.
     pub overwrite: bool,
+    /// Existing transfer ID to resume the executor's
+    /// retained temp file under, or `None` to generate a
+    /// fresh one. A supplied ID must be unpadded base64url
+    /// for at least 16 bytes, exactly as a generated one
+    /// is. Re-preparing under the same ID re-signs the
+    /// same source size and hash; the executor's first
+    /// acknowledgement then names the retained offset.
+    pub transfer_id: Option<&'a str>,
     /// Mandatory one-sentence purpose summary, inside both
     /// manifest signatures.
     pub purpose: &'a str,
+}
+
+/// Outcome of recording one upload acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UploadAckOutcome {
+    /// Acknowledgement advanced the resume offset; send
+    /// only chunks from `next_offset` on.
+    Advanced {
+        /// Next byte offset to send.
+        next_offset: u64,
+    },
+    /// Acknowledgement resent or regressed past the
+    /// recorded offset; nothing moved, and already
+    /// acknowledged chunks are not resent.
+    Duplicate {
+        /// Next byte offset to send.
+        next_offset: u64,
+    },
 }
 
 /// One prepared upload: the signed request ready for the
@@ -85,6 +115,7 @@ pub struct PreparedUpload {
     request: TransferRequest,
     source: PathBuf,
     size: u64,
+    acked: u64,
 }
 
 impl PreparedUpload {
@@ -106,6 +137,62 @@ impl PreparedUpload {
     #[must_use]
     pub const fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Acknowledged resume offset: bytes the executor has
+    /// confirmed holding under this transfer ID, which are
+    /// never resent. Zero until the first acknowledgement,
+    /// including on a resumed transfer, whose first
+    /// acknowledgement names the retained temp length.
+    #[must_use]
+    pub const fn resume_offset(&self) -> u64 {
+        self.acked
+    }
+
+    /// Whether every signed byte is acknowledged.
+    #[must_use]
+    pub const fn is_fully_acked(&self) -> bool {
+        self.acked == self.size
+    }
+
+    /// Record one executor acknowledgement. Only an
+    /// acknowledgement past the recorded offset advances
+    /// it; an equal or regressed acknowledgement is a
+    /// duplicate and moves nothing, so a resent ack cannot
+    /// make the client resend acknowledged chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Invalid`] when the
+    /// acknowledgement names another transfer or an offset
+    /// past the signed size; the recorded offset is
+    /// unchanged.
+    pub fn acknowledge(&mut self, ack: &TransferAck) -> Result<UploadAckOutcome, ClientError> {
+        if ack.transfer_id != self.transfer_id() || ack.next_offset > self.size {
+            return Err(ClientError::Invalid);
+        }
+        if ack.next_offset <= self.acked {
+            return Ok(UploadAckOutcome::Duplicate {
+                next_offset: self.acked,
+            });
+        }
+        self.acked = ack.next_offset;
+        Ok(UploadAckOutcome::Advanced {
+            next_offset: self.acked,
+        })
+    }
+
+    /// Iterate only the chunks not yet acknowledged, from
+    /// the recorded resume offset. This is the send set
+    /// after a channel drop and re-preparation under the
+    /// same transfer ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Io`] when the source cannot
+    /// be opened or sought.
+    pub fn chunks_to_send(&self) -> Result<UploadChunks, ClientError> {
+        self.chunks_from(self.acked)
     }
 
     /// Iterate chunks from `offset`, the acknowledged
@@ -186,6 +273,13 @@ pub fn prepare_upload(
     token: &str,
     params: &UploadParams<'_>,
 ) -> Result<PreparedUpload, ClientError> {
+    let transfer_id = match params.transfer_id {
+        Some(id) => {
+            validate_transfer_id(id).map_err(|_| ClientError::Invalid)?;
+            id.to_owned()
+        }
+        None => generate_transfer_id().map_err(|_| ClientError::Random)?,
+    };
     let mut file = File::open(params.source).map_err(|_| ClientError::Io)?;
     if !file.metadata().map_err(|_| ClientError::Io)?.is_file() {
         return Err(ClientError::Invalid);
@@ -202,7 +296,7 @@ pub fn prepare_upload(
         size = size.checked_add(read as u64).ok_or(ClientError::Invalid)?;
     }
     let manifest = TransferManifest {
-        transfer_id: generate_transfer_id().map_err(|_| ClientError::Random)?,
+        transfer_id,
         direction: TransferDirection::Upload,
         machine: params.machine.to_owned(),
         user: params.user.to_owned(),
@@ -217,7 +311,24 @@ pub fn prepare_upload(
         request: transfer_request(session, token, &manifest).map_err(|_| ClientError::Invalid)?,
         source: params.source.to_path_buf(),
         size,
+        acked: 0,
     })
+}
+
+/// A supplied resume transfer ID has exactly the shape a
+/// generated one does: unpadded base64url, at least 16
+/// bytes decoded. The ID names retained temp files on
+/// both sides, so nothing path-like may pass.
+fn validate_transfer_id(id: &str) -> Result<(), DownloadReceiveError> {
+    let decoded = Base64UrlUnpadded::decode_vec(id).map_err(|_| DownloadReceiveError::Malformed)?;
+    if decoded.len() < MIN_TRANSFER_ID_LEN
+        || id
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    {
+        return Err(DownloadReceiveError::Malformed);
+    }
+    Ok(())
 }
 
 fn generate_transfer_id() -> Result<String, DownloadReceiveError> {
@@ -414,13 +525,23 @@ impl PreparedDownload {
         self.received
     }
 
-    /// Acknowledgement naming the next expected offset, for
-    /// the sender to resume from.
+    /// Resume offset after a channel drop: the retained
+    /// temp length on re-preparation under the same
+    /// transfer ID, advancing as chunks append. Chunks at
+    /// or below it dedup; only bytes from it on are wanted.
+    #[must_use]
+    pub const fn resume_offset(&self) -> u64 {
+        self.received
+    }
+
+    /// Acknowledgement naming the resume offset, for the
+    /// sender to resume from without resending received
+    /// bytes.
     #[must_use]
     pub fn ack(&self) -> TransferAck {
         TransferAck {
             transfer_id: self.transfer_id().to_owned(),
-            next_offset: self.received,
+            next_offset: self.resume_offset(),
         }
     }
 
@@ -675,15 +796,7 @@ pub fn prepare_download(
     }
     let transfer_id = match params.transfer_id {
         Some(id) => {
-            let decoded =
-                Base64UrlUnpadded::decode_vec(id).map_err(|_| DownloadReceiveError::Malformed)?;
-            if decoded.len() < MIN_TRANSFER_ID_LEN
-                || id
-                    .chars()
-                    .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            {
-                return Err(DownloadReceiveError::Malformed);
-            }
+            validate_transfer_id(id)?;
             id.to_owned()
         }
         None => generate_transfer_id()?,
@@ -1219,6 +1332,7 @@ mod tests {
             source,
             mode: Some(0o640),
             overwrite: false,
+            transfer_id: None,
             purpose: "Upload the report for review.",
         }
     }
@@ -1301,6 +1415,93 @@ mod tests {
             prepare_upload(&session, "token", &params(&directory, "carol")),
             Err(ClientError::Invalid)
         ));
+    }
+
+    #[test]
+    fn upload_resume_by_transfer_id_never_resends_acked_chunks() {
+        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 5)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let source = temp_source(&bytes);
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
+        let mut resume_params = params(&source, "carol");
+        resume_params.transfer_id = Some(&transfer_id);
+
+        // Re-preparing under the same ID re-signs the same
+        // manifest facts and starts unacknowledged; the
+        // executor's ack of its retained temp length is
+        // what moves the resume point.
+        let mut prepared = prepare_upload(&session, "token", &resume_params).unwrap();
+        assert_eq!(prepared.transfer_id(), transfer_id);
+        assert_eq!(prepared.resume_offset(), 0);
+        assert!(!prepared.is_fully_acked());
+        let ack = |next_offset| TransferAck {
+            transfer_id: transfer_id.clone(),
+            next_offset,
+        };
+        assert_eq!(
+            prepared.acknowledge(&ack(CHUNK_RAW_BYTES as u64)).unwrap(),
+            UploadAckOutcome::Advanced {
+                next_offset: CHUNK_RAW_BYTES as u64,
+            }
+        );
+        // Resent and regressed acks dedup: the resume
+        // point never moves backwards.
+        assert_eq!(
+            prepared.acknowledge(&ack(CHUNK_RAW_BYTES as u64)).unwrap(),
+            UploadAckOutcome::Duplicate {
+                next_offset: CHUNK_RAW_BYTES as u64,
+            }
+        );
+        assert_eq!(
+            prepared.acknowledge(&ack(0)).unwrap(),
+            UploadAckOutcome::Duplicate {
+                next_offset: CHUNK_RAW_BYTES as u64,
+            }
+        );
+        // Only the unacknowledged tail is in the send set.
+        let tail: Vec<TransferChunk> = prepared
+            .chunks_to_send()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].offset, CHUNK_RAW_BYTES as u64);
+        assert_eq!(tail[0].data_bytes().unwrap(), &bytes[CHUNK_RAW_BYTES..]);
+
+        // A wrong-transfer or past-size ack is refused and
+        // moves nothing.
+        assert!(matches!(
+            prepared.acknowledge(&TransferAck {
+                transfer_id: Base64UrlUnpadded::encode_string(&[8; 16]),
+                next_offset: prepared.size(),
+            }),
+            Err(ClientError::Invalid)
+        ));
+        assert!(matches!(
+            prepared.acknowledge(&ack(prepared.size() + 1)),
+            Err(ClientError::Invalid)
+        ));
+        assert_eq!(prepared.resume_offset(), CHUNK_RAW_BYTES as u64);
+
+        assert_eq!(
+            prepared.acknowledge(&ack(prepared.size())).unwrap(),
+            UploadAckOutcome::Advanced {
+                next_offset: prepared.size(),
+            }
+        );
+        assert!(prepared.is_fully_acked());
+        assert_eq!(prepared.chunks_to_send().unwrap().count(), 0);
+
+        // A malformed supplied resume ID is refused.
+        let mut bad = params(&source, "carol");
+        bad.transfer_id = Some("short");
+        assert!(matches!(
+            prepare_upload(&session, "token", &bad),
+            Err(ClientError::Invalid)
+        ));
+        std::fs::remove_file(&source).unwrap();
     }
 
     #[test]
@@ -1477,7 +1678,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.received(), 6);
+        assert_eq!(prepared.resume_offset(), 6);
         assert_eq!(prepared.ack().next_offset, 6);
+        assert_eq!(prepared.ack().transfer_id, transfer_id);
         assert_eq!(
             prepared
                 .write_chunk(&chunk(&prepared, 0, &bytes[..6]))
