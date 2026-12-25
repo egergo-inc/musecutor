@@ -21,7 +21,6 @@
   - #202 remainder: the bounded captured-result interim stays until the #68 wiring deletes the whole-output Result frame
   - #254 remainder: verify the per-commit and latest-main release-binaries artifacts from the first push to `main` after the main-only workflow change lands, then close the issue and drop this line (the release job does not run on pull requests)
   - #22 remainder: security re-review before first production use and after #68/#58, beyond verifier-policy negative tests (#205), proof-of-possession negative tests (#206), and registry revocation, exact-matching, and approval-atomicity tests (#221), and owner-only audit-log append (#293)
-  - #252 remainder: `wss://` TLS end-to-end in the CI harness (elevated-command end-to-end landed)
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
   - #100 reverse-connect parent, covered by #147 #148 #149 #209
