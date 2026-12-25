@@ -516,9 +516,11 @@ fn spawn_recording_forwarder(chunks: ChunkSender) -> RecordingForwarder {
 /// recorded output content prefix (#297) is appended to the
 /// same audit log; its failure is logged but
 /// does not discard the final frame, since the command already
-/// ran under the start entry. The dial-out loop does not call
-/// this yet; wiring it (task per command, cancel/ack frames,
-/// priority writer) is the #223/#68 remainder.
+/// ran under the start entry. The dial-out loop calls this for
+/// unflagged commands (#68/#223); stream-ack resume after a
+/// channel drop remains. The nonce store is locked only for
+/// verification, never across execution, so concurrent
+/// commands verify independently.
 ///
 /// # Errors
 ///
@@ -532,7 +534,7 @@ pub async fn handle_command_streaming(
     audit_path: &std::path::Path,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
-    nonces: &mut dyn NonceStore,
+    nonces: &std::sync::Mutex<Box<dyn NonceStore + Send>>,
     chunks: tokio::sync::mpsc::Sender<musecutor_protocol::stream::StreamChunk>,
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<
@@ -542,7 +544,12 @@ pub async fn handle_command_streaming(
     ),
     ExecutorError,
 > {
-    let prepared = prepare_command(policy, issuer, request, now, nonces)?;
+    let prepared = {
+        let mut nonces = nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prepare_command(policy, issuer, request, now, &mut **nonces)?
+    };
     append_audit(audit_path, &prepared.entry)?;
     // Tee the chunk queue: a forwarder records each stream's
     // capped prefix for the audit completion record while
@@ -1285,7 +1292,9 @@ mod tests {
             &audit_path,
             &request,
             NOW,
-            &mut MemoryNonceStore::default(),
+            &std::sync::Mutex::new(
+                Box::new(MemoryNonceStore::default()) as Box<dyn NonceStore + Send>
+            ),
             chunk_tx,
             cancel_rx,
         )
@@ -1350,14 +1359,16 @@ mod tests {
         // A replayed proof is refused and queues nothing.
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(8);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let mut nonces = MemoryNonceStore::default();
+        let nonces = std::sync::Mutex::new(
+            Box::new(MemoryNonceStore::default()) as Box<dyn NonceStore + Send>
+        );
         let first = handle_command_streaming(
             &instance,
             &issuer().verifying_key(),
             &audit_path,
             &request,
             NOW,
-            &mut nonces,
+            &nonces,
             chunk_tx.clone(),
             cancel_rx.clone(),
         )
@@ -1369,7 +1380,7 @@ mod tests {
             &audit_path,
             &request,
             NOW,
-            &mut nonces,
+            &nonces,
             chunk_tx,
             cancel_rx,
         )

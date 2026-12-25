@@ -101,7 +101,7 @@
   - Server channel handler still ignores cancel, stream-ack, and file frames; streamed frames for unregistered commands are dropped unacknowledged
   - Command route registers both the captured-result waiter and the pending-stream relay before dispatch, and completes from whichever the executor sends: a whole result, or streamed chunks plus a final frame assembled per stream into the captured response shape (interim until incremental chunked-HTTP relay); an incomplete final appends a marker naming received and total byte counts, one 130-second deadline covers both waits, and timeout or offline dispatch cancels the relay registration so further chunks answer cancel
   - `collect_stream` test verifies per-stream chunk assembly with final exit state and audit, incomplete-final marking with counts, and relay closing without a final completing nothing
-  - Executor dial-out loop ignores stream, stream-final, cancel, stream-ack, and file frames
+  - Executor dial-out loop ignores stream, stream-final, stream-ack, and file frames; cancel frames signal the named live streaming command
   - Channel reconnect supersede is audit-logged server-side
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
   - Executor channel writer is a dedicated tokio task, the only writer to the socket sink once connected; the channel loop queues outbound frames, WebSocket pings, and WebSocket pongs on a bounded queue (16) and never writes inline
@@ -172,7 +172,10 @@
   - Protocol `StreamReceiver::classify` reports the chunk outcome without advancing state, so the relay can answer duplicates and gaps without queue space and accept only after reserving it
   - Relay tests verify per-stream dedup/gap/malformed acknowledgement offsets, unknown-command refusal, final completeness and loss declaration, full-queue suspension until drained, duplicate answering while full, and receiver-gone/cancel cleanup
   - Channel-handler stream test verifies a queued chunk and its duplicate are both stream-acknowledged at the advanced offset with one relayed event, unknown commands get no acknowledgement, and the final frame relays complete and is acked
-  - Executor dial-out loop still uses captured-output execution, not the streaming handler; wiring it is the #68/#223 remainder
+  - Executor dial-out dispatch runs unflagged commands through the verified streaming handler (#68/#223): one tokio task per command, chunks forwarded in order as stream frames through a bounded queue that lives across connections (output backpressures while disconnected, drains on reconnect), and the stream-final frame queued only after every chunk
+  - Executor dial-out keeps a cancel registry by `command_id` across connections; a cancel frame signals the streaming command, which kills its process group and answers with a cancelled final; unknown, finished, and elevated helper commands have no entry and ignore cancel
+  - Elevated commands still run captured through the root helper, and verification, policy, helper, and concurrency rejections still complete as captured rejection result frames; streamed finals are not buffered for unacked resend yet
+  - The streaming handler locks the shared nonce store only for verification, never across execution
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
   - Expiry edits the Discord request message: lazy expiry queues newly expired requests carrying a Discord message identifier exactly once, HTTP middleware drains the queue after each request and edits on a blocking task (#288)
@@ -223,7 +226,7 @@
   - Approval UI page, approve, deny, pending, sessions, audit, executors, revoke, and logout routes require the session cookie
   - Unauthenticated requests to those UI routes redirect with 303 See Other to `/ui/login`, which starts the OIDC flow, instead of returning a plain 401 body; a test verifies the redirect on every UI page and POST route (#262)
   - Login and callback routes do not require an existing session cookie
-  - Executor execution is argv-form with a timeout cap; the wired path still captures output, and the library streaming core streams it
+  - Executor execution is argv-form with a timeout cap; unflagged wired commands stream output, elevated helper commands still capture it
   - Privilege elevation is implemented by the optional root helper; the executor itself never switches uid/gid
   - Streaming output semantics are decided (#68): Streaming-only, offset-tagged chunks, backpressure without dropping, final frame with totals, audit counts/hash plus capped output content (#297), disconnect cancels, channel drop resumes from acknowledged offset
   - Executor dial-out uses `tokio-tungstenite` 0.29.0 with rustls and WebPKI roots
@@ -472,9 +475,9 @@
   - Code never deletes audit history
   - Audit entries are the accountability record
   - Audit-log rotation and backup are deployment-owned, outside this repo
-  - Commands are synchronous request/response end to end in the wired path; the streaming core is library-level only
-  - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; end-to-end wiring remains
-  - Command cancellation semantics are decided with #68: highest-priority cancel frame, process-group kill, cancelled final frame; wiring remains
+  - Commands are synchronous request/response at the client; unflagged executor output streams over the channel and the coordinator assembles it interim
+  - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; executor dispatch and cancel are wired, stream-ack resume, incremental HTTP relay, and client incremental receive remain
+  - Command cancellation semantics are decided with #68: highest-priority cancel frame, process-group kill, cancelled final frame; executor cancel wiring is done for unflagged commands
   - File upload semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the upload path is not
   - File download semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the download path is not
   - Command environment is cleared plus minimal PATH plus spec additions
