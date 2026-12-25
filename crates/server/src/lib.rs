@@ -228,12 +228,32 @@ pub struct RegistryRecord {
     pub ed25519_public_key: Vec<u8>,
     /// Raw ML-DSA-65 session public key.
     pub ml_dsa_65_public_key: Vec<u8>,
-    /// `active` or `revoked`.
+    /// Stored status: `active` or `revoked`. Expiry is not stored;
+    /// see [`RegistryRecord::effective_status`].
     pub status: String,
     /// Mint time, Unix seconds.
     pub issued_at: i64,
     /// Expiry time, Unix seconds.
     pub expires_at: i64,
+}
+
+impl RegistryRecord {
+    /// Status as it stands at `now` (Unix seconds): `revoked` when
+    /// revoked, `expired` when an unrevoked session is at or past
+    /// `expires_at` (the same boundary the command proxy enforces),
+    /// otherwise `active`. The stored status never flips on expiry,
+    /// so display surfaces must derive it here rather than showing
+    /// the stored value.
+    #[must_use]
+    pub fn effective_status(&self, now: i64) -> &str {
+        if self.status == "revoked" {
+            "revoked"
+        } else if now >= self.expires_at {
+            "expired"
+        } else {
+            "active"
+        }
+    }
 }
 
 /// One server-side audit entry, as reported by an executor.

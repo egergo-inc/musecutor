@@ -214,10 +214,12 @@ const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Status<th>Expires<th></tr>\
 {% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
-/// Render the approved-sessions page with revoke forms. All values
-/// are HTML-escaped by the template engine.
+/// Render the approved-sessions page with revoke forms. The status
+/// column is derived at `now` (Unix seconds), so expired sessions
+/// read `expired` and offer no revoke form. All values are
+/// HTML-escaped by the template engine.
 #[must_use]
-pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String {
+pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) -> String {
     let mut env = minijinja::Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
     let rows: Vec<minijinja::Value> = sessions
@@ -230,7 +232,10 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str) -> String 
                 ("user", minijinja::Value::from(session.user.clone())),
                 ("sudo", minijinja::Value::from(session.sudo)),
                 ("purpose", minijinja::Value::from(session.purpose.clone())),
-                ("status", minijinja::Value::from(session.status.clone())),
+                (
+                    "status",
+                    minijinja::Value::from(session.effective_status(now)),
+                ),
                 ("expires_at", minijinja::Value::from(session.expires_at)),
             ])
         })
@@ -427,7 +432,7 @@ mod tests {
         for html in [
             render_audit(&[], "tok123"),
             render_pending_list(&[], "tok123"),
-            render_sessions(&[], "tok123"),
+            render_sessions(&[], "tok123", NOW),
             render_executors(&[], "tok123"),
         ] {
             assert!(html.contains("action=/ui/logout"), "{html}");
@@ -452,12 +457,46 @@ mod tests {
             issued_at: NOW,
             expires_at: NOW + 1800,
         };
-        let html = render_sessions(&[session], "tok123");
+        let html = render_sessions(&[session], "tok123", NOW);
         assert!(html.contains("<th>Purpose"), "{html}");
         assert!(
             html.contains("Check &lt;b&gt;uptime&lt;&#x2f;b&gt; before reboot."),
             "{html}"
         );
+    }
+
+    #[test]
+    fn sessions_page_derives_expired_and_revoked_status() {
+        let session = |jti: &str, status: &str, expires_at: i64| RegistryRecord {
+            jti: jti.to_owned(),
+            request_id: "req-1".to_owned(),
+            request_hash: vec![],
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            purpose: "Check uptime before reboot.".to_owned(),
+            cnf_thumbprint: "thumb".to_owned(),
+            ed25519_public_key: vec![],
+            ml_dsa_65_public_key: vec![],
+            status: status.to_owned(),
+            issued_at: NOW - 7200,
+            expires_at,
+        };
+        let sessions = [
+            session("jti-live", "active", NOW + 1800),
+            session("jti-expired", "active", NOW),
+            session("jti-revoked", "revoked", NOW - 3600),
+        ];
+        assert_eq!(sessions[0].effective_status(NOW), "active");
+        assert_eq!(sessions[1].effective_status(NOW), "expired");
+        assert_eq!(sessions[2].effective_status(NOW), "revoked");
+        let html = render_sessions(&sessions, "tok123", NOW);
+        assert!(html.contains("<td>active<td>"), "{html}");
+        assert!(html.contains("<td>expired<td>"), "{html}");
+        assert!(html.contains("<td>revoked<td>"), "{html}");
+        assert!(html.contains("/ui/sessions/jti-live/revoke"), "{html}");
+        assert!(!html.contains("/ui/sessions/jti-expired/revoke"), "{html}");
+        assert!(!html.contains("/ui/sessions/jti-revoked/revoke"), "{html}");
     }
 
     #[test]

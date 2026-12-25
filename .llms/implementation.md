@@ -181,6 +181,8 @@
   - Keygen writes issuer seeds and the master token to 0600 files
   - Keygen prints public-key fingerprints and the master-token hash, never the master token
   - Sessions page lists and revokes approved sessions, showing each session's purpose from its approved request
+  - Stored registry status is only `active` or `revoked` and never flips on expiry; the sessions page derives the displayed status at render time (`RegistryRecord::effective_status`): revoked stays `revoked`, an unrevoked session at or past `expires_at` reads `expired` (the proxy's `now >= exp` boundary), otherwise `active`, and the revoke form renders only for derived-active sessions (#298)
+  - Sessions-page test verifies an expired session reads `expired` with no revoke form, a revoked session past expiry still reads `revoked`, and a live session reads `active` with its revoke form
   - Executors page (`/ui/executors`) lists connected executor instances sorted by machine then user: machine, user, elevation availability, connected-since and last-seen Unix-second timestamps, with an explicit empty state when none are connected (#267)
   - Channel registry records connected-since at registration and last-seen at registration and on every received channel frame; stale generations cannot advance last-seen, and unregistered instances leave the snapshot
   - UI navigation on pending, sessions, audit, and executors pages links all four pages
