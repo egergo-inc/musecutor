@@ -88,7 +88,7 @@
   - Executor enforces local policy
   - Executor instance refuses commands whose `claims.user` differs from its process user
   - Instance without a root helper refuses sudo sessions outright; helper enforces its root-owned sudo allowlist on elevate-flagged commands
-  - Elevate-flagged command whose helper forwarding fails (no socket, helper unreachable, helper rejection) completes promptly with a rejection result naming the failure class; nothing executes and the client does not hang to the coordinator timeout (#279)
+  - Elevate-flagged command whose helper forwarding fails (no socket, helper unreachable, helper rejection, or a non-streaming reply sequence) completes promptly with a rejection result naming the failure class and the client does not hang to the coordinator timeout (#279); until the helper streams, its captured `done` reply is such a failure, so the command has run and been audit-logged in the helper while the client is told the helper was unavailable
   - Dispatch refused for executor concurrency limit, verification failure, or local policy likewise completes promptly with a rejection result naming the failure class; nothing executes (#279)
   - Executor executes the command
   - Executor streams unflagged stdout/stderr chunks as produced, tagged by command, stream, and byte offset (#68); the coordinator relays them incrementally to the client over a chunked HTTP response as NDJSON records with the same chunk framing, binary-safe, and the client receives line by line
