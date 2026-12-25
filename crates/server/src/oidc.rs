@@ -118,19 +118,48 @@ fn authorize_request(
     }
 }
 
+/// Maximum live in-flight authorization requests. The login route
+/// is unauthenticated, so without a cap a flood of login hits
+/// inside one expiry window grows this map without bound; 64
+/// concurrent logins is already generous for a single-approver UI.
+pub const MAX_PENDING_AUTHS: usize = 64;
+
 /// In-flight authorization requests keyed by `state`, with expiry.
-/// Callback consumes an entry exactly once.
+/// Callback consumes an entry exactly once. At most
+/// [`MAX_PENDING_AUTHS`] live entries are held: inserting past the
+/// cap is refused and existing entries are left untouched, so a
+/// login flood cannot evict an approver login already in progress.
 #[derive(Default)]
 pub struct PendingAuths {
     entries: HashMap<String, (AuthRequest, i64)>,
 }
 
 impl PendingAuths {
-    /// Store one in-flight request, expiring after 10 minutes.
-    pub fn insert(&mut self, request: AuthRequest, now: i64) {
+    /// Drop expired entries, then report whether a new entry fits
+    /// under the cap. The login route checks this before the
+    /// blocking provider discovery fetch, so a flood past the cap
+    /// also stops amplifying into discovery requests; [`insert`]
+    /// re-checks authoritatively.
+    ///
+    /// [`insert`]: PendingAuths::insert
+    pub fn has_capacity(&mut self, now: i64) -> bool {
         self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        self.entries.len() < MAX_PENDING_AUTHS
+    }
+
+    /// Store one in-flight request, expiring after 10 minutes.
+    /// Returns `false` without storing anything when the live
+    /// entries already fill the cap; expired entries are pruned
+    /// first, so the cap counts live entries only. Re-inserting a
+    /// state already held replaces it and never needs new capacity.
+    pub fn insert(&mut self, request: AuthRequest, now: i64) -> bool {
+        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        if self.entries.len() >= MAX_PENDING_AUTHS && !self.entries.contains_key(&request.state) {
+            return false;
+        }
         self.entries
             .insert(request.state.clone(), (request, now + 600));
+        true
     }
 
     /// Consume the request for `state` if present and unexpired.
@@ -451,6 +480,57 @@ mod tests {
         assert_ne!(first.state, second.state);
         assert_ne!(first.nonce, second.nonce);
         assert_ne!(first.code_verifier, second.code_verifier);
+    }
+
+    fn auth_request(state: &str) -> AuthRequest {
+        AuthRequest {
+            state: state.to_owned(),
+            nonce: format!("nonce-{state}"),
+            code_verifier: format!("verifier-{state}"),
+            authorize_url: format!("https://idp.example/authorize?state={state}"),
+        }
+    }
+
+    #[test]
+    fn pending_auths_cap_refuses_new_logins_without_evicting_live_ones() {
+        let now = 1_800_000_000;
+        let mut pending = PendingAuths::default();
+        for index in 0..MAX_PENDING_AUTHS {
+            assert!(pending.has_capacity(now));
+            assert!(pending.insert(auth_request(&format!("state-{index}")), now));
+        }
+        // At the cap, a new login is refused and stores nothing,
+        // while every login already in flight survives for its
+        // callback: a flood cannot evict the approver.
+        assert!(!pending.has_capacity(now));
+        assert!(!pending.insert(auth_request("state-overflow"), now));
+        assert!(pending.take("state-overflow", now).is_none());
+        let first = pending.take("state-0", now).unwrap();
+        assert_eq!(first.nonce, "nonce-state-0");
+        // Consuming one entry frees exactly one slot.
+        assert!(pending.has_capacity(now));
+        assert!(pending.insert(auth_request("state-overflow"), now));
+        assert!(!pending.has_capacity(now));
+        // Re-inserting a held state replaces it in place and
+        // needs no new capacity.
+        assert!(pending.insert(auth_request("state-overflow"), now));
+    }
+
+    #[test]
+    fn pending_auths_cap_counts_live_entries_only() {
+        let now = 1_800_000_000;
+        let mut pending = PendingAuths::default();
+        for index in 0..MAX_PENDING_AUTHS {
+            assert!(pending.insert(auth_request(&format!("state-{index}")), now));
+        }
+        assert!(!pending.has_capacity(now + 599));
+        // At the 10-minute expiry boundary every entry is dead:
+        // the cap frees whole, and a stale callback consumes
+        // nothing.
+        assert!(pending.has_capacity(now + 600));
+        assert!(pending.take("state-0", now + 600).is_none());
+        assert!(pending.insert(auth_request("state-fresh"), now + 600));
+        assert!(pending.take("state-fresh", now + 600).is_some());
     }
 
     #[test]

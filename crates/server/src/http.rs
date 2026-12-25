@@ -1371,6 +1371,22 @@ async fn ui_login(State(state): State<AppState>) -> Response {
     let (Some(config), Some(secret)) = (&state.oidc, &state.oidc_client_secret) else {
         return error_response(ServerError::Store);
     };
+    // Refuse before discovery when the in-flight cap is already
+    // full: this route is unauthenticated, so a login flood must
+    // neither grow the pending-auth map without bound nor amplify
+    // into a provider discovery fetch per hit. Existing in-flight
+    // logins are untouched either way.
+    let has_capacity = match state.pending_auths.lock() {
+        Ok(mut pending) => pending.has_capacity(now()),
+        Err(_) => return error_response(ServerError::Store),
+    };
+    if !has_capacity {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many logins in progress; retry shortly",
+        )
+            .into_response();
+    }
     // Discovery is a blocking provider fetch, like the callback
     // token exchange.
     let config = config.clone();
@@ -1384,7 +1400,17 @@ async fn ui_login(State(state): State<AppState>) -> Response {
     let Ok(mut pending) = state.pending_auths.lock() else {
         return error_response(ServerError::Store);
     };
-    pending.insert(request, now());
+    // The cap re-checks authoritatively here: concurrent logins
+    // may have filled it during discovery, and redirecting with a
+    // state value that was never stored would only fail at
+    // callback as unknown state.
+    if !pending.insert(request, now()) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many logins in progress; retry shortly",
+        )
+            .into_response();
+    }
     axum::response::Redirect::to(&url).into_response()
 }
 

@@ -246,6 +246,7 @@
   - Client library session-file tests verify mode `0600`, contents round-trip into a signing session with the same seeds, overwrite refusal leaving the file unchanged, refusal of a `0644` session file and of a symlink to one, malformed-token metadata rejection, and printed metadata containing neither seeds nor token
   - Executor handles a forwarded command end to end
   - Login route redirects to the hand-built OIDC authorize URL and stores pending state for 10 minutes
+  - In-flight OIDC pending-auth entries are capped at `MAX_PENDING_AUTHS` (64) live entries (#356): the unauthenticated login route refuses with 503 before provider discovery when the cap is full and re-checks authoritatively on insert, expired entries prune before the cap counts, and a refused insert leaves every in-flight login untouched so a login flood neither grows coordinator memory without bound nor evicts an approver login in progress; tests pin the cap, live-only counting at the expiry boundary, survival and consumption of held entries at the cap, and same-state replacement needing no new capacity
   - Audit log page lists recent entries behind session auth
   - Channel messages are typed in the protocol crate
   - Executor loads policy and issuer public keys from configuration
