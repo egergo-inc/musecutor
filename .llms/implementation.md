@@ -341,6 +341,7 @@
   - The newest main commit also stores the same package under the stable name `musecutor-binaries-latest-main`; before that upload the release job re-reads the `main` head and skips the latest-main upload when a newer commit has landed, so a slow older run cannot claim the stable name after a newer commit exists
   - Each release artifact contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`
   - Each release artifact contains `SHA256SUMS` with the SHA-256 of every binary in it
+  - Per-commit and latest-main release artifacts from a `main` push are verified present with all six binaries and matching `SHA256SUMS` entries (#254)
   - Workflow uploads release artifacts with `actions/upload-artifact@v7` and fails when no files are found
   - Before any release artifact upload, the release job reads every packaged binary's highest required `GLIBC_x.y` symbol version with `objdump -T` and fails, naming the binary and required version, when it exceeds the 2.35 floor (#258)
   - Workflow has a separate end-to-end job (#252)
