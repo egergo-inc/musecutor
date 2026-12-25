@@ -420,6 +420,30 @@ impl PreparedCommand {
     }
 }
 
+/// Bound one command's runtime by the approved session's
+/// remaining lifetime (#424): a command verified one second
+/// before expiry must not keep running (as root, for an
+/// elevated command in a 30-minute sudo session) for up to
+/// [`MAX_TIMEOUT_SECS`] past the approved window. A requested
+/// timeout above the hard cap is still refused, not clamped
+/// into acceptance; a timeout inside the cap is clamped to
+/// the seconds left before `exp`, which `verify_command` has
+/// already established is in the future. Clamping rather than
+/// refusing keeps the client's fixed 120-second timeout usable
+/// in a session's final minutes.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Policy`] when `requested` exceeds
+/// [`MAX_TIMEOUT_SECS`].
+fn clamp_timeout_to_session(requested: u64, now: i64, exp: i64) -> Result<u64, ExecutorError> {
+    if requested > MAX_TIMEOUT_SECS {
+        return Err(ExecutorError::Policy);
+    }
+    let remaining = u64::try_from(exp - now).unwrap_or(0);
+    Ok(requested.min(remaining))
+}
+
 /// Verify one forwarded command and build its audit entry.
 /// Nothing executes and nothing is audit-logged here; callers
 /// append the audit entry before executing, and audit failure
@@ -449,8 +473,9 @@ fn prepare_command(
         now,
         nonces,
     )?;
-    let spec: CommandSpec =
+    let mut spec: CommandSpec =
         serde_json::from_value(request.command.clone()).map_err(|_| ExecutorError::Policy)?;
+    spec.timeout_secs = clamp_timeout_to_session(spec.timeout_secs, now, claims.exp)?;
     let entry = AuditEntry {
         jti: claims.jti.clone(),
         machine: claims.scope.machine.clone(),
@@ -1545,6 +1570,50 @@ mod tests {
             command,
         };
         (me, request)
+    }
+
+    #[test]
+    fn command_timeout_is_clamped_to_remaining_session_lifetime() {
+        // The fixture session expires at NOW + 900.
+        assert_eq!(clamp_timeout_to_session(3600, NOW, NOW + 900), Ok(900));
+        assert_eq!(clamp_timeout_to_session(10, NOW, NOW + 900), Ok(10));
+        assert_eq!(clamp_timeout_to_session(3600, NOW + 899, NOW + 900), Ok(1));
+        // Above the hard cap is refused, never clamped into
+        // acceptance, even when the session outlives the cap.
+        assert_eq!(
+            clamp_timeout_to_session(MAX_TIMEOUT_SECS + 1, NOW, NOW + 7200),
+            Err(ExecutorError::Policy)
+        );
+
+        // End to end through prepare_command, which both the
+        // executor and root-helper handlers share: a request
+        // asking for the full hour in a 900-second session is
+        // prepared with a 900-second timeout.
+        let (me, mut request) = streaming_request();
+        request.command["timeout_secs"] = serde_json::json!(3600);
+        let body = serde_json::to_vec(&request.command).unwrap();
+        request.proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            &body,
+            NOW,
+            &[43; 16],
+            "Stream a greeting.",
+        )
+        .unwrap();
+        let mut instance = policy(false);
+        instance.user = Some(me);
+        let prepared = prepare_command(
+            &instance,
+            &issuer().verifying_key(),
+            &request,
+            NOW,
+            &mut MemoryNonceStore::default(),
+        )
+        .unwrap();
+        assert_eq!(prepared.spec.timeout_secs, 900);
     }
 
     #[tokio::test]

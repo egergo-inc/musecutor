@@ -578,7 +578,7 @@
   - Command stdin is null; interactive stdin is `undecided` (#14)
   - Client `run-command` sends a 120-second command timeout
   - Command spec requires an explicit `timeout_secs` field
-  - Executor rejects command timeouts above 3600 seconds and process-group kills the command on expiry (children spawn as group leaders via std `process_group(0)`, timeout sends SIGKILL to the group via `nix` `killpg`)
+  - Executor rejects command timeouts above 3600 seconds, clamps an in-cap timeout to the session's remaining lifetime in `prepare_command` (shared by the executor and root-helper handlers, #424), and process-group kills the command on expiry (children spawn as group leaders via std `process_group(0)`, timeout sends SIGKILL to the group via `nix` `killpg`); tests cover clamping to the remaining lifetime, an unchanged in-window timeout, the final second before expiry, refusal above the cap, and the prepared spec end to end
   - Sudo mechanism is an optional root helper: network executor running as `claims.user` plus tiny no-network root helper over a Unix socket; helper-drops-for-all is rejected
   - Root helper re-verifies both signatures and proof of possession itself
   - Root helper owns its memory-only nonce replay store and authoritative audit log

@@ -69,6 +69,11 @@
     - Audit log records capped command output content (#297), so anything a command prints, secrets included, persists in the executor-local log; accepted by the recording decision, mitigated by owner-only log permissions
     - Mitigation is registry revocation
     - Mitigation is executor local policy
+    - Reviewed (#424): scope, purpose, audit-before-execution, and local policy are enforced at both the coordinator and the executor/helper on every command and transfer start, and upload batches re-check registry status and expiry at the coordinator
+    - A command's runtime is clamped at the executor/helper to the session's remaining lifetime, so a command verified just before expiry cannot run past the approved window up to the 3600-second timeout cap; a requested timeout above the cap is refused, not clamped into acceptance (#424)
+    - Revocation and expiry stop new commands and new upload batches, but do not yet cancel an in-flight command or download; filed as #428
+    - The audit command rendering is lossy (`argv` joined with spaces, no `cwd` or `env`), so the audit record does not yet show exactly what executed; filed as #429
+    - Accepted: no per-session command count or rate limit inside the TTL; concurrent relays are capped (#396), and sequential volume inside the approved scope is bounded by TTL, purpose, and audit rather than a count
 - Rejected alternatives
   - Coordinator SSH jump host
     - Rejected because stored SSH keys would make the coordinator host a skeleton key

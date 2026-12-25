@@ -32,7 +32,8 @@
   - #421 security review: server RCE
   - #422 security review: executor host root
   - #423 security review: OIDC provider compromise
-  - #424 security review: approved-session misuse
+  - #428 security: cancel in-flight commands and downloads on session revocation
+  - #429 security: audit record must carry exact argv, cwd, and env
   - #425 security review: verifier-policy negative tests audit
   - #426 security review: residual classical links accepted or mitigated
   - #427 security review: final re-review gate before production and after #58
