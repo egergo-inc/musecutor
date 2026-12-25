@@ -93,7 +93,7 @@
   - Executor executes the command
   - Executor streams unflagged stdout/stderr chunks as produced, tagged by command, stream, and byte offset (#68); the coordinator relays them incrementally to the client over a chunked HTTP response as NDJSON records with the same chunk framing, binary-safe, and the client receives line by line
   - A final frame reports exit status, timeout/cancellation state, and total bytes per stream after every chunk; the streaming handler appends an audit completion record with byte counts, output hash, and capped output content (#297)
-  - Client disconnect makes the coordinator send the highest-priority cancel frame and the executor kills the unflagged command's process group; intended (#68): channel drop resumes from the last acknowledged offset per stream
+  - Client disconnect makes the coordinator send the highest-priority cancel frame and the executor kills the unflagged command's process group; a channel drop resumes from the last acknowledged offset per stream, the executor retaining emitted chunks until a stream ack covers them and resending the unacknowledged remainder in emission order on reconnect (#68)
   - Executor writes command to audit log
   - Executor writes purpose to audit log
   - Executor writes session `jti` to audit log

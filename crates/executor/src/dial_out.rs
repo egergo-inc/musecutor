@@ -140,9 +140,27 @@ const CHUNK_QUEUE_CAPACITY: usize = 16;
 /// Bounded stream-frame queue between command tasks and the
 /// channel loop. It lives across connections, so output
 /// produced while the channel is down backpressures instead
-/// of being dropped, and drains on reconnect; resume from
-/// stream acknowledgements remains (#68/#181).
+/// of being dropped, and drains on reconnect (#68/#181).
 const STREAM_QUEUE_CAPACITY: usize = 16;
+
+/// Retained unacknowledged stream chunks the channel loop
+/// holds for resend after a channel drop (#68/#181). At the
+/// 18 KiB raw chunk size this bounds retained output near
+/// 1.1 MiB; at the cap the loop stops draining the stream
+/// queue, so command pipes backpressure until stream acks
+/// prune the buffer instead of output being dropped. A
+/// finished command's outcome drain may exceed the cap by at
+/// most one stream queue of already-queued chunks, keeping
+/// its final behind its chunks.
+const MAX_UNACKED_STREAM_CHUNKS: usize = 64;
+
+/// Retain a stream frame's chunk for unacked resend before it
+/// is queued for the writer; other frames retain nothing.
+fn retain_stream_frame(buffer: &mut crate::result_buffer::ResultBuffer, frame: &ChannelFrame) {
+    if let ChannelFrame::Stream { command_id, chunk } = frame {
+        buffer.store_chunk(command_id, chunk.clone());
+    }
+}
 
 /// Run one unflagged command through the verified streaming
 /// handler (#68/#223): chunks are forwarded as `Stream`
@@ -500,11 +518,13 @@ fn apply_outcome(
         // Streamed finals are buffered until the coordinator
         // ack, like captured results (#68): a final lost with
         // the channel resends on reconnect, completing the
-        // waiter and recording audit, with any chunks lost in
-        // flight declared through the final totals. Resume of
-        // the chunks themselves from stream acknowledgements
-        // is the #68/#181 remainder. Chunks already queued
-        // ahead of this frame on the stream queue.
+        // waiter and recording audit. Retained unacknowledged
+        // chunks resend ahead of it, resuming each stream from
+        // its last acknowledged offset (#181); only chunks
+        // never retained, such as after an executor restart,
+        // are declared lost through the final totals. Chunks
+        // already queued ahead of this frame on the stream
+        // queue.
         Outcome::Streamed(stream_final, audit) => {
             buffer.store_final(
                 &command_id,
@@ -619,11 +639,26 @@ async fn connect_once(
         )
         .await?;
     }
+    // Retained unacknowledged chunks resend first, in
+    // emission order: they were emitted before anything still
+    // queued, and per-stream order is the relay's dedup and
+    // resume key (#68/#181). A chunk the coordinator received
+    // but whose ack was lost answers duplicate and re-acks.
+    for (command_id, chunk) in buffer.pending_chunks() {
+        send_frame(
+            &mut socket,
+            &mut transport,
+            &ChannelFrame::Stream { command_id, chunk },
+        )
+        .await?;
+    }
     // Queued stream chunks go out before resent finals: a
     // command that finished while disconnected queued its
     // chunks ahead of its outcome, and the relay must see the
-    // chunks before the final or it declares them lost.
+    // chunks before the final or it declares them lost. Each
+    // is retained before sending, like a live chunk.
     while let Ok(frame) = stream_rx.try_recv() {
+        retain_stream_frame(buffer, &frame);
         send_frame(&mut socket, &mut transport, &frame).await?;
     }
     // Resend stream finals the coordinator never acked (#68).
@@ -960,15 +995,25 @@ async fn channel_loop(
                     ChannelFrame::Ack { command_id } => {
                         buffer.ack(&command_id);
                     }
+                    ChannelFrame::StreamAck { command_id, ack } => {
+                        // Prune retained chunks the coordinator
+                        // durably received; the rest resend
+                        // after a channel drop (#68/#181).
+                        buffer.ack_stream(&command_id, ack);
+                    }
                     _ => {}
                     },
                     None => return Err("connection closed".to_owned()),
                 }
             }
-            stream_frame = stream_rx.recv() => {
+            // At the retained-chunk cap this branch disables
+            // itself: the stream queue fills and command pipes
+            // backpressure until stream acks prune the buffer.
+            stream_frame = stream_rx.recv(), if buffer.chunk_len() < MAX_UNACKED_STREAM_CHUNKS => {
                 let Some(frame) = stream_frame else {
                     return Err("stream queue closed".to_owned());
                 };
+                retain_stream_frame(buffer, &frame);
                 queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
             }
             outcome = outcome_rx.recv() => {
@@ -982,6 +1027,7 @@ async fn channel_loop(
                 // command is already on the stream queue, and
                 // the relay must not see the final first.
                 while let Ok(stream_frame) = stream_rx.try_recv() {
+                    retain_stream_frame(buffer, &stream_frame);
                     queue_outbound(
                         outbound_tx,
                         Outbound::Frame(Box::new(stream_frame)),
