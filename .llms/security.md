@@ -216,6 +216,12 @@
   - Known-answer fixtures detect output changes on version bumps
   - Ed25519 signature remains required if ML-DSA verification is flawed
   - ML-DSA signature remains required if Ed25519 verification is flawed
+- Noise implementation audit status (#411, checked 2026-12-25)
+  - The channel Noise XK core is the `snow` crate, exact-pinned at 0.10.3 in `crates/protocol/Cargo.toml`
+  - Upstream `mcginty/snow` README records exactly one security audit: Trail of Bits, 2024-03, for AgileBits, finding only a few minor issues, with findings and later advisories on the upstream GitHub Security index
+  - That audit predates the pinned 0.10.3, so changes after the audited revision are not covered by it; no later audit is recorded upstream
+  - The exact version pin prevents silent implementation changes, and CI cargo-audit covers published advisories against the pinned version
+  - Accepted residual risk: a flaw in `snow` affects channel confidentiality and channel identity only; every command and transfer still re-verifies the hybrid-signed token, proof of possession, nonce, expiry, and registry state at the executor, so channel compromise alone does not authorize execution
 - Residual classical links (#426)
   - Decision rule: execution authorization rests on the dual hybrid signatures, the approved-session registry, and human approval; every classical or symmetric link below is transport, intake, notification, or approval authentication, and is accepted or mitigated on the basis that no one of them alone mints a token or forges a proof of possession
   - Public TLS certificate authentication (public CA)
