@@ -99,7 +99,8 @@
     - Reviewed (#424): scope, purpose, audit-before-execution, and local policy are enforced at both the coordinator and the executor/helper on every command and transfer start, and upload batches re-check registry status and expiry at the coordinator
     - A command's runtime is clamped at the executor/helper to the session's remaining lifetime, so a command verified just before expiry cannot run past the approved window up to the 3600-second timeout cap; a requested timeout above the cap is refused, not clamped into acceptance (#424)
     - Revocation stops new commands and upload batches and cancels in-flight command relays and download/upload transfers admitted under the session, expiry bounds an in-flight download at the remaining session lifetime, and starts register and dispatch under the store lock revocation flips under so nothing slips past unregistered (#428)
-    - The audit command rendering is lossy (`argv` joined with spaces, no `cwd` or `env`), so the audit record does not yet show exactly what executed; filed as #429
+    - Executor-local audit start and completion records carry the exact `argv` array, `cwd`, and unredacted `env` pairs as presented (#429), so the local record shows exactly what executed even when argv elements contain spaces; env values can carry secrets and persist like recorded output content, mitigated by owner-only log permissions
+    - The coordinator audit report and UI deliberately keep only the lossy space-joined command rendering, without `argv`, `cwd`, or `env` (#429): the exact form stays executor-local, so env values never reach coordinator storage
     - Accepted: no per-session command count or rate limit inside the TTL; concurrent relays are capped (#396), and sequential volume inside the approved scope is bounded by TTL, purpose, and audit rather than a count
 - Rejected alternatives
   - Coordinator SSH jump host

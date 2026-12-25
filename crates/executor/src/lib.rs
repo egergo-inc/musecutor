@@ -106,8 +106,20 @@ pub struct AuditEntry {
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
-    /// Command as presented, for the audit log.
+    /// Command as presented, for the audit log: a lossy
+    /// space-joined rendering kept for the coordinator report.
     pub command: String,
+    /// Exact argv array as presented (#429); empty for a
+    /// transfer start entry, which runs no command.
+    pub argv: Vec<String>,
+    /// Exact working directory as presented, `None` for the
+    /// executor default or a transfer.
+    pub cwd: Option<String>,
+    /// Exact extra environment pairs as presented, in order
+    /// and unredacted (#429); empty for a transfer. Values can
+    /// carry secrets, like recorded output content, and stay
+    /// in this owner-only local log.
+    pub env: Vec<(String, String)>,
     /// Time, Unix seconds.
     pub at: i64,
 }
@@ -154,8 +166,20 @@ pub struct AuditCompletion {
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
-    /// Command as presented, for the audit log.
+    /// Command as presented, for the audit log: a lossy
+    /// space-joined rendering kept for the coordinator report.
     pub command: String,
+    /// Exact argv array as presented (#429); empty for a
+    /// transfer start entry, which runs no command.
+    pub argv: Vec<String>,
+    /// Exact working directory as presented, `None` for the
+    /// executor default or a transfer.
+    pub cwd: Option<String>,
+    /// Exact extra environment pairs as presented, in order
+    /// and unredacted (#429); empty for a transfer. Values can
+    /// carry secrets, like recorded output content, and stay
+    /// in this owner-only local log.
+    pub env: Vec<(String, String)>,
     /// Completion time, Unix seconds.
     pub at: i64,
     /// Process exit code, if it exited normally.
@@ -406,6 +430,9 @@ impl PreparedCommand {
             sudo: self.entry.sudo,
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
+            argv: self.entry.argv.clone(),
+            cwd: self.entry.cwd.clone(),
+            env: self.entry.env.clone(),
             at,
             exit_code,
             timed_out,
@@ -489,6 +516,9 @@ fn prepare_command(
         sudo: claims.scope.sudo,
         purpose: request.proof.payload.purpose.clone(),
         command: spec.argv.join(" "),
+        argv: spec.argv.clone(),
+        cwd: spec.cwd.clone(),
+        env: spec.env.clone(),
         at: now,
     };
     validate_execution_identity(
@@ -923,6 +953,9 @@ pub fn prepare_transfer(
         sudo: claims.scope.sudo,
         purpose: manifest.purpose.clone(),
         command,
+        argv: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
         at: now,
     };
     Ok(PreparedTransfer {
@@ -1566,6 +1599,9 @@ mod tests {
                 sudo: false,
                 purpose: "Move the report for review.".to_owned(),
                 command: "upload /srv/report.txt (15 bytes)".to_owned(),
+                argv: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
                 at: NOW,
             },
         };
@@ -2356,13 +2392,24 @@ mod identity_and_audit_tests {
             user: "carol".to_owned(),
             sudo: false,
             purpose: "Check audit permissions.".to_owned(),
-            command: "true".to_owned(),
+            command: "a b c".to_owned(),
+            argv: vec!["a b".to_owned(), "c".to_owned()],
+            cwd: Some("/srv/work dir".to_owned()),
+            env: vec![("MODE".to_owned(), "x y".to_owned())],
             at: 1_800_000_000,
         };
 
         // A newly created audit log is exactly 0600.
         let created = dir.join("created.jsonl");
         append_audit(&created, &entry).unwrap();
+        // Exact argv/cwd/env survive spaces (#429): the lossy
+        // command rendering alone could not distinguish
+        // ["a b", "c"] from ["a", "b c"].
+        let logged: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&created).unwrap()).unwrap();
+        assert_eq!(logged["argv"], serde_json::json!(["a b", "c"]));
+        assert_eq!(logged["cwd"], "/srv/work dir");
+        assert_eq!(logged["env"], serde_json::json!([["MODE", "x y"]]));
         assert_eq!(
             std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
             0o600
