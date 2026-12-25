@@ -176,6 +176,14 @@ pub enum ChannelFrame {
     TransferStart {
         /// The forwarded transfer request.
         request: Box<TransferRequest>,
+        /// Receiver's durably received byte count for a
+        /// download resume: the executor opens the sender
+        /// there and streams only the unacknowledged tail
+        /// (#181). Zero for a fresh transfer and for
+        /// uploads, where the executor's retained temp file
+        /// is the authoritative resume state and a nonzero
+        /// value is refused.
+        resume_offset: u64,
     },
     /// One file-transfer chunk in either direction, tagged by
     /// transfer ID and byte offset inside the chunk (#58).

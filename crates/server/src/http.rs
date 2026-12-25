@@ -848,6 +848,10 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     };
     if !relay.dispatch(ChannelFrame::TransferStart {
         request: Box::new(forward),
+        // Forward the download resume offset so the executor
+        // streams only the unacknowledged tail (#349); uploads
+        // carry zero, the retained temp file answering instead.
+        resume_offset,
     }) {
         state.pending_transfers.cancel(&transfer_id);
         // Executor offline: fail fast, no stale queue, shaped
@@ -2852,10 +2856,15 @@ pub(crate) mod tests {
                 .unwrap()
         });
         let frame = next_dispatched_frame(&mut frames).await;
-        let ChannelFrame::TransferStart { request } = frame else {
+        let ChannelFrame::TransferStart {
+            request,
+            resume_offset,
+        } = frame
+        else {
             panic!("transfer start expected, got {frame:?}");
         };
         assert_eq!(request.signed_manifest, signed);
+        assert_eq!(resume_offset, 0);
         pending
             .offer_ack(TransferAck {
                 transfer_id: transfer_id.clone(),
@@ -3053,9 +3062,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        // The dispatched start forwards the client's resume
+        // offset so the executor streams only the tail (#349).
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferStart { .. }
+            ChannelFrame::TransferStart {
+                resume_offset: 2,
+                ..
+            }
         ));
         // A resent chunk at or below the resume offset
         // dedups in the relay; only the next chunk streams.
