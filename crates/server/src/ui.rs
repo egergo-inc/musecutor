@@ -245,6 +245,9 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
 /// the command exited, the kill reason when it did not, and an
 /// em dash when the entry carries no completion metadata.
 fn audit_outcome(entry: &AuditRecord) -> String {
+    if let Some(reason) = &entry.rejection_reason {
+        return format!("rejected: {reason}");
+    }
     let Some(completion) = &entry.completion else {
         return "\u{2014}".to_owned();
     };
@@ -586,6 +589,9 @@ mod tests {
                 sudo: false,
                 purpose: "Check uptime before reboot.".to_owned(),
                 command: "uptime".to_owned(),
+                rejection_reason: Some(
+                    "audit log write failed: No space left on device".to_owned(),
+                ),
                 completion: None,
             }],
             "tok123",
@@ -594,6 +600,16 @@ mod tests {
         // No completion metadata: outcome and stream cells are
         // em dashes, not invented values.
         assert!(audit.contains("<td>\u{2014}</td>"), "{audit}");
+        // Rejected entries say so, with the executor's reason,
+        // and purpose and command are separate cells.
+        assert!(
+            audit.contains("rejected: audit log write failed: No space left on device"),
+            "{audit}"
+        );
+        assert!(
+            audit.contains("<td>Check uptime before reboot.</td><td><code>uptime</code></td>"),
+            "{audit}"
+        );
     }
 
     #[test]
@@ -608,6 +624,7 @@ mod tests {
                 sudo: false,
                 purpose: "Check uptime before reboot.".to_owned(),
                 command: "uptime".to_owned(),
+                rejection_reason: None,
                 completion: Some(AuditCompletion {
                     exit_code: None,
                     timed_out: true,

@@ -1842,6 +1842,7 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
                     &audit.command,
                     audit.at,
                     Some(&completion),
+                    audit.rejection_reason.as_deref(),
                 );
             }
             Some(ChannelFrame::Ack { command_id })
@@ -2064,6 +2065,7 @@ async fn handle_channel_socket(
             "Executor channel reconnect superseded previous connection.",
             "channel-reconnect",
             now(),
+            None,
             None,
         );
     }
@@ -2466,6 +2468,7 @@ pub(crate) mod tests {
                     purpose: "Test.".to_owned(),
                     command: "true".to_owned(),
                     at: 0,
+                    rejection_reason: None,
                 },
             },
         )
@@ -2739,6 +2742,7 @@ pub(crate) mod tests {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
             at: 0,
+            rejection_reason: None,
         };
         // Chunk line: protocol chunk unchanged, binary-safe
         // base64url, newline-terminated NDJSON.
@@ -2765,7 +2769,7 @@ pub(crate) mod tests {
                 stdout_sha384_hex: "ab".to_owned(),
                 stderr_sha384_hex: "cd".to_owned(),
             },
-            audit: audit.clone(),
+            audit: Box::new(audit.clone()),
             complete: false,
         });
         let value: serde_json::Value = serde_json::from_slice(&line).unwrap();

@@ -122,12 +122,14 @@ fn hasher_hex(hasher: &sha2::Sha384) -> String {
 /// remains authoritative for executed ones. The caller sends
 /// the chunk ahead of the outcome, through the same queue
 /// ordinary chunks use.
+#[allow(clippy::too_many_arguments)]
 fn rejection_outcome(
     policy: &crate::Policy,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     sudo: bool,
     stderr: &str,
+    rejection_reason: &str,
     mut forwarded: ForwardedOutput,
     cancelled: bool,
 ) -> (musecutor_protocol::stream::StreamChunk, Outcome) {
@@ -163,6 +165,7 @@ fn rejection_outcome(
                 purpose: request.proof.payload.purpose.clone(),
                 command,
                 at: now,
+                rejection_reason: Some(rejection_reason.to_owned()),
             },
         },
     )
@@ -199,6 +202,7 @@ fn forward_elevated_streaming_or_reject(
             now,
             true,
             NO_HELPER_STDERR,
+            "no root helper configured",
             ForwardedOutput::default(),
             false,
         );
@@ -241,6 +245,7 @@ fn forward_elevated_streaming_or_reject(
                 request,
                 now,
                 true,
+                err.rejection_stderr(),
                 err.rejection_stderr(),
                 forwarded,
                 cancelled,
@@ -348,6 +353,7 @@ async fn handle_streaming_or_reject(
                 now,
                 false,
                 UNAUTHORIZED_STDERR,
+                "executor verification failed",
                 ForwardedOutput::default(),
                 false,
             );
@@ -366,6 +372,28 @@ async fn handle_streaming_or_reject(
                 now,
                 false,
                 POLICY_STDERR,
+                "executor policy refused the command",
+                ForwardedOutput::default(),
+                false,
+            );
+            let _ = stream_tx
+                .send(ChannelFrame::Stream {
+                    command_id: command_id.to_owned(),
+                    chunk,
+                })
+                .await;
+            outcome
+        }
+        Err(crate::ExecutorError::Audit(reason)) => {
+            let stderr =
+                format!("[musecutor: audit log write failed; command not executed: {reason}]");
+            let (chunk, outcome) = rejection_outcome(
+                policy,
+                request,
+                now,
+                false,
+                &stderr,
+                &format!("audit log write failed: {reason}"),
                 ForwardedOutput::default(),
                 false,
             );
@@ -1143,6 +1171,7 @@ async fn channel_loop(
                                 now,
                                 refused.proof.payload.elevate,
                                 CONCURRENCY_STDERR,
+                                "executor concurrency limit reached",
                                 ForwardedOutput::default(),
                                 false,
                             );
@@ -1393,6 +1422,7 @@ mod tests {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
             at: 0,
+            rejection_reason: None,
         }
     }
 
@@ -1853,10 +1883,15 @@ mod tests {
             42,
             false,
             POLICY_STDERR,
+            "executor policy refused the command",
             ForwardedOutput::default(),
             false,
         );
         assert_eq!(chunk.data_bytes().unwrap(), POLICY_STDERR.as_bytes());
+        assert_eq!(
+            outcome.audit.rejection_reason.as_deref(),
+            Some("executor policy refused the command")
+        );
         assert!(!outcome.audit.sudo);
         let mut buffer = crate::result_buffer::ResultBuffer::default();
         let frame = apply_outcome(&mut buffer, "c1".to_owned(), outcome);
@@ -1875,6 +1910,7 @@ mod tests {
             42,
             request.proof.payload.elevate,
             CONCURRENCY_STDERR,
+            "executor concurrency limit reached",
             ForwardedOutput::default(),
             false,
         );
@@ -1888,6 +1924,7 @@ mod tests {
             42,
             request.proof.payload.elevate,
             CONCURRENCY_STDERR,
+            "executor concurrency limit reached",
             ForwardedOutput::default(),
             false,
         );

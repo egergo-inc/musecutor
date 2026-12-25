@@ -7,7 +7,7 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     // v7 indexes seen_nonces by seen_at for the prune scan (#397).
     let nonce_index: i64 = conn
         .query_row(
