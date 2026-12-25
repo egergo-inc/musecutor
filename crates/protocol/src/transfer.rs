@@ -8,10 +8,12 @@
 //! and the whole-file hash is verified before the file lands at its
 //! destination, so a tampering coordinator cannot land a wrong file.
 //!
-//! This module is the manifest type plus sign/verify only. The
-//! transfer routes, channel frames, executor temp-write/rename, and
-//! client transport are the remaining #58 slices; nothing here opens
-//! a file or moves a chunk.
+//! This module is the manifest type plus sign/verify, and the
+//! channel frame payloads (request, chunk, acknowledgement,
+//! trailer, abort reason). The transfer routes, executor
+//! temp-write/rename wiring, and client transport are the
+//! remaining #58 slices; nothing here opens a file or moves a
+//! chunk.
 //!
 //! Direction decides which fields exist. An upload knows its size
 //! and hash up front, so both are required, `mode` is optional
@@ -110,6 +112,140 @@ pub struct SignedTransferManifest {
     pub ed25519_signature: String,
     /// Unpadded base64url ML-DSA-65 signature.
     pub ml_dsa_65_signature: String,
+}
+
+/// One transfer as forwarded to the executor: the capability
+/// token, the dual-signed manifest, and the session public keys
+/// (bound to the token by its `cnf` thumbprint, checked by the
+/// executor alongside the JWT, exactly as for a command). The
+/// coordinator is a courier, never an authority on scope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferRequest {
+    /// Dual-signed capability token (JWS General JSON).
+    pub token: String,
+    /// Dual-signed transfer manifest.
+    pub signed_manifest: SignedTransferManifest,
+    /// Session Ed25519 public key, base64url. Bound by token `cnf`.
+    pub session_ed25519_public_key: String,
+    /// Session ML-DSA-65 public key, base64url. Bound by token `cnf`.
+    pub session_ml_dsa_65_public_key: String,
+}
+
+/// One file-transfer chunk inside the Noise channel. Chunks carry
+/// only the transfer ID and byte offset: authentication is the
+/// signed manifest sent once at transfer start, and the whole-file
+/// SHA-384 is verified before the file lands, so a chunk needs no
+/// signature of its own. The offset is the dedup and resume key
+/// (#181): a duplicate carries an already-seen offset, a gap is
+/// answered with an acknowledgement naming the expected offset.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferChunk {
+    /// Transfer this chunk belongs to, from the signed manifest.
+    pub transfer_id: String,
+    /// Byte offset of this chunk within the file, starting at 0.
+    pub offset: u64,
+    /// Chunk bytes, unpadded base64url (binary-safe), at most
+    /// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes so the
+    /// enclosing channel frame fits the frame cap.
+    pub data: String,
+}
+
+impl TransferChunk {
+    /// Build a chunk from raw bytes at `offset` within the file.
+    #[must_use]
+    pub fn new(transfer_id: String, offset: u64, data: &[u8]) -> Self {
+        Self {
+            transfer_id,
+            offset,
+            data: b64(data),
+        }
+    }
+
+    /// Decode the chunk bytes, refusing anything over the raw
+    /// chunk cap so a peer cannot make the receiver buffer an
+    /// unbounded chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferManifestError::Malformed`] when `data` is
+    /// not unpadded base64url or decodes past the chunk cap.
+    pub fn data_bytes(&self) -> Result<Vec<u8>, TransferManifestError> {
+        let bytes = unb64(&self.data)?;
+        if bytes.len() > crate::chunking::CHUNK_RAW_BYTES {
+            return Err(TransferManifestError::Malformed);
+        }
+        Ok(bytes)
+    }
+
+    /// Offset one past this chunk's last byte, or `None` when the
+    /// data does not decode, exceeds the cap, or the offset
+    /// arithmetic overflows.
+    #[must_use]
+    pub fn next_offset(&self) -> Option<u64> {
+        let len = u64::try_from(self.data_bytes().ok()?.len()).ok()?;
+        self.offset.checked_add(len)
+    }
+}
+
+/// Receiver acknowledgement for one transfer: every byte below
+/// `next_offset` is durably received, so after a channel drop the
+/// sender resumes from `next_offset` and the receiver dedups
+/// anything below it. A gap is answered with the expected offset,
+/// never past it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferAck {
+    /// Transfer being acknowledged.
+    pub transfer_id: String,
+    /// Offset one past the last acknowledged byte.
+    pub next_offset: u64,
+}
+
+/// End-of-transfer trailer: the actual size and whole-file
+/// SHA-384. For a download the executor reports both after
+/// streaming (the manifest cannot know them) and the client
+/// verifies before renaming; for an upload the executor confirms
+/// the landed file matches the manifest it verified.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferTrailer {
+    /// Transfer this trailer ends.
+    pub transfer_id: String,
+    /// Total file size in bytes.
+    pub size: u64,
+    /// Unpadded base64url SHA-384 of the whole file.
+    pub sha384: String,
+}
+
+impl TransferTrailer {
+    /// Whether the trailer hash is well-formed: unpadded base64url
+    /// for exactly [`SHA384_LEN`] bytes.
+    #[must_use]
+    pub fn sha384_well_formed(&self) -> bool {
+        unb64(&self.sha384).is_ok_and(|bytes| bytes.len() == SHA384_LEN)
+    }
+}
+
+/// Why a transfer was aborted before completion. The receiver
+/// deletes its retained temp file on abort; resume is only for
+/// channel drops, never for an aborted transfer.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferAbortReason {
+    /// The client disconnected or cancelled explicitly.
+    Cancelled,
+    /// Local policy refused the transfer (size or concurrency
+    /// limit, existing destination without overwrite, missing
+    /// parent directory, non-regular file).
+    Policy,
+    /// The whole-file hash did not match at completion.
+    HashMismatch,
+    /// The file changed while it was being read for download.
+    ChangedWhileReading,
+    /// An I/O error ended the transfer.
+    Io,
 }
 
 /// Why manifest creation or verification failed.
@@ -610,5 +746,86 @@ mod tests {
         );
         manifest.purpose = "x".repeat(crate::pop::MAX_PURPOSE_CHARS);
         assert_eq!(verify(&signed(&manifest)), Ok(()));
+    }
+
+    #[test]
+    fn transfer_frames_round_trip_and_reject_unknown_fields() {
+        let chunk = TransferChunk::new(b64(&[7; 16]), 5, b"hello");
+        assert_eq!(chunk.data_bytes().unwrap(), b"hello");
+        assert_eq!(chunk.next_offset(), Some(10));
+        let back: TransferChunk =
+            serde_json::from_str(&serde_json::to_string(&chunk).unwrap()).unwrap();
+        assert_eq!(back, chunk);
+        assert!(
+            serde_json::from_str::<TransferChunk>(
+                r#"{"transfer_id":"x","offset":0,"data":"","extra":1}"#
+            )
+            .is_err()
+        );
+
+        let ack = TransferAck {
+            transfer_id: b64(&[7; 16]),
+            next_offset: 10,
+        };
+        let back: TransferAck =
+            serde_json::from_str(&serde_json::to_string(&ack).unwrap()).unwrap();
+        assert_eq!(back, ack);
+
+        let trailer = TransferTrailer {
+            transfer_id: b64(&[7; 16]),
+            size: 5,
+            sha384: b64(&Sha384::digest(b"hello")),
+        };
+        assert!(trailer.sha384_well_formed());
+        let back: TransferTrailer =
+            serde_json::from_str(&serde_json::to_string(&trailer).unwrap()).unwrap();
+        assert_eq!(back, trailer);
+        let bad = TransferTrailer {
+            sha384: b64(&[0; 32]),
+            ..trailer
+        };
+        assert!(!bad.sha384_well_formed());
+
+        for (reason, json) in [
+            (TransferAbortReason::Cancelled, "\"cancelled\""),
+            (TransferAbortReason::Policy, "\"policy\""),
+            (TransferAbortReason::HashMismatch, "\"hash_mismatch\""),
+            (
+                TransferAbortReason::ChangedWhileReading,
+                "\"changed_while_reading\"",
+            ),
+            (TransferAbortReason::Io, "\"io\""),
+        ] {
+            assert_eq!(serde_json::to_string(&reason).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<TransferAbortReason>(json).unwrap(),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_or_undecodable_chunk_data_is_refused() {
+        let oversized = TransferChunk::new(
+            b64(&[7; 16]),
+            0,
+            &vec![0_u8; crate::chunking::CHUNK_RAW_BYTES + 1],
+        );
+        assert_eq!(
+            oversized.data_bytes(),
+            Err(TransferManifestError::Malformed)
+        );
+        assert_eq!(oversized.next_offset(), None);
+
+        let undecodable = TransferChunk {
+            transfer_id: b64(&[7; 16]),
+            offset: 0,
+            data: "not base64url!".to_owned(),
+        };
+        assert_eq!(
+            undecodable.data_bytes(),
+            Err(TransferManifestError::Malformed)
+        );
+        assert_eq!(undecodable.next_offset(), None);
     }
 }

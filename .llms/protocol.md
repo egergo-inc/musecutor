@@ -180,7 +180,9 @@
   - Forged proofs cannot burn a nonce
 - File-transfer manifest (#58)
   - Implemented behaviour: signed manifest types, signing, and verification in `musecutor_protocol::transfer`
-  - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`; intended behaviour: transfer routes, channel chunk frames, download handling, and client transport are not implemented yet
+  - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`
+  - Implemented behaviour: transfer channel frame types (start, chunk, acknowledgement, trailer, abort) in `musecutor_protocol::channel` with payloads in `musecutor_protocol::transfer`
+  - Intended behaviour: transfer routes, download channel wiring, and client transport are not implemented yet
   - Authentication is one signed manifest, not per-chunk signatures (decided Dec 24, recorded on #58)
   - Manifest is dual-signed by the ephemeral session private keys; both signatures are required, combination rule is AND
   - Manifest payload contains transfer ID, direction, machine, user, path, and one-sentence purpose
@@ -202,6 +204,14 @@
   - File transfer as root is refused in v1, including a validly signed root manifest
   - Intended behaviour: executor verifies JWT, registry record, session-key binding, and manifest before opening anything; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
   - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, and mandatory purpose
+  - Transfer start frame carries the capability token, the dual-signed manifest, and the session public keys, exactly as a command dispatch does; the coordinator is a courier, never an authority on scope
+  - Transfer chunk frames carry only transfer ID, byte offset, and unpadded base64url data; authentication is the signed manifest, and the offset is the dedup and resume key
+  - Chunk data decodes to at most 18 KiB raw bytes so the enclosing frame fits the frame cap; oversized or undecodable chunk data is refused by the payload type
+  - Transfer acknowledgement names the next expected offset; a gap is answered with the expected offset, never past it, and resume after a channel drop starts from the acknowledged offset
+  - Transfer trailer reports the actual size and whole-file SHA-384: the download executor reports both after streaming and the client verifies before renaming, and an upload executor confirms the landed file matches the manifest
+  - Transfer abort carries a reason (cancelled, policy, hash mismatch, changed while reading, I/O); the receiver deletes its retained temp file on abort, and resume is only for channel drops
+  - Unknown fields are rejected in every transfer frame payload
+  - Tests cover transfer frame round-trips, unknown-field rejection, abort-reason serialization, trailer hash shape, and oversized or undecodable chunk refusal
 - Execution authorization
   - Valid dual-signed JWT is required
   - Active approved-session registry record is required

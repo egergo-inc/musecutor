@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::pop::ProofOfPossession;
 use crate::stream::{StreamAck, StreamChunk, StreamFinal};
+use crate::transfer::{
+    TransferAbortReason, TransferAck, TransferChunk, TransferRequest, TransferTrailer,
+};
 
 /// One command forwarded from the server to an executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,6 +169,40 @@ pub enum ChannelFrame {
         command_id: String,
         /// The file chunk.
         chunk: FileChunk,
+    },
+    /// Coordinator starts one file transfer: capability token,
+    /// dual-signed manifest, and session public keys. The
+    /// executor verifies all three before opening anything (#58).
+    TransferStart {
+        /// The forwarded transfer request.
+        request: Box<TransferRequest>,
+    },
+    /// One file-transfer chunk in either direction, tagged by
+    /// transfer ID and byte offset inside the chunk (#58).
+    TransferChunk {
+        /// The file chunk.
+        chunk: TransferChunk,
+    },
+    /// Receiver acknowledges durably received transfer bytes;
+    /// after a channel drop the sender resumes from the
+    /// acknowledged offset (#58).
+    TransferAck {
+        /// Acknowledged transfer and next offset.
+        ack: TransferAck,
+    },
+    /// Sender ends a transfer with the actual size and
+    /// whole-file SHA-384 trailer (#58).
+    TransferComplete {
+        /// The end-of-transfer trailer.
+        trailer: TransferTrailer,
+    },
+    /// Either side aborts a transfer before completion; the
+    /// receiver deletes its retained temp file (#58).
+    TransferAbort {
+        /// Transfer being aborted.
+        transfer_id: String,
+        /// Why the transfer ended early.
+        reason: TransferAbortReason,
     },
     /// Coordinator acknowledges a result; executor may drop its
     /// in-memory buffer for this command.
