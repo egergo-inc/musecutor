@@ -21,9 +21,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use musecutor_executor::helper_loop::{HelperConnection, HelperLoop, HelperLoopConfig};
-use musecutor_executor::{
-    Policy, handle_command, handle_command_streaming_sync, issuer_verifying_key,
-};
+use musecutor_executor::{Policy, handle_command_streaming_sync, issuer_verifying_key};
 use musecutor_protocol::helper::{HelperReply, HelperRequest};
 use musecutor_protocol::jws::IssuerVerifyingKey;
 use musecutor_protocol::pop::MemoryNonceStore;
@@ -75,12 +73,11 @@ struct Args {
     helper_socket_group: Option<String>,
 }
 
-/// Answer one helper request on its connection: ping,
-/// captured execution, or streaming execution whose chunk
-/// replies go out as output is produced (closing the
-/// connection cancels the command) followed by one final
-/// reply unless the connection is already gone. Rejection
-/// reasons stay coarse.
+/// Answer one helper request on its connection: ping, or
+/// streaming execution whose chunk replies go out as output
+/// is produced (closing the connection cancels the command)
+/// followed by one final reply unless the connection is
+/// already gone. Rejection reasons stay coarse.
 fn handle_request(
     policy: &Policy,
     issuer: &IssuerVerifyingKey,
@@ -92,18 +89,6 @@ fn handle_request(
     match request {
         HelperRequest::Ping => {
             connection.send(&HelperReply::Pong);
-        }
-        HelperRequest::Execute { request } => {
-            match handle_command(policy, issuer, audit_log, &request, now(), nonces) {
-                Ok((response, audit)) => {
-                    connection.send(&HelperReply::Done { response, audit });
-                }
-                Err(_) => {
-                    connection.send(&HelperReply::Rejected {
-                        reason: "rejected".to_owned(),
-                    });
-                }
-            }
         }
         HelperRequest::ExecuteStreaming { request } => {
             match handle_command_streaming_sync(

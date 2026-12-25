@@ -2,7 +2,7 @@
 //!
 //! Control frames (hello, welcome, ack, stream ack, transfer
 //! ack, transfer abort, cancel, ping, pong) go first, then stream
-//! chunks, then results, stream finals, and transfer trailers,
+//! chunks, then stream finals and transfer trailers,
 //! then dispatch and transfer starts, then file chunks.
 //! Cancellation
 //! is highest priority (#68); a stream final ranks below its
@@ -27,9 +27,7 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Ping { .. }
         | ChannelFrame::Pong { .. } => 0,
         ChannelFrame::Stream { .. } => 1,
-        ChannelFrame::Result { .. }
-        | ChannelFrame::StreamFinal { .. }
-        | ChannelFrame::TransferComplete { .. } => 2,
+        ChannelFrame::StreamFinal { .. } | ChannelFrame::TransferComplete { .. } => 2,
         ChannelFrame::Dispatch { .. } | ChannelFrame::TransferStart { .. } => 3,
         ChannelFrame::File { .. } | ChannelFrame::TransferChunk { .. } => 4,
     }
@@ -101,7 +99,7 @@ mod tests {
     use super::{PriorityQueue, frame_priority};
 
     #[test]
-    fn control_before_result_before_dispatch() {
+    fn control_before_final_before_dispatch() {
         assert!(
             frame_priority(&ChannelFrame::Ack {
                 command_id: "c".to_owned()
@@ -126,9 +124,9 @@ mod tests {
         assert!(queue.is_empty());
         assert_eq!(queue.pop(), None::<&str>);
         // Queued bulk-first, as a backlog behind a blocked send
-        // would accumulate: file, result, stream, control.
+        // would accumulate: file, final, stream, control.
         queue.push(4, "file-1");
-        queue.push(2, "result-1");
+        queue.push(2, "final-1");
         queue.push(1, "stream-1");
         queue.push(0, "cancel-1");
         queue.push(1, "stream-2");
@@ -143,7 +141,7 @@ mod tests {
                 "pong-1",
                 "stream-1",
                 "stream-2",
-                "result-1",
+                "final-1",
                 "dispatch-1",
                 "file-1"
             ]

@@ -28,22 +28,6 @@ pub struct CommandRequest {
     pub session_ml_dsa_65_public_key: String,
 }
 
-/// Result of one executed command.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandResponse {
-    /// Token identifier the command ran under.
-    pub jti: String,
-    /// Process exit code, if it exited normally.
-    pub exit_code: Option<i32>,
-    /// Captured standard output.
-    pub stdout: String,
-    /// Captured standard error.
-    pub stderr: String,
-    /// Whether the command was killed at its timeout.
-    pub timed_out: bool,
-}
-
 /// Audit entry reported by an executor after execution. The
 /// executor-local JSONL remains the ground truth; this report feeds
 /// the server-side audit table and UI.
@@ -116,15 +100,6 @@ pub enum ChannelFrame {
         /// The forwarded command.
         request: Box<CommandRequest>,
     },
-    /// Executor returns one command result.
-    Result {
-        /// Correlation identifier from dispatch.
-        command_id: String,
-        /// Execution result.
-        response: CommandResponse,
-        /// Audit report for the server-side table.
-        audit: AuditReport,
-    },
     /// Executor streams one output chunk for a running command.
     /// The chunk carries its stream and byte offset within that
     /// stream; `command_id` tags the command (#68).
@@ -134,10 +109,11 @@ pub enum ChannelFrame {
         /// The output chunk.
         chunk: StreamChunk,
     },
-    /// Executor ends a streamed command: exit status,
+    /// Executor ends a command: exit status,
     /// timeout/cancellation state, and total bytes per stream.
-    /// Sent after the command's chunks; there is no whole-output
-    /// result frame in the streaming mode (#68).
+    /// Sent after the command's chunks; streaming is the only
+    /// output mode and there is no whole-output result frame
+    /// (#68).
     StreamFinal {
         /// Correlation identifier from dispatch.
         command_id: String,
@@ -212,8 +188,8 @@ pub enum ChannelFrame {
         /// Why the transfer ended early.
         reason: TransferAbortReason,
     },
-    /// Coordinator acknowledges a result; executor may drop its
-    /// in-memory buffer for this command.
+    /// Coordinator acknowledges a stream final; executor may
+    /// drop its in-memory buffer for this command.
     Ack {
         /// Correlation identifier being acknowledged.
         command_id: String,

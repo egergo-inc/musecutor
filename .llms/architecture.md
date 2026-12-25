@@ -51,15 +51,14 @@
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
   - Implemented: the executor outbound writer schedules its backlog by frame priority, control first and FIFO within a class; the coordinator-side pump is still FIFO
-  - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
-  - Buffered captured results and stream finals resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
-  - Implemented interim: a result too large for one frame is bounded before buffering (output dropped with an explicit marker, audit report kept) until the #68 end-to-end wiring deletes the whole-output Result frame; it never resend-loops
-  - Decided (#68): streaming is the only output mode; chunks are tagged by command, stream, and byte offset within that stream, and a final frame reports exit status, timeout/cancellation state, and total bytes per stream
-  - Decided (#68): backpressure never drops; bounded queues at executor and coordinator stop pipe reads when full and the command blocks on write, with the timeout applying while blocked
-  - Decided (#68): client disconnect cancels and kills the process group, with no detached execution in v1; channel drop lets the command run to timeout and resumes from the last acknowledged offset per stream
+  - Stream finals and unacknowledged stream chunks are buffered in executor memory only until coordinator ack, lost on executor restart
+  - Buffered stream finals and retained chunks resend on reconnect until acked, chunks in emission order ahead of finals; the coordinator dedups by `command_id` application key and per-stream byte offset, no envelope sequence numbers
+  - Streaming is the only output mode (#68): chunks are tagged by command, stream, and byte offset within that stream, and a final frame reports exit status, timeout/cancellation state, and total bytes per stream; there is no whole-output result frame, which deletes #202 rather than capping it
+  - Backpressure never drops (#68): bounded queues at executor and coordinator stop pipe reads when full and the command blocks on write, with the timeout applying while blocked
+  - Client disconnect cancels and kills the process group, with no detached execution in v1 (#68); channel drop lets the command run to timeout and resumes from the last acknowledged offset per stream
   - Decided 2026-12-25 (#297), superseding the #68 counts-and-hash-only decision: the executor-local audit completion record records output content as a capped 64 KiB prefix per stream, unpadded base64url, with a truncated flag, alongside full byte counts and SHA-384 of the complete output; no full-output retention for replay and no disk spool beyond the audit record
-  - Implemented: protocol stream frame types, the executor tokio streaming core, the coordinator pending-stream relay registry wired into the channel handler with stream-ack replies, and root-helper streaming execution for `execute_streaming` requests with connection-close cancellation; dial-out wiring of elevated streaming and captured-path deletion are not implemented yet
-  - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
+  - Implemented: protocol stream frame types, the executor tokio streaming core, the coordinator pending-stream relay registry wired into the channel handler with stream-ack replies, root-helper streaming execution for `execute_streaming` requests with connection-close cancellation, dial-out wiring of elevated streaming, and deletion of the captured-output result path; rejections stream a stderr marker chunk and a final with no exit code, appended after any output already forwarded
+  - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers its chunks and final for resend
 - Server routes
   - Public API routes accept master-token session requests
   - Public API routes accept master-token session polls

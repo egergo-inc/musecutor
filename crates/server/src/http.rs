@@ -48,8 +48,6 @@ pub struct AppState {
     pub executor_allowlist: Arc<musecutor_protocol::allowlist::ExecutorAllowlist>,
     /// Live executor connections.
     pub channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
-    /// Pending command result waiters.
-    pub pending_results: Arc<Mutex<crate::pending_results::PendingResults>>,
     /// Pending streamed-command relay queues (#68).
     pub pending_streams: Arc<crate::pending_streams::PendingStreams>,
     /// Pending file-transfer relay queues (#58).
@@ -83,8 +81,8 @@ fn now() -> i64 {
 
 /// Mint a unique command identifier for one dispatch.
 ///
-/// `command_id` is the application dedup key for pending-result
-/// waiters, executor result buffering, and audit recording, so
+/// `command_id` is the application dedup key for the pending
+/// stream relay, executor final buffering, and audit recording, so
 /// two commands in one session must never share one. The `jti`
 /// prefix keeps correlation with the session; 128 random bits
 /// (same pattern as `jti` minting) make concurrent dispatches
@@ -277,42 +275,23 @@ fn stream_event_line(event: &crate::pending_streams::StreamEvent) -> axum::body:
     axum::body::Bytes::from(line)
 }
 
-/// One NDJSON relay line for a captured result (elevated
-/// helper commands and rejections still answer whole).
-fn result_line(
-    response: &musecutor_protocol::channel::CommandResponse,
-    audit: &musecutor_protocol::channel::AuditReport,
-) -> axum::body::Bytes {
-    let mut line = serde_json::to_vec(
-        &serde_json::json!({"type": "result", "response": response, "audit": audit}),
-    )
-    .unwrap_or_default();
-    line.push(b'\n');
-    axum::body::Bytes::from(line)
-}
-
 /// Relay one dispatched command to the client incrementally
 /// over chunked HTTP (#68): stream chunks are written as
 /// NDJSON lines as they arrive, never assembled first, so a
 /// slow command's output reaches the client while it runs
 /// and the bounded relay queue backpressures the executor
-/// when the client is slow. A captured result is one result
-/// line. One 130-second deadline covers both waits; expiry
-/// ends the body with an explicit error line and cancels the
-/// relay registration so further chunks answer cancel. A
-/// client disconnect drops the line receiver, the relay task
-/// ends, and dropping the stream-event receiver makes the
-/// next offered chunk answer cancel to the executor.
-#[allow(clippy::too_many_arguments)]
+/// when the client is slow. Streaming is the only output
+/// mode: rejections arrive as a stderr marker chunk and a
+/// final with no exit code, like any other command end. One
+/// 130-second deadline covers the wait; expiry ends the body
+/// with an explicit error line and cancels the relay
+/// registration so further chunks answer cancel. A client
+/// disconnect drops the line receiver, the relay task ends,
+/// and dropping the stream-event receiver makes the next
+/// offered chunk answer cancel to the executor.
 fn command_relay_response(
     state: &AppState,
     command_id: String,
-    receiver: Option<
-        std::sync::mpsc::Receiver<(
-            musecutor_protocol::channel::CommandResponse,
-            musecutor_protocol::channel::AuditReport,
-        )>,
-    >,
     stream_events: Option<tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>>,
     timing: crate::proxy::CommandTiming,
     dispatch_started: Instant,
@@ -320,16 +299,7 @@ fn command_relay_response(
 ) -> Response {
     let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
     let pending_streams = Arc::clone(&state.pending_streams);
-    let pending_results = Arc::clone(&state.pending_results);
     tokio::spawn(async move {
-        // The captured-result waiter is a blocking receiver;
-        // forward it onto a oneshot the relay can select on.
-        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
-        if let Some(receiver) = receiver {
-            tokio::task::spawn_blocking(move || {
-                let _ = result_tx.send(receiver.recv().ok());
-            });
-        }
         let mut stream_events = stream_events;
         let deadline = tokio::time::sleep(Duration::from_secs(130));
         tokio::pin!(deadline);
@@ -352,22 +322,6 @@ fn command_relay_response(
                     }
                     None => stream_events = None,
                 },
-                result = &mut result_rx => {
-                    if let Ok(Some((response, audit))) = result {
-                        let _ = line_tx.send(result_line(&response, &audit)).await;
-                        break "completed";
-                    }
-                    // Result waiter closed without a result;
-                    // only the stream relay or deadline can
-                    // still complete this command.
-                    if stream_events.is_none() {
-                        break "accepted_no_result";
-                    }
-                    // Park this branch: replace with a
-                    // never-ready oneshot.
-                    let (_tx, rx) = tokio::sync::oneshot::channel();
-                    result_rx = rx;
-                }
                 () = &mut deadline => {
                     let mut line = serde_json::to_vec(&serde_json::json!({
                         "type": "error",
@@ -383,9 +337,6 @@ fn command_relay_response(
         };
         if outcome != "completed" {
             pending_streams.cancel(&command_id);
-            if let Ok(mut pending) = pending_results.lock() {
-                pending.cancel(&command_id);
-            }
         }
         log_command_timing(outcome, timing, dispatch_started.elapsed(), started);
     });
@@ -478,16 +429,10 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Ok(command_id) => command_id,
         Err(err) => return error_response(err),
     };
-    let receiver = match state.pending_results.lock() {
-        Ok(mut pending) => Some(pending.register(&command_id)),
-        Err(_) => None,
-    };
-    // Register the stream relay before dispatch too (#68):
-    // a streaming executor's chunks and final frame complete
-    // this route exactly like a captured result, and chunk
-    // acknowledgements flow from the channel handler. The
-    // captured-result waiter stays for executors and the
-    // root helper that still answer with a whole result.
+    // Register the stream relay before dispatch (#68): the
+    // executor's chunks and final frame complete this route,
+    // and chunk acknowledgements flow from the channel
+    // handler.
     let stream_events = state.pending_streams.register(&command_id);
     let frame = musecutor_protocol::channel::ChannelFrame::Dispatch {
         command_id: command_id.clone(),
@@ -511,15 +456,11 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         return command_relay_response(
             &state,
             command_id,
-            receiver,
             stream_events,
             timing,
             Instant::now(),
             started,
         );
-    }
-    if let Ok(mut pending) = state.pending_results.lock() {
-        pending.cancel(&command_id);
     }
     state.pending_streams.cancel(&command_id);
     log_command_timing("executor_offline", timing, Duration::ZERO, started);
@@ -1854,7 +1795,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
     // it on every idle iteration.
     // Outbound frames wait in a priority backlog, mirroring
     // the executor writer: control first, then stream chunks,
-    // results and stream finals, dispatch, file chunks, FIFO
+    // stream finals, dispatch, file chunks, FIFO
     // within a class. The backlog re-drains after every send,
     // so control arriving mid-write jumps queued bulk; a frame
     // already being written is never preempted.
@@ -1898,32 +1839,6 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                     ChannelFrame::Ping { sequence } => {
                         let pong = ChannelFrame::Pong { sequence };
                         outbound.push(frame_priority(&pong), pong);
-                    }
-                    ChannelFrame::Result {
-                        command_id,
-                        response,
-                        audit,
-                    } => {
-                        if let Ok(mut pending) = state.pending_results.lock() {
-                            pending.complete(&command_id, (response, audit.clone()));
-                        }
-                        if let Ok(mut store) = state.store.lock() {
-                            // Duplicate resent results dedup by
-                            // command_id; Ack is sent either way.
-                            let _ = store.record_audit(
-                                &command_id,
-                                &audit.jti,
-                                &audit.machine,
-                                &audit.user,
-                                audit.sudo,
-                                &audit.purpose,
-                                &audit.command,
-                                audit.at,
-                                None,
-                            );
-                        }
-                        let ack = ChannelFrame::Ack { command_id };
-                        outbound.push(frame_priority(&ack), ack);
                     }
                     frame @ (ChannelFrame::Stream { .. } | ChannelFrame::StreamFinal { .. }) => {
                         if let Some(reply) = handle_stream_frame(&state, frame).await {
@@ -2280,8 +2195,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn relay_lines_frame_chunks_final_and_result() {
-        use musecutor_protocol::channel::{AuditReport, CommandResponse};
+    fn relay_lines_frame_chunks_and_final() {
+        use musecutor_protocol::channel::AuditReport;
         use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
         use crate::pending_streams::StreamEvent;
@@ -2326,22 +2241,8 @@ pub(crate) mod tests {
         let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(value["type"], "final");
         assert_eq!(value["stream_final"]["exit_code"], 3);
-        assert_eq!(value["complete"], false);
         assert_eq!(value["audit"]["jti"], "j");
-        // Captured result line keeps the whole response shape.
-        let line = super::result_line(
-            &CommandResponse {
-                jti: "j".to_owned(),
-                exit_code: Some(0),
-                stdout: "ok".to_owned(),
-                stderr: String::new(),
-                timed_out: false,
-            },
-            &audit,
-        );
-        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(value["type"], "result");
-        assert_eq!(value["response"]["stdout"], "ok");
+        assert_eq!(value["complete"], false);
     }
 
     #[tokio::test]
@@ -2365,9 +2266,6 @@ pub(crate) mod tests {
             channel_registry: Arc::new(Mutex::new(
                 crate::channel_registry::ChannelRegistry::default(),
             )),
-            pending_results: Arc::new(
-                Mutex::new(crate::pending_results::PendingResults::default()),
-            ),
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2577,9 +2475,6 @@ pub(crate) mod tests {
             channel_registry: Arc::new(Mutex::new(
                 crate::channel_registry::ChannelRegistry::default(),
             )),
-            pending_results: Arc::new(
-                Mutex::new(crate::pending_results::PendingResults::default()),
-            ),
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),

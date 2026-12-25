@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use musecutor_protocol::channel::{AuditReport, ChannelFrame, CommandResponse};
+use musecutor_protocol::channel::{AuditReport, ChannelFrame};
 use musecutor_protocol::noise_channel as noise;
 use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use tokio_tungstenite::tungstenite::Message;
@@ -65,40 +65,105 @@ const UNAUTHORIZED_STDERR: &str = "[musecutor: executor verification failed; com
 /// Stderr marker when verified claims violate local policy.
 const POLICY_STDERR: &str = "[musecutor: executor policy refused the command; not executed]";
 
-/// Build the rejection result for a dispatched command that
-/// never executed: no exit code, empty stdout, and an explicit
-/// stderr marker naming the failure class. Returning this as
-/// a normal `Result` frame completes the coordinator waiter
-/// promptly instead of hanging it until its timeout. The
-/// audit report records the attempt from the instance identity
-/// and the proof fields; no local audit is written for a
-/// command that never ran, and for elevated commands the
-/// helper remains authoritative for executed ones.
-fn rejection_result(
+/// Output already forwarded to the coordinator for one
+/// command, counted and hashed per stream. A rejection after
+/// partial streaming (helper failure mid-stream, cancel)
+/// appends its marker to stderr at the forwarded offset, so
+/// the final frame's totals and hashes cover exactly the
+/// bytes the coordinator was sent.
+#[derive(Default)]
+struct ForwardedOutput {
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    stdout_hasher: sha2::Sha384,
+    stderr_hasher: sha2::Sha384,
+}
+
+impl ForwardedOutput {
+    fn record(&mut self, chunk: &musecutor_protocol::stream::StreamChunk) {
+        use musecutor_protocol::stream::OutputStream;
+        use sha2::Digest as _;
+
+        let Ok(data) = chunk.data_bytes() else {
+            return;
+        };
+        let (bytes, hasher) = match chunk.stream {
+            OutputStream::Stdout => (&mut self.stdout_bytes, &mut self.stdout_hasher),
+            OutputStream::Stderr => (&mut self.stderr_bytes, &mut self.stderr_hasher),
+        };
+        *bytes += u64::try_from(data.len()).unwrap_or(u64::MAX);
+        hasher.update(&data);
+    }
+}
+
+/// SHA-384 hex of a hasher's current input.
+fn hasher_hex(hasher: &sha2::Sha384) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    let mut hex = String::new();
+    for byte in hasher.clone().finalize() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Build the rejection for a dispatched command that never
+/// completed: a stderr chunk carrying an explicit marker
+/// naming the failure class, appended after any output
+/// already forwarded, and a final frame with no exit code
+/// whose totals cover the forwarded bytes plus the marker.
+/// Streaming the marker like ordinary output completes the
+/// coordinator waiter promptly instead of hanging it until
+/// its timeout, with no whole-output result frame. The audit
+/// report records the attempt from the instance identity and
+/// the proof fields; no local audit is written for a command
+/// that never ran, and for elevated commands the helper
+/// remains authoritative for executed ones. The caller sends
+/// the chunk ahead of the outcome, through the same queue
+/// ordinary chunks use.
+fn rejection_outcome(
     policy: &crate::Policy,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     sudo: bool,
     stderr: &str,
-) -> (CommandResponse, AuditReport) {
+    mut forwarded: ForwardedOutput,
+    cancelled: bool,
+) -> (musecutor_protocol::stream::StreamChunk, Outcome) {
+    use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+    use sha2::Digest as _;
+
     let command = serde_json::from_value::<crate::CommandSpec>(request.command.clone())
         .map_or_else(|_| request.command.to_string(), |spec| spec.argv.join(" "));
+    let chunk = StreamChunk::new(
+        OutputStream::Stderr,
+        forwarded.stderr_bytes,
+        stderr.as_bytes(),
+    );
+    forwarded.stderr_bytes += u64::try_from(stderr.len()).unwrap_or(u64::MAX);
+    forwarded.stderr_hasher.update(stderr.as_bytes());
     (
-        CommandResponse {
-            jti: request.proof.payload.jti.clone(),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
-            timed_out: false,
-        },
-        AuditReport {
-            jti: request.proof.payload.jti.clone(),
-            machine: policy.machine.clone(),
-            user: policy.user.clone().unwrap_or_default(),
-            sudo,
-            purpose: request.proof.payload.purpose.clone(),
-            command,
-            at: now,
+        chunk,
+        Outcome {
+            stream_final: StreamFinal {
+                exit_code: None,
+                timed_out: false,
+                cancelled,
+                stdout_bytes: forwarded.stdout_bytes,
+                stderr_bytes: forwarded.stderr_bytes,
+                stdout_sha384_hex: hasher_hex(&forwarded.stdout_hasher),
+                stderr_sha384_hex: hasher_hex(&forwarded.stderr_hasher),
+            },
+            audit: AuditReport {
+                jti: request.proof.payload.jti.clone(),
+                machine: policy.machine.clone(),
+                user: policy.user.clone().unwrap_or_default(),
+                sudo,
+                purpose: request.proof.payload.purpose.clone(),
+                command,
+                at: now,
+            },
         },
     )
 }
@@ -111,15 +176,13 @@ fn rejection_result(
 /// instead of dropping output. Every forwarding failure (no
 /// socket configured, helper unreachable, helper rejection,
 /// or a non-streaming reply sequence) converts into a prompt
-/// captured rejection result; the command never runs
-/// unprivileged. The helper still executes captured and
-/// replies `done`, which is not a streaming sequence, so
-/// until helper streaming execution lands elevated commands
-/// fail closed here as helper-unavailable rather than
-/// presenting captured output as streamed. A cancel signal
-/// is honoured when the next chunk arrives: the consumer
-/// then refuses it, dropping the helper connection, which
-/// is the helper's cancellation signal.
+/// streamed rejection: the marker chunk appends to stderr
+/// after any chunks already forwarded, and the final frame
+/// reports no exit code. The command never runs
+/// unprivileged. A cancel signal is honoured when the next
+/// chunk arrives: the consumer then refuses it, dropping
+/// the helper connection, which is the helper's cancellation
+/// signal, and the rejection final reports cancelled.
 fn forward_elevated_streaming_or_reject(
     policy: &crate::Policy,
     helper_socket: Option<&std::path::Path>,
@@ -130,43 +193,74 @@ fn forward_elevated_streaming_or_reject(
     cancel: &tokio::sync::watch::Receiver<bool>,
 ) -> Outcome {
     let Some(socket) = helper_socket else {
-        let (response, audit) = rejection_result(policy, request, now, true, NO_HELPER_STDERR);
-        return Outcome::Captured(response, audit);
-    };
-    let forwarded =
-        crate::helper_client::forward_elevated_streaming(socket, request, &mut |chunk| {
-            if *cancel.borrow() {
-                return false;
-            }
-            // Blocking send is the backpressure: this runs on
-            // a blocking task, and a full stream queue parks
-            // it (and with it the helper read) until the
-            // channel loop drains, never dropping a chunk.
-            stream_tx
-                .blocking_send(ChannelFrame::Stream {
-                    command_id: command_id.to_owned(),
-                    chunk,
-                })
-                .is_ok()
+        let (chunk, outcome) = rejection_outcome(
+            policy,
+            request,
+            now,
+            true,
+            NO_HELPER_STDERR,
+            ForwardedOutput::default(),
+            false,
+        );
+        let _ = stream_tx.blocking_send(ChannelFrame::Stream {
+            command_id: command_id.to_owned(),
+            chunk,
         });
-    match forwarded {
-        Ok((stream_final, audit)) => Outcome::Streamed(stream_final, audit),
+        return outcome;
+    };
+    let mut forwarded = ForwardedOutput::default();
+    let result = crate::helper_client::forward_elevated_streaming(socket, request, &mut |chunk| {
+        if *cancel.borrow() {
+            return false;
+        }
+        // Blocking send is the backpressure: this runs on a
+        // blocking task, and a full stream queue parks it
+        // (and with it the helper read) until the channel
+        // loop drains, never dropping a chunk. Only chunks
+        // the queue accepted count as forwarded.
+        let accepted = stream_tx
+            .blocking_send(ChannelFrame::Stream {
+                command_id: command_id.to_owned(),
+                chunk: chunk.clone(),
+            })
+            .is_ok();
+        if accepted {
+            forwarded.record(&chunk);
+        }
+        accepted
+    });
+    match result {
+        Ok((stream_final, audit)) => Outcome {
+            stream_final,
+            audit,
+        },
         Err(err) => {
-            let (response, audit) =
-                rejection_result(policy, request, now, true, err.rejection_stderr());
-            Outcome::Captured(response, audit)
+            let cancelled = err == crate::helper_client::HelperForwardError::Cancelled;
+            let (chunk, outcome) = rejection_outcome(
+                policy,
+                request,
+                now,
+                true,
+                err.rejection_stderr(),
+                forwarded,
+                cancelled,
+            );
+            let _ = stream_tx.blocking_send(ChannelFrame::Stream {
+                command_id: command_id.to_owned(),
+                chunk,
+            });
+            outcome
         }
     }
 }
 
-/// How one dispatched command finished: a captured result
-/// (every rejection) or a streamed final whose chunks
-/// already went out as `Stream` frames.
-enum Outcome {
-    /// Whole-output result frame payload.
-    Captured(CommandResponse, AuditReport),
-    /// Streamed command end; chunks preceded it.
-    Streamed(musecutor_protocol::stream::StreamFinal, AuditReport),
+/// How one dispatched command finished: the stream final
+/// frame and audit report. Its chunks (command output, or a
+/// rejection marker) already went out as `Stream` frames
+/// ahead of it; streaming is the only output mode (#68).
+struct Outcome {
+    stream_final: musecutor_protocol::stream::StreamFinal,
+    audit: AuditReport,
 }
 
 /// Bounded chunk queue between one streaming command and its
@@ -203,9 +297,10 @@ fn retain_stream_frame(buffer: &mut crate::result_buffer::ResultBuffer, frame: &
 /// handler (#68/#223): chunks are forwarded as `Stream`
 /// frames tagged with `command_id`, in order, and the final
 /// frame is queued only after every chunk. Verification and
-/// policy rejection become a prompt captured rejection
-/// result, never an `Err` the channel loop would drop,
-/// hanging the coordinator waiter until its timeout.
+/// policy rejection become a prompt streamed rejection (a
+/// stderr marker chunk, then a final with no exit code),
+/// never an `Err` the channel loop would drop, hanging the
+/// coordinator waiter until its timeout.
 #[allow(clippy::too_many_arguments)]
 async fn handle_streaming_or_reject(
     policy: &crate::Policy,
@@ -242,27 +337,57 @@ async fn handle_streaming_or_reject(
     // keeps every chunk ahead of the final frame.
     let _ = forwarder.await;
     match handled {
-        Ok((stream_final, audit)) => Outcome::Streamed(stream_final, audit),
+        Ok((stream_final, audit)) => Outcome {
+            stream_final,
+            audit,
+        },
         Err(crate::ExecutorError::Unauthorized) => {
-            let (response, audit) =
-                rejection_result(policy, request, now, false, UNAUTHORIZED_STDERR);
-            Outcome::Captured(response, audit)
+            let (chunk, outcome) = rejection_outcome(
+                policy,
+                request,
+                now,
+                false,
+                UNAUTHORIZED_STDERR,
+                ForwardedOutput::default(),
+                false,
+            );
+            let _ = stream_tx
+                .send(ChannelFrame::Stream {
+                    command_id: command_id.to_owned(),
+                    chunk,
+                })
+                .await;
+            outcome
         }
         Err(crate::ExecutorError::Policy) => {
-            let (response, audit) = rejection_result(policy, request, now, false, POLICY_STDERR);
-            Outcome::Captured(response, audit)
+            let (chunk, outcome) = rejection_outcome(
+                policy,
+                request,
+                now,
+                false,
+                POLICY_STDERR,
+                ForwardedOutput::default(),
+                false,
+            );
+            let _ = stream_tx
+                .send(ChannelFrame::Stream {
+                    command_id: command_id.to_owned(),
+                    chunk,
+                })
+                .await;
+            outcome
         }
     }
 }
 
 /// Maximum commands executing at once on this executor instance.
 /// Dispatches beyond the limit are refused with a prompt
-/// rejection result instead of queueing unboundedly.
+/// streamed rejection instead of queueing unboundedly.
 const MAX_CONCURRENT_COMMANDS: usize = 4;
 
 /// Bounded outcome queue between command tasks and the channel
 /// loop. It lives across connections, so a command finishing
-/// while the channel is down still buffers its result for resend
+/// while the channel is down still buffers its final for resend
 /// on reconnect instead of losing it.
 const OUTCOME_QUEUE_CAPACITY: usize = 16;
 
@@ -331,10 +456,10 @@ pub async fn run(config: DialOutConfig) {
         let _ = changed_tx.try_send(());
     }));
     // Buffer, nonce store, concurrency limit, and outcome queue
-    // live across connections: unacked results resend on
+    // live across connections: unacked finals resend on
     // reconnect, a proof replayed on a new connection is still a
     // replay, and a command finishing while disconnected still
-    // buffers its result for the next connection.
+    // buffers its final for the next connection.
     let mut buffer = crate::result_buffer::ResultBuffer::default();
     let nonces: Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>> =
         Arc::new(std::sync::Mutex::new(
@@ -576,62 +701,32 @@ fn spawn_elevated_streaming(
     accepted
 }
 
-/// Record one finished command in the result buffer, bounding
-/// oversized output first, and return the frame to send now.
-/// Captured results and streamed finals are both buffered for
-/// unacked resend on reconnect.
+/// Record one finished command's final in the result buffer
+/// and return the frame to send now. Finals are buffered
+/// until the coordinator ack, so a final lost with the
+/// channel resends on reconnect, completing the waiter and
+/// recording audit (#68). Retained unacknowledged chunks
+/// resend ahead of it, resuming each stream from its last
+/// acknowledged offset (#181); only chunks never retained,
+/// such as after an executor restart, are declared lost
+/// through the final totals. Chunks already queued ahead of
+/// this frame on the stream queue.
 fn apply_outcome(
     buffer: &mut crate::result_buffer::ResultBuffer,
     command_id: String,
     outcome: Outcome,
 ) -> ChannelFrame {
-    match outcome {
-        Outcome::Captured(response, audit) => {
-            // Bound before buffering: the buffer must never hold
-            // a result the channel cannot carry, or every
-            // reconnect resend fails the same way and tears the
-            // channel down.
-            let (result, bounded) = bounded_result(
-                &command_id,
-                crate::result_buffer::BufferedResult { response, audit },
-            );
-            if bounded {
-                eprintln!(
-                    "oversized result for command {command_id} exceeded \
-                         channel frame cap; output dropped, bounded result sent"
-                );
-            }
-            buffer.store(&command_id, result.clone());
-            ChannelFrame::Result {
-                command_id,
-                response: result.response,
-                audit: result.audit,
-            }
-        }
-        // Streamed finals are buffered until the coordinator
-        // ack, like captured results (#68): a final lost with
-        // the channel resends on reconnect, completing the
-        // waiter and recording audit. Retained unacknowledged
-        // chunks resend ahead of it, resuming each stream from
-        // its last acknowledged offset (#181); only chunks
-        // never retained, such as after an executor restart,
-        // are declared lost through the final totals. Chunks
-        // already queued ahead of this frame on the stream
-        // queue.
-        Outcome::Streamed(stream_final, audit) => {
-            buffer.store_final(
-                &command_id,
-                crate::result_buffer::BufferedStreamFinal {
-                    stream_final: stream_final.clone(),
-                    audit: audit.clone(),
-                },
-            );
-            ChannelFrame::StreamFinal {
-                command_id,
-                stream_final,
-                audit,
-            }
-        }
+    buffer.store_final(
+        &command_id,
+        crate::result_buffer::BufferedStreamFinal {
+            stream_final: outcome.stream_final.clone(),
+            audit: outcome.audit.clone(),
+        },
+    );
+    ChannelFrame::StreamFinal {
+        command_id,
+        stream_final: outcome.stream_final,
+        audit: outcome.audit,
     }
 }
 
@@ -703,34 +798,6 @@ async fn connect_once(
     // outcomes; buffer them so the resend below carries them.
     while let Ok((command_id, handled)) = outcome_rx.try_recv() {
         let _ = apply_outcome(buffer, command_id, handled);
-    }
-    // Resend everything the coordinator never acked.
-    let resend: Vec<(String, crate::result_buffer::BufferedResult)> = buffer
-        .pending()
-        .into_iter()
-        .map(|(id, result)| (id.to_owned(), result.clone()))
-        .collect();
-    for (command_id, result) in resend {
-        let (result, bounded) = bounded_result(&command_id, result);
-        if bounded {
-            // Replace the oversized original so a later reconnect
-            // resends the bounded result instead of failing again.
-            eprintln!(
-                "oversized buffered result for command {command_id} exceeded \
-                 channel frame cap; output dropped, bounded result resent"
-            );
-            buffer.store(&command_id, result.clone());
-        }
-        send_frame(
-            &mut socket,
-            &mut transport,
-            &ChannelFrame::Result {
-                command_id,
-                response: result.response,
-                audit: result.audit,
-            },
-        )
-        .await?;
     }
     // Retained unacknowledged chunks resend first, in
     // emission order: they were emitted before anything still
@@ -855,8 +922,8 @@ fn drain_outbound(
 /// sink once connected. Waits for work when the backlog is
 /// empty, otherwise drains the outbound queue into the
 /// priority backlog and writes the soonest frame: control
-/// (pong) first, then stream chunks, results and stream
-/// finals, dispatch, file chunks, FIFO within a class. A
+/// (pong) first, then stream chunks, stream finals,
+/// dispatch, file chunks, FIFO within a class. A
 /// frame already being written is never preempted, and
 /// nothing is dropped: producers backpressure on the bounded
 /// outbound queue. Ends on write error or when every producer
@@ -1008,18 +1075,26 @@ async fn channel_loop(
                                 "dispatched command refused: \
                                  concurrency limit reached"
                             );
-                            let (response, audit) = rejection_result(
+                            let (chunk, outcome) = rejection_outcome(
                                 &config.policy,
                                 &refused,
                                 now,
                                 refused.proof.payload.elevate,
                                 CONCURRENCY_STDERR,
+                                ForwardedOutput::default(),
+                                false,
                             );
-                            let frame = apply_outcome(
-                                buffer,
-                                refused_id,
-                                Outcome::Captured(response, audit),
-                            );
+                            // Marker chunk first, retained for
+                            // resend like any stream chunk, then
+                            // the final behind it.
+                            let marker = ChannelFrame::Stream {
+                                command_id: refused_id.clone(),
+                                chunk,
+                            };
+                            retain_stream_frame(buffer, &marker);
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(marker)))
+                                .await?;
+                            let frame = apply_outcome(buffer, refused_id, outcome);
                             queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
                                 .await?;
                         }
@@ -1163,93 +1238,6 @@ async fn send_frame_sink(
         .map_err(|err| err.to_string())
 }
 
-/// Stderr marker replacing output that does not fit one channel
-/// frame. Interim behaviour until #68 decides streaming semantics:
-/// the command already ran and was audit-logged, so the waiter
-/// still completes with the real exit status and this explicit
-/// marker instead of timing out behind a torn-down channel.
-const OVERSIZED_RESULT_STDERR: &str = "[musecutor: command output exceeded the 32 KiB \
-     channel frame cap and was dropped; streaming output is tracked by issue #68]";
-
-/// Serialized length of the `Result` frame for a buffered result,
-/// or `usize::MAX` if it cannot be serialized at all.
-fn result_frame_len(command_id: &str, result: &crate::result_buffer::BufferedResult) -> usize {
-    serde_json::to_vec(&ChannelFrame::Result {
-        command_id: command_id.to_owned(),
-        response: result.response.clone(),
-        audit: result.audit.clone(),
-    })
-    .map_or(usize::MAX, |json| json.len())
-}
-
-/// Truncate `value` to at most `max_bytes` on a char boundary,
-/// appending a marker when anything was cut.
-fn truncate_marked(value: &mut String, max_bytes: usize) {
-    const MARKER: &str = "...[truncated]";
-    if value.len() <= max_bytes {
-        return;
-    }
-    if max_bytes <= MARKER.len() {
-        let mut end = max_bytes;
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-        return;
-    }
-    let mut end = max_bytes - MARKER.len();
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value.truncate(end);
-    value.push_str(MARKER);
-}
-
-/// Make a result fit one channel frame. Returns the result to
-/// buffer and send, plus whether it had to be bounded.
-///
-/// A result whose serialized frame exceeds
-/// [`noise::MAX_FRAME_BYTES`] can never be encrypted, so buffering
-/// or sending it as-is tears the channel down and resend-loops on
-/// every reconnect. Bounding drops the captured output, keeps the
-/// exit status, timeout flag, and audit report (so the coordinator
-/// waiter completes and the server-side audit entry is recorded),
-/// and puts [`OVERSIZED_RESULT_STDERR`] in stderr. If the audit
-/// report alone still overflows the frame, its command and then
-/// purpose are truncated with a marker; the executor-local audit
-/// log remains the untruncated ground truth.
-fn bounded_result(
-    command_id: &str,
-    mut result: crate::result_buffer::BufferedResult,
-) -> (crate::result_buffer::BufferedResult, bool) {
-    if result_frame_len(command_id, &result) <= noise::MAX_FRAME_BYTES {
-        return (result, false);
-    }
-    result.response.stdout.clear();
-    OVERSIZED_RESULT_STDERR.clone_into(&mut result.response.stderr);
-    // Each pass cuts at least the current excess from the longest
-    // remaining audit text field, so this terminates with a frame
-    // that fits or with both fields empty.
-    loop {
-        let len = result_frame_len(command_id, &result);
-        if len <= noise::MAX_FRAME_BYTES {
-            break;
-        }
-        let excess = len - noise::MAX_FRAME_BYTES;
-        let field = if result.audit.command.len() >= result.audit.purpose.len() {
-            &mut result.audit.command
-        } else {
-            &mut result.audit.purpose
-        };
-        if field.is_empty() {
-            break;
-        }
-        let target = field.len().saturating_sub(excess);
-        truncate_marked(field, target);
-    }
-    (result, true)
-}
-
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -1290,94 +1278,65 @@ async fn recv_frame(
 
 #[cfg(test)]
 mod tests {
-    use musecutor_protocol::channel::{AuditReport, CommandResponse};
-    use musecutor_protocol::noise_channel::MAX_FRAME_BYTES;
+    use musecutor_protocol::channel::AuditReport;
 
     use super::{
-        CONCURRENCY_STDERR, CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound,
-        Outcome, POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, bounded_result, drain_outbound,
+        CONCURRENCY_STDERR, CommandOutcome, ForwardedOutput, NO_HELPER_STDERR, Outbound, Outcome,
+        POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, drain_outbound,
         forward_elevated_streaming_or_reject, handle_streaming_or_reject, needs_helper,
-        rejection_result, result_frame_len, root_cert_store, spawn_command,
+        rejection_outcome, root_cert_store, spawn_command,
     };
-    use crate::result_buffer::BufferedResult;
 
-    fn buffered(stdout: String, stderr: String, command: String) -> BufferedResult {
-        BufferedResult {
-            response: CommandResponse {
-                jti: "j".to_owned(),
-                exit_code: Some(3),
-                stdout,
-                stderr,
-                timed_out: true,
-            },
-            audit: AuditReport {
-                jti: "j".to_owned(),
-                machine: "host-a".to_owned(),
-                user: "alice".to_owned(),
-                sudo: false,
-                purpose: "Test.".to_owned(),
-                command,
-                at: 0,
-            },
+    fn audit() -> AuditReport {
+        AuditReport {
+            jti: "j".to_owned(),
+            machine: "host-a".to_owned(),
+            user: "alice".to_owned(),
+            sudo: false,
+            purpose: "Test.".to_owned(),
+            command: "true".to_owned(),
+            at: 0,
         }
     }
 
-    #[test]
-    fn small_result_is_unchanged() {
-        let (result, bounded) = bounded_result(
-            "c1",
-            buffered("ok".to_owned(), String::new(), "true".to_owned()),
-        );
-        assert!(!bounded);
-        assert_eq!(result.response.stdout, "ok");
-        assert!(result_frame_len("c1", &result) <= MAX_FRAME_BYTES);
+    fn outcome(stdout_bytes: u64) -> Outcome {
+        Outcome {
+            stream_final: musecutor_protocol::stream::StreamFinal {
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes,
+                stderr_bytes: 0,
+                stdout_sha384_hex: "ab".to_owned(),
+                stderr_sha384_hex: "cd".to_owned(),
+            },
+            audit: audit(),
+        }
     }
 
-    #[test]
-    fn oversized_output_is_dropped_and_frame_fits() {
-        let (result, bounded) = bounded_result(
-            "c1",
-            buffered(
-                "x".repeat(MAX_FRAME_BYTES),
-                "y".repeat(MAX_FRAME_BYTES),
-                "true".to_owned(),
-            ),
+    /// The one frame a rejection queued: its stderr marker
+    /// chunk at `offset`, tagged with the command id.
+    fn marker_chunk(
+        stream_rx: &mut tokio::sync::mpsc::Receiver<musecutor_protocol::channel::ChannelFrame>,
+        command_id: &str,
+        offset: u64,
+    ) -> Vec<u8> {
+        let frame = stream_rx.try_recv().expect("marker chunk queued");
+        let musecutor_protocol::channel::ChannelFrame::Stream {
+            command_id: frame_id,
+            chunk,
+        } = frame
+        else {
+            panic!("rejection marker goes out as a Stream frame");
+        };
+        assert_eq!(frame_id, command_id);
+        assert_eq!(
+            chunk.stream,
+            musecutor_protocol::stream::OutputStream::Stderr
         );
-        assert!(bounded);
-        assert_eq!(result.response.stdout, "");
-        assert_eq!(result.response.stderr, OVERSIZED_RESULT_STDERR);
-        // Exit status, timeout flag, and audit report survive so
-        // the coordinator waiter completes and audit is recorded.
-        assert_eq!(result.response.exit_code, Some(3));
-        assert!(result.response.timed_out);
-        assert_eq!(result.audit.command, "true");
-        assert!(result_frame_len("c1", &result) <= MAX_FRAME_BYTES);
-    }
-
-    #[test]
-    fn json_escaping_inflation_also_bounds() {
-        // Raw output under the cap, serialized frame over it:
-        // every quote escapes to two bytes in JSON.
-        let stdout = "\"".repeat(MAX_FRAME_BYTES / 2);
-        let (result, bounded) =
-            bounded_result("c1", buffered(stdout, String::new(), "true".into()));
-        assert!(bounded);
-        assert!(result_frame_len("c1", &result) <= MAX_FRAME_BYTES);
-    }
-
-    #[test]
-    fn oversized_audit_command_is_truncated_to_fit() {
-        let (result, bounded) = bounded_result(
-            "c1",
-            buffered(
-                "x".repeat(MAX_FRAME_BYTES),
-                String::new(),
-                "c".repeat(MAX_FRAME_BYTES),
-            ),
-        );
-        assert!(bounded);
-        assert!(result.audit.command.ends_with("...[truncated]"));
-        assert!(result_frame_len("c1", &result) <= MAX_FRAME_BYTES);
+        assert_eq!(chunk.offset, offset);
+        assert!(stream_rx.try_recv().is_err(), "no extra frames");
+        chunk.data_bytes().unwrap()
     }
 
     #[test]
@@ -1426,14 +1385,13 @@ mod tests {
     }
 
     #[test]
-    fn helper_forwarding_failure_returns_rejection_result_frame() {
-        // Runs outside a tokio runtime: the streaming
-        // consumer's blocking chunk send is never reached on
-        // these failure paths.
+    fn helper_forwarding_failure_streams_rejection() {
         // No socket configured and unreachable socket both
-        // complete promptly with a rejection Result frame
-        // (exit code none, explicit stderr), never an Err the
-        // channel loop would drop and hang the waiter on.
+        // complete promptly with a streamed rejection: one
+        // stderr marker chunk, then a final with no exit code
+        // whose stderr total is exactly the marker, never an
+        // Err the channel loop would drop and hang the waiter
+        // on.
         let policy = test_policy();
         let request = elevated_request();
         let missing = std::path::Path::new("/nonexistent/musecutor-helper.sock");
@@ -1446,38 +1404,41 @@ mod tests {
         ] {
             let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
             let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            let Outcome::Captured(response, audit) = forward_elevated_streaming_or_reject(
+            let outcome = forward_elevated_streaming_or_reject(
                 &policy, socket, &request, 42, "c1", &stream_tx, &cancel_rx,
-            ) else {
-                panic!("forwarding failure is a captured rejection, not a streamed final");
-            };
-            assert!(stream_rx.try_recv().is_err(), "no chunk for a rejection");
-            assert_eq!(response.jti, "j1");
-            assert_eq!(response.exit_code, None);
-            assert_eq!(response.stdout, "");
-            assert_eq!(response.stderr, marker);
-            assert!(!response.timed_out);
-            assert_eq!(audit.machine, "host-a");
-            assert_eq!(audit.user, "carol");
-            assert!(audit.sudo);
-            assert_eq!(audit.purpose, "Restart the service.");
-            assert_eq!(audit.command, "systemctl restart svc");
-            assert_eq!(audit.at, 42);
-            let mut buffer = crate::result_buffer::ResultBuffer::default();
-            let frame = apply_outcome(
-                &mut buffer,
-                "c1".to_owned(),
-                Outcome::Captured(response, audit),
             );
+            assert_eq!(marker_chunk(&mut stream_rx, "c1", 0), marker.as_bytes());
+            assert_eq!(outcome.stream_final.exit_code, None);
+            assert_eq!(outcome.stream_final.stdout_bytes, 0);
+            assert_eq!(
+                outcome.stream_final.stderr_bytes,
+                u64::try_from(marker.len()).unwrap()
+            );
+            assert_eq!(
+                outcome.stream_final.stderr_sha384_hex,
+                crate::sha384_hex(marker.as_bytes())
+            );
+            assert!(!outcome.stream_final.timed_out);
+            assert!(!outcome.stream_final.cancelled);
+            assert_eq!(outcome.audit.jti, "j1");
+            assert_eq!(outcome.audit.machine, "host-a");
+            assert_eq!(outcome.audit.user, "carol");
+            assert!(outcome.audit.sudo);
+            assert_eq!(outcome.audit.purpose, "Restart the service.");
+            assert_eq!(outcome.audit.command, "systemctl restart svc");
+            assert_eq!(outcome.audit.at, 42);
+            let mut buffer = crate::result_buffer::ResultBuffer::default();
+            let frame = apply_outcome(&mut buffer, "c1".to_owned(), outcome);
             assert!(matches!(
                 frame,
-                musecutor_protocol::channel::ChannelFrame::Result { .. }
+                musecutor_protocol::channel::ChannelFrame::StreamFinal { .. }
             ));
+            assert_eq!(buffer.pending_finals().len(), 1);
         }
     }
 
     #[test]
-    fn helper_rejection_returns_rejection_result() {
+    fn helper_rejection_streams_rejection() {
         // A helper that answers Rejected also completes
         // promptly, with its own marker and no reason oracle.
         use std::io::{BufRead, BufReader, Write};
@@ -1503,9 +1464,9 @@ mod tests {
             )
             .unwrap();
         });
-        let (stream_tx, _stream_rx) = tokio::sync::mpsc::channel(4);
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let Outcome::Captured(response, audit) = forward_elevated_streaming_or_reject(
+        let outcome = forward_elevated_streaming_or_reject(
             &test_policy(),
             Some(&path),
             &elevated_request(),
@@ -1513,17 +1474,15 @@ mod tests {
             "c1",
             &stream_tx,
             &cancel_rx,
-        ) else {
-            panic!("helper rejection is a captured rejection, not a streamed final");
-        };
+        );
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(response.exit_code, None);
+        assert_eq!(outcome.stream_final.exit_code, None);
         assert_eq!(
-            response.stderr,
-            "[musecutor: root helper rejected the elevated command; not executed]"
+            marker_chunk(&mut stream_rx, "c1", 0),
+            b"[musecutor: root helper rejected the elevated command; not executed]"
         );
-        assert!(audit.sudo);
+        assert!(outcome.audit.sudo);
     }
 
     /// Serve one fake helper connection: read the request
@@ -1604,11 +1563,8 @@ mod tests {
         );
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
-        let Outcome::Streamed(stream_final, audit) = outcome else {
-            panic!("streaming helper reply is a streamed final, not a captured result");
-        };
-        assert_eq!(stream_final.stdout_bytes, 5);
-        assert!(audit.sudo);
+        assert_eq!(outcome.stream_final.stdout_bytes, 5);
+        assert!(outcome.audit.sudo);
         for (offset, text) in [(0, "hel"), (3, "lo")] {
             let frame = stream_rx.try_recv().expect("chunk frame queued");
             let musecutor_protocol::channel::ChannelFrame::Stream { command_id, chunk } = frame
@@ -1623,13 +1579,12 @@ mod tests {
     }
 
     #[test]
-    fn elevated_captured_done_reply_fails_closed() {
-        // The helper still executes captured until its
-        // streaming execution lands (#68 remainder): its
-        // `done` reply is not a streaming sequence, so the
-        // wiring fails closed with the unavailable rejection
-        // and forwards no chunk, instead of presenting
-        // captured output as streamed.
+    fn elevated_non_streaming_reply_fails_closed() {
+        // A reply that is not part of a streaming sequence
+        // (here a whole-output `done` from a helper that
+        // predates streaming) fails closed with the
+        // unavailable rejection instead of presenting captured
+        // output as streamed.
         let (path, server) = fake_helper(
             "done",
             vec![serde_json::json!({"type": "done",
@@ -1652,25 +1607,83 @@ mod tests {
         );
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
-        let Outcome::Captured(response, audit) = outcome else {
-            panic!("captured done reply fails closed as a rejection");
-        };
-        assert_eq!(response.exit_code, None);
-        assert_eq!(response.stdout, "");
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert_eq!(outcome.stream_final.stdout_bytes, 0);
+        assert!(outcome.audit.sudo);
         assert_eq!(
-            response.stderr,
-            "[musecutor: root helper unavailable; elevated command not executed]"
+            marker_chunk(&mut stream_rx, "c9", 0),
+            b"[musecutor: root helper unavailable; elevated command not executed]"
         );
-        assert!(audit.sudo);
-        assert!(stream_rx.try_recv().is_err(), "no chunk forwarded");
+    }
+
+    #[test]
+    fn elevated_failure_after_partial_stream_appends_marker() {
+        // Chunks forwarded before the helper dies stay
+        // forwarded; the rejection marker appends to stderr
+        // at the forwarded offset and the final totals cover
+        // forwarded bytes plus the marker, so the relay sees
+        // a complete stream, not a gap.
+        let stderr_reply = serde_json::json!({"type": "stream_chunk", "chunk": {
+            "stream": "stderr", "offset": 0,
+            "data": musecutor_protocol::stream::StreamChunk::new(
+                musecutor_protocol::stream::OutputStream::Stderr, 0, b"err",
+            ).data,
+        }});
+        let (path, server) =
+            fake_helper("partial", vec![stream_chunk_reply(0, "hel"), stderr_reply]);
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let outcome = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            Some(&path),
+            &elevated_request(),
+            42,
+            "c9",
+            &stream_tx,
+            &cancel_rx,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Forwarded stdout and stderr chunks, in order, then
+        // the marker at stderr offset 3.
+        for (stream, offset, text) in [
+            (musecutor_protocol::stream::OutputStream::Stdout, 0, "hel"),
+            (musecutor_protocol::stream::OutputStream::Stderr, 0, "err"),
+        ] {
+            let frame = stream_rx.try_recv().expect("forwarded chunk queued");
+            let musecutor_protocol::channel::ChannelFrame::Stream { chunk, .. } = frame else {
+                panic!("forwarded chunk goes out as a Stream frame");
+            };
+            assert_eq!(chunk.stream, stream);
+            assert_eq!(chunk.offset, offset);
+            assert_eq!(chunk.data_bytes().unwrap(), text.as_bytes());
+        }
+        let marker = b"[musecutor: root helper unavailable; elevated command not executed]";
+        assert_eq!(marker_chunk(&mut stream_rx, "c9", 3), marker);
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert_eq!(outcome.stream_final.stdout_bytes, 3);
+        assert_eq!(
+            outcome.stream_final.stderr_bytes,
+            3 + u64::try_from(marker.len()).unwrap()
+        );
+        assert_eq!(
+            outcome.stream_final.stdout_sha384_hex,
+            crate::sha384_hex(b"hel")
+        );
+        let mut stderr_all = b"err".to_vec();
+        stderr_all.extend_from_slice(marker);
+        assert_eq!(
+            outcome.stream_final.stderr_sha384_hex,
+            crate::sha384_hex(&stderr_all)
+        );
     }
 
     #[test]
     fn elevated_cancel_refuses_next_chunk() {
         // A cancel signalled before the first chunk arrives
         // refuses it, drops the helper connection, and
-        // completes with the cancelled rejection; nothing is
-        // forwarded.
+        // completes with the cancelled rejection; the refused
+        // chunk is not forwarded.
         let (path, server) = fake_helper(
             "cancel",
             vec![stream_chunk_reply(0, "hi"), stream_final_reply(2)],
@@ -1689,24 +1702,21 @@ mod tests {
         );
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
-        let Outcome::Captured(response, _) = outcome else {
-            panic!("cancelled elevated command is a captured rejection");
-        };
-        assert_eq!(response.exit_code, None);
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert!(outcome.stream_final.cancelled);
+        assert_eq!(outcome.stream_final.stdout_bytes, 0);
+        // The refused chunk was not forwarded; only the
+        // cancellation marker is queued.
         assert_eq!(
-            response.stderr,
-            "[musecutor: elevated command cancelled; output consumer went away]"
-        );
-        assert!(
-            stream_rx.try_recv().is_err(),
-            "cancelled chunk not forwarded"
+            marker_chunk(&mut stream_rx, "c9", 0),
+            b"[musecutor: elevated command cancelled; output consumer went away]"
         );
     }
 
     #[tokio::test]
-    async fn verification_and_policy_rejection_return_rejection_results() {
+    async fn verification_and_policy_rejection_stream_rejection() {
         // An unverifiable token and a policy refusal both
-        // complete promptly with a rejection result naming
+        // complete promptly with a streamed rejection naming
         // the class, never an Err the channel loop drops.
         // The audit path is never touched: nothing executed.
         let policy = test_policy();
@@ -1728,56 +1738,63 @@ mod tests {
             );
         let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let Outcome::Captured(response, audit) = handle_streaming_or_reject(
+        let outcome = handle_streaming_or_reject(
             &policy, &issuer, audit_log, &request, 42, &nonces, "c1", &stream_tx, cancel_rx,
         )
-        .await
-        else {
-            panic!("rejection is a captured result, not a streamed final");
-        };
-        assert!(stream_rx.try_recv().is_err(), "no chunk for a rejection");
-        assert_eq!(response.exit_code, None);
-        assert_eq!(response.stdout, "");
-        assert_eq!(response.stderr, UNAUTHORIZED_STDERR);
-        assert!(!audit.sudo);
-        assert_eq!(audit.at, 42);
-        let (response, audit) = rejection_result(&policy, &request, 42, false, POLICY_STDERR);
-        assert_eq!(response.stderr, POLICY_STDERR);
-        assert!(!audit.sudo);
-        let mut buffer = crate::result_buffer::ResultBuffer::default();
-        let frame = apply_outcome(
-            &mut buffer,
-            "c1".to_owned(),
-            Outcome::Captured(response, audit),
+        .await;
+        assert_eq!(
+            marker_chunk(&mut stream_rx, "c1", 0),
+            UNAUTHORIZED_STDERR.as_bytes()
         );
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert_eq!(outcome.stream_final.stdout_bytes, 0);
+        assert!(!outcome.audit.sudo);
+        assert_eq!(outcome.audit.at, 42);
+        let (chunk, outcome) = rejection_outcome(
+            &policy,
+            &request,
+            42,
+            false,
+            POLICY_STDERR,
+            ForwardedOutput::default(),
+            false,
+        );
+        assert_eq!(chunk.data_bytes().unwrap(), POLICY_STDERR.as_bytes());
+        assert!(!outcome.audit.sudo);
+        let mut buffer = crate::result_buffer::ResultBuffer::default();
+        let frame = apply_outcome(&mut buffer, "c1".to_owned(), outcome);
         assert!(matches!(
             frame,
-            musecutor_protocol::channel::ChannelFrame::Result { .. }
+            musecutor_protocol::channel::ChannelFrame::StreamFinal { .. }
         ));
     }
 
     #[test]
     fn concurrency_refusal_rejection_names_limit_and_scope() {
         let mut request = elevated_request();
-        let (response, audit) = rejection_result(
+        let (chunk, outcome) = rejection_outcome(
             &test_policy(),
             &request,
             42,
             request.proof.payload.elevate,
             CONCURRENCY_STDERR,
+            ForwardedOutput::default(),
+            false,
         );
-        assert_eq!(response.exit_code, None);
-        assert_eq!(response.stderr, CONCURRENCY_STDERR);
-        assert!(audit.sudo);
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert_eq!(chunk.data_bytes().unwrap(), CONCURRENCY_STDERR.as_bytes());
+        assert!(outcome.audit.sudo);
         request.proof.payload.elevate = false;
-        let (_, audit) = rejection_result(
+        let (_, outcome) = rejection_outcome(
             &test_policy(),
             &request,
             42,
             request.proof.payload.elevate,
             CONCURRENCY_STDERR,
+            ForwardedOutput::default(),
+            false,
         );
-        assert!(!audit.sudo);
+        assert!(!outcome.audit.sudo);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1787,14 +1804,14 @@ mod tests {
         // the outcome arrives the slot frees for the next.
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::channel::<CommandOutcome>(4);
-        let slow = buffered("ok".to_owned(), String::new(), "true".to_owned());
+        let slow = outcome(2);
         assert!(spawn_command(
             &slots,
             &outcome_tx,
             "c1".to_owned(),
             move || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                Outcome::Captured(slow.response, slow.audit)
+                slow
             }
         ));
         assert!(!spawn_command(&slots, &outcome_tx, "c2".to_owned(), || {
@@ -1806,40 +1823,23 @@ mod tests {
                 .expect("outcome within timeout")
                 .expect("outcome queue open");
         assert_eq!(command_id, "c1");
-        let Outcome::Captured(response, _) = handled else {
-            panic!("captured outcome expected");
-        };
-        assert_eq!(response.stdout, "ok");
-        let third = buffered("again".to_owned(), String::new(), "true".to_owned());
+        assert_eq!(handled.stream_final.stdout_bytes, 2);
+        let third = outcome(5);
         assert!(spawn_command(
             &slots,
             &outcome_tx,
             "c3".to_owned(),
-            move || { Outcome::Captured(third.response, third.audit) }
+            move || third
         ));
         let (command_id, handled) = outcome_rx.recv().await.expect("outcome queue open");
         assert_eq!(command_id, "c3");
-        assert!(matches!(handled, Outcome::Captured(..)));
+        assert_eq!(handled.stream_final.stdout_bytes, 5);
     }
 
     #[test]
-    fn streamed_outcome_becomes_buffered_stream_final_frame() {
-        let result = buffered(String::new(), String::new(), "true".to_owned());
-        let stream_final = musecutor_protocol::stream::StreamFinal {
-            exit_code: Some(0),
-            timed_out: false,
-            cancelled: false,
-            stdout_bytes: 3,
-            stderr_bytes: 0,
-            stdout_sha384_hex: "ab".to_owned(),
-            stderr_sha384_hex: "cd".to_owned(),
-        };
+    fn outcome_becomes_buffered_stream_final_frame() {
         let mut buffer = crate::result_buffer::ResultBuffer::default();
-        let frame = apply_outcome(
-            &mut buffer,
-            "c9".to_owned(),
-            Outcome::Streamed(stream_final, result.audit),
-        );
+        let frame = apply_outcome(&mut buffer, "c9".to_owned(), outcome(3));
         match frame {
             musecutor_protocol::channel::ChannelFrame::StreamFinal {
                 command_id,
@@ -1851,7 +1851,6 @@ mod tests {
             }
             other => panic!("stream final expected, got {other:?}"),
         }
-        assert!(buffer.pending().is_empty());
         // The final is buffered for unacked resend until the
         // coordinator ack drops it (#68).
         let pending = buffer.pending_finals();
@@ -1865,18 +1864,18 @@ mod tests {
     #[tokio::test]
     async fn writer_backlog_writes_control_before_bulk() {
         // Backlog accumulated while the writer was blocked on a
-        // send: a result and a stream chunk queued before the
-        // ping/pongs. Draining into the priority backlog must write
-        // ping and both pongs first (FIFO among control), then the
-        // stream chunk, then the result.
+        // send: a stream final and a stream chunk queued before
+        // the ping/pongs. Draining into the priority backlog must
+        // write ping and both pongs first (FIFO among control),
+        // then the stream chunk, then the final.
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Outbound>(8);
-        let result = buffered("ok".to_owned(), String::new(), "true".to_owned());
+        let finished = outcome(2);
         for item in [
             Outbound::Frame(Box::new(
-                musecutor_protocol::channel::ChannelFrame::Result {
+                musecutor_protocol::channel::ChannelFrame::StreamFinal {
                     command_id: "c1".to_owned(),
-                    response: result.response,
-                    audit: result.audit,
+                    stream_final: finished.stream_final,
+                    audit: finished.audit,
                 },
             )),
             Outbound::Frame(Box::new(
@@ -1907,12 +1906,12 @@ mod tests {
                 Outbound::Frame(frame) => match *frame {
                     musecutor_protocol::channel::ChannelFrame::Pong { .. } => "pong",
                     musecutor_protocol::channel::ChannelFrame::Stream { .. } => "stream",
-                    musecutor_protocol::channel::ChannelFrame::Result { .. } => "result",
+                    musecutor_protocol::channel::ChannelFrame::StreamFinal { .. } => "final",
                     _ => "other",
                 },
             });
         }
-        assert_eq!(kinds, ["ws-ping", "ws-pong", "pong", "stream", "result"]);
+        assert_eq!(kinds, ["ws-ping", "ws-pong", "pong", "stream", "final"]);
     }
     #[test]
     fn root_store_is_webpki_plus_ssl_cert_file() {

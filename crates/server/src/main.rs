@@ -326,9 +326,6 @@ async fn main() {
         channel_registry: Arc::new(Mutex::new(
             musecutor_server::channel_registry::ChannelRegistry::default(),
         )),
-        pending_results: Arc::new(Mutex::new(
-            musecutor_server::pending_results::PendingResults::default(),
-        )),
         pending_streams: Arc::new(musecutor_server::pending_streams::PendingStreams::default()),
         pending_transfers: Arc::new(
             musecutor_server::pending_transfers::PendingTransfers::default(),

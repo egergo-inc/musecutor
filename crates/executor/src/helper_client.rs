@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
-use musecutor_protocol::channel::{AuditReport, CommandRequest, CommandResponse};
+use musecutor_protocol::channel::{AuditReport, CommandRequest};
 use musecutor_protocol::helper::{HelperReply, HelperRequest};
 use musecutor_protocol::stream::{
     ChunkOutcome, OutputStream, StreamChunk, StreamFinal, StreamReceiver,
@@ -30,9 +30,9 @@ pub enum HelperForwardError {
 }
 
 impl HelperForwardError {
-    /// Stderr marker for the rejection result frame returned
-    /// to the client instead of hanging the coordinator
-    /// waiter until its timeout.
+    /// Stderr marker streamed to the client with the
+    /// rejection final frame, instead of hanging the
+    /// coordinator waiter until its timeout.
     #[must_use]
     pub fn rejection_stderr(self) -> &'static str {
         match self {
@@ -50,49 +50,16 @@ impl HelperForwardError {
 fn send_execute(
     socket_path: &std::path::Path,
     request: &CommandRequest,
-    streaming: bool,
 ) -> Result<BufReader<UnixStream>, HelperForwardError> {
     let mut stream =
         UnixStream::connect(socket_path).map_err(|_| HelperForwardError::Unavailable)?;
-    // The request names the reply shape: captured `done` for
-    // the current dial-out path, chunk/final replies for the
-    // streaming consumer, until the captured path is deleted.
-    let helper_request = if streaming {
-        HelperRequest::ExecuteStreaming {
-            request: Box::new(request.clone()),
-        }
-    } else {
-        HelperRequest::Execute {
-            request: Box::new(request.clone()),
-        }
+    let helper_request = HelperRequest::ExecuteStreaming {
+        request: Box::new(request.clone()),
     };
     let json =
         serde_json::to_string(&helper_request).map_err(|_| HelperForwardError::Unavailable)?;
     writeln!(stream, "{json}").map_err(|_| HelperForwardError::Unavailable)?;
     Ok(BufReader::new(stream))
-}
-
-/// Send one elevated command to the helper and await its reply.
-///
-/// # Errors
-///
-/// Returns [`HelperForwardError::Unavailable`] on transport
-/// failure and [`HelperForwardError::Rejected`] when the
-/// helper refuses the command.
-pub fn forward_elevated(
-    socket_path: &std::path::Path,
-    request: &CommandRequest,
-) -> Result<(CommandResponse, AuditReport), HelperForwardError> {
-    let mut reader = send_execute(socket_path, request, false)?;
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|_| HelperForwardError::Unavailable)?;
-    match serde_json::from_str::<HelperReply>(&line) {
-        Ok(HelperReply::Done { response, audit }) => Ok((response, audit)),
-        Ok(HelperReply::Rejected { .. }) => Err(HelperForwardError::Rejected),
-        _ => Err(HelperForwardError::Unavailable),
-    }
 }
 
 /// Send one elevated command to the helper and consume its
@@ -121,7 +88,7 @@ pub fn forward_elevated_streaming(
     request: &CommandRequest,
     on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
 ) -> Result<(StreamFinal, AuditReport), HelperForwardError> {
-    let reader = send_execute(socket_path, request, true)?;
+    let reader = send_execute(socket_path, request)?;
     read_streaming_replies(reader, on_chunk)
 }
 
