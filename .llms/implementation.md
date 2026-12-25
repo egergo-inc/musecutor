@@ -263,6 +263,9 @@
   - Audit append test verifies a created log is exactly `0600`, an existing `0664` log is tightened to `0600` with prior contents kept, a symlink target is not appended through, and a directory path is refused
   - Coordinator database file is owner-only: `Store::open` creates it mode `0600`, tightens an existing loose regular file to `0600` before SQLite opens it, and refuses a symlink or non-regular file at the database path instead of opening through it; the SQLite journal sidecar inherits the database file's permissions (#388)
   - Database-file test verifies a created database is exactly `0600`, an existing `0644` database is tightened to `0600` and reopens with its migrated schema, a symlink target is untouched, and a directory path is refused
+  - `Store::init` sets `PRAGMA secure_delete = ON` on every connection before migrating, so deleted or overwritten content (pruned nonces, cleared session tokens) is zeroed rather than recoverable from free pages in a raw database-file read (#419)
+  - The minted token stored in `approved_sessions` for poll is cleared by revocation in the same update and by lazy expiry at or past session expiry; poll selects it only for an active session with `expires_at` still ahead and a non-empty stored value (#419)
+  - Database-read test verifies `secure_delete` reads back on, the raw database file contains slices of the minted token while live and none of them after revocation, and a poll at the expiry boundary returns no token with the stored value cleared (#419)
   - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_streams, pending_transfers, client_ip
   - Trusted-proxy config is `MUSECUTOR_TRUSTED_PROXIES`, comma-separated addresses and CIDR ranges; unset or empty trusts none and forwarded headers are ignored
   - Malformed `MUSECUTOR_TRUSTED_PROXIES` fails server startup rather than silently widening or narrowing trust

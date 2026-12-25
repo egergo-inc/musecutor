@@ -280,3 +280,97 @@ fn revoked_session_returns_no_token_on_poll() {
     assert!(!store.revoke(&jti).unwrap());
     assert!(!store.revoke("unknown-jti").unwrap());
 }
+
+#[test]
+fn stored_token_is_cleared_on_revoke_and_expiry() {
+    // Database-read evidence (#419): the minted token is the only
+    // credential-shaped value in the store, kept only so poll can
+    // return it during the session's life. Revocation clears it
+    // in the same update, and secure_delete zeroes the freed
+    // pages, so the raw database file no longer contains it.
+    let dir = std::env::temp_dir().join(format!(
+        "musecutor-server-db-read-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.sqlite3");
+    // The token spans overflow pages, so it is never contiguous
+    // in the file; probe several slices of it instead.
+    let slices_present = |token: &str| {
+        let bytes = std::fs::read(&path).unwrap();
+        [0, 1000, 2000, 3000, 4000]
+            .iter()
+            .filter(|offset| {
+                let slice = &token.as_bytes()[**offset..**offset + 48];
+                bytes.windows(slice.len()).any(|window| window == slice)
+            })
+            .count()
+    };
+
+    let mut store = Store::open(&path).unwrap();
+    let secure_delete: i64 = store
+        .conn
+        .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(secure_delete, 1);
+    store
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+        .unwrap();
+    let (jti, token) = store
+        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .unwrap();
+    // While the session is live the file really does carry the
+    // token poll returns; the absence assertion below is not
+    // vacuous.
+    assert!(slices_present(&token) >= 3);
+
+    assert!(store.revoke(&jti).unwrap());
+    let stored: String = store
+        .conn
+        .query_row(
+            "SELECT token FROM approved_sessions WHERE jti = ?1",
+            params![jti],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "");
+    assert_eq!(slices_present(&token), 0);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Expiry clears it too, on the lazy-expiry touch every poll
+    // passes through, and poll at the expiry boundary returns no
+    // token.
+    let mut store = Store::in_memory().unwrap();
+    store
+        .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+        .unwrap();
+    let (jti, _token) = store
+        .approve_and_mint(&intent(900, false), &issuer(), "musecutor", NOW, None)
+        .unwrap();
+    let proof = sign_pop(
+        &session(),
+        "req-1",
+        "POST",
+        "/v1/session-requests/req-1/poll",
+        b"req-1",
+        NOW + 900,
+        &[13; 16],
+        "Poll for the approved session token.",
+    )
+    .unwrap();
+    let outcome = store
+        .poll_request(&config(), TOKEN, "req-1", &proof, NOW + 900)
+        .unwrap();
+    assert_eq!(outcome.token, None);
+    let stored: String = store
+        .conn
+        .query_row(
+            "SELECT token FROM approved_sessions WHERE jti = ?1",
+            params![jti],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "");
+}
