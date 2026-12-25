@@ -13,6 +13,26 @@ pub const SUDO_FRESH_AUTH_SECS: i64 = 5 * 60;
 /// Group required for approval access.
 pub const ADMIN_GROUP: &str = "admins";
 
+/// Render Unix seconds human-readable in UTC for the UI
+/// pages, e.g. `2026-12-25 07:45:43 UTC`; stored values
+/// stay Unix seconds. An out-of-range timestamp renders
+/// as its raw value rather than failing the page.
+#[must_use]
+pub fn format_unix_utc(unix_secs: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(unix_secs) {
+        Ok(at) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            at.year(),
+            u8::from(at.month()),
+            at.day(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        ),
+        Err(_) => unix_secs.to_string(),
+    }
+}
+
 /// Authenticated principal from the OIDC layer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Principal {
@@ -194,7 +214,7 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
         .iter()
         .map(|entry| {
             minijinja::Value::from_pairs([
-                ("at", minijinja::Value::from(entry.at)),
+                ("at", minijinja::Value::from(format_unix_utc(entry.at))),
                 ("machine", minijinja::Value::from(entry.machine.clone())),
                 ("user", minijinja::Value::from(entry.user.clone())),
                 ("sudo", minijinja::Value::from(entry.sudo)),
@@ -227,7 +247,10 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) 
         .map(|session| {
             minijinja::Value::from_pairs([
                 ("jti", minijinja::Value::from(session.jti.clone())),
-                ("issued_at", minijinja::Value::from(session.issued_at)),
+                (
+                    "issued_at",
+                    minijinja::Value::from(format_unix_utc(session.issued_at)),
+                ),
                 ("machine", minijinja::Value::from(session.machine.clone())),
                 ("user", minijinja::Value::from(session.user.clone())),
                 ("sudo", minijinja::Value::from(session.sudo)),
@@ -236,7 +259,10 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) 
                     "status",
                     minijinja::Value::from(session.effective_status(now)),
                 ),
-                ("expires_at", minijinja::Value::from(session.expires_at)),
+                (
+                    "expires_at",
+                    minijinja::Value::from(format_unix_utc(session.expires_at)),
+                ),
             ])
         })
         .collect();
@@ -264,7 +290,10 @@ pub fn render_pending_list(requests: &[StoredRequest], csrf_token: &str) -> Stri
                     "request_id",
                     minijinja::Value::from(request.request_id.clone()),
                 ),
-                ("created_at", minijinja::Value::from(request.created_at)),
+                (
+                    "created_at",
+                    minijinja::Value::from(format_unix_utc(request.created_at)),
+                ),
                 ("machine", minijinja::Value::from(request.machine.clone())),
                 ("user", minijinja::Value::from(request.user.clone())),
                 ("sudo", minijinja::Value::from(request.sudo)),
@@ -288,9 +317,9 @@ const EXECUTORS_TEMPLATE: &str = "<!doctype html><title>musecutor executors</tit
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Connected since<th>Last seen</tr>\
 {% for e in executors %}<tr><td>{{ e.machine }}<td>{{ e.user }}<td>{{ e.elevation_available }}<td>{{ e.connected_at }}<td>{{ e.last_seen_at }}</tr>{% endfor %}</table>{% else %}<p>No executors connected.</p>{% endif %}";
 
-/// Render the connected-executors page. Timestamps are Unix
-/// seconds, matching the other UI pages. All values are
-/// HTML-escaped by the template engine.
+/// Render the connected-executors page. Timestamps render
+/// human-readable in UTC, matching the other UI pages. All
+/// values are HTML-escaped by the template engine.
 #[must_use]
 pub fn render_executors(executors: &[ConnectedExecutor], csrf_token: &str) -> String {
     let mut env = minijinja::Environment::new();
@@ -307,11 +336,11 @@ pub fn render_executors(executors: &[ConnectedExecutor], csrf_token: &str) -> St
                 ),
                 (
                     "connected_at",
-                    minijinja::Value::from(executor.connected_at),
+                    minijinja::Value::from(format_unix_utc(executor.connected_at)),
                 ),
                 (
                     "last_seen_at",
-                    minijinja::Value::from(executor.last_seen_at),
+                    minijinja::Value::from(format_unix_utc(executor.last_seen_at)),
                 ),
             ])
         })
@@ -466,6 +495,44 @@ mod tests {
     }
 
     #[test]
+    fn ui_timestamps_render_human_readable_utc() {
+        assert_eq!(format_unix_utc(NOW), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
+        let session = RegistryRecord {
+            jti: "jti-1".to_owned(),
+            request_id: "req-1".to_owned(),
+            request_hash: vec![],
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            purpose: "Check uptime before reboot.".to_owned(),
+            cnf_thumbprint: "thumb".to_owned(),
+            ed25519_public_key: vec![],
+            ml_dsa_65_public_key: vec![],
+            status: "active".to_owned(),
+            issued_at: NOW,
+            expires_at: NOW + 1800,
+        };
+        let html = render_sessions(&[session], "tok123", NOW);
+        assert!(html.contains("2023-11-14 22:13:20 UTC"), "{html}");
+        assert!(html.contains("2023-11-14 22:43:20 UTC"), "{html}");
+        assert!(!html.contains(&NOW.to_string()), "{html}");
+        let audit = render_audit(
+            &[AuditRecord {
+                at: NOW,
+                jti: "jti-1".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "carol".to_owned(),
+                sudo: false,
+                purpose: "Check uptime before reboot.".to_owned(),
+                command: "uptime".to_owned(),
+            }],
+            "tok123",
+        );
+        assert!(audit.contains("2023-11-14 22:13:20 UTC"), "{audit}");
+    }
+
+    #[test]
     fn sessions_page_derives_expired_and_revoked_status() {
         let session = |jti: &str, status: &str, expires_at: i64| RegistryRecord {
             jti: jti.to_owned(),
@@ -549,8 +616,8 @@ mod tests {
         let page = render_executors(&executors, "tok123");
         assert!(page.contains("host-a"), "{page}");
         assert!(page.contains("alice"), "{page}");
-        assert!(page.contains("<td>100"), "{page}");
-        assert!(page.contains("<td>300"), "{page}");
+        assert!(page.contains("<td>1970-01-01 00:01:40 UTC"), "{page}");
+        assert!(page.contains("<td>1970-01-01 00:05:00 UTC"), "{page}");
         assert!(!page.contains("No executors connected."), "{page}");
     }
 

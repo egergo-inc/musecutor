@@ -199,11 +199,13 @@
   - Sessions page lists and revokes approved sessions, showing each session's purpose from its approved request
   - Stored registry status is only `active` or `revoked` and never flips on expiry; the sessions page derives the displayed status at render time (`RegistryRecord::effective_status`): revoked stays `revoked`, an unrevoked session at or past `expires_at` reads `expired` (the proxy's `now >= exp` boundary), otherwise `active`, and the revoke form renders only for derived-active sessions (#298)
   - Sessions-page test verifies an expired session reads `expired` with no revoke form, a revoked session past expiry still reads `revoked`, and a live session reads `active` with its revoke form
-  - Executors page (`/ui/executors`) lists connected executor instances sorted by machine then user: machine, user, elevation availability, connected-since and last-seen Unix-second timestamps, with an explicit empty state when none are connected (#267)
+  - Executors page (`/ui/executors`) lists connected executor instances sorted by machine then user: machine, user, elevation availability, connected-since and last-seen timestamps, with an explicit empty state when none are connected (#267)
   - Channel registry records connected-since at registration and last-seen at registration and on every received channel frame; stale generations cannot advance last-seen, and unregistered instances leave the snapshot
   - UI navigation on pending, sessions, audit, and executors pages links all four pages
   - Registry records carry the approved request's purpose, joined from `session_requests` on `request_id` with an empty purpose when the request row is absent; no schema migration
   - Sessions-page test verifies the purpose column renders HTML-escaped, and the registry test verifies `list_sessions` returns the request purpose
+  - UI pages (pending, sessions, audit, executors) render stored Unix-second timestamps human-readable in UTC (`format_unix_utc`, e.g. `2026-12-25 07:45:43 UTC`) via the existing `time` dependency; stored values and expiry/status derivation stay Unix seconds, and an out-of-range timestamp renders raw rather than failing the page (#319)
+  - UI timestamp test verifies the UTC formatting and that sessions/audit pages show formatted times with no raw epoch value
   - Executor binary reverse-connects to the coordinator; it serves no `POST /command` listener
   - Verified commands forward over the channel to the `(machine, user)` instance named by the claims
   - Client `run-command` signs from seeds read from the session file written by `start-session`, so the two client halves compose through that file alone
