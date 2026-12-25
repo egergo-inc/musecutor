@@ -132,7 +132,7 @@
   - A manifest for another machine or user than the session scope is rejected
   - A manifest naming `root` is rejected even when validly signed; the root helper never receives file chunks
   - Either hybrid session-key half swapped is rejected; both halves are always evaluated
-  - Intended behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename, so a tampering coordinator cannot land a wrong file
+  - Implemented behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename on both the executor upload receiver and the client download receiver, so a tampering coordinator cannot land a wrong file
 - Accepted risk: memory-only executor and helper nonce stores (#203, decided 2026-12-24)
   - Executor and root helper nonce stores are memory-only; a restart forgets seen nonces
   - Coordinator nonce store persists in SQLite and blocks replay through the normal proxy route
