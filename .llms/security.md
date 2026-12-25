@@ -35,6 +35,12 @@
     - Proxy refuses unapproved `jti`
     - Executor refuses direct connections outside the coordinator server channel
     - Main impact is inert forged tokens
+    - Evidence (#418): proxy tests verify a validly issuer-signed token with no registry record is refused on both the command route (`exact_claim_matching_rejects_each_mismatch`) and the transfer route (`forged_transfer_without_registry_record_is_rejected`), and each exact-match field mismatch against a real record is refused
+    - Every verifier (proxy, executor, root helper, transfer) enforces the token lifetime caps in `Claims::validate` (`MAX_SESSION_LIFETIME_SECS` 2 hours, `MAX_SUDO_SESSION_LIFETIME_SECS` 30 minutes for sudo), so a token signed with leaked keys cannot outlive the longest session approval could grant; a validly signed over-long token is refused in tests (`rejects_overlong_lifetime_even_when_correctly_signed`, `lifetime_caps_bound_claims`)
+    - `iss` is not an authority check: verifiers trust the configured `kid` and key pair plus the registry record, so a forged token naming any `iss` gains nothing and a correct `iss` is public knowledge in every issued token
+    - The root helper additionally binds each connection to the connecting peer uid (#436), so an issuer-signed token alone is not authority there either
+    - Rotation and emergency response (#418): replace the `kid` and both key halves on the server and the configured public keys on every executor and root helper; the single-`kid` configuration makes this a hard cutover that invalidates every outstanding session at once, which is the leak response
+    - No dual-`kid` overlap window or epoch mechanism exists yet; planned-rotation overlap is filed as #438
   - Database write alone
     - Attacker can insert an approved registry record
     - Attacker cannot forge issuer signatures

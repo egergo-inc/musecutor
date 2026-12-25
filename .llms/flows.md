@@ -117,8 +117,8 @@
   - A batch already dispatching when revocation lands keeps its held-upload lock and is not aborted mid-batch; its next batch re-checks the registry and is refused, and the expiry sweep unregisters it (#428)
   - Proxy refuses later commands for that `jti`
   - Short expiry bounds sessions that are not revoked
-  - Issuer-key epoch bump is the emergency revocation mechanism
-  - Issuer-key rotation requires updating every executor
+  - Issuer-key rotation is the emergency revocation mechanism: replacing the `kid` and keys on the server and every executor and root helper is a hard cutover invalidating every session (#418)
+  - No epoch mechanism or dual-`kid` overlap exists yet (#438)
 - Denial and spam flow
   - Denial is as easy as approval in the UI
   - Denied requests cannot be approved later
