@@ -488,6 +488,62 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     #[test]
+    fn base_url_requires_https_except_loopback_http() {
+        for ok in [
+            "https://coordinator.example",
+            "https://coordinator.example:8443/prefix",
+            "HTTPS://coordinator.example",
+            "http://localhost:8125",
+            "http://LOCALHOST./",
+            "http://127.0.0.1:8125",
+            "http://127.1.2.3",
+            "http://[::1]:8125",
+        ] {
+            assert!(validate_base_url(ok).is_ok(), "{ok} should pass");
+        }
+        for bad in [
+            "http://coordinator.example",
+            "http://192.168.1.10:8125",
+            "http://localhost.evil.example",
+            "ftp://coordinator.example",
+            "coordinator.example",
+            "https://",
+            "https://user:pass@coordinator.example",
+            "https://coordinator.example/?x=1",
+            "https://coordinator.example/#frag",
+            "https://coordinator.example:notaport",
+            "https://coordinator.example:",
+            "https://exa mple.example",
+            "http://[::2]:8125",
+            "http://[::1",
+        ] {
+            let error = validate_base_url(bad).expect_err("refused");
+            // The refusal never echoes the URL, which may carry
+            // credentials in userinfo.
+            assert!(!error.to_string().contains("pass"), "{bad}");
+            assert!(!error.to_string().contains(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn curl_command_refuses_plaintext_remote_base_url() {
+        let session = Session::from_seeds("request-4".to_owned(), [7_u8; 32], [8_u8; 32]);
+        let command = serde_json::json!({"argv": ["true"]});
+        let error = curl_command(
+            "http://coordinator.example",
+            &session,
+            &fixture_token(),
+            "test-jti",
+            &command,
+            "Check.",
+            NOW,
+            false,
+        )
+        .expect_err("plaintext remote refused");
+        assert!(error.to_string().contains("loopback"), "{error}");
+    }
+
+    #[test]
     fn curl_command_quotes_body_and_omits_seeds() {
         let session = Session::from_seeds("request-3".to_owned(), [5_u8; 32], [6_u8; 32]);
         let token = fixture_token();
@@ -1021,10 +1077,102 @@ mod tests {
     }
 }
 
+/// Validate a coordinator base URL before any credential or
+/// proof travels to it (#390). The master bearer credential, the
+/// capability credential and proofs, and transferred file
+/// contents all ride this URL, so plaintext `http://` is refused
+/// except to a loopback host (local development and the e2e
+/// harness). Userinfo, a query, and a fragment are refused too:
+/// userinfo would be a credential embedded in configuration, and
+/// a query or fragment would be mangled into every request URL
+/// built by appending a route path. The error never echoes the
+/// URL, which may itself carry credentials.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] naming the refusal reason
+/// without echoing the URL.
+pub fn validate_base_url(base_url: &str) -> Result<(), ClientError> {
+    let refuse = |reason: &str| {
+        Err(ClientError::Transport(format!(
+            "coordinator base URL refused: {reason}"
+        )))
+    };
+    if base_url.chars().any(|c| c.is_control() || c == ' ') {
+        return refuse("contains whitespace or control characters");
+    }
+    let Some((scheme, rest)) = base_url.split_once("://") else {
+        return refuse("missing scheme");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return refuse("scheme must be https");
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return refuse("missing host");
+    }
+    if authority.contains('@') {
+        return refuse("userinfo is not allowed");
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return refuse("query and fragment are not allowed");
+    }
+    // Split host and port, honouring bracketed IPv6 literals.
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, tail)) = bracketed.split_once(']') else {
+            return refuse("malformed IPv6 host");
+        };
+        if !tail.is_empty() && !valid_port(tail) {
+            return refuse("malformed port");
+        }
+        host
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return refuse("malformed port");
+                }
+                host
+            }
+            None => authority,
+        }
+    };
+    if host.is_empty() {
+        return refuse("missing host");
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return refuse("http is only allowed to a loopback host; use https");
+    }
+    Ok(())
+}
+
+/// A `:port` tail after a bracketed IPv6 host is valid only as
+/// a colon followed by digits.
+fn valid_port(tail: &str) -> bool {
+    tail.strip_prefix(':')
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Loopback for the plaintext-HTTP exception: `localhost` (any
+/// case, optional trailing dot) or a loopback IP literal. A
+/// hostname that merely resolves to loopback does not qualify;
+/// resolution is not consulted.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// HTTP transport to the coordinator server. The bearer credential is
 /// attached only to session-request create/poll calls, never to
 /// command calls, and redirects are never followed on authenticated
 /// requests.
+/// Every request first passes [`validate_base_url`], so no
+/// credential or proof travels over plaintext HTTP to a
+/// non-loopback host (#390).
 pub struct Transport {
     /// Base URL of the public server, no trailing slash.
     pub base_url: String,
@@ -1289,6 +1437,7 @@ pub fn curl_command(
     now: i64,
     elevate: bool,
 ) -> Result<String, ClientError> {
+    validate_base_url(base_url)?;
     let body = command_request_body(session, token, jti, command, purpose, now, elevate)?;
     let body = serde_json::to_string(&body).map_err(|_| ClientError::Serialize)?;
     let url = format!("{}/v1/commands", base_url.trim_end_matches('/'));
@@ -1503,6 +1652,7 @@ impl Transport {
         bearer: bool,
         body: &serde_json::Value,
     ) -> Result<T, ClientError> {
+        validate_base_url(&self.base_url)?;
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let mut request = Self::agent()?.post(&url);
         if bearer {
@@ -1660,6 +1810,7 @@ impl Transport {
         body: &[u8],
         consume: impl FnOnce(&mut dyn std::io::BufRead) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
+        validate_base_url(&self.base_url)?;
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let mut response = Self::agent()?
             .post(&url)

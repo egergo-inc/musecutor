@@ -13,6 +13,7 @@
   - Executor does not trust server-asserted scope without token verification
   - Server secret configuration is environment-only and is never accepted as a command-line argument, because argv is world-readable
   - Client bearer configuration is environment-only and is never accepted as a command-line argument, because argv is world-readable
+  - Client refuses a non-HTTPS coordinator base URL except plaintext HTTP to a loopback host, so the master bearer credential, capability credential, proofs, and file contents never travel in plaintext to a remote host by configuration typo (#390)
   - Server `--help` never shows environment values
   - Server configuration errors never echo a rejected secret value
   - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
