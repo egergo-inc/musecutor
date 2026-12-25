@@ -54,6 +54,7 @@
   - Principal `amr` comes from the standard ID-token claim through the crate's core-claims accessor, not additional claims; `groups` is the only additional claim consumed
   - Sudo approval freshness is `Principal::has_fresh_second_factor` in `musecutor_server::ui`: `auth_time` age within -60 to 300 seconds with saturating arithmetic (missing `auth_time` maps to 0 and fails, far-future `auth_time` fails), and `amr` containing `totp`, `webauthn`, or `mfa` (#423)
   - Tests verify sudo approval at both freshness edges for each accepted `amr` value, refusal one second past the window, missing `auth_time`, unrecognised `amr`, and far-future `auth_time` past the 60-second skew allowance (#423)
+  - ID-token claims validation is the `openidconnect` crate verifier in `exchange_code` (signature against provider JWKS, issuer, audience, expiry, and nonce); no parallel hand-rolled claims validation exists (#434)
   - Approved-session registry table is `approved_sessions`
   - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo
   - Approval link base is `MUSECUTOR_APPROVAL_BASE` configuration

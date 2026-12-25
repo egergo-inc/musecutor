@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -283,79 +283,6 @@ pub fn exchange_code(
     })
 }
 
-/// ID-token claims this server consumes.
-#[derive(Clone, Debug, Deserialize)]
-pub struct IdTokenClaims {
-    /// Subject.
-    pub sub: String,
-    /// Audience; must contain the client identifier.
-    pub aud: serde_json::Value,
-    /// Issuer; must equal the configured issuer.
-    pub iss: String,
-    /// Expiry, Unix seconds.
-    pub exp: i64,
-    /// Nonce echoed from the authorization request.
-    pub nonce: Option<String>,
-    /// Authentication time, Unix seconds.
-    pub auth_time: Option<i64>,
-    /// Authentication methods references.
-    pub amr: Option<Vec<String>>,
-    /// Group memberships.
-    pub groups: Option<Vec<String>>,
-}
-
-/// Validate claims and map them to a UI principal.
-///
-/// Signature verification happens before this is called; this
-/// checks issuer, audience, expiry, and nonce, then maps
-/// subject, groups, `auth_time`, and `amr`.
-///
-/// # Errors
-///
-/// Returns an error string naming the failed check.
-pub fn principal_from_claims(
-    config: &OidcConfig,
-    claims: &IdTokenClaims,
-    expected_nonce: &str,
-    now: i64,
-) -> Result<Principal, String> {
-    if claims.iss.trim_end_matches('/') != config.issuer.trim_end_matches('/') {
-        return Err("issuer mismatch".to_owned());
-    }
-    let audience_ok = match &claims.aud {
-        serde_json::Value::String(aud) => aud == &config.client_id,
-        serde_json::Value::Array(auds) => auds
-            .iter()
-            .any(|aud| aud.as_str() == Some(&config.client_id)),
-        _ => false,
-    };
-    if !audience_ok {
-        return Err("audience mismatch".to_owned());
-    }
-    if now >= claims.exp {
-        return Err("id token expired".to_owned());
-    }
-    if claims.nonce.as_deref() != Some(expected_nonce) {
-        return Err("nonce mismatch".to_owned());
-    }
-    Ok(Principal {
-        subject: claims.sub.clone(),
-        groups: claims
-            .groups
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<HashSet<_>>(),
-        auth_time: claims.auth_time.unwrap_or(0),
-        amr: claims
-            .amr
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<HashSet<_>>(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,23 +458,5 @@ mod tests {
         assert!(pending.take("state-0", now + 600).is_none());
         assert!(pending.insert(auth_request("state-fresh"), now + 600));
         assert!(pending.take("state-fresh", now + 600).is_some());
-    }
-
-    #[test]
-    fn claims_map_to_principal_and_reject_bad_nonce() {
-        let claims = IdTokenClaims {
-            sub: "carol".to_owned(),
-            aud: serde_json::json!("musecutor"),
-            iss: "https://idp.example".to_owned(),
-            exp: 1_800_000_900,
-            nonce: Some("n-1".to_owned()),
-            auth_time: Some(1_800_000_000),
-            amr: Some(vec!["totp".to_owned()]),
-            groups: Some(vec!["admins".to_owned()]),
-        };
-        let principal = principal_from_claims(&config(), &claims, "n-1", 1_800_000_100).unwrap();
-        assert_eq!(principal.subject, "carol");
-        assert!(principal.groups.contains("admins"));
-        assert!(principal_from_claims(&config(), &claims, "other", 1_800_000_100).is_err());
     }
 }
