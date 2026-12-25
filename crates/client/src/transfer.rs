@@ -21,24 +21,30 @@
 //! same transfer ID is the resume state; abort and hash
 //! mismatch delete it, dropping the receiver retains it.
 //!
-//! This is the library half only: no HTTP transport sends
-//! either request or moves chunks yet, and the coordinator
-//! transfer route is a later #58 slice. Upload chunk
-//! iteration starts at any acknowledged offset, and the
-//! download receiver reports its received offset, which are
-//! the client halves of resume by transfer ID plus offset.
+//! The HTTP transport half lives here too: a prepared
+//! request starts at `POST /v1/transfers`, a download
+//! streams NDJSON chunk records back into the receiver,
+//! and an upload streams windowed, proof-signed chunk
+//! batches to `POST /v1/transfers/{transfer_id}/chunks`
+//! following the executor's acknowledged offset. The
+//! coordinator transfer routes implementing that shape
+//! are a later #58 slice. Upload chunk iteration starts
+//! at any acknowledged offset, and the download receiver
+//! reports its received offset, which are the client
+//! halves of resume by transfer ID plus offset.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use musecutor_protocol::transfer::{
-    MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TransferAck, TransferChunk, TransferDirection,
-    TransferManifest, TransferRequest, TransferTrailer, sign_transfer_manifest,
+    MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TransferAbortReason, TransferAck, TransferChunk,
+    TransferDirection, TransferManifest, TransferRequest, TransferTrailer, sign_transfer_manifest,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
 
 use crate::{ClientError, Session};
@@ -750,6 +756,441 @@ pub fn prepare_download(
     })
 }
 
+/// Upload chunks per chunk-batch request. At the protocol
+/// chunk size of 18 KiB raw this bounds one batch near
+/// 576 KiB raw (about 768 KiB of base64url JSON), so the
+/// client never buffers a whole file and the coordinator
+/// never holds an unbounded request body, while still
+/// amortizing one HTTP request over many chunks.
+pub const UPLOAD_BATCH_CHUNKS: usize = 32;
+
+/// One coordinator-to-client transfer record, one JSON
+/// object per NDJSON line on the transfer routes. The
+/// shapes mirror the command relay records: a `type` tag
+/// plus the protocol payload unchanged.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TransferRecord {
+    Ack {
+        ack: TransferAck,
+    },
+    Chunk {
+        chunk: TransferChunk,
+    },
+    Complete {
+        trailer: TransferTrailer,
+    },
+    Abort {
+        transfer_id: String,
+        reason: TransferAbortReason,
+    },
+    Error {
+        error: String,
+    },
+}
+
+fn abort_reason_name(reason: TransferAbortReason) -> &'static str {
+    match reason {
+        TransferAbortReason::Cancelled => "cancelled",
+        TransferAbortReason::Policy => "policy",
+        TransferAbortReason::HashMismatch => "hash_mismatch",
+        TransferAbortReason::ChangedWhileReading => "changed_while_reading",
+        TransferAbortReason::Io => "io",
+    }
+}
+
+/// Iterate NDJSON transfer records from a response body,
+/// skipping blank lines. A malformed line is a transport
+/// error, never silently dropped: a dropped chunk or ack
+/// would corrupt offset accounting.
+fn transfer_records(
+    reader: impl BufRead,
+) -> impl Iterator<Item = Result<TransferRecord, ClientError>> {
+    reader.lines().filter_map(|line| match line {
+        Ok(line) if line.trim().is_empty() => None,
+        Ok(line) => Some(
+            serde_json::from_str(&line)
+                .map_err(|e| ClientError::Transport(format!("malformed transfer record: {e}"))),
+        ),
+        Err(e) => Some(Err(ClientError::Transport(e.to_string()))),
+    })
+}
+
+/// Body of `POST /v1/transfers`: the prepared signed
+/// request plus the client's resume offset (bytes already
+/// received for a download, `0` for an upload, whose
+/// resume offset the executor reports in the start
+/// acknowledgement). No bearer token travels on transfer
+/// routes; the capability token inside the request and
+/// the dual-signed manifest are the authority, exactly as
+/// on the command route.
+#[must_use]
+pub fn transfer_start_body(request: &TransferRequest, resume_offset: u64) -> serde_json::Value {
+    serde_json::json!({
+        "request": request,
+        "resume_offset": resume_offset,
+    })
+}
+
+/// Consume the upload start response: exactly one record,
+/// the executor's initial acknowledgement naming the
+/// offset to stream from (its retained temp-file length
+/// on resume, `0` fresh), or a terminal abort/error.
+/// Anything else, including end of body with no record,
+/// is a transport error.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] on abort, error,
+/// malformed, truncated, or unexpected records, and on
+/// an acknowledgement naming another transfer or an
+/// offset past the signed size.
+pub fn consume_upload_start(
+    reader: impl BufRead,
+    prepared: &PreparedUpload,
+) -> Result<u64, ClientError> {
+    let mut records = transfer_records(reader);
+    let first = records.next().ok_or_else(|| {
+        ClientError::Transport("transfer start ended without an acknowledgement".to_owned())
+    })??;
+    if records.next().is_some() {
+        return Err(ClientError::Transport(
+            "transfer start returned more than one record".to_owned(),
+        ));
+    }
+    match first {
+        TransferRecord::Ack { ack } => {
+            if ack.transfer_id != prepared.transfer_id() {
+                return Err(ClientError::Transport(
+                    "transfer start acknowledgement names another transfer".to_owned(),
+                ));
+            }
+            if ack.next_offset > prepared.size() {
+                return Err(ClientError::Transport(format!(
+                    "transfer start acknowledgement offset {} past signed size {}",
+                    ack.next_offset,
+                    prepared.size()
+                )));
+            }
+            Ok(ack.next_offset)
+        }
+        TransferRecord::Abort {
+            transfer_id,
+            reason,
+        } => Err(abort_error(&transfer_id, reason, prepared.transfer_id())),
+        TransferRecord::Error { error } => Err(ClientError::Transport(format!(
+            "transfer relay error: {error}"
+        ))),
+        TransferRecord::Chunk { .. } | TransferRecord::Complete { .. } => Err(
+            ClientError::Transport("unexpected record in transfer start response".to_owned()),
+        ),
+    }
+}
+
+fn abort_error(transfer_id: &str, reason: TransferAbortReason, expected_id: &str) -> ClientError {
+    if transfer_id == expected_id {
+        ClientError::Transport(format!("transfer aborted: {}", abort_reason_name(reason)))
+    } else {
+        ClientError::Transport("transfer abort names another transfer".to_owned())
+    }
+}
+
+/// One upload chunk batch as sent to
+/// `POST /v1/transfers/{transfer_id}/chunks`, before the
+/// proof envelope. The trailer rides the final batch and
+/// repeats the signed manifest size and SHA-384; the
+/// executor confirms both before landing.
+#[derive(Serialize)]
+struct UploadBatch {
+    chunks: Vec<TransferChunk>,
+    trailer: Option<TransferTrailer>,
+}
+
+/// Outcome of one upload batch response.
+#[derive(Debug)]
+pub enum UploadBatchOutcome {
+    /// Batch acknowledged up to this offset; stream the
+    /// next batch from here. The offset may lag the batch
+    /// end (resend the remainder) or regress below the
+    /// batch start (the executor lost its retained temp
+    /// file; restart from the acknowledged offset).
+    Acked(u64),
+    /// Executor confirmed the landed file; terminal.
+    Complete(TransferTrailer),
+}
+
+/// Consumer of one batch response body, handed to the
+/// batch sender so the HTTP layer can stream the response
+/// into it without buffering or returning a borrowed
+/// reader.
+pub type BatchResponseConsumer<'a> =
+    &'a mut dyn FnMut(&mut dyn BufRead) -> Result<UploadBatchOutcome, ClientError>;
+
+/// Consume one upload batch response: advancing
+/// acknowledgement records, then either end of body
+/// (batch acknowledged, possibly partially) or a
+/// terminal complete/abort/error record. Acknowledgements
+/// must name this transfer, never regress within the
+/// response, and never pass the batch end or the signed
+/// size; a completion must match the signed manifest
+/// size and SHA-384 and may only answer a batch that
+/// carried the trailer.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] on abort, error,
+/// malformed or truncated records, offset violations,
+/// and a completion that does not match the manifest.
+pub fn consume_upload_batch(
+    reader: impl BufRead,
+    prepared: &PreparedUpload,
+    batch_end: u64,
+    sent_trailer: bool,
+) -> Result<UploadBatchOutcome, ClientError> {
+    let mut acked: Option<u64> = None;
+    for record in transfer_records(reader) {
+        match record? {
+            TransferRecord::Ack { ack } => {
+                if ack.transfer_id != prepared.transfer_id() {
+                    return Err(ClientError::Transport(
+                        "transfer acknowledgement names another transfer".to_owned(),
+                    ));
+                }
+                if ack.next_offset > batch_end || ack.next_offset > prepared.size() {
+                    return Err(ClientError::Transport(format!(
+                        "transfer acknowledgement offset {} past batch end {batch_end}",
+                        ack.next_offset
+                    )));
+                }
+                if acked.is_some_and(|previous| ack.next_offset < previous) {
+                    return Err(ClientError::Transport(
+                        "transfer acknowledgement regressed within one response".to_owned(),
+                    ));
+                }
+                acked = Some(ack.next_offset);
+            }
+            TransferRecord::Complete { trailer } => {
+                let manifest = &prepared.request().signed_manifest.manifest;
+                if !sent_trailer
+                    || trailer.transfer_id != prepared.transfer_id()
+                    || Some(trailer.size) != manifest.size
+                    || Some(&trailer.sha384) != manifest.sha384.as_ref()
+                {
+                    return Err(ClientError::Transport(
+                        "transfer completion does not match the signed manifest".to_owned(),
+                    ));
+                }
+                return Ok(UploadBatchOutcome::Complete(trailer));
+            }
+            TransferRecord::Abort {
+                transfer_id,
+                reason,
+            } => return Err(abort_error(&transfer_id, reason, prepared.transfer_id())),
+            TransferRecord::Error { error } => {
+                return Err(ClientError::Transport(format!(
+                    "transfer relay error: {error}"
+                )));
+            }
+            TransferRecord::Chunk { .. } => {
+                return Err(ClientError::Transport(
+                    "unexpected chunk record in upload response".to_owned(),
+                ));
+            }
+        }
+    }
+    acked.map(UploadBatchOutcome::Acked).ok_or_else(|| {
+        ClientError::Transport(
+            "transfer batch response ended without an acknowledgement".to_owned(),
+        )
+    })
+}
+
+/// Drive one prepared upload from the executor's initial
+/// acknowledged offset: stream windowed chunk batches
+/// through `send_batch`, each batch dual-signed with a
+/// fresh proof of possession over the batch object (the
+/// transfer ID in the route alone is never the authority
+/// to inject chunks), and follow the acknowledged offset
+/// until the executor confirms completion. A batch whose
+/// acknowledgement does not advance is an error rather
+/// than an infinite resend; re-running the upload with
+/// the same prepared request resumes from the executor's
+/// retained offset. `now` is called per batch so every
+/// proof is fresh however long the upload runs.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] on abort, relay
+/// error, malformed or truncated responses, offset
+/// violations, and no-progress acknowledgements;
+/// [`ClientError::Io`] when the source cannot be read;
+/// and [`ClientError::Invalid`] when the initial offset
+/// is past the signed size.
+pub fn drive_upload(
+    session: &Session,
+    jti: &str,
+    prepared: &PreparedUpload,
+    initial_offset: u64,
+    mut now: impl FnMut() -> i64,
+    mut send_batch: impl FnMut(
+        &[u8],
+        BatchResponseConsumer<'_>,
+    ) -> Result<UploadBatchOutcome, ClientError>,
+) -> Result<TransferTrailer, ClientError> {
+    if initial_offset > prepared.size() {
+        return Err(ClientError::Invalid);
+    }
+    let manifest = &prepared.request().signed_manifest.manifest;
+    let trailer = TransferTrailer {
+        transfer_id: prepared.transfer_id().to_owned(),
+        size: manifest.size.ok_or(ClientError::Invalid)?,
+        sha384: manifest.sha384.clone().ok_or(ClientError::Invalid)?,
+    };
+    let path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
+    let mut offset = initial_offset;
+    loop {
+        let chunks: Vec<TransferChunk> = prepared
+            .chunks_from(offset)?
+            .take(UPLOAD_BATCH_CHUNKS)
+            .collect::<Result<_, _>>()?;
+        let batch_end = match chunks.last() {
+            Some(last) => {
+                let len = last
+                    .data_bytes()
+                    .map_err(|_| ClientError::Transport("malformed local chunk".to_owned()))?
+                    .len();
+                last.offset + len as u64
+            }
+            None => offset,
+        };
+        let sent_trailer = batch_end == prepared.size();
+        let batch = UploadBatch {
+            chunks,
+            trailer: sent_trailer.then(|| trailer.clone()),
+        };
+        // Serialize through a JSON value so the proof body
+        // hash covers exactly the canonical re-serialization
+        // the coordinator verifies, as on the command route.
+        let batch_value = serde_json::to_value(&batch).map_err(|_| ClientError::Serialize)?;
+        let batch_bytes = serde_json::to_vec(&batch_value).map_err(|_| ClientError::Serialize)?;
+        let proof =
+            crate::build_proof(session, jti, &path, &batch_bytes, &manifest.purpose, now())?;
+        let envelope = serde_json::json!({ "proof": proof, "batch": batch_value });
+        let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
+        let mut consume = |reader: &mut dyn BufRead| {
+            consume_upload_batch(reader, prepared, batch_end, sent_trailer)
+        };
+        let outcome = send_batch(&envelope_bytes, &mut consume)?;
+        match outcome {
+            UploadBatchOutcome::Complete(trailer) => return Ok(trailer),
+            UploadBatchOutcome::Acked(next) => {
+                if next == offset {
+                    return Err(ClientError::Transport(format!(
+                        "transfer acknowledgement made no progress at offset {offset}; \
+                         re-run the upload to resume"
+                    )));
+                }
+                // Advance to the acknowledged offset, resend
+                // a partially acknowledged remainder, or
+                // restart from a regressed offset when the
+                // executor lost its retained temp file. A
+                // repeated regression reaches the
+                // no-progress error above instead of looping.
+                offset = next;
+            }
+        }
+    }
+}
+
+/// Receive one download response into the prepared
+/// receiver: chunk records append or dedup by byte
+/// offset, a gap fails naming the expected offset with
+/// the temp file retained for resume, an abort record
+/// deletes the temp file (resume is only for channel
+/// drops, never for an aborted transfer), and only a
+/// completion trailer whose size and whole-file SHA-384
+/// verify lands the file at the destination. End of body
+/// without a completion is a truncated transfer; the
+/// temp file is retained and re-preparing with the same
+/// transfer ID resumes from [`PreparedDownload::received`].
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] on abort, relay
+/// error, malformed, gap, or truncated records, and on
+/// receiver refusal (including hash mismatch, which
+/// deletes the temp file).
+pub fn receive_download(
+    prepared: &mut PreparedDownload,
+    reader: impl BufRead,
+) -> Result<PathBuf, ClientError> {
+    for record in transfer_records(reader) {
+        match record? {
+            TransferRecord::Chunk { chunk } => match prepared.write_chunk(&chunk) {
+                Ok(
+                    DownloadChunkOutcome::Accepted { .. } | DownloadChunkOutcome::Duplicate { .. },
+                ) => {}
+                Ok(DownloadChunkOutcome::Gap { expected_offset }) => {
+                    return Err(ClientError::Transport(format!(
+                        "download chunk gap: expected offset {expected_offset}, got {}; \
+                         temp file retained for resume",
+                        chunk.offset
+                    )));
+                }
+                Err(error) => {
+                    return Err(ClientError::Transport(format!(
+                        "download receive failed at offset {}: {error}",
+                        prepared.received()
+                    )));
+                }
+            },
+            TransferRecord::Complete { trailer } => {
+                return prepared.finish(&trailer).map_err(|error| {
+                    ClientError::Transport(format!(
+                        "download finish failed at offset {}: {error}",
+                        prepared.received()
+                    ))
+                });
+            }
+            TransferRecord::Abort {
+                transfer_id,
+                reason,
+            } => {
+                if transfer_id != prepared.transfer_id() {
+                    return Err(ClientError::Transport(
+                        "transfer abort names another transfer".to_owned(),
+                    ));
+                }
+                // An aborted transfer never resumes: delete
+                // the retained temp file like the executor
+                // receiver does on abort.
+                let _ = std::fs::remove_file(prepared.temp_path());
+                prepared.finished = true;
+                return Err(ClientError::Transport(format!(
+                    "transfer aborted: {}",
+                    abort_reason_name(reason)
+                )));
+            }
+            TransferRecord::Error { error } => {
+                return Err(ClientError::Transport(format!(
+                    "transfer relay error at offset {}: {error}; temp file retained for resume",
+                    prepared.received()
+                )));
+            }
+            TransferRecord::Ack { .. } => {
+                return Err(ClientError::Transport(
+                    "unexpected acknowledgement record in download response".to_owned(),
+                ));
+            }
+        }
+    }
+    Err(ClientError::Transport(format!(
+        "download ended without a completion record at offset {}; \
+         temp file retained for resume",
+        prepared.received()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1165,6 +1606,303 @@ mod tests {
         .unwrap();
         prepared.finish(&trailer(&prepared, b"")).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const TRANSPORT_NOW: i64 = 1_800_000_000;
+
+    fn ack_record(transfer_id: &str, next_offset: u64) -> String {
+        serde_json::json!({
+            "type": "ack",
+            "ack": { "transfer_id": transfer_id, "next_offset": next_offset },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn upload_start_consumes_initial_ack_and_refuses_abort() {
+        let source = temp_source(b"hello world");
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
+        let id = prepared.transfer_id().to_owned();
+
+        let body = ack_record(&id, 5);
+        assert_eq!(
+            consume_upload_start(std::io::Cursor::new(body), &prepared).unwrap(),
+            5
+        );
+        // Abort, truncation, wrong transfer, and past-end
+        // acknowledgements all fail before any chunk sends.
+        let abort = serde_json::json!({
+            "type": "abort", "transfer_id": id, "reason": "policy",
+        })
+        .to_string();
+        let err = consume_upload_start(std::io::Cursor::new(abort), &prepared).unwrap_err();
+        assert!(err.to_string().contains("aborted: policy"), "{err}");
+        assert!(consume_upload_start(std::io::Cursor::new(""), &prepared).is_err());
+        let wrong = ack_record("AAAAAAAAAAAAAAAAAAAAAA", 0);
+        assert!(consume_upload_start(std::io::Cursor::new(wrong), &prepared).is_err());
+        let past_end = ack_record(&id, prepared.size() + 1);
+        assert!(consume_upload_start(std::io::Cursor::new(past_end), &prepared).is_err());
+        std::fs::remove_file(&source).unwrap();
+    }
+
+    #[test]
+    fn drive_upload_streams_batches_with_verified_proofs() {
+        use musecutor_protocol::pop::{MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop};
+
+        // Past one batch window, so batching, per-batch
+        // proofs, and reassembly are all exercised.
+        let bytes: Vec<u8> = (0..UPLOAD_BATCH_CHUNKS * CHUNK_RAW_BYTES + 7)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let source = temp_source(&bytes);
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
+        let id = prepared.transfer_id().to_owned();
+
+        let mut received: Vec<u8> = Vec::new();
+        let mut batches = 0_usize;
+        let mut nonces = MemoryNonceStore::default();
+        let trailer = drive_upload(
+            &session,
+            "test-jti",
+            &prepared,
+            0,
+            || TRANSPORT_NOW,
+            |envelope, consume| {
+                batches += 1;
+                let envelope: serde_json::Value = serde_json::from_slice(envelope).unwrap();
+                // Every batch proof verifies over the batch
+                // object exactly as the coordinator would
+                // re-serialize it, bound to the chunks route.
+                let proof: musecutor_protocol::pop::ProofOfPossession =
+                    serde_json::from_value(envelope["proof"].clone()).unwrap();
+                assert_eq!(proof.payload.path, format!("/v1/transfers/{id}/chunks"));
+                verify_pop(
+                    &session.signing_key.verifying_key(),
+                    &proof,
+                    &serde_json::to_vec(&envelope["batch"]).unwrap(),
+                    TRANSPORT_NOW,
+                    MAX_PROOF_AGE_SECS,
+                    &mut nonces,
+                )
+                .unwrap();
+                let chunks: Vec<TransferChunk> =
+                    serde_json::from_value(envelope["batch"]["chunks"].clone()).unwrap();
+                assert!(chunks.len() <= UPLOAD_BATCH_CHUNKS);
+                for chunk in &chunks {
+                    assert_eq!(chunk.offset, received.len() as u64);
+                    received.extend_from_slice(&chunk.data_bytes().unwrap());
+                }
+                let response = if envelope["batch"]["trailer"].is_null() {
+                    ack_record(&id, received.len() as u64)
+                } else {
+                    let trailer: TransferTrailer =
+                        serde_json::from_value(envelope["batch"]["trailer"].clone()).unwrap();
+                    assert_eq!(trailer.size, bytes.len() as u64);
+                    format!(
+                        "{}\n{}",
+                        ack_record(&id, received.len() as u64),
+                        serde_json::json!({ "type": "complete", "trailer": trailer }),
+                    )
+                };
+                consume(&mut std::io::Cursor::new(response))
+            },
+        )
+        .unwrap();
+        assert_eq!(batches, 2);
+        assert_eq!(received, bytes);
+        assert_eq!(trailer.size, bytes.len() as u64);
+        assert_eq!(
+            trailer.sha384,
+            Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes))
+        );
+        std::fs::remove_file(&source).unwrap();
+    }
+
+    #[test]
+    fn drive_upload_resumes_partial_ack_and_refuses_no_progress() {
+        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 100)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let source = temp_source(&bytes);
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
+        let id = prepared.transfer_id().to_owned();
+
+        // Resume from a retained offset; the first batch is
+        // acknowledged only partially, so the remainder is
+        // resent from the acknowledged offset before the
+        // trailer batch completes.
+        let mut sent_offsets: Vec<u64> = Vec::new();
+        let mut calls = 0_usize;
+        let trailer = drive_upload(
+            &session,
+            "test-jti",
+            &prepared,
+            CHUNK_RAW_BYTES as u64,
+            || TRANSPORT_NOW,
+            |envelope, consume| {
+                calls += 1;
+                let envelope: serde_json::Value = serde_json::from_slice(envelope).unwrap();
+                let chunks: Vec<TransferChunk> =
+                    serde_json::from_value(envelope["batch"]["chunks"].clone()).unwrap();
+                sent_offsets.push(chunks.first().map_or(bytes.len() as u64, |c| c.offset));
+                let response = if calls == 1 {
+                    ack_record(&id, CHUNK_RAW_BYTES as u64 + 40)
+                } else {
+                    let trailer: TransferTrailer =
+                        serde_json::from_value(envelope["batch"]["trailer"].clone()).unwrap();
+                    serde_json::json!({ "type": "complete", "trailer": trailer }).to_string()
+                };
+                consume(&mut std::io::Cursor::new(response))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sent_offsets,
+            [CHUNK_RAW_BYTES as u64, CHUNK_RAW_BYTES as u64 + 40]
+        );
+        assert_eq!(trailer.size, bytes.len() as u64);
+
+        // An acknowledgement that does not advance errors
+        // instead of resending forever, and an abort record
+        // surfaces its reason.
+        let err = drive_upload(
+            &session,
+            "test-jti",
+            &prepared,
+            0,
+            || TRANSPORT_NOW,
+            |_envelope, consume| consume(&mut std::io::Cursor::new(ack_record(&id, 0))),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no progress"), "{err}");
+        let abort = serde_json::json!({
+            "type": "abort", "transfer_id": id, "reason": "hash_mismatch",
+        })
+        .to_string();
+        let err = drive_upload(
+            &session,
+            "test-jti",
+            &prepared,
+            0,
+            || TRANSPORT_NOW,
+            |_envelope, consume| consume(&mut std::io::Cursor::new(abort.clone())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("aborted: hash_mismatch"), "{err}");
+        std::fs::remove_file(&source).unwrap();
+    }
+
+    fn chunk_record(prepared: &PreparedDownload, offset: u64, data: &[u8]) -> String {
+        serde_json::json!({
+            "type": "chunk",
+            "chunk": TransferChunk::new(prepared.transfer_id().to_owned(), offset, data),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn receive_download_streams_dedups_and_lands() {
+        let dir = temp_dir();
+        let destination = dir.join("report.bin");
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 9)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let body = [
+            chunk_record(&prepared, 0, &bytes[..CHUNK_RAW_BYTES]),
+            // Exact resend dedups instead of appending twice.
+            chunk_record(&prepared, 0, &bytes[..CHUNK_RAW_BYTES]),
+            chunk_record(&prepared, CHUNK_RAW_BYTES as u64, &bytes[CHUNK_RAW_BYTES..]),
+            serde_json::json!({
+                "type": "complete",
+                "trailer": trailer(&prepared, &bytes),
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let landed = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap();
+        assert_eq!(landed, destination);
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn receive_download_gap_and_truncation_retain_abort_deletes() {
+        let dir = temp_dir();
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+
+        // Gap: nothing lands, temp retained for resume.
+        let destination = dir.join("gap.bin");
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        let temp_path = prepared.temp_path().to_path_buf();
+        let body = chunk_record(&prepared, 5, b"world");
+        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
+        assert!(err.to_string().contains("expected offset 0"), "{err}");
+        assert!(temp_path.exists());
+        assert!(!destination.exists());
+        drop(prepared);
+        std::fs::remove_file(&temp_path).unwrap();
+
+        // Truncation after a chunk: temp retained with the
+        // received offset for resume.
+        let destination = dir.join("truncated.bin");
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        let temp_path = prepared.temp_path().to_path_buf();
+        let body = chunk_record(&prepared, 0, b"hello");
+        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
+        assert!(err.to_string().contains("offset 5"), "{err}");
+        assert_eq!(prepared.received(), 5);
+        assert!(temp_path.exists());
+        drop(prepared);
+        std::fs::remove_file(&temp_path).unwrap();
+
+        // Abort: temp deleted, resume is never offered for
+        // an aborted transfer.
+        let destination = dir.join("aborted.bin");
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        let temp_path = prepared.temp_path().to_path_buf();
+        let body = [
+            chunk_record(&prepared, 0, b"hello"),
+            serde_json::json!({
+                "type": "abort",
+                "transfer_id": prepared.transfer_id(),
+                "reason": "changed_while_reading",
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
+        assert!(
+            err.to_string().contains("aborted: changed_while_reading"),
+            "{err}"
+        );
+        assert!(!temp_path.exists());
+        assert!(!destination.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

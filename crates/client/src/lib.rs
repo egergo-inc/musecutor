@@ -450,6 +450,35 @@ pub fn build_command_proof(
     .map_err(|_| ClientError::Invalid)
 }
 
+/// Build a dual-signed proof of possession for one POST
+/// route and exact body, bound to the approved `jti`.
+/// The transfer chunk-batch transport signs each batch
+/// this way; the manifest purpose travels inside it.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] on RNG or validation failure.
+pub(crate) fn build_proof(
+    session: &Session,
+    jti: &str,
+    path: &str,
+    body: &[u8],
+    purpose: &str,
+    now: i64,
+) -> Result<ProofOfPossession, ClientError> {
+    sign_pop(
+        &session.signing_key,
+        jti,
+        "POST",
+        path,
+        body,
+        now,
+        &nonce()?,
+        purpose,
+    )
+    .map_err(|_| ClientError::Invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use musecutor_protocol::pop::{MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop};
@@ -1504,10 +1533,28 @@ impl Transport {
         consume: impl FnOnce(&mut dyn std::io::BufRead) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
         let body = command_request_body(session, token, jti, command, purpose, now, elevate)?;
-        let url = format!("{}/v1/commands", self.base_url.trim_end_matches('/'));
+        let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
+        self.post_ndjson("/v1/commands", &body, consume)
+    }
+
+    /// POST a JSON body and stream the NDJSON response
+    /// into `consume` line by line as it arrives, never
+    /// buffering the whole body. No bearer token travels
+    /// on these routes; the capability token and proofs
+    /// inside the body are the authority. Non-success
+    /// status is an error carrying the status and the
+    /// response body, as in `post_json`.
+    fn post_ndjson<T>(
+        &self,
+        path: &str,
+        body: &[u8],
+        consume: impl FnOnce(&mut dyn std::io::BufRead) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let mut response = Self::agent()?
             .post(&url)
-            .send_json(body)
+            .header("Content-Type", "application/json")
+            .send(body)
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
@@ -1522,6 +1569,77 @@ impl Transport {
         let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
         consume(&mut reader)
     }
+
+    /// Download one prepared file over
+    /// `POST /v1/transfers` (#58): the signed request and
+    /// the receiver's resume offset go up, NDJSON chunk
+    /// records stream back into the receiver, and only a
+    /// verified completion trailer lands the file. On
+    /// failure the temp file is retained for resume
+    /// except on abort or hash mismatch, which delete it;
+    /// see [`transfer::receive_download`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Transport`] with the HTTP
+    /// status, abort reason, or offset state on failure.
+    pub fn transfer_download(
+        &self,
+        prepared: &mut transfer::PreparedDownload,
+    ) -> Result<std::path::PathBuf, ClientError> {
+        let body = transfer::transfer_start_body(prepared.request(), prepared.received());
+        let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
+        self.post_ndjson("/v1/transfers", &body, |reader| {
+            transfer::receive_download(prepared, reader)
+        })
+    }
+
+    /// Upload one prepared file (#58): start at
+    /// `POST /v1/transfers` for the executor's initial
+    /// acknowledged offset, then stream windowed
+    /// proof-signed chunk batches to
+    /// `POST /v1/transfers/{transfer_id}/chunks` following
+    /// the acknowledged offset until the executor confirms
+    /// the landed size and SHA-384. Each batch proof is
+    /// signed fresh from the system clock, bound to `jti`,
+    /// so a long upload never presents a stale proof.
+    /// Re-running with the same prepared upload resumes
+    /// from the executor's retained offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Transport`] with the HTTP
+    /// status, abort reason, or offset state on failure.
+    pub fn transfer_upload(
+        &self,
+        session: &Session,
+        jti: &str,
+        prepared: &transfer::PreparedUpload,
+    ) -> Result<musecutor_protocol::transfer::TransferTrailer, ClientError> {
+        let body = transfer::transfer_start_body(prepared.request(), 0);
+        let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
+        let initial_offset = self.post_ndjson("/v1/transfers", &body, |reader| {
+            transfer::consume_upload_start(reader, prepared)
+        })?;
+        let chunks_path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
+        transfer::drive_upload(
+            session,
+            jti,
+            prepared,
+            initial_offset,
+            system_now_secs,
+            |envelope, consume| self.post_ndjson(&chunks_path, envelope, consume),
+        )
+    }
+}
+
+/// Current Unix time in seconds for fresh batch proofs;
+/// a clock before the epoch reads as 0 and the proof
+/// freshness check refuses it loudly at the verifier.
+fn system_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Split file bytes into channel file chunks for upload. Chunk
