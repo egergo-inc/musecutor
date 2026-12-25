@@ -302,6 +302,7 @@
   - Server config takes the master-token hash as exactly 96 hex digits; malformed hash config fails startup
   - Master-token comparison hashes the presented token, then compares the two 48-byte digests with `subtle` 2.6.1 `ConstantTimeEq`, pinned exactly with default features disabled
   - Master-token tests verify the correct token is accepted, wrong, near-miss, empty, and whitespace-padded tokens are rejected, and malformed hash-hex config is rejected
+  - Session-request create validates the client-chosen request identifier before storage (#417): `valid_request_id` in server `lib.rs` accepts only 1 to 64 (`MAX_REQUEST_ID_LEN`) unpadded-base64url-alphabet characters, the same alphabet enforced for transfer identifiers, and refuses empty, path-like, dotted, percent-encoded, whitespace/control, non-ASCII, and overlong identifiers as `Malformed`; the identifier is a URL path segment in the poll route, approval link, and UI form actions, and tests verify refused identifiers store nothing while the 22-character client shape and the 64-character boundary create
   - `crates/executor` is package `musecutor-executor`
   - `musecutor-executor` is a library crate plus binaries for per-host execution
   - Executor binaries are `musecutor-executor`, `musecutor-channel-keygen`, and `musecutor-root-helper`

@@ -30,6 +30,11 @@ pub const SUDO_MAX_TTL_SECS: i64 = 30 * 60;
 pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
 /// Minimum interval between accepted create attempts.
 pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
+/// Maximum session-request identifier length in characters. The
+/// client generates 22 characters (16 random bytes, unpadded
+/// base64url); the cap leaves headroom without letting a
+/// master-token holder store an arbitrarily long identifier.
+pub const MAX_REQUEST_ID_LEN: usize = 64;
 /// Maximum proof-of-possession age for session requests; the
 /// protocol-wide freshness window, same at every verifier.
 pub const POP_MAX_AGE_SECS: i64 = MAX_PROOF_AGE_SECS;
@@ -677,8 +682,10 @@ impl Store {
         self.expire_pending(now)?;
 
         let body = &request.body;
-        if body.request_id.is_empty()
-            || !config.allowed_machines.contains(&body.machine)
+        if !valid_request_id(&body.request_id) {
+            return Err(ServerError::Malformed);
+        }
+        if !config.allowed_machines.contains(&body.machine)
             || !config.allowed_users.contains(&body.user)
         {
             return Err(ServerError::Policy);
@@ -1298,6 +1305,24 @@ impl Store {
     }
 }
 
+/// A session-request identifier is one URL path segment: it
+/// appears in the poll route, the approval link sent to the
+/// approver, and the approval UI form actions. Only the
+/// unpadded-base64url alphabet the client generates is
+/// accepted, bounded by [`MAX_REQUEST_ID_LEN`], so a
+/// master-token holder cannot store a pending request whose
+/// approval link path is forged (`../`, `?`, `#`) or which
+/// the UI cannot address to approve or deny (`/`, whitespace,
+/// control characters). The same alphabet is enforced for
+/// transfer identifiers, which name retained temp files.
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= MAX_REQUEST_ID_LEN
+        && request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 fn decode_key<const N: usize>(text: &str) -> Result<[u8; N], ServerError> {
     Base64UrlUnpadded::decode_vec(text)
         .map_err(|_| ServerError::Malformed)?
@@ -1661,6 +1686,99 @@ pub(crate) mod tests {
                 .is_ok()
         );
         assert!(store.deny_request("req-1", NOW + 120).unwrap());
+    }
+
+    fn request_with_id(request_id: &str) -> SessionRequest {
+        let mut req = request(false, None);
+        req.body.request_id = request_id.to_owned();
+        let body_json = serde_json::to_vec(&req.body).unwrap();
+        req.proof = sign_pop(
+            &session(),
+            request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW,
+            &[7; 16],
+            &req.body.purpose,
+        )
+        .unwrap();
+        req
+    }
+
+    #[test]
+    fn path_like_request_ids_are_rejected_before_storage() {
+        // The identifier is a URL path segment in the poll
+        // route, the approver's approval link, and the UI form
+        // actions. A master-token holder must not be able to
+        // store a pending request with a forged approval-link
+        // path or one the UI cannot address to deny.
+        let overlong = "a".repeat(MAX_REQUEST_ID_LEN + 1);
+        for request_id in [
+            "a/b",
+            "../sessions",
+            "a?b",
+            "a#b",
+            "a b",
+            "a\nb",
+            "a.b",
+            "a%2fb",
+            "\u{e9}",
+            overlong.as_str(),
+        ] {
+            let mut store = Store::in_memory().unwrap();
+            assert_eq!(
+                store.create_request(
+                    &config(),
+                    TOKEN,
+                    &request_with_id(request_id),
+                    None,
+                    None,
+                    NOW
+                ),
+                Err(ServerError::Malformed),
+                "request_id {request_id:?} must be refused"
+            );
+            assert!(
+                store.list_pending(NOW).unwrap().is_empty(),
+                "request_id {request_id:?} must not be stored"
+            );
+        }
+        // Empty identifier: refused at intake before the proof
+        // is even checked (signing an empty-jti proof is itself
+        // refused, so mutate a signed request).
+        let mut store = Store::in_memory().unwrap();
+        let mut req = request(false, None);
+        req.body.request_id = String::new();
+        assert_eq!(
+            store.create_request(&config(), TOKEN, &req, None, None, NOW),
+            Err(ServerError::Malformed)
+        );
+        assert!(
+            store.list_pending(NOW).unwrap().is_empty(),
+            "empty request_id must not be stored"
+        );
+        // The client shape (22-char unpadded base64url) and the
+        // length cap boundary still create.
+        for request_id in [
+            "Ab3-_xY9kLmNoPqRsTuVw",
+            "a".repeat(MAX_REQUEST_ID_LEN).as_str(),
+        ] {
+            let mut store = Store::in_memory().unwrap();
+            assert!(
+                store
+                    .create_request(
+                        &config(),
+                        TOKEN,
+                        &request_with_id(request_id),
+                        None,
+                        None,
+                        NOW
+                    )
+                    .is_ok(),
+                "request_id {request_id:?} must be accepted"
+            );
+        }
     }
 
     #[test]
