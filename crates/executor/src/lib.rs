@@ -9,6 +9,7 @@ pub mod backoff;
 pub mod dial_out;
 pub mod helper_client;
 pub mod helper_loop;
+pub mod helper_stream;
 pub mod network_watch;
 pub mod result_buffer;
 pub mod stream_exec;
@@ -658,6 +659,75 @@ pub async fn handle_command_streaming(
         eprintln!("audit completion append failed; start entry remains the record");
     }
     Ok((stream_final, prepared.audit_report()))
+}
+
+/// Handle one forwarded command with synchronous streaming
+/// output to the executor connection (#68): the root helper's
+/// counterpart of [`handle_command_streaming`], sharing the
+/// same verification, local policy, execution-identity, and
+/// audit-before-execution preparation, then running the
+/// runtime-free `poll(2)` streaming core, which writes
+/// offset-tagged chunk reply frames to `peer` as output is
+/// produced and cancels the command when the connection
+/// closes. After execution a completion record with the
+/// final frame's byte counts and output hashes plus the
+/// recorded output content prefix (#297) is appended to the
+/// same audit log, including for a cancelled command whose
+/// connection is gone; its failure is logged but does not
+/// discard the outcome, since the command already ran under
+/// the start entry. The caller sends the `stream_final`
+/// reply unless the outcome reports the peer gone.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError`] on verification, policy, audit,
+/// or command-spec failure. Nothing executes and no chunk is
+/// written on error.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_command_streaming_sync(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    audit_path: &std::path::Path,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    nonces: &mut dyn NonceStore,
+    peer: &std::os::unix::net::UnixStream,
+    stall_timeout: std::time::Duration,
+) -> Result<
+    (
+        helper_stream::StreamedExecution,
+        musecutor_protocol::channel::AuditReport,
+    ),
+    ExecutorError,
+> {
+    let prepared = prepare_command(policy, issuer, request, now, nonces)?;
+    append_audit(audit_path, &prepared.entry)?;
+    let outcome = helper_stream::execute_streaming_sync(&prepared.spec, peer, stall_timeout)?;
+    let completed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(prepared.entry.at, |d| {
+            i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
+        });
+    if append_audit_completion(
+        audit_path,
+        &prepared.completion_entry(
+            completed_at,
+            outcome.stream_final.exit_code,
+            outcome.stream_final.timed_out,
+            outcome.stream_final.cancelled,
+            outcome.stream_final.stdout_bytes,
+            outcome.stream_final.stderr_bytes,
+            outcome.stream_final.stdout_sha384_hex.clone(),
+            outcome.stream_final.stderr_sha384_hex.clone(),
+            &outcome.recorded_stdout,
+            &outcome.recorded_stderr,
+        ),
+    )
+    .is_err()
+    {
+        eprintln!("audit completion append failed; start entry remains the record");
+    }
+    Ok((outcome, prepared.audit_report()))
 }
 
 /// A transfer that passed verification and local policy, with
@@ -1665,6 +1735,92 @@ mod tests {
     }
 
     #[test]
+    fn sync_streaming_handler_verifies_audits_and_streams() {
+        use std::io::{BufRead, BufReader};
+
+        use musecutor_protocol::helper::HelperReply;
+        use musecutor_protocol::stream::OutputStream;
+
+        // The root helper's synchronous handler: same
+        // verification and audit rules as the tokio handler,
+        // chunk replies written to the executor connection.
+        let (me, request) = streaming_request();
+        let mut instance = policy(false);
+        instance.user = Some(me);
+        let audit_path = std::env::temp_dir().join(format!(
+            "musecutor-sync-streaming-handler-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let (helper_end, executor_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            for line in BufReader::new(executor_end).lines() {
+                let HelperReply::StreamChunk { chunk } =
+                    serde_json::from_str(&line.unwrap()).unwrap()
+                else {
+                    panic!("expected stream_chunk reply");
+                };
+                match chunk.stream {
+                    OutputStream::Stdout => stdout.extend(chunk.data_bytes().unwrap()),
+                    OutputStream::Stderr => stderr.extend(chunk.data_bytes().unwrap()),
+                }
+            }
+            (stdout, stderr)
+        });
+        let mut nonces = MemoryNonceStore::default();
+        let (outcome, audit) = handle_command_streaming_sync(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut nonces,
+            &helper_end,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        drop(helper_end);
+        let (stdout, stderr) = reader.join().unwrap();
+        assert_eq!(stdout, b"out");
+        assert_eq!(stderr, b"err");
+        assert!(!outcome.peer_gone);
+        assert_eq!(outcome.stream_final.exit_code, Some(0));
+        assert_eq!(outcome.stream_final.stdout_bytes, 3);
+        assert_eq!(outcome.stream_final.stderr_bytes, 3);
+        assert_eq!(audit.purpose, "Stream a greeting.");
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        assert!(lines[0].contains("Stream a greeting."), "{logged}");
+        let completion: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(completion["event"], "completion");
+        assert_eq!(completion["exit_code"], 0);
+        assert_eq!(completion["cancelled"], false);
+        assert_eq!(completion["stdout_bytes"], 3);
+        assert_eq!(completion["stderr_bytes"], 3);
+
+        // A replayed proof is refused and writes no chunk.
+        let (helper_end, executor_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let replay = handle_command_streaming_sync(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut nonces,
+            &helper_end,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(replay.unwrap_err(), ExecutorError::Unauthorized);
+        drop(helper_end);
+        let mut lines = BufReader::new(executor_end).lines();
+        assert!(lines.next().is_none());
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[test]
     fn recorded_output_is_binary_safe_and_capped() {
         use base64ct::{Base64UrlUnpadded, Encoding};
         let (encoded, truncated) = recorded_output(&[0xff, 0xfe, 0x00, b'a']);
@@ -2011,7 +2167,7 @@ pub fn validate_execution_identity(
 /// Kill the child's whole process group on timeout, so
 /// grandchildren do not survive the command. Children are
 /// spawned as process-group leaders (`process_group(0)`).
-fn kill_process_group(child: &mut std::process::Child) {
+pub(crate) fn kill_process_group(child: &mut std::process::Child) {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap_or(i32::MAX));
     let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
     let _ = child.kill();
@@ -2063,7 +2219,7 @@ fn drain<R: std::io::Read>(
 
 /// Validate `spec` and spawn it as a process-group leader with
 /// piped stdout/stderr, cleared environment, and null stdin.
-fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, ExecutorError> {
+pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, ExecutorError> {
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
 

@@ -50,13 +50,24 @@ impl HelperForwardError {
 fn send_execute(
     socket_path: &std::path::Path,
     request: &CommandRequest,
+    streaming: bool,
 ) -> Result<BufReader<UnixStream>, HelperForwardError> {
     let mut stream =
         UnixStream::connect(socket_path).map_err(|_| HelperForwardError::Unavailable)?;
-    let json = serde_json::to_string(&HelperRequest::Execute {
-        request: Box::new(request.clone()),
-    })
-    .map_err(|_| HelperForwardError::Unavailable)?;
+    // The request names the reply shape: captured `done` for
+    // the current dial-out path, chunk/final replies for the
+    // streaming consumer, until the captured path is deleted.
+    let helper_request = if streaming {
+        HelperRequest::ExecuteStreaming {
+            request: Box::new(request.clone()),
+        }
+    } else {
+        HelperRequest::Execute {
+            request: Box::new(request.clone()),
+        }
+    };
+    let json =
+        serde_json::to_string(&helper_request).map_err(|_| HelperForwardError::Unavailable)?;
     writeln!(stream, "{json}").map_err(|_| HelperForwardError::Unavailable)?;
     Ok(BufReader::new(stream))
 }
@@ -72,7 +83,7 @@ pub fn forward_elevated(
     socket_path: &std::path::Path,
     request: &CommandRequest,
 ) -> Result<(CommandResponse, AuditReport), HelperForwardError> {
-    let mut reader = send_execute(socket_path, request)?;
+    let mut reader = send_execute(socket_path, request, false)?;
     let mut line = String::new();
     reader
         .read_line(&mut line)
@@ -94,9 +105,9 @@ pub fn forward_elevated(
 /// so a helper that loses output mid-stream fails closed
 /// instead of presenting truncated output as complete.
 ///
-/// The helper does not emit streaming replies yet; this is
-/// the executor half of elevated streaming, wired into
-/// dial-out dispatch once the helper streams.
+/// The helper streams chunk replies for this request;
+/// dial-out dispatch does not call this yet, so elevated
+/// commands there still run captured.
 ///
 /// # Errors
 ///
@@ -110,7 +121,7 @@ pub fn forward_elevated_streaming(
     request: &CommandRequest,
     on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
 ) -> Result<(StreamFinal, AuditReport), HelperForwardError> {
-    let reader = send_execute(socket_path, request)?;
+    let reader = send_execute(socket_path, request, true)?;
     read_streaming_replies(reader, on_chunk)
 }
 

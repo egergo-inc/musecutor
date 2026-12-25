@@ -20,9 +20,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use musecutor_executor::helper_loop::{HelperLoop, HelperLoopConfig};
-use musecutor_executor::{Policy, handle_command, issuer_verifying_key};
+use musecutor_executor::helper_loop::{HelperConnection, HelperLoop, HelperLoopConfig};
+use musecutor_executor::{
+    Policy, handle_command, handle_command_streaming_sync, issuer_verifying_key,
+};
 use musecutor_protocol::helper::{HelperReply, HelperRequest};
+use musecutor_protocol::jws::IssuerVerifyingKey;
 use musecutor_protocol::pop::MemoryNonceStore;
 
 fn now() -> i64 {
@@ -70,6 +73,65 @@ struct Args {
     /// helper runs as root.
     #[arg(long, env = "MUSECUTOR_HELPER_SOCKET_GROUP")]
     helper_socket_group: Option<String>,
+}
+
+/// Answer one helper request on its connection: ping,
+/// captured execution, or streaming execution whose chunk
+/// replies go out as output is produced (closing the
+/// connection cancels the command) followed by one final
+/// reply unless the connection is already gone. Rejection
+/// reasons stay coarse.
+fn handle_request(
+    policy: &Policy,
+    issuer: &IssuerVerifyingKey,
+    audit_log: &std::path::Path,
+    nonces: &mut MemoryNonceStore,
+    request: HelperRequest,
+    connection: &mut HelperConnection,
+) {
+    match request {
+        HelperRequest::Ping => {
+            connection.send(&HelperReply::Pong);
+        }
+        HelperRequest::Execute { request } => {
+            match handle_command(policy, issuer, audit_log, &request, now(), nonces) {
+                Ok((response, audit)) => {
+                    connection.send(&HelperReply::Done { response, audit });
+                }
+                Err(_) => {
+                    connection.send(&HelperReply::Rejected {
+                        reason: "rejected".to_owned(),
+                    });
+                }
+            }
+        }
+        HelperRequest::ExecuteStreaming { request } => {
+            match handle_command_streaming_sync(
+                policy,
+                issuer,
+                audit_log,
+                &request,
+                now(),
+                nonces,
+                connection.peer(),
+                connection.reply_timeout(),
+            ) {
+                Ok((outcome, audit)) => {
+                    if !outcome.peer_gone {
+                        connection.send(&HelperReply::StreamFinal {
+                            stream_final: outcome.stream_final,
+                            audit,
+                        });
+                    }
+                }
+                Err(_) => {
+                    connection.send(&HelperReply::Rejected {
+                        reason: "rejected".to_owned(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -136,24 +198,20 @@ fn main() -> ExitCode {
     // Synchronous poll(2) loop, no runtime (#223): pending
     // clients are read without blocking each other, completed
     // requests execute sequentially.
-    let Ok(mut helper) =
-        HelperLoop::new(
-            listener,
-            HelperLoopConfig::default(),
-            |request| match request {
-                HelperRequest::Ping => HelperReply::Pong,
-                HelperRequest::Execute { request } => {
-                    match handle_command(&policy, &issuer, &audit_log, &request, now(), &mut nonces)
-                    {
-                        Ok((response, audit)) => HelperReply::Done { response, audit },
-                        Err(_) => HelperReply::Rejected {
-                            reason: "rejected".to_owned(),
-                        },
-                    }
-                }
-            },
-        )
-    else {
+    let Ok(mut helper) = HelperLoop::new(
+        listener,
+        HelperLoopConfig::default(),
+        |request, connection| {
+            handle_request(
+                &policy,
+                &issuer,
+                &audit_log,
+                &mut nonces,
+                request,
+                connection,
+            );
+        },
+    ) else {
         eprintln!("cannot set helper socket nonblocking");
         return ExitCode::FAILURE;
     };

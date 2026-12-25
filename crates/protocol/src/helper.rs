@@ -9,7 +9,10 @@
 //! (#68) answers zero or more chunk replies in offset order
 //! per stream, then exactly one stream-final reply. Closing
 //! the connection before the final reply is the executor's
-//! cancellation signal to the helper.
+//! cancellation signal to the helper. The request names the
+//! reply shape explicitly so a captured consumer and a
+//! streaming consumer can coexist until the captured path is
+//! deleted (#68 remainder).
 
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +23,19 @@ use crate::stream::{StreamChunk, StreamFinal};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperRequest {
-    /// Execute one elevated command.
+    /// Execute one elevated command, answering one captured
+    /// `done` reply. Stays until dial-out consumes the
+    /// streaming replies and the captured path is deleted.
     Execute {
+        /// The forwarded command, verified again by the helper.
+        request: Box<CommandRequest>,
+    },
+    /// Execute one elevated command streaming its output:
+    /// zero or more `stream_chunk` replies as output is
+    /// produced, then exactly one `stream_final` reply.
+    /// Closing the connection before the final reply cancels
+    /// the command.
+    ExecuteStreaming {
         /// The forwarded command, verified again by the helper.
         request: Box<CommandRequest>,
     },
@@ -80,6 +94,19 @@ mod tests {
             HelperRequest::Ping
         ));
         assert!(serde_json::from_str::<HelperRequest>(r#"{"type":"nope"}"#).is_err());
+        // The streaming request is its own type tag, so a
+        // helper that does not know it refuses rather than
+        // answering captured replies to a streaming consumer.
+        let streaming = serde_json::from_str::<HelperRequest>(
+            r#"{"type":"execute_streaming","request":{"token":"t","session_ed25519_public_key":"AA","session_ml_dsa_65_public_key":"AA","proof":{"payload":{"jti":"j","method":"POST","path":"/v1/commands","body_sha384":"AA","iat":0,"nonce":"AA","purpose":"p","elevate":true},"ed25519_signature":"AA","ml_dsa_65_signature":"AA"},"command":{"argv":["true"]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(streaming, HelperRequest::ExecuteStreaming { .. }));
+        assert!(
+            serde_json::to_string(&streaming)
+                .unwrap()
+                .contains(r#""type":"execute_streaming""#)
+        );
         let json = serde_json::to_string(&HelperReply::Pong).unwrap();
         assert!(matches!(
             serde_json::from_str::<HelperReply>(&json).unwrap(),

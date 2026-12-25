@@ -8,7 +8,10 @@
 //! other clients' requests from being read, and every pending
 //! request is bounded in count, size, and time. Execution
 //! itself remains sequential: at most one elevated command
-//! runs at a time.
+//! runs at a time. The handler answers on the connection
+//! itself, so a streaming execution writes chunk replies as
+//! output is produced instead of returning one reply at the
+//! end (#68).
 
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -54,6 +57,67 @@ enum Completed {
     Oversized,
 }
 
+/// One accepted executor connection, handed to the handler
+/// to answer on. Replies are written with `poll(2)` on the
+/// nonblocking socket: a reply that makes no write progress
+/// for the configured reply timeout is abandoned instead of
+/// holding the sequential helper, and the handler can also
+/// stream chunk replies through the raw peer (see
+/// `helper_stream`) under the same stall bound.
+pub struct HelperConnection {
+    stream: UnixStream,
+    reply_timeout: Duration,
+}
+
+impl HelperConnection {
+    /// The executor connection, for streaming execution that
+    /// polls it together with the command pipes.
+    #[must_use]
+    pub fn peer(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    /// How long a reply write may make no progress before
+    /// the connection is abandoned.
+    #[must_use]
+    pub fn reply_timeout(&self) -> Duration {
+        self.reply_timeout
+    }
+
+    /// Write one reply line. Returns false when the peer is
+    /// gone or the write stalls past the reply timeout; the
+    /// caller then sends nothing further on this connection.
+    pub fn send(&mut self, reply: &HelperReply) -> bool {
+        let Ok(mut bytes) = serde_json::to_vec(reply) else {
+            return false;
+        };
+        bytes.push(b'\n');
+        let mut written = 0;
+        let mut last_progress = Instant::now();
+        while written < bytes.len() {
+            match self.stream.write(&bytes[written..]) {
+                Ok(count) if count > 0 => {
+                    written += count;
+                    last_progress = Instant::now();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last_progress.elapsed() > self.reply_timeout {
+                        return false;
+                    }
+                    let mut poll_fds = [PollFd::new(self.stream.as_fd(), PollFlags::POLLOUT)];
+                    match poll(&mut poll_fds, PollTimeout::from(10_u16)) {
+                        Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                        Err(_) => return false,
+                    }
+                }
+                Ok(_) | Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
 /// Synchronous poll loop over the helper listener and clients.
 pub struct HelperLoop<F> {
     listener: UnixListener,
@@ -64,7 +128,7 @@ pub struct HelperLoop<F> {
 
 impl<F> HelperLoop<F>
 where
-    F: FnMut(HelperRequest) -> HelperReply,
+    F: FnMut(HelperRequest, &mut HelperConnection),
 {
     /// Take over `listener`, switching it to nonblocking.
     ///
@@ -233,27 +297,25 @@ where
         ReadOutcome::Incomplete
     }
 
-    fn reply(&mut self, mut stream: UnixStream, completed: Completed) {
-        let reply = match completed {
-            Completed::Oversized => HelperReply::Rejected {
-                reason: "oversized".to_owned(),
-            },
-            Completed::Line(line) => match serde_json::from_slice::<HelperRequest>(&line) {
-                Ok(request) => (self.handler)(request),
-                Err(_) => HelperReply::Rejected {
-                    reason: "malformed".to_owned(),
-                },
-            },
+    fn reply(&mut self, stream: UnixStream, completed: Completed) {
+        let mut connection = HelperConnection {
+            stream,
+            reply_timeout: self.config.reply_timeout,
         };
-        // Replies can carry captured output far beyond the socket
-        // buffer; write blocking with a timeout rather than
-        // growing a per-client output queue in the helper.
-        if stream.set_nonblocking(false).is_err() {
-            return;
-        }
-        let _ = stream.set_write_timeout(Some(self.config.reply_timeout));
-        if let Ok(json) = serde_json::to_string(&reply) {
-            let _ = writeln!(stream, "{json}");
+        match completed {
+            Completed::Oversized => {
+                connection.send(&HelperReply::Rejected {
+                    reason: "oversized".to_owned(),
+                });
+            }
+            Completed::Line(line) => match serde_json::from_slice::<HelperRequest>(&line) {
+                Ok(request) => (self.handler)(request, &mut connection),
+                Err(_) => {
+                    connection.send(&HelperReply::Rejected {
+                        reason: "malformed".to_owned(),
+                    });
+                }
+            },
         }
     }
 }
@@ -294,13 +356,18 @@ mod tests {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         std::thread::spawn(move || {
-            let mut helper = HelperLoop::new(listener, config(), |request| match request {
-                HelperRequest::Ping => HelperReply::Pong,
-                HelperRequest::Execute { .. } => HelperReply::Rejected {
-                    reason: "rejected".to_owned(),
-                },
-            })
-            .unwrap();
+            let mut helper =
+                HelperLoop::new(listener, config(), |request, connection| match request {
+                    HelperRequest::Ping => {
+                        connection.send(&HelperReply::Pong);
+                    }
+                    HelperRequest::Execute { .. } | HelperRequest::ExecuteStreaming { .. } => {
+                        connection.send(&HelperReply::Rejected {
+                            reason: "rejected".to_owned(),
+                        });
+                    }
+                })
+                .unwrap();
             while !thread_stop.load(Ordering::Relaxed) {
                 helper.step(Duration::from_millis(10)).unwrap();
             }
@@ -345,6 +412,81 @@ mod tests {
         let (path, stop) = serve("oversized");
         let reply = round_trip(&path, &"x".repeat(200));
         assert!(reply.contains("oversized"), "{reply}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn handler_streams_multiple_replies_on_one_connection() {
+        use musecutor_protocol::channel::AuditReport;
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-helper-loop-{}-streaming.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut config = config();
+            config.max_request_bytes = 4096;
+            let mut helper =
+                HelperLoop::new(listener, config, |request, connection| match request {
+                    HelperRequest::ExecuteStreaming { .. } => {
+                        assert!(connection.send(&HelperReply::StreamChunk {
+                            chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hel"),
+                        }));
+                        assert!(connection.send(&HelperReply::StreamChunk {
+                            chunk: StreamChunk::new(OutputStream::Stdout, 3, b"lo"),
+                        }));
+                        assert!(connection.send(&HelperReply::StreamFinal {
+                            stream_final: StreamFinal {
+                                exit_code: Some(0),
+                                timed_out: false,
+                                cancelled: false,
+                                stdout_bytes: 5,
+                                stderr_bytes: 0,
+                                stdout_sha384_hex: "ab".to_owned(),
+                                stderr_sha384_hex: "cd".to_owned(),
+                            },
+                            audit: AuditReport {
+                                jti: "j".to_owned(),
+                                machine: "host-a".to_owned(),
+                                user: "alice".to_owned(),
+                                sudo: true,
+                                purpose: "Test.".to_owned(),
+                                command: "true".to_owned(),
+                                at: 0,
+                            },
+                        }));
+                    }
+                    _ => {
+                        connection.send(&HelperReply::Pong);
+                    }
+                })
+                .unwrap();
+            while !thread_stop.load(Ordering::Relaxed) {
+                helper.step(Duration::from_millis(10)).unwrap();
+            }
+        });
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(
+            stream,
+            r#"{{"type":"execute_streaming","request":{{"token":"t","session_ed25519_public_key":"AA","session_ml_dsa_65_public_key":"AA","proof":{{"payload":{{"jti":"j","method":"POST","path":"/v1/commands","body_sha384":"AA","iat":0,"nonce":"AA","purpose":"p","elevate":true}},"ed25519_signature":"AA","ml_dsa_65_signature":"AA"}},"command":{{"argv":["true"]}}}}}}"#
+        )
+        .unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let first = lines.next().unwrap().unwrap();
+        assert!(first.contains(r#""type":"stream_chunk""#), "{first}");
+        let second = lines.next().unwrap().unwrap();
+        assert!(second.contains(r#""offset":3"#), "{second}");
+        let third = lines.next().unwrap().unwrap();
+        assert!(third.contains(r#""type":"stream_final""#), "{third}");
         stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(path);
     }
