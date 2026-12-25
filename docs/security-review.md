@@ -101,6 +101,16 @@ landed; re-review before first production use and after #68/#58.
   - Verified: Noise XK with pinned static keys both ways,
     allowlist by `(machine, user)`, reverse-connect only,
     channel is identity only and every command re-verifies.
+- Client relay intake: coordinator NDJSON line buffering.
+  - Finding fixed in #366: command assembly, plain relay, and
+    transfer records read relay lines with `BufRead::lines()`,
+    buffering a single line without bound before parsing, so a
+    compromised or malfunctioning coordinator could force
+    arbitrary client allocation. All three consumers now share
+    one bounded reader capped at 128 KiB per line
+    (`MAX_RELAY_LINE_BYTES`), well above the largest legitimate
+    chunk/final/result/ack/trailer record; over-cap lines are a
+    transport error, with refusal and at-cap tests.
   - Fixed in #344: both channel ends accepted the WebSocket
     library defaults (64 MiB message, 16 MiB frame) although
     no legitimate Noise wire frame exceeds 32 KiB plus the

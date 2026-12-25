@@ -51,7 +51,7 @@ use musecutor_protocol::transfer::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
 
-use crate::{ClientError, Session};
+use crate::{ClientError, Session, bounded_lines};
 
 /// Hash read block size; hashing streams, so this bounds
 /// memory regardless of file size.
@@ -913,19 +913,21 @@ fn abort_reason_name(reason: TransferAbortReason) -> &'static str {
 }
 
 /// Iterate NDJSON transfer records from a response body,
-/// skipping blank lines. A malformed line is a transport
-/// error, never silently dropped: a dropped chunk or ack
-/// would corrupt offset accounting.
+/// skipping blank lines. Lines are read through the shared
+/// bounded relay-line reader (#366), so an over-cap line is a
+/// transport error with bounded allocation. A malformed line
+/// is likewise a transport error, never silently dropped: a
+/// dropped chunk or ack would corrupt offset accounting.
 fn transfer_records(
     reader: impl BufRead,
 ) -> impl Iterator<Item = Result<TransferRecord, ClientError>> {
-    reader.lines().filter_map(|line| match line {
+    bounded_lines(reader).filter_map(|line| match line {
         Ok(line) if line.trim().is_empty() => None,
         Ok(line) => Some(
             serde_json::from_str(&line)
                 .map_err(|e| ClientError::Transport(format!("malformed transfer record: {e}"))),
         ),
-        Err(e) => Some(Err(ClientError::Transport(e.to_string()))),
+        Err(e) => Some(Err(e)),
     })
 }
 
@@ -1847,6 +1849,11 @@ mod tests {
         assert!(consume_upload_start(std::io::Cursor::new(wrong), &prepared).is_err());
         let past_end = ack_record(&id, prepared.size() + 1);
         assert!(consume_upload_start(std::io::Cursor::new(past_end), &prepared).is_err());
+        // An over-cap relay line is refused with bounded
+        // allocation instead of being buffered whole (#366).
+        let oversized = "x".repeat(crate::MAX_RELAY_LINE_BYTES + 1);
+        let err = consume_upload_start(std::io::Cursor::new(oversized), &prepared).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
         std::fs::remove_file(&source).unwrap();
     }
 
