@@ -679,10 +679,20 @@ def main():
                 f"({result.stdout.strip()[:200]} "
                 f"{result.stderr.strip()[:200]})",
             )
-            with open(
-                os.path.join(work, "helper-audit.jsonl")
-            ) as handle:
-                helper_audit = handle.read()
+            # The helper audit log is owner-only (0600) and
+            # root-owned when the helper ran via sudo, so the
+            # unprivileged harness reads it back through sudo.
+            helper_audit_path = os.path.join(
+                work, "helper-audit.jsonl"
+            )
+            if os.geteuid() == 0:
+                with open(helper_audit_path) as handle:
+                    helper_audit = handle.read()
+            else:
+                helper_audit = subprocess.run(
+                    ["sudo", "-n", "cat", helper_audit_path],
+                    capture_output=True, text=True, check=True,
+                ).stdout
             check(
                 "E2E elevated whoami check." in helper_audit,
                 "helper audit log records elevated command purpose",
