@@ -19,6 +19,7 @@
   - Coordinator outbound URLs cannot be silently downgraded by a scheme typo: webhook, approval-base, OIDC issuer, and OIDC redirect URLs require `https://`, with plaintext `http://` only to loopback (#394)
   - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
   - Private key files (server issuer seeds, server and executor channel private keys) are refused at startup when group- or world-accessible or not regular files; permissions are checked on the opened handle, and a configured server channel key that cannot be read fails startup loudly instead of silently disabling the channel (#386)
+  - A plain executor instance never runs as root and non-elevated execution refuses a uid-0 identity even when the process already is uid 0, so configuring an instance as root cannot bypass the sudo flag, fresh-factor approval, and root-owned helper allowlist; root execution is reachable only through the helper elevate path (#422)
   - Unauthenticated login hits cannot grow in-flight OIDC pending-auth state without bound: live entries are capped, refusal happens before provider discovery, and in-flight approver logins are never evicted by later hits (#356)
   - An approved session cannot grow coordinator relay state without bound: live command and transfer relays are each capped at 64 entries, registration past the cap is refused before dispatch with a rate-limit error, and in-flight relays are never evicted by later registrations (#396)
 - Compromise levels
@@ -54,6 +55,16 @@
   - Coordinator root compromise
     - Server separation does not survive host root compromise
     - Recovery requires host recovery and issuer-key rotation
+  - Executor host root compromise (#422)
+    - Accepted: the executor does not survive root on its own host, and no invariant claims otherwise
+    - Attacker already holds the whole host: every local account and file, the executor and helper processes, their configuration, and their binaries
+    - Attacker reaches the executor channel private key and can impersonate that `(machine, user)` instance to the coordinator until its allowlist pin is removed, so commands and results for that instance are untrustworthy from compromise onward
+    - Attacker can read, tamper with, or delete the executor and helper audit logs; owner-only `0600` audit and key files bind non-root local users only, and local audit from compromise onward is not evidence
+    - Attacker can replace the locally configured issuer public keys, sudo allowlist, or helper socket, so local policy checks on that host mean nothing after root
+    - Attacker does not learn issuer private keys, the master token, ephemeral session seeds, or OIDC credentials from an executor host: executor and helper configuration carries issuer public keys only, plus the executor channel private key
+    - Blast radius is that host and instance: host root alone cannot mint approved sessions and cannot execute on other hosts, because tokens are machine-scoped and neither the issuer private keys nor session seeds are present
+    - A coordinator running on the same host is the coordinator root compromise level above, not this level
+    - Recovery requires host recovery, revoking active sessions scoped to that machine, rotating the executor channel keypair and removing the old allowlist pin before reconnect, and treating local audit as compromised; issuer-key rotation is not required by executor-host root alone
   - OIDC provider compromise
     - Attacker may impersonate Gergo in the approval UI
     - Sudo fresh-factor checks reduce session-hijack impact

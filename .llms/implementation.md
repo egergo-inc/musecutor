@@ -590,6 +590,7 @@
   - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession, and the flag controls helper use
   - Unflagged commands run as the executor process user; `claims.user` must equal it or the command is refused before spawn, with no uid/gid switching
   - Executor startup refuses when `MUSECUTOR_USER` does not resolve to the process uid/gid, read via `getuid`/`getgid`
+  - Executor startup also refuses uid 0 outright, and `validate_execution_identity` refuses a non-elevated identity resolving to uid 0 even when the process already is uid 0, with tests pinning both the elevate-as-root acceptance and the plain-root refusal (#422)
   - Hosts without a helper socket refuse `sudo: true` sessions; elevation availability is per executor instance
   - Helper requires all of: both issuer signatures, proof of possession, fresh nonce, unexpired token, `sudo: true`, elevate flag, and `claims.user` in root-owned `MUSECUTOR_SUDO_ALLOWED_USERS`
   - A valid approved sudo session for a non-allowlisted user still cannot elevate; empty helper allowlist refuses startup
