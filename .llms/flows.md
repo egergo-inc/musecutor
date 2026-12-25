@@ -87,6 +87,7 @@
   - Executor enforces local policy
   - Executor instance refuses commands whose `claims.user` differs from its process user
   - Instance without a root helper refuses sudo sessions outright; helper enforces its root-owned sudo allowlist on elevate-flagged commands
+  - Elevate-flagged command whose helper forwarding fails (no socket, helper unreachable, helper rejection) completes promptly with a rejection result naming the failure class; nothing executes and the client does not hang to the coordinator timeout (#279)
   - Executor executes the command
   - Intended (#68): executor streams stdout/stderr chunks as produced, tagged by command, stream, and byte offset, and the coordinator relays them incrementally to the client over a chunked HTTP response with the same record framing, binary-safe
   - Intended (#68): a final frame reports exit status, timeout/cancellation state, and total bytes per stream; audit records byte counts and output hash, not content

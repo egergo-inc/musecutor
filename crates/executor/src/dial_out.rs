@@ -44,6 +44,68 @@ pub fn needs_helper(request: &musecutor_protocol::channel::CommandRequest) -> bo
     request.proof.payload.elevate
 }
 
+/// Stderr marker when an elevate-flagged command reaches an
+/// instance with no helper socket configured.
+const NO_HELPER_STDERR: &str =
+    "[musecutor: no root helper configured; elevated command not executed]";
+
+/// Build the rejection result for an elevated command that
+/// never executed: no exit code, empty stdout, and an explicit
+/// stderr marker naming the failure class. Returning this as
+/// a normal `Result` frame completes the coordinator waiter
+/// promptly instead of hanging it until its timeout. The
+/// audit report records the attempt from the instance identity
+/// and the coordinator-verified proof fields; the executor
+/// still writes no local audit and consumes no nonce for
+/// elevated commands, and the helper remains authoritative
+/// for executed ones.
+fn rejection_result(
+    policy: &crate::Policy,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    stderr: &str,
+) -> (CommandResponse, AuditReport) {
+    let command = serde_json::from_value::<crate::CommandSpec>(request.command.clone())
+        .map_or_else(|_| request.command.to_string(), |spec| spec.argv.join(" "));
+    (
+        CommandResponse {
+            jti: request.proof.payload.jti.clone(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            timed_out: false,
+        },
+        AuditReport {
+            jti: request.proof.payload.jti.clone(),
+            machine: policy.machine.clone(),
+            user: policy.user.clone().unwrap_or_default(),
+            sudo: true,
+            purpose: request.proof.payload.purpose.clone(),
+            command,
+            at: now,
+        },
+    )
+}
+
+/// Forward one elevate-flagged command to the root helper,
+/// converting every forwarding failure (no socket configured,
+/// helper unreachable, helper rejection) into a prompt
+/// rejection result. The command never runs unprivileged.
+fn forward_or_reject(
+    policy: &crate::Policy,
+    helper_socket: Option<&std::path::Path>,
+    request: &musecutor_protocol::channel::CommandRequest,
+    now: i64,
+) -> (CommandResponse, AuditReport) {
+    match helper_socket {
+        Some(socket) => match crate::helper_client::forward_elevated(socket, request) {
+            Ok(done) => done,
+            Err(err) => rejection_result(policy, request, now, err.rejection_stderr()),
+        },
+        None => rejection_result(policy, request, now, NO_HELPER_STDERR),
+    }
+}
+
 /// Maximum commands executing at once on this executor instance.
 /// Dispatches beyond the limit are refused (logged) instead of
 /// queueing unboundedly; the coordinator waiter times out.
@@ -492,14 +554,12 @@ async fn channel_loop(
                             command_id,
                             move || {
                                 if needs_helper(&request) {
-                                    match &helper_socket {
-                                        Some(socket) => {
-                                            crate::helper_client::forward_elevated(
-                                                socket, &request,
-                                            )
-                                        }
-                                        None => Err(crate::ExecutorError::Policy),
-                                    }
+                                    Ok(forward_or_reject(
+                                        &policy,
+                                        helper_socket.as_deref(),
+                                        &request,
+                                        now,
+                                    ))
                                 } else {
                                     let mut nonces = nonces
                                         .lock()
@@ -690,8 +750,9 @@ mod tests {
     use musecutor_protocol::noise_channel::MAX_FRAME_BYTES;
 
     use super::{
-        CommandOutcome, OVERSIZED_RESULT_STDERR, Outbound, bounded_result, drain_outbound,
-        needs_helper, result_frame_len, spawn_command,
+        CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound, apply_outcome,
+        bounded_result, drain_outbound, forward_or_reject, needs_helper, result_frame_len,
+        spawn_command,
     };
     use crate::result_buffer::BufferedResult;
 
@@ -791,6 +852,111 @@ mod tests {
         request.proof.payload.elevate = true;
         assert!(needs_helper(&request));
     }
+    fn elevated_request() -> musecutor_protocol::channel::CommandRequest {
+        let mut request: musecutor_protocol::channel::CommandRequest =
+            serde_json::from_value(serde_json::json!({
+                "token": "t",
+                "session_ed25519_public_key": "AA",
+                "session_ml_dsa_65_public_key": "AA",
+                "proof": {"payload": {"jti": "j1", "method": "POST", "path": "/v1/commands",
+                    "body_sha384": "AA", "iat": 0, "nonce": "AA",
+                    "purpose": "Restart the service.", "elevate": true},
+                    "ed25519_signature": "AA", "ml_dsa_65_signature": "AA"},
+                "command": {"argv": ["systemctl", "restart", "svc"], "cwd": null, "env": [], "timeout_secs": 120}
+            }))
+            .unwrap();
+        assert!(needs_helper(&request));
+        request.proof.payload.elevate = true;
+        request
+    }
+
+    fn test_policy() -> crate::Policy {
+        crate::Policy {
+            machine: "host-a".to_owned(),
+            user: Some("carol".to_owned()),
+            sudo_allowed_users: std::collections::HashSet::new(),
+            allow_sudo: true,
+            require_elevate: false,
+        }
+    }
+
+    #[test]
+    fn helper_forwarding_failure_returns_rejection_result_frame() {
+        // No socket configured and unreachable socket both
+        // complete promptly with a rejection Result frame
+        // (exit code none, explicit stderr), never an Err the
+        // channel loop would drop and hang the waiter on.
+        let policy = test_policy();
+        let request = elevated_request();
+        let missing = std::path::Path::new("/nonexistent/musecutor-helper.sock");
+        for (socket, marker) in [
+            (None, NO_HELPER_STDERR),
+            (
+                Some(missing),
+                "[musecutor: root helper unavailable; elevated command not executed]",
+            ),
+        ] {
+            let (response, audit) = forward_or_reject(&policy, socket, &request, 42);
+            assert_eq!(response.jti, "j1");
+            assert_eq!(response.exit_code, None);
+            assert_eq!(response.stdout, "");
+            assert_eq!(response.stderr, marker);
+            assert!(!response.timed_out);
+            assert_eq!(audit.machine, "host-a");
+            assert_eq!(audit.user, "carol");
+            assert!(audit.sudo);
+            assert_eq!(audit.purpose, "Restart the service.");
+            assert_eq!(audit.command, "systemctl restart svc");
+            assert_eq!(audit.at, 42);
+            let mut buffer = crate::result_buffer::ResultBuffer::default();
+            let frame = apply_outcome(&mut buffer, "c1".to_owned(), Ok((response, audit)))
+                .expect("rejection produces a result frame");
+            assert!(matches!(
+                frame,
+                musecutor_protocol::channel::ChannelFrame::Result { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn helper_rejection_returns_rejection_result() {
+        // A helper that answers Rejected also completes
+        // promptly, with its own marker and no reason oracle.
+        use std::io::{BufRead, BufReader, Write};
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-helper-reject-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut stream = reader.into_inner();
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({"type": "rejected", "reason": "rejected"})
+            )
+            .unwrap();
+        });
+        let (response, audit) =
+            forward_or_reject(&test_policy(), Some(&path), &elevated_request(), 42);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(response.exit_code, None);
+        assert_eq!(
+            response.stderr,
+            "[musecutor: root helper rejected the elevated command; not executed]"
+        );
+        assert!(audit.sudo);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn command_tasks_run_concurrently_and_refuse_over_limit() {
         // One slot: a slow command occupies it without blocking

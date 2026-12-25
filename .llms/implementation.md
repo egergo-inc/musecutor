@@ -468,7 +468,9 @@
   - Helper requires all of: both issuer signatures, proof of possession, fresh nonce, unexpired token, `sudo: true`, elevate flag, and `claims.user` in root-owned `MUSECUTOR_SUDO_ALLOWED_USERS`
   - A valid approved sudo session for a non-allowlisted user still cannot elevate; empty helper allowlist refuses startup
   - Executor dispatch forwards exactly the elevate-flagged commands to the root helper socket (`MUSECUTOR_HELPER_SOCKET`); without a socket they are rejected, never run unprivileged
-  - Executor does not consume the nonce or write audit for elevated commands; the helper is authoritative for both
+  - Helper-forwarding failure (no socket configured, helper unreachable or unreadable reply, helper `Rejected` reply) returns a prompt rejection `Result` frame: exit code none, empty stdout, explicit stderr marker naming the failure class without propagating the helper reason, audit report recording the attempt from the instance identity and proof fields; the coordinator waiter completes immediately instead of hanging to its timeout (#279)
+  - Tests `helper_forwarding_failure_returns_rejection_result_frame` and `helper_rejection_returns_rejection_result` verify no-socket, unreachable-socket, and helper-rejected forwarding each produce the rejection response and a `Result` frame
+  - Executor does not consume the nonce or write local audit for elevated commands, rejected forwarding included; the helper is authoritative for both on executed commands
   - Intended deployment runs each executor instance with the full supplementary group set of its user, like the real user, not the primary group alone
   - Group initialization is the external supervisor's job; executor code does not initialize supplementary groups
   - Root-equivalent group memberships apply until removed on the host
