@@ -527,6 +527,156 @@ mod tests {
         assert!(assemble_command_lines(std::io::Cursor::new("")).is_err());
     }
 
+    #[test]
+    fn plain_relay_writes_chunks_incrementally_and_maps_exit() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // A reader that snapshots the stdout writer each time a
+        // new relay line is pulled: chunk bytes must already be
+        // written and flushed before the next line is read,
+        // which is what makes count-to-5 print once a second
+        // instead of all at the end.
+        // Shared writer so the reader can observe it mid-stream.
+        struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+        impl std::io::Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct SnapshottingReader {
+            lines: std::collections::VecDeque<String>,
+            current: std::io::Cursor<Vec<u8>>,
+            stdout: Rc<RefCell<Vec<u8>>>,
+            snapshots: Rc<RefCell<Vec<String>>>,
+        }
+        impl std::io::Read for SnapshottingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if usize::try_from(self.current.position()).unwrap_or(usize::MAX)
+                    >= self.current.get_ref().len()
+                {
+                    self.snapshots
+                        .borrow_mut()
+                        .push(String::from_utf8_lossy(&self.stdout.borrow()).into_owned());
+                    match self.lines.pop_front() {
+                        Some(line) => self.current = std::io::Cursor::new(line.into_bytes()),
+                        None => return Ok(0),
+                    }
+                }
+                self.current.read(buf)
+            }
+        }
+        impl std::io::BufRead for SnapshottingReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if usize::try_from(self.current.position()).unwrap_or(usize::MAX)
+                    >= self.current.get_ref().len()
+                {
+                    self.snapshots
+                        .borrow_mut()
+                        .push(String::from_utf8_lossy(&self.stdout.borrow()).into_owned());
+                    match self.lines.pop_front() {
+                        Some(line) => self.current = std::io::Cursor::new(line.into_bytes()),
+                        None => return Ok(&[]),
+                    }
+                }
+                self.current.fill_buf()
+            }
+            fn consume(&mut self, amt: usize) {
+                self.current.consume(amt);
+            }
+        }
+
+        let chunk_line = |stream, offset, data: &[u8]| {
+            serde_json::json!({"type": "chunk", "chunk": StreamChunk::new(stream, offset, data)})
+                .to_string()
+                + "\n"
+        };
+        let final_line = serde_json::json!({
+            "type": "final",
+            "stream_final": StreamFinal {
+                exit_code: Some(3),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes: 4,
+                stderr_bytes: 3,
+                stdout_sha384_hex: "ab".to_owned(),
+                stderr_sha384_hex: "cd".to_owned(),
+            },
+            "audit": {},
+            "complete": true,
+        })
+        .to_string()
+            + "\n";
+        let stdout = Rc::new(RefCell::new(Vec::new()));
+        let snapshots = Rc::new(RefCell::new(Vec::new()));
+        let reader = SnapshottingReader {
+            lines: [
+                chunk_line(OutputStream::Stdout, 0, b"1\n"),
+                chunk_line(OutputStream::Stderr, 0, b"err"),
+                chunk_line(OutputStream::Stdout, 2, b"2\n"),
+                final_line,
+            ]
+            .into(),
+            current: std::io::Cursor::new(Vec::new()),
+            stdout: Rc::clone(&stdout),
+            snapshots: Rc::clone(&snapshots),
+        };
+        let mut out_writer = SharedWriter(Rc::clone(&stdout));
+        let mut stderr: Vec<u8> = Vec::new();
+        let outcome = stream_command_lines_plain(reader, &mut out_writer, &mut stderr).unwrap();
+        assert_eq!(outcome.exit_code, Some(3));
+        assert_eq!(stdout.borrow().as_slice(), b"1\n2\n");
+        assert_eq!(stderr, b"err");
+        // "1\n" was visible before the final line was pulled.
+        assert!(snapshots.borrow().iter().any(|s| s == "1\n"));
+        assert_eq!(process_exit_code(outcome.exit_code), 3);
+    }
+
+    #[test]
+    fn plain_relay_result_record_and_exit_mapping() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk};
+
+        let chunk_line = |stream, offset, data: &[u8]| {
+            serde_json::json!({"type": "chunk", "chunk": StreamChunk::new(stream, offset, data)})
+                .to_string()
+                + "\n"
+        };
+        // Captured result record writes whole streams; missing
+        // exit code (timeout) maps to 1, never success.
+        let body = serde_json::json!({
+            "type": "result",
+            "response": {"exit_code": null, "stdout": "ok\n", "stderr": "bad\n", "timed_out": true},
+            "audit": {},
+        })
+        .to_string();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let outcome =
+            stream_command_lines_plain(std::io::Cursor::new(body), &mut out, &mut err).unwrap();
+        assert_eq!(out, b"ok\n");
+        assert_eq!(err, b"bad\n");
+        assert!(outcome.timed_out);
+        assert_eq!(process_exit_code(outcome.exit_code), 1);
+        assert_eq!(process_exit_code(Some(0)), 0);
+        assert_eq!(process_exit_code(Some(42)), 42);
+        assert_eq!(process_exit_code(Some(300)), 1);
+        assert_eq!(process_exit_code(Some(-1)), 1);
+        assert_eq!(process_exit_code(None), 1);
+
+        // Gap offset and error records still fail, after
+        // writing nothing for the bad chunk.
+        let body = chunk_line(OutputStream::Stdout, 5, b"world");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(
+            stream_command_lines_plain(std::io::Cursor::new(body), &mut out, &mut err).is_err()
+        );
+        assert_eq!(out, [] as [u8; 0]);
+    }
+
     fn fixture_token() -> String {
         let claims = serde_json::json!({
             "iss": "musecutor",
@@ -858,6 +1008,152 @@ pub fn assemble_command_lines(
     ))
 }
 
+/// Outcome of a plain (local-style) command relay: the exit
+/// state the client process itself should exit with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlainOutcome {
+    /// Command exit code when it exited normally; `None` on
+    /// timeout, cancellation, or rejection.
+    pub exit_code: Option<i32>,
+    /// Whether the command hit its timeout.
+    pub timed_out: bool,
+}
+
+/// Map a command exit code to this process's exit code, the
+/// same mapping the JSON mode uses (#322): an in-range code
+/// passes through unchanged (including 0), and a missing code
+/// (timeout, cancellation, rejection) or an out-of-range code
+/// is 1, so a failure can never wrap around to success.
+#[must_use]
+pub fn process_exit_code(exit_code: Option<i32>) -> u8 {
+    match exit_code {
+        Some(0) => 0,
+        Some(code) => u8::try_from(code).unwrap_or(1),
+        None => 1,
+    }
+}
+
+/// Relay one command's NDJSON lines to plain stdout/stderr
+/// writers incrementally (#325): each chunk record's bytes are
+/// written to the matching writer and flushed as the record
+/// arrives, so output appears as the command produces it,
+/// exactly as if it ran locally; no JSON wrapper is printed.
+/// Offsets are checked per stream like
+/// [`assemble_command_lines`]. A captured `result` record
+/// writes its whole stdout/stderr at once. An incomplete
+/// final appends the same explicit marker to stderr. The
+/// returned outcome carries the exit state for
+/// [`process_exit_code`].
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] on malformed lines,
+/// offset gaps, error records, truncated bodies, or writer
+/// I/O failure.
+pub fn stream_command_lines_plain(
+    reader: impl std::io::BufRead,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> Result<PlainOutcome, ClientError> {
+    use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+    let write = |writer: &mut dyn std::io::Write, bytes: &[u8]| {
+        writer
+            .write_all(bytes)
+            .and_then(|()| writer.flush())
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    };
+    let mut stdout_len: u64 = 0;
+    let mut stderr_len: u64 = 0;
+    for line in reader.lines() {
+        let line = line.map_err(|e| ClientError::Transport(e.to_string()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| ClientError::Transport(format!("malformed relay line: {e}")))?;
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("chunk") => {
+                let chunk: StreamChunk =
+                    serde_json::from_value(value.get("chunk").cloned().unwrap_or_default())
+                        .map_err(|e| ClientError::Transport(format!("malformed chunk: {e}")))?;
+                let bytes = chunk
+                    .data_bytes()
+                    .map_err(|_| ClientError::Transport("malformed chunk data".to_owned()))?;
+                let (seen, writer): (&mut u64, &mut dyn std::io::Write) = match chunk.stream {
+                    OutputStream::Stdout => (&mut stdout_len, stdout),
+                    OutputStream::Stderr => (&mut stderr_len, stderr),
+                };
+                if chunk.offset != *seen {
+                    return Err(ClientError::Transport(format!(
+                        "stream offset gap: expected {seen}, got {}",
+                        chunk.offset
+                    )));
+                }
+                *seen += bytes.len() as u64;
+                write(writer, &bytes)?;
+            }
+            Some("final") => {
+                let stream_final: StreamFinal =
+                    serde_json::from_value(value.get("stream_final").cloned().unwrap_or_default())
+                        .map_err(|e| ClientError::Transport(format!("malformed final: {e}")))?;
+                let complete = value
+                    .get("complete")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if !complete {
+                    write(
+                        stderr,
+                        format!(
+                            "[musecutor: streamed output incomplete: received {stdout_len} of {} stdout bytes and {stderr_len} of {} stderr bytes]",
+                            stream_final.stdout_bytes, stream_final.stderr_bytes,
+                        )
+                        .as_bytes(),
+                    )?;
+                }
+                return Ok(PlainOutcome {
+                    exit_code: stream_final.exit_code,
+                    timed_out: stream_final.timed_out,
+                });
+            }
+            Some("result") => {
+                let response = value.get("response").cloned().unwrap_or_default();
+                if let Some(text) = response.get("stdout").and_then(serde_json::Value::as_str) {
+                    write(stdout, text.as_bytes())?;
+                }
+                if let Some(text) = response.get("stderr").and_then(serde_json::Value::as_str) {
+                    write(stderr, text.as_bytes())?;
+                }
+                return Ok(PlainOutcome {
+                    exit_code: response
+                        .get("exit_code")
+                        .and_then(serde_json::Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok()),
+                    timed_out: response
+                        .get("timed_out")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+            Some("error") => {
+                let error = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(ClientError::Transport(format!(
+                    "command relay error: {error}"
+                )));
+            }
+            _ => {
+                return Err(ClientError::Transport("unknown relay line type".to_owned()));
+            }
+        }
+    }
+    Err(ClientError::Transport(
+        "command relay ended without a final record".to_owned(),
+    ))
+}
+
 impl Transport {
     /// Root certificates for TLS: the webpki (Mozilla) roots,
     /// plus every PEM certificate in the file named by
@@ -997,7 +1293,7 @@ impl Transport {
     /// Send a verified command and receive its output
     /// incrementally over the chunked NDJSON relay (#68),
     /// assembling the same `{response, audit}` shape. No
-    /// bearer <redacted> on this route; the capability token and
+    /// bearer value on this route; the capability token and
     /// proof are the authority. `elevate` flags this one
     /// command for root execution.
     ///
@@ -1016,6 +1312,65 @@ impl Transport {
         now: i64,
         elevate: bool,
     ) -> Result<serde_json::Value, ClientError> {
+        self.command_relay(
+            session,
+            token,
+            jti,
+            command,
+            purpose,
+            now,
+            elevate,
+            |reader| assemble_command_lines(reader),
+        )
+    }
+
+    /// Send a verified command like [`Transport::command`],
+    /// but relay its output plainly and incrementally to the
+    /// given stdout/stderr writers (#325): chunk bytes are
+    /// written and flushed as they arrive, with no JSON
+    /// wrapper, and the outcome carries the exit state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Transport`] with the HTTP status
+    /// or transport cause on failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn command_plain(
+        &self,
+        session: &Session,
+        token: &str,
+        jti: &str,
+        command: &serde_json::Value,
+        purpose: &str,
+        now: i64,
+        elevate: bool,
+        stdout: &mut dyn std::io::Write,
+        stderr: &mut dyn std::io::Write,
+    ) -> Result<PlainOutcome, ClientError> {
+        self.command_relay(
+            session,
+            token,
+            jti,
+            command,
+            purpose,
+            now,
+            elevate,
+            |reader| stream_command_lines_plain(reader, stdout, stderr),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn command_relay<T>(
+        &self,
+        session: &Session,
+        token: &str,
+        jti: &str,
+        command: &serde_json::Value,
+        purpose: &str,
+        now: i64,
+        elevate: bool,
+        consume: impl FnOnce(&mut dyn std::io::BufRead) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
         let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
         let proof = build_command_proof(session, jti, &body, purpose, now, elevate)?;
         let url = format!("{}/v1/commands", self.base_url.trim_end_matches('/'));
@@ -1037,7 +1392,8 @@ impl Transport {
                 format!("http status {status}: {text}")
             }));
         }
-        assemble_command_lines(std::io::BufReader::new(response.body_mut().as_reader()))
+        let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
+        consume(&mut reader)
     }
 }
 

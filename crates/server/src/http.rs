@@ -392,7 +392,15 @@ fn command_relay_response(
     });
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            // Reverse proxies that buffer upstream responses
+            // (nginx `proxy_buffering`) would otherwise hold
+            // chunk lines until the command ends, defeating
+            // incremental output; this header is the canonical
+            // per-response opt-out.
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
         axum::body::Body::from_stream(stream),
     )
         .into_response()
