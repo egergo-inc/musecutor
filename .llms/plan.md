@@ -28,7 +28,6 @@
   - #418 security review: issuer-key leak
   - #420 security review: database write
   - #423 security review remainder: OIDC provider compromise, configured two-factor `acr` enforcement and review record
-  - #429 security: audit record must carry exact argv, cwd, and env
   - #427 security review: final re-review gate before production and after #58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
