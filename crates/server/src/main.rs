@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use musecutor_protocol::allowlist::ExecutorAllowlist;
+use musecutor_protocol::key_file::read_owner_only;
 use musecutor_server::http::{AppState, router};
 use musecutor_server::notify::DiscordNotifier;
 use musecutor_server::{Config, Store, issuer_signing_key};
@@ -281,8 +282,10 @@ async fn main() {
         args.issuer_ml_dsa_65_seed_file,
     ) {
         (Some(kid), Some(ed_path), Some(ml_path)) => {
-            let ed_seed = std::fs::read(&ed_path).expect("read Ed25519 issuer seed");
-            let ml_seed = std::fs::read(&ml_path).expect("read ML-DSA-65 issuer seed");
+            let ed_seed =
+                read_owner_only(&ed_path).expect("read Ed25519 issuer seed (owner-only file)");
+            let ml_seed =
+                read_owner_only(&ml_path).expect("read ML-DSA-65 issuer seed (owner-only file)");
             Some(Arc::new(
                 issuer_signing_key(&kid, &ed_seed, &ml_seed).expect("issuer seeds are 32 bytes"),
             ))
@@ -317,11 +320,10 @@ async fn main() {
         },
         oidc_client_secret: args.oidc_client_secret,
         pending_auths: Arc::new(Mutex::new(musecutor_server::oidc::PendingAuths::default())),
-        channel_private_key: args
-            .channel_private_key_file
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .map(Arc::new),
+        channel_private_key: args.channel_private_key_file.map(|path| {
+            let bytes = read_owner_only(&path).expect("read channel private key (owner-only file)");
+            Arc::new(<[u8; 32]>::try_from(bytes).expect("channel private key is 32 bytes"))
+        }),
         executor_allowlist: Arc::new(args.executor_allowlist.unwrap_or_default()),
         channel_registry: Arc::new(Mutex::new(
             musecutor_server::channel_registry::ChannelRegistry::default(),

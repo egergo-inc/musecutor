@@ -267,6 +267,7 @@
   - Approval page shows requestor IP and peer IP
   - Client transport attaches the bearer credential only to create and poll
   - Issuer signing key loads from seed files named in the environment
+  - Private key files load through the shared protocol `key_file::read_owner_only` reader (regular file, no group/other bits, checked on the opened handle); tests verify `0600` reads and `0640`/`0644`/missing refuse (#386)
   - Approval UI page, approve, deny, pending, sessions, audit, executors, revoke, and logout routes require the session cookie
   - Unauthenticated requests to those UI routes redirect with 303 See Other to `/ui/login`, which starts the OIDC flow, instead of returning a plain 401 body; a test verifies the redirect on every UI page and POST route (#262)
   - Login and callback routes do not require an existing session cookie

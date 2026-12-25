@@ -16,6 +16,7 @@ pub mod channel;
 pub mod chunking;
 pub mod helper;
 pub mod jws;
+pub mod key_file;
 pub mod noise_channel;
 pub mod pop;
 pub mod priority;
