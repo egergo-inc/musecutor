@@ -47,7 +47,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
 use musecutor_client::{
     Session, SessionMetadata, Transport, build_session_request, create_session_file, curl_command,
-    process_exit_code, read_session_file, token_metadata, write_session_file,
+    process_exit_code, read_session_file, token_metadata, validate_base_url, write_session_file,
 };
 
 /// Agent-VM client for requesting sessions and running commands.
@@ -264,15 +264,33 @@ where
 fn require_start_session_config(
     base_url: Option<String>,
     bearer_token: Option<String>,
-) -> Result<(String, String), &'static str> {
+) -> Result<(String, String), String> {
     match (base_url, bearer_token) {
-        (Some(base_url), Some(bearer_token)) => Ok((base_url, bearer_token)),
-        (Some(_), None) => Err("MUSECUTOR_BEARER_TOKEN must be set"),
-        (None, Some(_)) => Err("--base-url or MUSECUTOR_BASE_URL must be set"),
-        (None, None) => {
-            Err("--base-url or MUSECUTOR_BASE_URL, and MUSECUTOR_BEARER_TOKEN, must be set")
+        (Some(base_url), Some(bearer_token)) => {
+            validate_base_url(&base_url).map_err(|error| error.to_string())?;
+            Ok((base_url, bearer_token))
         }
+        (Some(_), None) => Err("MUSECUTOR_BEARER_TOKEN must be set".to_owned()),
+        (None, Some(_)) => Err("--base-url or MUSECUTOR_BASE_URL must be set".to_owned()),
+        (None, None) => Err(
+            "--base-url or MUSECUTOR_BASE_URL, and MUSECUTOR_BEARER_TOKEN, must be set".to_owned(),
+        ),
     }
+}
+
+/// Resolve and validate the coordinator base URL for the
+/// session-file subcommands, naming the missing configuration
+/// or the validation refusal (which never echoes the URL).
+fn require_base_url(base_url: Option<String>) -> Result<String, ExitCode> {
+    let Some(base_url) = base_url else {
+        eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
+        return Err(ExitCode::FAILURE);
+    };
+    if let Err(error) = validate_base_url(&base_url) {
+        eprintln!("{error}");
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(base_url)
 }
 
 fn now() -> i64 {
@@ -329,9 +347,9 @@ fn run_command(
         Err(code) => return code,
     };
     let jti = &metadata.jti;
-    let Some(base_url) = base_url else {
-        eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
-        return ExitCode::FAILURE;
+    let base_url = match require_base_url(base_url) {
+        Ok(base_url) => base_url,
+        Err(code) => return code,
     };
     let transport = Transport {
         base_url,
@@ -391,9 +409,9 @@ fn print_curl_command(
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
-    let Some(base_url) = base_url else {
-        eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
-        return ExitCode::FAILURE;
+    let base_url = match require_base_url(base_url) {
+        Ok(base_url) => base_url,
+        Err(code) => return code,
     };
     let purpose = purpose.join(" ");
     let command = command_json(argv);
@@ -428,10 +446,7 @@ fn transfer_setup(
     session_file_path: &std::path::Path,
 ) -> Result<(Session, String, SessionMetadata, Transport), ExitCode> {
     let (session, token, metadata) = load_session(session_file_path)?;
-    let Some(base_url) = base_url else {
-        eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
-        return Err(ExitCode::FAILURE);
-    };
+    let base_url = require_base_url(base_url)?;
     Ok((
         session,
         token,
@@ -873,6 +888,25 @@ mod tests {
         .expect("both present resolves");
         assert_eq!(base_url, "https://example.invalid");
         assert_eq!(bearer_token, "token");
+    }
+
+    #[test]
+    fn plaintext_remote_base_url_is_refused_before_start_session() {
+        let error = require_start_session_config(
+            Some("http://coordinator.example".to_owned()),
+            Some("token".to_owned()),
+        )
+        .expect_err("plaintext remote refused");
+        assert!(error.contains("loopback"), "{error}");
+        assert!(!error.contains("coordinator.example"), "{error}");
+        // Loopback http stays available for local development.
+        assert!(
+            require_start_session_config(
+                Some("http://127.0.0.1:8125".to_owned()),
+                Some("token".to_owned()),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
