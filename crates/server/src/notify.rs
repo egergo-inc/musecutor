@@ -31,6 +31,33 @@ pub trait Notifier: Send + Sync {
     }
 }
 
+/// Webhook payload for one message. `allowed_mentions` with
+/// an empty parse list means no text interpolated into the
+/// message -- session purpose and scope are caller-chosen --
+/// can ping `@everyone`, `@here`, a role, or a user. The
+/// ping is a notification to the approver, never a broadcast
+/// the requester can aim at a channel.
+fn webhook_payload(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "content": message,
+        "allowed_mentions": { "parse": [] },
+    })
+}
+
+/// Flatten caller-controlled text for one message line:
+/// control characters become spaces, so interpolated fields
+/// cannot forge additional message lines or smuggle terminal
+/// escapes into wherever the message is later read. Purpose
+/// validation already rejects CR/LF at intake; this covers
+/// the remaining control characters and any future caller
+/// that interpolates unvalidated text. The notifier's own
+/// line structure is added after flattening and stays.
+fn flatten(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Discord webhook notifier. The webhook URL is configuration
 /// (`MUSECUTOR_DISCORD_WEBHOOK_URL`), never recorded in the repo.
 pub struct DiscordNotifier {
@@ -52,7 +79,7 @@ impl Notifier for DiscordNotifier {
         };
         let url = format!("{}{separator}wait=true", self.webhook_url);
         let mut response = ureq::post(&url)
-            .send_json(serde_json::json!({ "content": message }))
+            .send_json(webhook_payload(message))
             .map_err(|err| err.to_string())?;
         let body: serde_json::Value = response
             .body_mut()
@@ -70,7 +97,7 @@ impl Notifier for DiscordNotifier {
             self.webhook_url.trim_end_matches('/')
         );
         ureq::patch(&url)
-            .send_json(serde_json::json!({ "content": message }))
+            .send_json(webhook_payload(message))
             .map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -83,20 +110,22 @@ impl Notifier for DiscordNotifier {
 #[must_use]
 pub fn session_request_message(request: &StoredRequest, approval_base: &str) -> String {
     let via_peer = match (&request.requestor_ip, &request.peer_ip) {
-        (Some(client), Some(peer)) if client != peer => format!(" via peer {peer}"),
+        (Some(client), Some(peer)) if client != peer => {
+            format!(" via peer {}", flatten(peer))
+        }
         _ => String::new(),
     };
     format!(
         "musecutor session request: {}@{} sudo={} ttl={}s from {}{}\nPurpose: {}\nApprove: {}/ui/requests/{}",
-        request.user,
-        request.machine,
+        flatten(&request.user),
+        flatten(&request.machine),
         request.sudo,
         request.ttl_secs,
-        request.requestor_ip.as_deref().unwrap_or("unknown"),
+        flatten(request.requestor_ip.as_deref().unwrap_or("unknown")),
         via_peer,
-        request.purpose,
+        flatten(&request.purpose),
         approval_base.trim_end_matches('/'),
-        request.request_id,
+        flatten(&request.request_id),
     )
 }
 
@@ -105,8 +134,13 @@ pub fn session_request_message(request: &StoredRequest, approval_base: &str) -> 
 #[must_use]
 pub fn status_message(request: &StoredRequest, outcome: &str) -> String {
     format!(
-        "musecutor session request {outcome}: {}@{} sudo={} ttl={}s\nPurpose: {}",
-        request.user, request.machine, request.sudo, request.ttl_secs, request.purpose,
+        "musecutor session request {}: {}@{} sudo={} ttl={}s\nPurpose: {}",
+        flatten(outcome),
+        flatten(&request.user),
+        flatten(&request.machine),
+        request.sudo,
+        request.ttl_secs,
+        flatten(&request.purpose),
     )
 }
 
@@ -115,7 +149,11 @@ pub fn status_message(request: &StoredRequest, outcome: &str) -> String {
 pub fn mint_message(record: &RegistryRecord) -> String {
     format!(
         "musecutor session minted: {}@{} sudo={} jti={} expires={}",
-        record.user, record.machine, record.sudo, record.jti, record.expires_at,
+        flatten(&record.user),
+        flatten(&record.machine),
+        record.sudo,
+        flatten(&record.jti),
+        record.expires_at,
     )
 }
 
@@ -149,5 +187,46 @@ mod tests {
         assert!(message.contains("https://musecutor.example/ui/requests/req-1"));
         // Resolved client IP leads; the differing peer stays visible.
         assert!(message.contains("from 192.0.2.1 via peer 10.0.0.1"));
+    }
+
+    #[test]
+    fn webhook_payload_never_parses_mentions() {
+        // Caller-chosen purpose/scope text must not be able to
+        // ping a channel through the approver notification.
+        let payload = webhook_payload("Purpose: @everyone @here <@&123> <@456>");
+        assert_eq!(
+            payload["content"],
+            "Purpose: @everyone @here <@&123> <@456>"
+        );
+        assert_eq!(
+            payload["allowed_mentions"],
+            serde_json::json!({ "parse": [] })
+        );
+    }
+
+    #[test]
+    fn message_fields_cannot_forge_lines() {
+        let request = StoredRequest {
+            request_id: "req-1\nApprove: https://evil.example".to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            ttl_secs: 600,
+            purpose: "Check\u{1b}[31m red\ttab\u{7} bell.".to_owned(),
+            ed25519_public_key: vec![0; 32],
+            ml_dsa_65_public_key: vec![0; 1952],
+            status: RequestStatus::Pending,
+            created_at: 0,
+            expires_at: 300,
+            requestor_ip: None,
+            peer_ip: None,
+            discord_message_id: None,
+        };
+        let message = session_request_message(&request, "https://musecutor.example");
+        // Exactly the notifier's own three lines survive.
+        assert_eq!(message.lines().count(), 3, "{message}");
+        assert!(!message.contains('\u{1b}'));
+        assert!(!message.contains('\u{7}'));
+        assert!(message.contains("Purpose: Check [31m red tab  bell."));
     }
 }

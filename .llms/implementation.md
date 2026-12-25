@@ -80,6 +80,7 @@
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
   - Discord message identifier is stored with the session request
+  - Discord webhook send and edit payloads carry `allowed_mentions` with an empty parse list (#347), so caller-chosen purpose or scope text cannot ping `@everyone`, `@here`, a role, or a user through the approver notification; interpolated message fields are control-character flattened so they cannot forge extra message lines
   - Executor dial-out handles dispatch, buffers result until ack
   - Executor dial-out runs one task per dispatched command (tokio task for unflagged streaming, blocking task for helper forwarding), at most 4 concurrently; dispatches beyond the limit are refused and logged, never queued unboundedly
   - A long command does not stall the executor channel loop: ping, ack, and further dispatches are handled while commands run

@@ -122,6 +122,7 @@
   - Discord ping contains approval link
   - Discord ping contains no token
   - Discord ping contains no approval capability
+  - Discord ping parses no mentions: caller-chosen purpose or scope text cannot ping `@everyone`, `@here`, a role, or a user (#347)
   - Approval never happens from Discord
   - Discord ping on every mint
 - Process hardening requirements for whoever deploys this
