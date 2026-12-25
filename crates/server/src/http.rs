@@ -292,7 +292,7 @@ fn stream_event_line(event: &crate::pending_streams::StreamEvent) -> axum::body:
 fn command_relay_response(
     state: &AppState,
     command_id: String,
-    stream_events: Option<tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>>,
+    stream_events: tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
     timing: crate::proxy::CommandTiming,
     dispatch_started: Instant,
     started: Instant,
@@ -300,7 +300,7 @@ fn command_relay_response(
     let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
     let pending_streams = Arc::clone(&state.pending_streams);
     tokio::spawn(async move {
-        let mut stream_events = stream_events;
+        let mut stream_events = Some(stream_events);
         let deadline = tokio::time::sleep(Duration::from_secs(130));
         tokio::pin!(deadline);
         let outcome = loop {
@@ -433,7 +433,19 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // executor's chunks and final frame complete this route,
     // and chunk acknowledgements flow from the channel
     // handler.
-    let stream_events = state.pending_streams.register(&command_id);
+    let stream_events = match state.pending_streams.register(&command_id) {
+        Ok(events) => events,
+        // No relay, no dispatch (#396): a full registry is a
+        // rate refusal, a duplicate ID a conflict. Dispatching
+        // without a relay would strand the client on a wait
+        // that can never complete.
+        Err(crate::pending_streams::RegisterError::Full) => {
+            return error_response(ServerError::RateLimited);
+        }
+        Err(crate::pending_streams::RegisterError::Duplicate) => {
+            return error_response(ServerError::Duplicate);
+        }
+    };
     let frame = musecutor_protocol::channel::ChannelFrame::Dispatch {
         command_id: command_id.clone(),
         request: Box::new(forward),
@@ -766,11 +778,17 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     } else {
         0
     };
-    let Some(events) = state
+    let events = match state
         .pending_transfers
         .register_at(&transfer_id, resume_offset)
-    else {
-        return error_response(ServerError::Duplicate);
+    {
+        Ok(events) => events,
+        Err(crate::pending_transfers::RegisterError::Full) => {
+            return error_response(ServerError::RateLimited);
+        }
+        Err(crate::pending_transfers::RegisterError::Duplicate) => {
+            return error_response(ServerError::Duplicate);
+        }
     };
     let relay = TransferRelay {
         channel_registry: Arc::clone(&state.channel_registry),
@@ -3328,7 +3346,7 @@ pub(crate) mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["error"], "executor_offline");
         assert_eq!(value["verified"], true);
-        assert!(pending.register(&transfer_id).is_some());
+        assert!(pending.register(&transfer_id).is_ok());
         // A relay already registered for the transfer ID is a
         // conflict, and nothing dispatches.
         let (state, token, _jti, frames) = approved_transfer_state(true);

@@ -18,6 +18,7 @@
   - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
   - Private key files (server issuer seeds, server and executor channel private keys) are refused at startup when group- or world-accessible or not regular files; permissions are checked on the opened handle, and a configured server channel key that cannot be read fails startup loudly instead of silently disabling the channel (#386)
   - Unauthenticated login hits cannot grow in-flight OIDC pending-auth state without bound: live entries are capped, refusal happens before provider discovery, and in-flight approver logins are never evicted by later hits (#356)
+  - An approved session cannot grow coordinator relay state without bound: live command and transfer relays are each capped at 64 entries, registration past the cap is refused before dispatch with a rate-limit error, and in-flight relays are never evicted by later registrations (#396)
 - Compromise levels
   - Master-token leak
     - Attacker can create session requests
