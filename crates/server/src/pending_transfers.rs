@@ -42,6 +42,24 @@ use tokio::sync::mpsc;
 /// bursts.
 pub const TRANSFER_RELAY_QUEUE_CAPACITY: usize = 8;
 
+/// Live relay cap for the registry (#396). Each entry queues
+/// at most `TRANSFER_RELAY_QUEUE_CAPACITY` events (~144 KiB
+/// of download data), so 64 entries bound queued data near
+/// 9 MiB; an approved session opening transfers faster than
+/// they complete is refused instead of growing coordinator
+/// memory without bound.
+pub const MAX_PENDING_TRANSFERS: usize = 64;
+
+/// Why relay registration was refused (#396).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegisterError {
+    /// A relay is already registered for this transfer.
+    Duplicate,
+    /// The registry already holds `MAX_PENDING_TRANSFERS`
+    /// live relays.
+    Full,
+}
+
 /// One event relayed toward the client for a file transfer,
 /// in executor arrival order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -152,14 +170,21 @@ pub struct PendingTransfers {
 
 impl PendingTransfers {
     /// Register a relay for `transfer_id` with the default
-    /// queue capacity. Returns the event receiver, or
-    /// `None` when a relay is already registered for the
-    /// transfer.
+    /// queue capacity.
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterError::Duplicate`] when a relay is already
+    /// registered for the transfer, [`RegisterError::Full`]
+    /// at the live-relay cap.
     ///
     /// # Panics
     ///
     /// Panics if the registry lock is poisoned.
-    pub fn register(&self, transfer_id: &str) -> Option<mpsc::Receiver<TransferEvent>> {
+    pub fn register(
+        &self,
+        transfer_id: &str,
+    ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         self.register_with_capacity(transfer_id, TRANSFER_RELAY_QUEUE_CAPACITY)
     }
 
@@ -168,11 +193,14 @@ impl PendingTransfers {
     /// dedup as duplicates and are acknowledged at the
     /// resume offset, and only the next expected chunk
     /// queues toward the client (#337).
+    /// # Errors
+    ///
+    /// Same refusals as [`PendingTransfers::register`].
     pub fn register_at(
         &self,
         transfer_id: &str,
         resume_offset: u64,
-    ) -> Option<mpsc::Receiver<TransferEvent>> {
+    ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         self.register_with_capacity_at(transfer_id, TRANSFER_RELAY_QUEUE_CAPACITY, resume_offset)
     }
 
@@ -183,11 +211,14 @@ impl PendingTransfers {
     /// # Panics
     ///
     /// Panics if the registry lock is poisoned.
+    /// # Errors
+    ///
+    /// Same refusals as [`PendingTransfers::register`].
     pub fn register_with_capacity(
         &self,
         transfer_id: &str,
         capacity: usize,
-    ) -> Option<mpsc::Receiver<TransferEvent>> {
+    ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         self.register_with_capacity_at(transfer_id, capacity, 0)
     }
 
@@ -196,7 +227,7 @@ impl PendingTransfers {
         transfer_id: &str,
         capacity: usize,
         resume_offset: u64,
-    ) -> Option<mpsc::Receiver<TransferEvent>> {
+    ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let entry = Arc::new(tokio::sync::Mutex::new(PendingTransfer {
             next_chunk_offset: resume_offset,
@@ -206,10 +237,13 @@ impl PendingTransfers {
         }));
         let mut entries = self.entries.lock().expect("pending transfers poisoned");
         if entries.contains_key(transfer_id) {
-            return None;
+            return Err(RegisterError::Duplicate);
+        }
+        if entries.len() >= MAX_PENDING_TRANSFERS {
+            return Err(RegisterError::Full);
         }
         entries.insert(transfer_id.to_owned(), entry);
-        Some(receiver)
+        Ok(receiver)
     }
 
     /// Drop the relay for `transfer_id`, closing its event
@@ -395,7 +429,10 @@ mod tests {
         TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
     };
 
-    use super::{AckOutcome, ChunkOutcome, PendingTransfers, TerminalOutcome, TransferEvent};
+    use super::{
+        AckOutcome, ChunkOutcome, MAX_PENDING_TRANSFERS, PendingTransfers, RegisterError,
+        TerminalOutcome, TransferEvent,
+    };
 
     fn trailer(transfer_id: &str) -> TransferTrailer {
         TransferTrailer {
@@ -410,7 +447,7 @@ mod tests {
     async fn chunks_dedup_gap_and_ack_by_offset() {
         let pending = PendingTransfers::default();
         let mut events = pending.register("t1").unwrap();
-        assert!(pending.register("t1").is_none());
+        assert_eq!(pending.register("t1").err(), Some(RegisterError::Duplicate));
 
         let first = TransferChunk::new("t1".to_owned(), 0, b"hello");
         assert_eq!(
@@ -601,5 +638,21 @@ mod tests {
         assert!(pending.cancel("t3"));
         assert!(!pending.cancel("t3"));
         assert!(events.recv().await.is_none());
+    }
+
+    #[test]
+    fn registration_refuses_past_the_live_relay_cap() {
+        let pending = PendingTransfers::default();
+        let mut held = Vec::new();
+        for index in 0..MAX_PENDING_TRANSFERS {
+            held.push(pending.register(&format!("t{index}")).unwrap());
+        }
+        assert_eq!(
+            pending.register("one-too-many").err(),
+            Some(RegisterError::Full)
+        );
+        assert_eq!(pending.register("t0").err(), Some(RegisterError::Duplicate));
+        assert!(pending.cancel("t0"));
+        held.push(pending.register("one-too-many").unwrap());
     }
 }

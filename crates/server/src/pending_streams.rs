@@ -32,6 +32,24 @@ use tokio::sync::mpsc;
 /// output near 144 KiB per command while absorbing bursts.
 pub const STREAM_RELAY_QUEUE_CAPACITY: usize = 8;
 
+/// Live relay cap for the registry (#396). Each entry queues
+/// at most `STREAM_RELAY_QUEUE_CAPACITY` events (~144 KiB),
+/// so 64 entries bound queued output near 9 MiB while staying
+/// far above any executor's concurrent-command limit; an
+/// approved session opening relays faster than they complete
+/// is refused instead of growing coordinator memory.
+pub const MAX_PENDING_STREAMS: usize = 64;
+
+/// Why relay registration was refused (#396).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegisterError {
+    /// A relay is already registered for this command.
+    Duplicate,
+    /// The registry already holds `MAX_PENDING_STREAMS`
+    /// live relays.
+    Full,
+}
+
 /// One event relayed toward the client for a streamed
 /// command, in executor arrival order.
 #[derive(Clone, Debug)]
@@ -119,9 +137,14 @@ pub struct PendingStreams {
 
 impl PendingStreams {
     /// Register a relay for `command_id` with the default
-    /// queue capacity. Returns the event receiver, or `None`
-    /// when a relay is already registered for the command.
-    pub fn register(&self, command_id: &str) -> Option<mpsc::Receiver<StreamEvent>> {
+    /// queue capacity.
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterError::Duplicate`] when a relay is already
+    /// registered for the command, [`RegisterError::Full`]
+    /// at the live-relay cap.
+    pub fn register(&self, command_id: &str) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
         self.register_with_capacity(command_id, STREAM_RELAY_QUEUE_CAPACITY)
     }
 
@@ -132,11 +155,15 @@ impl PendingStreams {
     /// # Panics
     ///
     /// Panics if the registry lock is poisoned.
+    ///
+    /// # Errors
+    ///
+    /// Same refusals as [`PendingStreams::register`].
     pub fn register_with_capacity(
         &self,
         command_id: &str,
         capacity: usize,
-    ) -> Option<mpsc::Receiver<StreamEvent>> {
+    ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let entry = Arc::new(tokio::sync::Mutex::new(PendingStream {
             receiver: StreamReceiver::default(),
@@ -144,10 +171,13 @@ impl PendingStreams {
         }));
         let mut entries = self.entries.lock().expect("pending streams poisoned");
         if entries.contains_key(command_id) {
-            return None;
+            return Err(RegisterError::Duplicate);
+        }
+        if entries.len() >= MAX_PENDING_STREAMS {
+            return Err(RegisterError::Full);
         }
         entries.insert(command_id.to_owned(), entry);
-        Some(receiver)
+        Ok(receiver)
     }
 
     /// Drop the relay for `command_id`, closing its event
@@ -254,7 +284,9 @@ mod tests {
     use musecutor_protocol::channel::AuditReport;
     use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
-    use super::{FinalOutcome, PendingStreams, RelayOutcome, StreamEvent};
+    use super::{
+        FinalOutcome, MAX_PENDING_STREAMS, PendingStreams, RegisterError, RelayOutcome, StreamEvent,
+    };
 
     fn audit() -> AuditReport {
         AuditReport {
@@ -284,7 +316,7 @@ mod tests {
     async fn chunks_dedup_gap_and_ack_per_stream() {
         let pending = PendingStreams::default();
         let mut events = pending.register("c1").unwrap();
-        assert!(pending.register("c1").is_none());
+        assert_eq!(pending.register("c1").err(), Some(RegisterError::Duplicate));
 
         let first = StreamChunk::new(OutputStream::Stdout, 0, b"hello");
         let RelayOutcome::Queued { ack } = pending.offer_chunk("c1", first.clone()).await else {
@@ -421,5 +453,23 @@ mod tests {
         assert!(pending.cancel("c2"));
         assert!(!pending.cancel("c2"));
         assert!(events.recv().await.is_none());
+    }
+
+    #[test]
+    fn registration_refuses_past_the_live_relay_cap() {
+        let pending = PendingStreams::default();
+        let mut held = Vec::new();
+        for index in 0..MAX_PENDING_STREAMS {
+            held.push(pending.register(&format!("c{index}")).unwrap());
+        }
+        assert_eq!(
+            pending.register("one-too-many").err(),
+            Some(RegisterError::Full)
+        );
+        // A duplicate at the cap still reports as duplicate,
+        // and freeing one entry admits a new relay.
+        assert_eq!(pending.register("c0").err(), Some(RegisterError::Duplicate));
+        assert!(pending.cancel("c0"));
+        held.push(pending.register("one-too-many").unwrap());
     }
 }
