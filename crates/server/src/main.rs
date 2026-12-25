@@ -333,6 +333,7 @@ async fn main() {
         pending_transfers: Arc::new(
             musecutor_server::pending_transfers::PendingTransfers::default(),
         ),
+        upload_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         trusted_proxies: Arc::new(
             musecutor_server::client_ip::TrustedProxies::parse(&args.trusted_proxies)
                 .expect("parse MUSECUTOR_TRUSTED_PROXIES"),

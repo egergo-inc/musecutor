@@ -54,6 +54,9 @@ pub struct AppState {
     pub pending_streams: Arc<crate::pending_streams::PendingStreams>,
     /// Pending file-transfer relay queues (#58).
     pub pending_transfers: Arc<crate::pending_transfers::PendingTransfers>,
+    /// Admitted uploads held between start and chunk
+    /// batches (#58).
+    pub upload_sessions: UploadSessions,
     /// Trusted proxies whose forwarded-IP headers are honoured
     /// for requestor-IP recording; empty trusts none.
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
@@ -386,6 +389,15 @@ fn command_relay_response(
         }
         log_command_timing(outcome, timing, dispatch_started.elapsed(), started);
     });
+    ndjson_response(line_rx)
+}
+
+/// Chunked NDJSON response draining a bounded line channel:
+/// lines reach the client as the relay produces them, and a
+/// slow client backpressures the relay through the channel.
+/// Shared by the command relay (#68) and the transfer routes
+/// (#58).
+fn ndjson_response(line_rx: tokio::sync::mpsc::Receiver<axum::body::Bytes>) -> Response {
     let stream = futures_util::stream::unfold(line_rx, |mut line_rx| async move {
         line_rx
             .recv()
@@ -523,6 +535,688 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         })),
     )
         .into_response()
+}
+
+/// Upload chunks per chunk-batch request, mirroring the
+/// client transport (#337): at the protocol chunk size of
+/// 18 KiB raw this bounds one batch near 576 KiB raw, so
+/// neither side buffers a whole file and no full-duplex
+/// HTTP is required through a buffering proxy.
+const TRANSFER_BATCH_CHUNKS: usize = 32;
+
+/// Body of `POST /v1/transfers` (#337): the prepared signed
+/// request plus the client's resume offset (bytes already
+/// received for a download, `0` for an upload, whose resume
+/// offset the executor reports in the start
+/// acknowledgement). No bearer token travels on transfer
+/// routes; the capability token inside the request and the
+/// dual-signed manifest are the authority, exactly as on
+/// the command route.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferStartBody {
+    request: musecutor_protocol::transfer::TransferRequest,
+    resume_offset: u64,
+}
+
+/// One upload chunk batch, before the proof envelope. The
+/// trailer rides the final batch and repeats the signed
+/// manifest size and SHA-384.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadBatch {
+    chunks: Vec<musecutor_protocol::transfer::TransferChunk>,
+    trailer: Option<musecutor_protocol::transfer::TransferTrailer>,
+}
+
+fn ndjson_line(value: &serde_json::Value) -> axum::body::Bytes {
+    let mut line = serde_json::to_vec(value).unwrap_or_default();
+    line.push(b'\n');
+    axum::body::Bytes::from(line)
+}
+
+/// One NDJSON relay line for a transfer event (#58): ack,
+/// chunk, and complete records carry the protocol payload
+/// unchanged, and an abort record names the transfer and
+/// reason. Terminal records (complete, abort) end the body.
+fn transfer_event_line(event: &crate::pending_transfers::TransferEvent) -> axum::body::Bytes {
+    use crate::pending_transfers::TransferEvent;
+
+    match event {
+        TransferEvent::Ack(ack) => ndjson_line(&serde_json::json!({"type": "ack", "ack": ack})),
+        TransferEvent::Chunk(chunk) => {
+            ndjson_line(&serde_json::json!({"type": "chunk", "chunk": chunk}))
+        }
+        TransferEvent::Complete(trailer) => {
+            ndjson_line(&serde_json::json!({"type": "complete", "trailer": trailer}))
+        }
+        TransferEvent::Abort {
+            transfer_id,
+            reason,
+        } => transfer_abort_line(transfer_id, *reason),
+    }
+}
+
+fn transfer_abort_line(
+    transfer_id: &str,
+    reason: musecutor_protocol::transfer::TransferAbortReason,
+) -> axum::body::Bytes {
+    ndjson_line(&serde_json::json!({
+        "type": "abort",
+        "transfer_id": transfer_id,
+        "reason": reason,
+    }))
+}
+
+fn transfer_error_line(error: &str, transfer_id: &str) -> axum::body::Bytes {
+    ndjson_line(&serde_json::json!({
+        "type": "error",
+        "error": error,
+        "transfer_id": transfer_id,
+    }))
+}
+
+/// NDJSON response body from collected record lines, for
+/// the upload start and batch answers: exactly the records
+/// the client transport consumes, in order, with the
+/// command relay's proxy-buffering opt-out.
+fn ndjson_lines_response(lines: Vec<axum::body::Bytes>) -> Response {
+    let stream =
+        futures_util::stream::iter(lines.into_iter().map(Ok::<_, std::convert::Infallible>));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Everything a transfer needs to dispatch frames to the
+/// executor instance and to end the relay registration,
+/// cloned out of the app state.
+#[derive(Clone)]
+struct TransferRelay {
+    channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
+    pending_transfers: Arc<crate::pending_transfers::PendingTransfers>,
+    machine: String,
+    user: String,
+    transfer_id: String,
+}
+
+impl TransferRelay {
+    fn dispatch(&self, frame: ChannelFrame) -> bool {
+        self.channel_registry
+            .lock()
+            .is_ok_and(|registry| registry.dispatch(&self.machine, &self.user, frame).is_ok())
+    }
+
+    fn dispatch_abort(&self, reason: musecutor_protocol::transfer::TransferAbortReason) {
+        let _ = self.dispatch(ChannelFrame::TransferAbort {
+            transfer_id: self.transfer_id.clone(),
+            reason,
+        });
+    }
+}
+
+/// One admitted upload between its start acknowledgement
+/// and completion: the relay event queue, the session and
+/// manifest facts batch proofs are verified against, and
+/// the last acknowledged offset. Batches for one transfer
+/// serialize on this session's mutex; the client transport
+/// sends them sequentially.
+pub struct UploadSession {
+    relay: TransferRelay,
+    events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+    jti: String,
+    purpose: String,
+    size: u64,
+    sha384: String,
+    signed_manifest: musecutor_protocol::transfer::SignedTransferManifest,
+    acked: u64,
+    expires_at: i64,
+}
+
+/// Admitted uploads by transfer ID, held between the start
+/// request and the chunk-batch requests (#337 windowed
+/// batches instead of one full-duplex body).
+pub type UploadSessions =
+    Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<UploadSession>>>>>;
+
+/// Drop admitted uploads whose session has expired,
+/// cancelling their relay registration and aborting on
+/// the executor. Runs on transfer route entry so an
+/// abandoned upload cannot hold a registration past its
+/// session; there is no background sweeper.
+fn sweep_expired_uploads(state: &AppState) {
+    let expired: Vec<Arc<tokio::sync::Mutex<UploadSession>>> = {
+        let mut sessions = state
+            .upload_sessions
+            .lock()
+            .expect("upload sessions poisoned");
+        let ids: Vec<String> = sessions
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .try_lock()
+                    .is_ok_and(|session| now() >= session.expires_at)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter().filter_map(|id| sessions.remove(id)).collect()
+    };
+    for session in expired {
+        if let Ok(session) = session.try_lock() {
+            session
+                .relay
+                .dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Cancelled);
+            session
+                .relay
+                .pending_transfers
+                .cancel(&session.relay.transfer_id);
+        }
+    }
+}
+
+/// Coordinator file-transfer start (#58, shape from #337):
+/// `POST /v1/transfers`.
+///
+/// The JSON body carries the prepared signed request and
+/// the client's resume offset. Verification and dispatch
+/// happen before the response starts, so a refused start
+/// is an HTTP status (400 malformed, 401 unauthorized, 403
+/// policy, 409 a relay for the transfer ID is already
+/// registered under another session or manifest, 503
+/// executor offline), never a streamed record.
+///
+/// Upload: the response is exactly one NDJSON record, the
+/// executor's initial acknowledgement (its retained
+/// temp-file length on resume, `0` fresh), or a terminal
+/// abort/error record. The admitted upload is then held
+/// server-side for windowed chunk batches to
+/// `POST /v1/transfers/{transfer_id}/chunks`. Replaying a
+/// start with the same session and manifest replaces the
+/// held upload and resumes from the executor's retained
+/// offset, which is the resume path after a drop between
+/// batches.
+///
+/// Download: the response streams NDJSON chunk records
+/// from the resume offset (already-received chunks the
+/// executor resends dedup in the relay registry), ending
+/// with a complete trailer, abort, or error record. A
+/// client disconnect aborts the transfer on the executor.
+#[allow(clippy::too_many_lines)]
+async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    use musecutor_protocol::transfer::TransferDirection;
+
+    sweep_expired_uploads(&state);
+    let Some(issuer) = &state.issuer else {
+        return error_response(ServerError::Store);
+    };
+    let Ok(start) = serde_json::from_slice::<TransferStartBody>(&body) else {
+        return error_response(ServerError::Malformed);
+    };
+    let manifest = &start.request.signed_manifest.manifest;
+    let direction = manifest.direction;
+    if direction == TransferDirection::Upload && start.resume_offset != 0 {
+        return error_response(ServerError::Malformed);
+    }
+    let transfer_id = manifest.transfer_id.clone();
+    let verified = {
+        let mut store = state.store.lock().expect("store mutex poisoned");
+        crate::proxy::verify_transfer(
+            &mut store,
+            issuer,
+            &start.request.token,
+            &start.request.signed_manifest,
+            now(),
+        )
+    };
+    let (claims, record) = match verified {
+        Ok(verified) => verified,
+        Err(err) => return error_response(err),
+    };
+    // The session public keys in the request must be the
+    // registry keys; the coordinator forwards the registry
+    // keys, never caller-supplied substitutes.
+    if start.request.session_ed25519_public_key
+        != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
+        || start.request.session_ml_dsa_65_public_key
+            != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
+    {
+        return error_response(ServerError::Unauthorized);
+    }
+    // Resume replay: an admitted upload under the same
+    // session and manifest is replaced, so the executor's
+    // retained temp file answers the new start with its
+    // received offset. Anything else holding the transfer
+    // ID is a conflict.
+    if direction == TransferDirection::Upload {
+        let held = state
+            .upload_sessions
+            .lock()
+            .expect("upload sessions poisoned")
+            .get(&transfer_id)
+            .cloned();
+        if let Some(held) = held {
+            let same = held.try_lock().is_ok_and(|session| {
+                session.jti == claims.jti
+                    && session.signed_manifest == start.request.signed_manifest
+            });
+            if !same {
+                return error_response(ServerError::Duplicate);
+            }
+            state
+                .upload_sessions
+                .lock()
+                .expect("upload sessions poisoned")
+                .remove(&transfer_id);
+            state.pending_transfers.cancel(&transfer_id);
+        }
+    }
+    // Register the relay before dispatch, like the command
+    // route: executor frames can only arrive for a
+    // registered transfer. A download registers at the
+    // client's resume offset so resent chunks dedup.
+    let resume_offset = if direction == TransferDirection::Download {
+        start.resume_offset
+    } else {
+        0
+    };
+    let Some(events) = state
+        .pending_transfers
+        .register_at(&transfer_id, resume_offset)
+    else {
+        return error_response(ServerError::Duplicate);
+    };
+    let relay = TransferRelay {
+        channel_registry: Arc::clone(&state.channel_registry),
+        pending_transfers: Arc::clone(&state.pending_transfers),
+        machine: claims.scope.machine.clone(),
+        user: claims.scope.user.clone(),
+        transfer_id: transfer_id.clone(),
+    };
+    let forward = musecutor_protocol::transfer::TransferRequest {
+        token: start.request.token,
+        signed_manifest: start.request.signed_manifest.clone(),
+        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&record.ed25519_public_key),
+        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+            &record.ml_dsa_65_public_key,
+        ),
+    };
+    if !relay.dispatch(ChannelFrame::TransferStart {
+        request: Box::new(forward),
+    }) {
+        state.pending_transfers.cancel(&transfer_id);
+        // Executor offline: fail fast, no stale queue, shaped
+        // like the command route's offline answer.
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "verified": true,
+                "dispatched": false,
+                "error": "executor_offline",
+                "machine": claims.scope.machine,
+                "jti": claims.jti,
+                "transfer_id": transfer_id,
+            })),
+        )
+            .into_response();
+    }
+    if direction == TransferDirection::Download {
+        let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
+        tokio::spawn(transfer_download_task(relay, events, line_tx));
+        return ndjson_response(line_rx);
+    }
+    // Upload: hold the admitted upload for chunk batches,
+    // then answer with the executor's initial
+    // acknowledgement as the single start record.
+    let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
+        relay: relay.clone(),
+        events,
+        jti: claims.jti.clone(),
+        purpose: manifest.purpose.clone(),
+        size: manifest.size.unwrap_or(0),
+        sha384: manifest.sha384.clone().unwrap_or_default(),
+        signed_manifest: start.request.signed_manifest,
+        acked: 0,
+        expires_at: claims.exp,
+    }));
+    state
+        .upload_sessions
+        .lock()
+        .expect("upload sessions poisoned")
+        .insert(transfer_id.clone(), Arc::clone(&session));
+    let mut session = session.lock().await;
+    let event = session.events.recv().await;
+    match event {
+        Some(crate::pending_transfers::TransferEvent::Ack(ack)) => {
+            session.acked = ack.next_offset;
+            ndjson_lines_response(vec![transfer_event_line(
+                &crate::pending_transfers::TransferEvent::Ack(ack),
+            )])
+        }
+        Some(event @ crate::pending_transfers::TransferEvent::Abort { .. }) => {
+            drop(session);
+            remove_upload_session(&state, &transfer_id);
+            ndjson_lines_response(vec![transfer_event_line(&event)])
+        }
+        _ => {
+            relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Policy);
+            drop(session);
+            remove_upload_session(&state, &transfer_id);
+            ndjson_lines_response(vec![transfer_error_line("malformed", &transfer_id)])
+        }
+    }
+}
+
+fn remove_upload_session(state: &AppState, transfer_id: &str) {
+    state
+        .upload_sessions
+        .lock()
+        .expect("upload sessions poisoned")
+        .remove(transfer_id);
+    state.pending_transfers.cancel(transfer_id);
+}
+
+/// Relay one dispatched download to the client: chunk,
+/// complete, and abort events stream as NDJSON records;
+/// the bounded queues backpressure the executor when the
+/// client is slow. A client disconnect aborts the
+/// transfer on the executor; the relay registration is
+/// dropped on every exit.
+async fn transfer_download_task(
+    relay: TransferRelay,
+    mut events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+    line_tx: tokio::sync::mpsc::Sender<axum::body::Bytes>,
+) {
+    use crate::pending_transfers::TransferEvent;
+
+    loop {
+        tokio::select! {
+            () = line_tx.closed() => {
+                relay.dispatch_abort(
+                    musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                );
+                break;
+            }
+            event = events.recv() => match event {
+                None => {
+                    relay.dispatch_abort(
+                        musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                    );
+                    let _ = line_tx
+                        .send(transfer_error_line("transfer_closed", &relay.transfer_id))
+                        .await;
+                    break;
+                }
+                Some(TransferEvent::Ack(_)) => {
+                    relay.dispatch_abort(
+                        musecutor_protocol::transfer::TransferAbortReason::Policy,
+                    );
+                    let _ = line_tx
+                        .send(transfer_error_line("malformed", &relay.transfer_id))
+                        .await;
+                    break;
+                }
+                Some(event @ TransferEvent::Chunk(_)) => {
+                    if line_tx.send(transfer_event_line(&event)).await.is_err() {
+                        relay.dispatch_abort(
+                            musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                        );
+                        break;
+                    }
+                }
+                Some(event @ (TransferEvent::Complete(_) | TransferEvent::Abort { .. })) => {
+                    let _ = line_tx.send(transfer_event_line(&event)).await;
+                    break;
+                }
+            },
+        }
+    }
+    relay.pending_transfers.cancel(&relay.transfer_id);
+}
+
+/// One windowed upload chunk batch (#337):
+/// `POST /v1/transfers/{transfer_id}/chunks`.
+///
+/// The body is `{"proof": ProofOfPossession, "batch":
+/// {"chunks": [...], "trailer": ...}}`; the proof is
+/// dual-signed fresh per batch over the canonical
+/// re-serialization of the batch object, bound to the
+/// session `jti`, this route path, and the manifest
+/// purpose, verified against the registry session keys
+/// before any chunk dispatches, so the transfer ID in the
+/// route alone is never authority to inject chunks.
+///
+/// Chunks dispatch one at a time, each answered by the
+/// executor's acknowledgement before the next dispatches:
+/// a gap or regressed acknowledgement ends the batch
+/// answer with that ack record, and the client resends
+/// the remainder (or restarts from the regressed offset)
+/// in the next batch. The response is NDJSON ack records
+/// ending at end of body, or a terminal complete record
+/// once a trailer batch lands the file, or abort/error.
+/// An unknown transfer ID is a 404; a refused proof is a
+/// 401 and dispatches nothing.
+#[allow(clippy::too_many_lines)]
+async fn transfer_chunks(
+    State(state): State<AppState>,
+    Path(transfer_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    use crate::pending_transfers::TransferEvent;
+    use musecutor_protocol::transfer::TransferAbortReason;
+
+    sweep_expired_uploads(&state);
+    let Some(session) = state
+        .upload_sessions
+        .lock()
+        .expect("upload sessions poisoned")
+        .get(&transfer_id)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_transfer"})),
+        )
+            .into_response();
+    };
+    let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return error_response(ServerError::Malformed);
+    };
+    let (Some(proof_value), Some(batch_value)) = (
+        envelope.get("proof").cloned(),
+        envelope.get("batch").cloned(),
+    ) else {
+        return error_response(ServerError::Malformed);
+    };
+    if envelope.as_object().is_none_or(|object| object.len() != 2) {
+        return error_response(ServerError::Malformed);
+    }
+    let (Ok(proof), Ok(batch)) = (
+        serde_json::from_value::<ProofOfPossession>(proof_value),
+        serde_json::from_value::<UploadBatch>(batch_value.clone()),
+    ) else {
+        return error_response(ServerError::Malformed);
+    };
+    let Ok(batch_bytes) = serde_json::to_vec(&batch_value) else {
+        return error_response(ServerError::Malformed);
+    };
+    let mut session = session.lock().await;
+    let path = format!("/v1/transfers/{transfer_id}/chunks");
+    let verified = {
+        let mut store = state.store.lock().expect("store mutex poisoned");
+        crate::proxy::verify_transfer_batch(
+            &mut store,
+            &session.jti,
+            &proof,
+            &path,
+            &batch_bytes,
+            &session.purpose,
+            now(),
+        )
+    };
+    if let Err(err) = verified {
+        return error_response(err);
+    }
+    // Validate the whole batch before dispatching any of
+    // it: bounded count, this transfer, non-empty chunks
+    // within the signed size, and a trailer only as the
+    // signed manifest's own.
+    let batch_end = batch
+        .chunks
+        .last()
+        .and_then(musecutor_protocol::transfer::TransferChunk::next_offset);
+    let valid = batch.chunks.len() <= TRANSFER_BATCH_CHUNKS
+        && batch.chunks.iter().all(|chunk| {
+            chunk.transfer_id == transfer_id
+                && chunk
+                    .next_offset()
+                    .is_some_and(|next| next > chunk.offset && next <= session.size)
+        })
+        && batch.trailer.as_ref().is_none_or(|trailer| {
+            trailer.transfer_id == transfer_id
+                && trailer.size == session.size
+                && trailer.sha384 == session.sha384
+                && batch_end.is_none_or(|end| end == session.size)
+        });
+    if !valid {
+        return error_response(ServerError::Malformed);
+    }
+
+    let mut lines: Vec<axum::body::Bytes> = Vec::new();
+    let mut terminal = false;
+    for chunk in batch.chunks {
+        let next_offset = chunk.next_offset().unwrap_or(session.acked);
+        // Expect this chunk's acknowledgement even when it
+        // does not advance (gap or duplicate), so the batch
+        // answer is deterministic instead of waiting for an
+        // ack the relay registry would suppress.
+        session
+            .relay
+            .pending_transfers
+            .expect_ack(&transfer_id)
+            .await;
+        if !session
+            .relay
+            .dispatch(ChannelFrame::TransferChunk { chunk })
+        {
+            lines.push(transfer_error_line("executor_offline", &transfer_id));
+            terminal = true;
+            break;
+        }
+        match session.events.recv().await {
+            Some(TransferEvent::Ack(ack)) => {
+                session.acked = ack.next_offset;
+                let covered = ack.next_offset >= next_offset;
+                lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
+                if !covered {
+                    // Gap or regressed retained state: answer
+                    // with this ack; the client resends the
+                    // remainder in the next batch. Remaining
+                    // chunks in this batch are not
+                    // dispatched, they would only gap again.
+                    return ndjson_lines_response(lines);
+                }
+            }
+            Some(event @ TransferEvent::Abort { .. }) => {
+                lines.push(transfer_event_line(&event));
+                terminal = true;
+                break;
+            }
+            _ => {
+                session.relay.dispatch_abort(TransferAbortReason::Policy);
+                lines.push(transfer_error_line("malformed", &transfer_id));
+                terminal = true;
+                break;
+            }
+        }
+    }
+    if !terminal {
+        if let Some(trailer) = batch.trailer {
+            if session.acked < session.size {
+                // Trailer before every byte is acknowledged:
+                // answer with the current ack and keep the
+                // upload held; the client resends from the
+                // acknowledged offset with the trailer on
+                // its final batch again.
+                if lines.is_empty() {
+                    lines.push(transfer_event_line(&TransferEvent::Ack(
+                        musecutor_protocol::transfer::TransferAck {
+                            transfer_id: transfer_id.clone(),
+                            next_offset: session.acked,
+                        },
+                    )));
+                }
+                return ndjson_lines_response(lines);
+            }
+            // The completion acknowledgement repeats the full
+            // size; expect it before dispatching so it relays
+            // as the landing confirmation.
+            session
+                .relay
+                .pending_transfers
+                .expect_ack(&transfer_id)
+                .await;
+            if session
+                .relay
+                .dispatch(ChannelFrame::TransferComplete { trailer })
+            {
+                match session.events.recv().await {
+                    Some(TransferEvent::Ack(ack)) if ack.next_offset == session.size => {
+                        session.acked = ack.next_offset;
+                        lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
+                        lines.push(transfer_event_line(&TransferEvent::Complete(
+                            musecutor_protocol::transfer::TransferTrailer {
+                                transfer_id: transfer_id.clone(),
+                                size: session.size,
+                                sha384: session.sha384.clone(),
+                            },
+                        )));
+                        terminal = true;
+                    }
+                    Some(TransferEvent::Ack(ack)) => {
+                        // Incomplete on the executor: answer
+                        // with its received offset and keep
+                        // the upload held for resend.
+                        session.acked = ack.next_offset;
+                        lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
+                        return ndjson_lines_response(lines);
+                    }
+                    Some(event @ TransferEvent::Abort { .. }) => {
+                        lines.push(transfer_event_line(&event));
+                        terminal = true;
+                    }
+                    _ => {
+                        session.relay.dispatch_abort(TransferAbortReason::Policy);
+                        lines.push(transfer_error_line("malformed", &transfer_id));
+                        terminal = true;
+                    }
+                }
+            } else {
+                lines.push(transfer_error_line("executor_offline", &transfer_id));
+                terminal = true;
+            }
+        } else if lines.is_empty() {
+            // An empty batch without a trailer still answers
+            // with the current acknowledgement, never an
+            // empty body the client would read as truncated.
+            lines.push(transfer_event_line(&TransferEvent::Ack(
+                musecutor_protocol::transfer::TransferAck {
+                    transfer_id: transfer_id.clone(),
+                    next_offset: session.acked,
+                },
+            )));
+        }
+    }
+    if terminal {
+        drop(session);
+        remove_upload_session(&state, &transfer_id);
+    }
+    ndjson_lines_response(lines)
 }
 
 /// Authenticity token for forms, or empty on the (unreachable)
@@ -1268,6 +1962,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/session-requests", post(create))
         .route("/v1/session-requests/{request_id}/poll", post(poll))
         .route("/v1/commands", post(command))
+        .route("/v1/transfers", post(transfer_start))
+        .route("/v1/transfers/{transfer_id}/chunks", post(transfer_chunks))
         .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
         .route("/ui/requests/{request_id}/approve", post(ui_approve))
@@ -1624,6 +2320,7 @@ pub(crate) mod tests {
             ),
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
+            upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         };
         let app = router(state);
@@ -1835,6 +2532,7 @@ pub(crate) mod tests {
             ),
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
+            upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         }
     }
@@ -1907,6 +2605,601 @@ pub(crate) mod tests {
         assert_eq!(edits[0].0, "msg-1");
         assert!(edits[0].1.contains("expired"), "{}", edits[0].1);
         assert!(edits[0].1.contains("carol@host-b"), "{}", edits[0].1);
+    }
+
+    fn transfer_issuer() -> musecutor_protocol::jws::IssuerSigningKey {
+        use ed25519_dalek::SigningKey as EdSigningKey;
+        use ml_dsa::{Seed, SigningKey as MlSigningKey};
+
+        musecutor_protocol::jws::IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[7; 32]),
+            ml_dsa_65: MlSigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(&Seed::from(
+                [9; 32],
+            )),
+        }
+    }
+
+    /// Approved session at wall-clock time (the route verifies
+    /// against `now()`), with a fake executor channel capturing
+    /// dispatched frames when `executor` is set.
+    fn approved_transfer_state(
+        executor: bool,
+    ) -> (
+        AppState,
+        String,
+        String,
+        std::sync::mpsc::Receiver<ChannelFrame>,
+    ) {
+        use musecutor_protocol::pop::sign_pop;
+
+        use crate::tests::{TOKEN, config, session};
+        use crate::{SessionRequest, SessionRequestBody};
+
+        let wall = now();
+        let key = session();
+        let verifying = key.verifying_key();
+        let body = SessionRequestBody {
+            request_id: "req-1".to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            ttl_secs: None,
+            purpose: "Transfer a report.".to_owned(),
+            ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+            ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+                verifying.ml_dsa_65.encode().as_slice(),
+            ),
+        };
+        let proof = sign_pop(
+            &key,
+            &body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &serde_json::to_vec(&body).unwrap(),
+            wall,
+            &[5; 16],
+            &body.purpose,
+        )
+        .unwrap();
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(
+                &config(),
+                TOKEN,
+                &SessionRequest { body, proof },
+                None,
+                None,
+                wall,
+            )
+            .unwrap();
+        let intent = crate::ui::ApprovalIntent {
+            request_id: "req-1".to_owned(),
+            ttl_secs: 900,
+            sudo: false,
+        };
+        let (jti, token) = store
+            .approve_and_mint(&intent, &transfer_issuer(), "musecutor", wall, None)
+            .unwrap();
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        state.store = Arc::new(Mutex::new(store));
+        state.issuer = Some(Arc::new(transfer_issuer().verifying_key()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if executor {
+            state.channel_registry.lock().unwrap().register(
+                "host-b",
+                "carol",
+                false,
+                wall,
+                sender,
+                Arc::new(tokio::sync::Notify::new()),
+            );
+        }
+        (state, token, jti, receiver)
+    }
+
+    fn signed_transfer_manifest(
+        direction: musecutor_protocol::transfer::TransferDirection,
+        contents: &[u8],
+    ) -> musecutor_protocol::transfer::SignedTransferManifest {
+        use musecutor_protocol::transfer::{
+            TransferDirection, TransferManifest, sign_transfer_manifest,
+        };
+        use sha2::{Digest, Sha384};
+
+        let upload = direction == TransferDirection::Upload;
+        sign_transfer_manifest(
+            &crate::tests::session(),
+            &TransferManifest {
+                transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
+                direction,
+                machine: "host-b".to_owned(),
+                user: "carol".to_owned(),
+                path: "/home/carol/report.txt".to_owned(),
+                size: upload.then(|| u64::try_from(contents.len()).unwrap()),
+                sha384: upload.then(|| Base64UrlUnpadded::encode_string(&Sha384::digest(contents))),
+                mode: None,
+                overwrite: false,
+                purpose: "Transfer the report for review.".to_owned(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn transfer_start_body(
+        token: &str,
+        signed: &musecutor_protocol::transfer::SignedTransferManifest,
+        resume_offset: u64,
+    ) -> String {
+        let verifying = crate::tests::session().verifying_key();
+        serde_json::json!({
+            "request": {
+                "token": token,
+                "signed_manifest": signed,
+                "session_ed25519_public_key":
+                    Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+                "session_ml_dsa_65_public_key":
+                    Base64UrlUnpadded::encode_string(verifying.ml_dsa_65.encode().as_slice()),
+            },
+            "resume_offset": resume_offset,
+        })
+        .to_string()
+    }
+
+    fn transfer_batch_body(
+        jti: &str,
+        transfer_id: &str,
+        chunks: &[musecutor_protocol::transfer::TransferChunk],
+        trailer: Option<&musecutor_protocol::transfer::TransferTrailer>,
+        nonce: u8,
+    ) -> String {
+        use musecutor_protocol::pop::sign_pop;
+
+        let batch = serde_json::json!({"chunks": chunks, "trailer": trailer});
+        let batch_bytes = serde_json::to_vec(&batch).unwrap();
+        let proof = sign_pop(
+            &crate::tests::session(),
+            jti,
+            "POST",
+            &format!("/v1/transfers/{transfer_id}/chunks"),
+            &batch_bytes,
+            now(),
+            &[nonce; 16],
+            "Transfer the report for review.",
+        )
+        .unwrap();
+        serde_json::json!({"proof": proof, "batch": batch}).to_string()
+    }
+
+    async fn next_dispatched_frame(
+        receiver: &mut std::sync::mpsc::Receiver<ChannelFrame>,
+    ) -> ChannelFrame {
+        for _ in 0..500 {
+            match receiver.try_recv() {
+                Ok(frame) => return frame,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("executor frame channel disconnected")
+                }
+            }
+        }
+        panic!("no executor frame dispatched");
+    }
+
+    async fn response_lines(response: Response) -> Vec<serde_json::Value> {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn transfer_body_shapes_reject_unknown_fields() {
+        let signed = signed_transfer_manifest(
+            musecutor_protocol::transfer::TransferDirection::Upload,
+            b"hello",
+        );
+        let mut start: serde_json::Value =
+            serde_json::from_str(&transfer_start_body("token", &signed, 0)).unwrap();
+        assert!(serde_json::from_value::<TransferStartBody>(start.clone()).is_ok());
+        start["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<TransferStartBody>(start).is_err());
+
+        let batch = serde_json::json!({"chunks": [], "trailer": null});
+        assert!(serde_json::from_value::<UploadBatch>(batch.clone()).is_ok());
+        let mut extra = batch;
+        extra["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<UploadBatch>(extra).is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn upload_start_and_windowed_batches_relay_acks_and_completion() {
+        use musecutor_protocol::transfer::{
+            TransferAck, TransferChunk, TransferDirection, TransferTrailer,
+        };
+
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let signed = signed_transfer_manifest(TransferDirection::Upload, b"hello");
+        let transfer_id = signed.manifest.transfer_id.clone();
+        let trailer = TransferTrailer {
+            transfer_id: transfer_id.clone(),
+            size: 5,
+            sha384: signed.manifest.sha384.clone().unwrap(),
+        };
+        let app = router(state);
+        // Start is its own request; the response waits for
+        // the executor's initial acknowledgement, so drive
+        // it concurrently with the fake executor.
+        let start_app = app.clone();
+        let start_body = transfer_start_body(&token, &signed, 0);
+        let start = tokio::spawn(async move {
+            start_app
+                .oneshot(
+                    Request::post("/v1/transfers")
+                        .header("content-type", "application/json")
+                        .body(Body::from(start_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        let frame = next_dispatched_frame(&mut frames).await;
+        let ChannelFrame::TransferStart { request } = frame else {
+            panic!("transfer start expected, got {frame:?}");
+        };
+        assert_eq!(request.signed_manifest, signed);
+        pending
+            .offer_ack(TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+            })
+            .await;
+        let response = start.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/x-ndjson"
+        );
+        let lines = response_lines(response).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "ack");
+        assert_eq!(lines[0]["ack"]["next_offset"], 0);
+
+        // A batch with a proof for another purpose is
+        // refused and dispatches nothing.
+        let bad = {
+            use musecutor_protocol::pop::sign_pop;
+            let batch = serde_json::json!({"chunks": [], "trailer": null});
+            let proof = sign_pop(
+                &crate::tests::session(),
+                &jti,
+                "POST",
+                &format!("/v1/transfers/{transfer_id}/chunks"),
+                &serde_json::to_vec(&batch).unwrap(),
+                now(),
+                &[41; 16],
+                "Another purpose entirely.",
+            )
+            .unwrap();
+            serde_json::json!({"proof": proof, "batch": batch}).to_string()
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
+                    .body(Body::from(bad))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(frames.try_recv().is_err());
+
+        // A gap chunk batch answers with the expected offset
+        // and keeps the upload held for resend.
+        let gap = TransferChunk::new(transfer_id.clone(), 3, b"lo");
+        let batch_app = app.clone();
+        let batch_body = transfer_batch_body(&jti, &transfer_id, &[gap], None, 42);
+        let batch_path = format!("/v1/transfers/{transfer_id}/chunks");
+        let batch = tokio::spawn(async move {
+            batch_app
+                .oneshot(
+                    Request::post(batch_path)
+                        .body(Body::from(batch_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferChunk { .. }
+        ));
+        pending
+            .offer_ack(TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+            })
+            .await;
+        let lines = response_lines(batch.await.unwrap()).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["ack"]["next_offset"], 0);
+
+        // The real chunk plus trailer in one batch: chunk
+        // ack, completion ack, terminal complete record.
+        let chunk = TransferChunk::new(transfer_id.clone(), 0, b"hello");
+        let batch_app = app.clone();
+        let batch_body = transfer_batch_body(&jti, &transfer_id, &[chunk], Some(&trailer), 43);
+        let batch_path = format!("/v1/transfers/{transfer_id}/chunks");
+        let batch = tokio::spawn(async move {
+            batch_app
+                .oneshot(
+                    Request::post(batch_path)
+                        .body(Body::from(batch_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferChunk { .. }
+        ));
+        pending
+            .offer_ack(TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 5,
+            })
+            .await;
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferComplete { .. }
+        ));
+        pending
+            .offer_ack(TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 5,
+            })
+            .await;
+        let lines = response_lines(batch.await.unwrap()).await;
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["ack"]["next_offset"], 5);
+        assert_eq!(lines[1]["ack"]["next_offset"], 5);
+        assert_eq!(lines[2]["type"], "complete");
+        assert_eq!(lines[2]["trailer"]["size"], 5);
+
+        // Completion removed the held upload: a further
+        // batch is an unknown transfer.
+        let response = app
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
+                    .body(Body::from(transfer_batch_body(
+                        &jti,
+                        &transfer_id,
+                        &[],
+                        None,
+                        44,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn upload_start_replay_resumes_held_upload() {
+        use musecutor_protocol::transfer::{TransferAck, TransferDirection};
+
+        let (state, token, _jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let signed = signed_transfer_manifest(TransferDirection::Upload, b"hello");
+        let transfer_id = signed.manifest.transfer_id.clone();
+        let app = router(state);
+        for (initial, retained) in [(0_u64, 0_u64), (1, 3)] {
+            let _ = initial;
+            let start_app = app.clone();
+            let start_body = transfer_start_body(&token, &signed, 0);
+            let start = tokio::spawn(async move {
+                start_app
+                    .oneshot(
+                        Request::post("/v1/transfers")
+                            .body(Body::from(start_body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            assert!(matches!(
+                next_dispatched_frame(&mut frames).await,
+                ChannelFrame::TransferStart { .. }
+            ));
+            pending
+                .offer_ack(TransferAck {
+                    transfer_id: transfer_id.clone(),
+                    next_offset: retained,
+                })
+                .await;
+            let lines = response_lines(start.await.unwrap()).await;
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["ack"]["next_offset"], retained);
+        }
+    }
+
+    #[tokio::test]
+    async fn download_start_streams_chunks_from_resume_offset() {
+        use musecutor_protocol::transfer::{TransferChunk, TransferDirection, TransferTrailer};
+        use sha2::{Digest, Sha384};
+
+        let (state, token, _jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
+        let transfer_id = signed.manifest.transfer_id.clone();
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from(transfer_start_body(&token, &signed, 2)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferStart { .. }
+        ));
+        // A resent chunk at or below the resume offset
+        // dedups in the relay; only the next chunk streams.
+        assert_eq!(
+            pending
+                .offer_chunk(TransferChunk::new(transfer_id.clone(), 0, b"he"))
+                .await,
+            crate::pending_transfers::ChunkOutcome::Duplicate { ack: 2 }
+        );
+        pending
+            .offer_chunk(TransferChunk::new(transfer_id.clone(), 2, b"llo"))
+            .await;
+        pending
+            .offer_complete(TransferTrailer {
+                transfer_id,
+                size: 5,
+                sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
+            })
+            .await;
+        let lines = response_lines(response).await;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["type"], "chunk");
+        let chunk: TransferChunk = serde_json::from_value(lines[0]["chunk"].clone()).unwrap();
+        assert_eq!(chunk.offset, 2);
+        assert_eq!(chunk.data_bytes().unwrap(), b"llo");
+        assert_eq!(lines[1]["type"], "complete");
+        assert_eq!(lines[1]["trailer"]["size"], 5);
+    }
+
+    #[tokio::test]
+    async fn transfer_route_refusals_are_http_statuses() {
+        use musecutor_protocol::transfer::TransferDirection;
+
+        // Malformed start body.
+        let (state, _token, _jti, _frames) = approved_transfer_state(true);
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from("not json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // An upload start naming a resume offset is
+        // malformed: the executor reports the upload resume
+        // offset in the start acknowledgement.
+        let (state, token, _jti, frames) = approved_transfer_state(true);
+        let signed = signed_transfer_manifest(TransferDirection::Upload, b"hello");
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from(transfer_start_body(&token, &signed, 3)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(frames.try_recv().is_err());
+        // Executor offline fails fast and frees the relay
+        // registration.
+        let (state, token, _jti, _frames) = approved_transfer_state(false);
+        let pending = Arc::clone(&state.pending_transfers);
+        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
+        let transfer_id = signed.manifest.transfer_id.clone();
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from(transfer_start_body(&token, &signed, 0)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"], "executor_offline");
+        assert_eq!(value["verified"], true);
+        assert!(pending.register(&transfer_id).is_some());
+        // A relay already registered for the transfer ID is a
+        // conflict, and nothing dispatches.
+        let (state, token, _jti, frames) = approved_transfer_state(true);
+        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
+        let _held = state
+            .pending_transfers
+            .register(&signed.manifest.transfer_id)
+            .unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from(transfer_start_body(&token, &signed, 0)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(frames.try_recv().is_err());
+        // A batch for an unknown transfer is a 404.
+        let (state, _token, jti, _frames) = approved_transfer_state(true);
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/transfers/unknown-transfer-id/chunks")
+                    .body(Body::from(transfer_batch_body(
+                        &jti,
+                        "unknown-transfer-id",
+                        &[],
+                        None,
+                        45,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn download_disconnect_cancels_on_executor() {
+        use musecutor_protocol::transfer::{TransferAbortReason, TransferDirection};
+
+        let (state, token, _jti, mut frames) = approved_transfer_state(true);
+        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from(transfer_start_body(&token, &signed, 0)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferStart { .. }
+        ));
+        drop(response);
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::Cancelled,
+                ..
+            }
+        ));
     }
 
     fn urlencoding(value: &str) -> String {
