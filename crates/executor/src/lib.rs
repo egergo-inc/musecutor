@@ -834,7 +834,10 @@ pub fn prepare_transfer(
 ) -> Result<PreparedTransfer, ExecutorError> {
     use base64ct::{Base64UrlUnpadded, Encoding};
     let claims = verify_claims(issuer, token).map_err(|_| ExecutorError::Unauthorized)?;
-    if now >= claims.exp || claims.aud != policy.machine || claims.scope.machine != policy.machine {
+    if claims.validate_at(now).is_err()
+        || claims.aud != policy.machine
+        || claims.scope.machine != policy.machine
+    {
         return Err(ExecutorError::Unauthorized);
     }
     if policy.require_elevate
@@ -980,7 +983,7 @@ pub fn verify_command(
     nonces: &mut dyn NonceStore,
 ) -> Result<Claims, ExecutorError> {
     let claims = verify_claims(issuer, token).map_err(|_| ExecutorError::Unauthorized)?;
-    if now >= claims.exp
+    if claims.validate_at(now).is_err()
         || claims.aud != policy.machine
         || claims.scope.machine != policy.machine
         || proof.payload.jti != claims.jti
@@ -1054,6 +1057,10 @@ mod tests {
     }
 
     fn token(sudo: bool, machine: &str) -> String {
+        token_at(sudo, machine, NOW, NOW + 900)
+    }
+
+    fn token_at(sudo: bool, machine: &str, iat: i64, exp: i64) -> String {
         let claims = Claims {
             iss: "musecutor".to_owned(),
             aud: machine.to_owned(),
@@ -1062,8 +1069,8 @@ mod tests {
                 user: "carol".to_owned(),
                 sudo,
             },
-            iat: NOW,
-            exp: NOW + 900,
+            iat,
+            exp,
             jti: "jti-1".to_owned(),
             cnf: Cnf::from(session().verifying_key().public_key().thumbprint()),
         };
@@ -1150,6 +1157,47 @@ mod tests {
                 &mut MemoryNonceStore::default(),
             ),
             Err(ExecutorError::Policy)
+        );
+    }
+
+    #[test]
+    fn future_dated_token_refused_at_executor() {
+        // A token minted outside the approval flow cannot be
+        // future-dated to stretch its usable window past the
+        // lifetime cap: one skew allowance ahead verifies, one
+        // second further is refused even though `exp` is ahead.
+        use musecutor_protocol::types::MAX_CLOCK_SKEW_SECS;
+        let body = br#"{"argv":["true"]}"#;
+        let proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            body,
+            NOW,
+            &[4; 16],
+            "Check the host is alive.",
+        )
+        .unwrap();
+        let public = session().verifying_key().public_key();
+        let verify = |iat: i64| {
+            verify_command(
+                &policy(false),
+                &issuer().verifying_key(),
+                &token_at(false, "host-b", iat, iat + 900),
+                &public.ed25519,
+                &*public.ml_dsa_65,
+                &proof,
+                body,
+                NOW,
+                &mut MemoryNonceStore::default(),
+            )
+            .map(|claims| claims.scope.user)
+        };
+        assert!(verify(NOW + MAX_CLOCK_SKEW_SECS).is_ok());
+        assert_eq!(
+            verify(NOW + MAX_CLOCK_SKEW_SECS + 1),
+            Err(ExecutorError::Unauthorized)
         );
     }
 

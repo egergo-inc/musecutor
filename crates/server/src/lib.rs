@@ -14,7 +14,9 @@ use musecutor_protocol::pop::{
     MAX_PROOF_AGE_SECS, MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, validate_purpose,
     verify_pop,
 };
-use musecutor_protocol::types::{Claims, Cnf, HybridPublicKey, Scope};
+use musecutor_protocol::types::{
+    Claims, Cnf, HybridPublicKey, MAX_SESSION_LIFETIME_SECS, MAX_SUDO_SESSION_LIFETIME_SECS, Scope,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -22,10 +24,11 @@ use subtle::ConstantTimeEq;
 
 /// Default session TTL in seconds.
 pub const DEFAULT_TTL_SECS: i64 = 30 * 60;
-/// Maximum session TTL in seconds.
-pub const MAX_TTL_SECS: i64 = 2 * 60 * 60;
+/// Maximum session TTL in seconds. Aliases the protocol lifetime
+/// cap so intake and verifier enforcement cannot drift apart.
+pub const MAX_TTL_SECS: i64 = MAX_SESSION_LIFETIME_SECS;
 /// Maximum sudo session TTL in seconds.
-pub const SUDO_MAX_TTL_SECS: i64 = 30 * 60;
+pub const SUDO_MAX_TTL_SECS: i64 = MAX_SUDO_SESSION_LIFETIME_SECS;
 /// Pending session-request lifetime in seconds.
 pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
 /// Minimum interval between accepted create attempts.

@@ -143,7 +143,10 @@ fn verify_token_and_registry(
         ServerError::Unauthorized
     })?;
     timing.token_verify = started.elapsed();
-    if now >= claims.exp {
+    // Lifetime cap and future-`iat` bound are re-checked here, not
+    // only at intake: a registry record inserted beside an
+    // offline-minted token cannot widen either.
+    if claims.validate_at(now).is_err() {
         return Err(ServerError::Unauthorized);
     }
     let started = Instant::now();
