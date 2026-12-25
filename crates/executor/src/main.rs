@@ -69,8 +69,9 @@ struct Args {
         default_value = "musecutor-audit.jsonl"
     )]
     audit_log: PathBuf,
-    /// Coordinator channel WebSocket URL.
-    #[arg(long, env = "MUSECUTOR_CHANNEL_URL")]
+    /// Coordinator channel WebSocket URL: `wss://`, or `ws://`
+    /// to a loopback host for local testing.
+    #[arg(long, env = "MUSECUTOR_CHANNEL_URL", value_parser = parse_channel_url)]
     channel_url: String,
     /// Channel Noise private key file (32 raw bytes).
     #[arg(long, env = "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE")]
@@ -97,6 +98,65 @@ struct Args {
         requires = "transfer_max_file_bytes"
     )]
     transfer_max_concurrent: Option<usize>,
+}
+
+/// Validate the coordinator channel URL at argument parsing, so a
+/// misconfigured executor fails startup instead of silently
+/// downgrading: the outer TLS layer is part of the deployment
+/// invariant, and plaintext `ws://` is accepted only to a loopback
+/// host (`localhost` or a loopback IP literal; resolution is not
+/// consulted), which local testing uses. Userinfo, query, and
+/// fragment are refused, and the refusal never echoes the URL,
+/// which the startup log line would otherwise carry.
+fn parse_channel_url(value: &str) -> Result<String, String> {
+    let refuse = || {
+        "channel URL must be wss:// (ws:// only to a loopback host),          without userinfo, query, or fragment"
+            .to_owned()
+    };
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) || value.contains(['?', '#']) {
+        return Err(refuse());
+    }
+    let (scheme, rest) = value.split_once("://").ok_or_else(refuse)?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(refuse());
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']').ok_or_else(refuse)?;
+        if !tail.is_empty() && !valid_port(tail) {
+            return Err(refuse());
+        }
+        host
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if !valid_port(&format!(":{port}")) {
+                    return Err(refuse());
+                }
+                host
+            }
+            None => authority,
+        }
+    };
+    if host.is_empty() {
+        return Err(refuse());
+    }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match scheme {
+        "wss" => Ok(value.to_owned()),
+        "ws" if loopback => Ok(value.to_owned()),
+        _ => Err(refuse()),
+    }
+}
+
+/// A `:port` authority tail naming a usable TCP port.
+fn valid_port(tail: &str) -> bool {
+    tail.strip_prefix(':')
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0)
 }
 
 fn main() -> ExitCode {
@@ -260,6 +320,46 @@ mod tests {
             let mut command_line = required();
             *command_line.last_mut().expect("hex is last") = hex;
             assert!(Args::try_parse_from(command_line).is_err());
+        }
+    }
+
+    #[test]
+    fn channel_url_requires_wss_except_loopback() {
+        let url_index = required()
+            .iter()
+            .position(|arg| arg == "wss://example.invalid/v1/channel")
+            .expect("channel url in required flags");
+        for accepted in [
+            "wss://example.invalid/v1/channel",
+            "wss://127.0.0.1:8125/v1/channel",
+            "ws://127.0.0.1:8125/v1/channel",
+            "ws://localhost/v1/channel",
+            "ws://[::1]:8125/v1/channel",
+        ] {
+            let mut command_line = required();
+            command_line[url_index] = accepted.to_owned();
+            assert!(
+                Args::try_parse_from(command_line).is_ok(),
+                "{accepted} should parse"
+            );
+        }
+        for refused in [
+            "ws://example.invalid/v1/channel",
+            "ws://192.0.2.1/v1/channel",
+            "http://127.0.0.1/v1/channel",
+            "wss://user@example.invalid/v1/channel",
+            "wss://example.invalid/v1/channel?token=x",
+            "wss://example.invalid/v1/channel#frag",
+            "wss:///v1/channel",
+            "wss://example.invalid:0/v1/channel",
+            "example.invalid/v1/channel",
+        ] {
+            let mut command_line = required();
+            command_line[url_index] = refused.to_owned();
+            assert!(
+                Args::try_parse_from(command_line).is_err(),
+                "{refused} should be refused"
+            );
         }
     }
 
