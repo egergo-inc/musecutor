@@ -334,7 +334,7 @@ mod tests {
             sudo: false,
         };
         let (jti, token) = store
-            .approve_and_mint(&intent, &issuer(), "musecutor", NOW, None)
+            .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
             .unwrap();
         let body = br#"{"argv":["true"]}"#;
         let proof = sign_pop(
@@ -419,7 +419,7 @@ mod tests {
             sudo: false,
         };
         let (jti, token) = store
-            .approve_and_mint(&intent, &issuer(), "musecutor", NOW, None)
+            .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
             .unwrap();
         (store, jti, token)
     }

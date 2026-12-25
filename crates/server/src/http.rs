@@ -1491,6 +1491,7 @@ async fn ui_approve(
         Err(err) => return error_response(err),
     };
     match store.approve_and_mint(
+        &state.config,
         &intent,
         issuer,
         &state.iss,
@@ -3340,7 +3341,14 @@ pub(crate) mod tests {
             sudo: false,
         };
         let (jti, token) = store
-            .approve_and_mint(&intent, &transfer_issuer(), "musecutor", wall, None)
+            .approve_and_mint(
+                &config(),
+                &intent,
+                &transfer_issuer(),
+                "musecutor",
+                wall,
+                None,
+            )
             .unwrap();
         let mut state = test_state(tower_sessions::MemoryStore::default());
         state.store = Arc::new(Mutex::new(store));

@@ -161,3 +161,22 @@ landed; re-review before first production use and after #68/#58.
   versions.
   - Verified: exact pins, cargo-audit in CI, ML-DSA risk and
     hybrid bound recorded in `.llms/`.
+- Database write: registry, pending-request, nonce, and audit
+  integrity against a writer who has no issuer keys.
+  - Verified (#420): an inserted or tampered registry record
+    cannot execute, because the proxy requires both issuer
+    signatures plus an active record matching the claims and
+    session-key binding exactly, and the executor re-verifies
+    independently (#221).
+  - Finding fixed in #420: approval trusted the stored pending
+    row, so database write could plant or widen a request
+    (unknown machine or user, TTL or sudo past the caps,
+    malformed purpose, over-long pending window) bypassing
+    intake, and approval would mint it as stored.
+    `Store::approve_and_mint` now re-validates the stored row
+    against policy before minting, with tests planting such
+    rows directly in SQLite.
+  - Residual filed as #439: revocation flip-back, seen-nonce
+    deletion, coordinator audit forgery or deletion, and
+    within-policy request planting or session-key swapping
+    still need a mitigate-or-accept decision each.

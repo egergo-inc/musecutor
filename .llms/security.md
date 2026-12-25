@@ -39,7 +39,11 @@
     - Attacker can insert an approved registry record
     - Attacker cannot forge issuer signatures
     - Proxy and executor reject the unsigned or wrongly signed token
-    - Main impact is inert registry records
+    - Tampering with registry scope, expiry, status aside, or session keys breaks the exact claim match or the session-key binding at the proxy, and the executor re-verifies both issuer signatures and the binding independently (#221)
+    - Attacker can plant or widen a pending session request, bypassing intake, but approval re-validates the stored row against the machine and user allowlists, TTL and sudo caps, purpose rules, and the pending window before minting, so what mints never exceeds intake policy (#420)
+    - A planted within-policy request still needs approver approval to mint, and the minted token is bound to the stored session keys
+    - Residual, tracked in #439: flipping a revoked record back to active, deleting seen nonces, and forging or deleting coordinator audit entries are database-state changes with no signed counterpart; bounds are short TTL, the executor nonce store, and the executor-local audit log
+    - Main impact is inert registry records, approval-queue planting within policy, and the #439 residual integrity items
   - Database read alone
     - Attacker learns session metadata
     - Attacker does not learn ephemeral session private keys
@@ -135,6 +139,7 @@
   - Registry tests verify widening, denied, and expired approvals write no record
   - Registry tests verify a registry-insert conflict rolls back the approval flip
   - Registry tests verify revocation removes the token from poll and is idempotent
+  - Registry tests verify approval refuses a planted pending row outside policy (unknown machine or user, TTL or sudo TTL past cap, empty purpose, over-long pending window, future creation) and mints nothing for it (#420)
   - Proxy tests verify each exact-match field mismatch is rejected (machine, user, sudo, expiry, session-key binding)
   - Proxy tests verify a validly signed token with no registry record is rejected
   - Proxy tests verify tampered registry fields and session keys are rejected

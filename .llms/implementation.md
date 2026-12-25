@@ -306,6 +306,7 @@
   - CSRF uses `axum_csrf` 0.12 double-submit protection: `__Host-musecutor_csrf` cookie, Secure, HttpOnly, SameSite=Lax, path `/`; forms carry the authenticity token, POST handlers verify it
   - Public API routes cannot mint tokens or assert approval
   - Minting happens in `Store::approve_and_mint`, called from the authenticated approve handler
+  - `Store::approve_and_mint` takes the server `Config` and re-validates the stored pending row at mint time (#420): machine and user allowlists, stored TTL within the cap for its sudo flag, purpose rules, creation not in the future, and pending window within `PENDING_EXPIRY_SECS`; a planted or widened row outside policy mints nothing, and registry tests plant such rows directly in SQLite and verify refusal
   - Server dependency `rusqlite` 0.44.0 uses bundled SQLite
   - Session requests table is `session_requests`
   - Master token is stored only as SHA-384 hash in config
