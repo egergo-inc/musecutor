@@ -16,6 +16,7 @@
   - Client refuses a non-HTTPS coordinator base URL except plaintext HTTP to a loopback host, so the master bearer credential, capability credential, proofs, and file contents never travel in plaintext to a remote host by configuration typo (#390)
   - Server `--help` never shows environment values
   - Server configuration errors never echo a rejected secret value
+  - Coordinator outbound URLs cannot be silently downgraded by a scheme typo: webhook, approval-base, OIDC issuer, and OIDC redirect URLs require `https://`, with plaintext `http://` only to loopback (#394)
   - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
   - Private key files (server issuer seeds, server and executor channel private keys) are refused at startup when group- or world-accessible or not regular files; permissions are checked on the opened handle, and a configured server channel key that cannot be read fails startup loudly instead of silently disabling the channel (#386)
   - Unauthenticated login hits cannot grow in-flight OIDC pending-auth state without bound: live entries are capped, refusal happens before provider discovery, and in-flight approver logins are never evicted by later hits (#356)

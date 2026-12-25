@@ -81,7 +81,8 @@ struct Args {
         long,
         hide = true,
         env = "MUSECUTOR_DISCORD_WEBHOOK_URL",
-        hide_env_values = true
+        hide_env_values = true,
+        value_parser = parse_https_url
     )]
     discord_webhook_url: Option<String>,
 
@@ -107,7 +108,7 @@ struct Args {
     issuer_ml_dsa_65_seed_file: Option<PathBuf>,
 
     /// Base URL approval links are built from.
-    #[arg(long, env = "MUSECUTOR_APPROVAL_BASE", hide_env_values = true)]
+    #[arg(long, env = "MUSECUTOR_APPROVAL_BASE", hide_env_values = true, value_parser = parse_https_url)]
     approval_base: Option<String>,
 
     /// Issuer identifier (`iss` claim) for minted tokens.
@@ -121,7 +122,7 @@ struct Args {
 
     /// OIDC issuer URL. The approval UI is enabled only when this,
     /// the client id, and the redirect URI are all set.
-    #[arg(long, env = "MUSECUTOR_OIDC_ISSUER", hide_env_values = true)]
+    #[arg(long, env = "MUSECUTOR_OIDC_ISSUER", hide_env_values = true, value_parser = parse_https_url)]
     oidc_issuer: Option<String>,
 
     /// OIDC confidential-client identifier.
@@ -129,7 +130,7 @@ struct Args {
     oidc_client_id: Option<String>,
 
     /// OIDC redirect URI registered with the provider.
-    #[arg(long, env = "MUSECUTOR_OIDC_REDIRECT_URI", hide_env_values = true)]
+    #[arg(long, env = "MUSECUTOR_OIDC_REDIRECT_URI", hide_env_values = true, value_parser = parse_https_url)]
     oidc_redirect_uri: Option<String>,
 
     /// Authentication-context class reference that proves a fresh
@@ -194,6 +195,68 @@ fn parse_master_token_hash(text: &str) -> Result<[u8; 48], String> {
     Ok(out)
 }
 
+/// Validate a configured coordinator URL: `https://` is required,
+/// plaintext `http://` only to loopback, so a scheme typo cannot
+/// silently downgrade the webhook secret, OIDC discovery/token
+/// exchange, or approval links. Loopback means the `localhost`
+/// name or a loopback IP literal; name resolution is not consulted,
+/// so no DNS answer can widen the exception. Userinfo, a fragment,
+/// a missing host, and a malformed authority or port are refused.
+/// The error never echoes the value: the webhook URL is a secret.
+fn parse_https_url(text: &str) -> Result<String, String> {
+    const REFUSAL: &str = "must be an https:// URL (http:// only to loopback)";
+    if text
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\\')
+        || text.contains('#')
+    {
+        return Err(REFUSAL.to_owned());
+    }
+    let (scheme, rest) = text.split_once("://").ok_or_else(|| REFUSAL.to_owned())?;
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(REFUSAL.to_owned());
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed
+            .split_once(']')
+            .ok_or_else(|| REFUSAL.to_owned())?;
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':').ok_or_else(|| REFUSAL.to_owned())?;
+            parse_port(port).ok_or_else(|| REFUSAL.to_owned())?;
+        }
+        host
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                parse_port(port).ok_or_else(|| REFUSAL.to_owned())?;
+                host
+            }
+            None => authority,
+        }
+    };
+    if host.is_empty() {
+        return Err(REFUSAL.to_owned());
+    }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if scheme.eq_ignore_ascii_case("https") || (scheme.eq_ignore_ascii_case("http") && loopback) {
+        Ok(text.to_owned())
+    } else {
+        Err(REFUSAL.to_owned())
+    }
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    // Digits only: `u16::from_str` alone would accept a leading `+`.
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
 fn list_set(items: &[String]) -> HashSet<String> {
     items
         .iter()
@@ -203,26 +266,57 @@ fn list_set(items: &[String]) -> HashSet<String> {
         .collect()
 }
 
-/// Replace a value-validation error for the master-token hash with
+/// Replace a value-validation error for a secret-bearing field with
 /// one that does not echo the rejected value: clap's default error
 /// prints the invalid value, which would put secret configuration
 /// into stderr and any log capturing it.
 fn sanitize_error(error: clap::Error) -> clap::Error {
-    let is_hash_value_error = error.kind() == ErrorKind::ValueValidation
-        && matches!(
-            error.get(ContextKind::InvalidArg),
-            Some(ContextValue::String(arg)) if arg.contains("master-token-sha384")
-        );
-    if is_hash_value_error {
-        clap::Error::raw(
+    // (flag fragment, environment name, requirement) for every
+    // value-validated field whose rejected value must not be echoed:
+    // the master-token hash and the webhook URL are secrets, and the
+    // other URLs get the same treatment so no configured URL lands
+    // in stderr or a log capturing it.
+    const NO_ECHO: [(&str, &str, &str); 5] = [
+        (
+            "master-token-sha384",
+            "MUSECUTOR_MASTER_TOKEN_SHA384_HEX",
+            "must be exactly 96 hex characters",
+        ),
+        (
+            "discord-webhook-url",
+            "MUSECUTOR_DISCORD_WEBHOOK_URL",
+            "must be an https:// URL (http:// only to loopback)",
+        ),
+        (
+            "approval-base",
+            "MUSECUTOR_APPROVAL_BASE",
+            "must be an https:// URL (http:// only to loopback)",
+        ),
+        (
+            "oidc-issuer",
+            "MUSECUTOR_OIDC_ISSUER",
+            "must be an https:// URL (http:// only to loopback)",
+        ),
+        (
+            "oidc-redirect-uri",
+            "MUSECUTOR_OIDC_REDIRECT_URI",
+            "must be an https:// URL (http:// only to loopback)",
+        ),
+    ];
+    if error.kind() == ErrorKind::ValueValidation
+        && let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg)
+        && let Some((_, env_name, requirement)) =
+            NO_ECHO.iter().find(|(flag, _, _)| arg.contains(flag))
+    {
+        return clap::Error::raw(
             ErrorKind::ValueValidation,
-            "invalid value for MUSECUTOR_MASTER_TOKEN_SHA384_HEX: \
-             must be exactly 96 hex characters\n\n\
-             For more information, try '--help'.\n",
-        )
-    } else {
-        error
+            format!(
+                "invalid value for {env_name}: {requirement}\n\n\
+                 For more information, try '--help'.\n"
+            ),
+        );
     }
+    error
 }
 
 /// Parse configuration, rejecting secret fields supplied on the
@@ -351,7 +445,7 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, list_set, parse_args_from, parse_master_token_hash};
+    use super::{Args, list_set, parse_args_from, parse_https_url, parse_master_token_hash};
     use clap::CommandFactory;
     use std::collections::HashSet;
 
@@ -421,6 +515,63 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("deadbeefsecret"), "{rendered}");
+    }
+
+    #[test]
+    fn https_url_accepts_https_and_loopback_http() {
+        for url in [
+            "https://coordinator.example.com",
+            "https://idp.example.com:8443/realms/main",
+            "https://discord.example/api/webhooks/1/secret?wait=true",
+            "http://localhost:8125",
+            "http://127.0.0.1:8125/ui/callback",
+            "http://127.1.2.3",
+            "http://[::1]:8125",
+        ] {
+            assert_eq!(parse_https_url(url).as_deref(), Ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn https_url_refuses_plaintext_and_malformed() {
+        for url in [
+            "http://coordinator.example.com",
+            "http://192.168.1.10:8125",
+            "http://localhost.example.com",
+            "ftp://coordinator.example.com",
+            "coordinator.example.com",
+            "https://",
+            "https:///path",
+            "https://user@coordinator.example.com",
+            "https://coordinator.example.com/#fragment",
+            "https://coordinator.example.com:0",
+            "https://coordinator.example.com:99999",
+            "https://coordinator.example.com:+443",
+            "https://coordinator.example.com:port",
+            "https://[::1",
+            "https://coordinator example.com",
+        ] {
+            let error = parse_https_url(url).expect_err(url);
+            // The refusal is a fixed string: it cannot echo the value.
+            assert_eq!(error, "must be an https:// URL (http:// only to loopback)");
+        }
+    }
+
+    #[test]
+    fn malformed_webhook_url_error_does_not_echo_the_value() {
+        let error = parse_args_from([
+            "musecutor-server",
+            "--discord-webhook-url",
+            "http://example.invalid/webhook-secret-value",
+        ])
+        .err()
+        .expect("plaintext webhook URL is rejected");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("MUSECUTOR_DISCORD_WEBHOOK_URL"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("webhook-secret-value"), "{rendered}");
     }
 
     #[test]
