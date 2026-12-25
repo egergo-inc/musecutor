@@ -250,6 +250,11 @@
   - Channel messages are typed in the protocol crate
   - Executor loads policy and issuer public keys from configuration
   - Server stores reported audit entries for the UI
+  - Coordinator audit entries from a streamed command also store the stream final's completion metadata (#367): exit code, timed-out and cancelled flags, per-stream byte counts, and per-stream SHA-384 hex, in nullable columns added by schema migration v6; output content is never stored coordinator-side, so the #297 decision on coordinator/UI output content and the executor-local 64 KiB cap stays open and unprejudged
+  - Entries without a stream final (channel-reconnect notices, pre-migration rows, captured-result entries pending that path's deletion) store null completion metadata and render em-dash outcome and stream cells in the audit UI
+  - An executor-reported audit hash is stored only when it is exactly 96 hex digits; a malformed hash is dropped instead of persisted and rendered, and byte counts clamp to the SQLite integer range instead of wrapping
+  - Audit UI outcome cell shows the exit code or no-exit-code with timed-out/cancelled markers, and per-stream cells show byte count and SHA-384 identity, all HTML-escaped like every other field
+  - Coordinator audit completion tests verify metadata round-trip through the store with `command_id` dedup holding, malformed-hash dropping, entries without a stream final carrying no metadata, the stream-final channel handler recording the metadata, and the audit page rendering outcome and stream summaries with and without metadata
   - Client binary starts a session and polls for approval
   - Executor and root-helper audit entries append as JSON lines with fsync to an owner-only regular file: creation mode `0600`, an existing loose file is tightened to `0600` before append, and a symlink or non-regular file at the audit path is refused instead of appended through (#293)
   - Audit append test verifies a created log is exactly `0600`, an existing `0664` log is tightened to `0600` with prior contents kept, a symlink target is not appended through, and a directory path is refused

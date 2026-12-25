@@ -7,7 +7,19 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
+    // v6 adds the nullable audit completion columns (#367).
+    let completion_columns: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('audit_entries')
+             WHERE name IN ('exit_code', 'timed_out', 'cancelled',
+                            'stdout_bytes', 'stderr_bytes',
+                            'stdout_sha384_hex', 'stderr_sha384_hex')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(completion_columns, 7);
     // Reopening an up-to-date database is a no-op.
     migrate(&mut conn).unwrap();
     let tables: i64 = conn

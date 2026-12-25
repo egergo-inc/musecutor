@@ -256,6 +256,56 @@ impl RegistryRecord {
     }
 }
 
+/// Completion metadata for one server-side audit entry, taken
+/// from the streamed final frame (#367): how the command ended
+/// and how much it produced, with per-stream SHA-384 identity.
+/// Output content itself is never carried here; whether the
+/// coordinator/UI audit should also carry it remains the open
+/// #297 decision, and the executor-local log is the ground
+/// truth either way.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AuditCompletion {
+    /// Process exit code, or `None` when killed by a signal,
+    /// timeout, or cancellation.
+    pub exit_code: Option<i32>,
+    /// Whether the timeout killed the command.
+    pub timed_out: bool,
+    /// Whether cancellation killed the command.
+    pub cancelled: bool,
+    /// Total stdout bytes the executor read from the pipe.
+    pub stdout_bytes: u64,
+    /// Total stderr bytes the executor read from the pipe.
+    pub stderr_bytes: u64,
+    /// SHA-384 hex of all stdout bytes, when the executor
+    /// reported a well-formed hash.
+    pub stdout_sha384_hex: Option<String>,
+    /// SHA-384 hex of all stderr bytes, when the executor
+    /// reported a well-formed hash.
+    pub stderr_sha384_hex: Option<String>,
+}
+
+impl From<&musecutor_protocol::stream::StreamFinal> for AuditCompletion {
+    fn from(stream_final: &musecutor_protocol::stream::StreamFinal) -> Self {
+        Self {
+            exit_code: stream_final.exit_code,
+            timed_out: stream_final.timed_out,
+            cancelled: stream_final.cancelled,
+            stdout_bytes: stream_final.stdout_bytes,
+            stderr_bytes: stream_final.stderr_bytes,
+            stdout_sha384_hex: well_formed_sha384_hex(&stream_final.stdout_sha384_hex),
+            stderr_sha384_hex: well_formed_sha384_hex(&stream_final.stderr_sha384_hex),
+        }
+    }
+}
+
+/// Keep an executor-reported hash only when it is exactly one
+/// SHA-384 in hex (96 hex digits). The report is executor
+/// input: a malformed or oversized value is dropped instead of
+/// persisted and rendered in the audit UI.
+fn well_formed_sha384_hex(hash: &str) -> Option<String> {
+    (hash.len() == 96 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| hash.to_owned())
+}
+
 /// One server-side audit entry, as reported by an executor.
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditRecord {
@@ -273,6 +323,11 @@ pub struct AuditRecord {
     pub command: String,
     /// Time, Unix seconds.
     pub at: i64,
+    /// Stream-final completion metadata, when the entry came
+    /// from a streamed command (#367). `None` for
+    /// channel-reconnect notices, pre-migration rows, and the
+    /// captured-result path pending deletion.
+    pub completion: Option<AuditCompletion>,
 }
 
 /// SQLite-backed session-request store.
@@ -352,6 +407,18 @@ const MIGRATIONS: &[&str] = &[
     // v5: immediate peer IP beside the resolved requestor IP
     // (#224 trusted forwarded-IP resolution).
     "ALTER TABLE session_requests ADD COLUMN peer_ip TEXT;",
+    // v6: stream-final completion metadata on coordinator
+    // audit entries (#367): exit state, per-stream byte counts,
+    // and per-stream SHA-384 hex, never output content. Every
+    // column is nullable; entries without a stream final keep
+    // null completion metadata.
+    "ALTER TABLE audit_entries ADD COLUMN exit_code INTEGER;
+     ALTER TABLE audit_entries ADD COLUMN timed_out INTEGER;
+     ALTER TABLE audit_entries ADD COLUMN cancelled INTEGER;
+     ALTER TABLE audit_entries ADD COLUMN stdout_bytes INTEGER;
+     ALTER TABLE audit_entries ADD COLUMN stderr_bytes INTEGER;
+     ALTER TABLE audit_entries ADD COLUMN stdout_sha384_hex TEXT;
+     ALTER TABLE audit_entries ADD COLUMN stderr_sha384_hex TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -996,6 +1063,9 @@ impl Store {
     /// `command_id` is the application dedup key (#181): a
     /// resent result for an already-recorded command is ignored
     /// and returns `false`. An empty `command_id` never dedups.
+    /// `completion` carries the stream-final metadata (#367)
+    /// when the entry ends a streamed command; entries without
+    /// a stream final pass `None` and store null metadata.
     ///
     /// # Errors
     ///
@@ -1011,13 +1081,21 @@ impl Store {
         purpose: &str,
         command: &str,
         at: i64,
+        completion: Option<&AuditCompletion>,
     ) -> Result<bool, ServerError> {
+        // Byte counts clamp to the SQLite integer range rather
+        // than wrapping; a count that large is already a lie,
+        // and the clamped value stays visibly enormous.
+        let bytes = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
         let changed = self
             .conn
             .execute(
                 "INSERT OR IGNORE INTO audit_entries
-                 (command_id, jti, machine, user, sudo, purpose, command, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (command_id, jti, machine, user, sudo, purpose, command, at,
+                  exit_code, timed_out, cancelled, stdout_bytes, stderr_bytes,
+                  stdout_sha384_hex, stderr_sha384_hex)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                         ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     command_id,
                     jti,
@@ -1026,7 +1104,14 @@ impl Store {
                     i64::from(sudo),
                     purpose,
                     command,
-                    at
+                    at,
+                    completion.and_then(|completion| completion.exit_code),
+                    completion.map(|completion| i64::from(completion.timed_out)),
+                    completion.map(|completion| i64::from(completion.cancelled)),
+                    completion.map(|completion| bytes(completion.stdout_bytes)),
+                    completion.map(|completion| bytes(completion.stderr_bytes)),
+                    completion.and_then(|completion| completion.stdout_sha384_hex.as_deref()),
+                    completion.and_then(|completion| completion.stderr_sha384_hex.as_deref()),
                 ],
             )
             .map_err(|_| ServerError::Store)?;
@@ -1042,12 +1127,31 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT jti, machine, user, sudo, purpose, command, at
+                "SELECT jti, machine, user, sudo, purpose, command, at,
+                        exit_code, timed_out, cancelled, stdout_bytes,
+                        stderr_bytes, stdout_sha384_hex, stderr_sha384_hex
                  FROM audit_entries ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|_| ServerError::Store)?;
         let rows = stmt
             .query_map(params![limit], |row| {
+                // Completion metadata is present exactly when
+                // the byte counts are: they are written together
+                // from one stream final, or not at all.
+                let stdout_bytes: Option<i64> = row.get(10)?;
+                let stderr_bytes: Option<i64> = row.get(11)?;
+                let completion = match (stdout_bytes, stderr_bytes) {
+                    (Some(stdout_bytes), Some(stderr_bytes)) => Some(AuditCompletion {
+                        exit_code: row.get(7)?,
+                        timed_out: row.get::<_, Option<i64>>(8)?.is_some_and(|flag| flag != 0),
+                        cancelled: row.get::<_, Option<i64>>(9)?.is_some_and(|flag| flag != 0),
+                        stdout_bytes: u64::try_from(stdout_bytes).unwrap_or(0),
+                        stderr_bytes: u64::try_from(stderr_bytes).unwrap_or(0),
+                        stdout_sha384_hex: row.get(12)?,
+                        stderr_sha384_hex: row.get(13)?,
+                    }),
+                    _ => None,
+                };
                 Ok(AuditRecord {
                     jti: row.get(0)?,
                     machine: row.get(1)?,
@@ -1056,6 +1160,7 @@ impl Store {
                     purpose: row.get(4)?,
                     command: row.get(5)?,
                     at: row.get(6)?,
+                    completion,
                 })
             })
             .map_err(|_| ServerError::Store)?;
@@ -1189,6 +1294,7 @@ pub(crate) mod tests {
                     "Check uptime.",
                     "uptime",
                     NOW,
+                    None,
                 )
                 .unwrap()
         };
@@ -1201,6 +1307,60 @@ pub(crate) mod tests {
         assert!(record(&mut store, ""));
         assert!(record(&mut store, ""));
         assert_eq!(store.recent_audit(10).unwrap().len(), 4);
+        // Entries recorded without a stream final carry no
+        // completion metadata.
+        assert!(
+            store
+                .recent_audit(10)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.completion.is_none())
+        );
+    }
+
+    #[test]
+    fn audit_completion_metadata_round_trips() {
+        use musecutor_protocol::stream::StreamFinal;
+
+        let mut store = Store::in_memory().unwrap();
+        let stdout_hash = "ab".repeat(48);
+        let completion = AuditCompletion::from(&StreamFinal {
+            exit_code: Some(3),
+            timed_out: false,
+            cancelled: true,
+            stdout_bytes: 5,
+            stderr_bytes: 0,
+            stdout_sha384_hex: stdout_hash.clone(),
+            // Not 96 hex digits: executor-reported garbage is
+            // dropped, never persisted for the UI to render.
+            stderr_sha384_hex: "<script>alert(1)</script>".to_owned(),
+        });
+        assert_eq!(
+            completion.stdout_sha384_hex.as_deref(),
+            Some(stdout_hash.as_str())
+        );
+        assert_eq!(completion.stderr_sha384_hex, None);
+        let record = |store: &mut Store| {
+            store
+                .record_audit(
+                    "cmd-1",
+                    "jti-1",
+                    "host-a",
+                    "alice",
+                    false,
+                    "Check uptime.",
+                    "uptime",
+                    NOW,
+                    Some(&completion),
+                )
+                .unwrap()
+        };
+        assert!(record(&mut store));
+        // A resent final dedups by command_id, metadata included.
+        assert!(!record(&mut store));
+        let entries = store.recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].completion.as_ref(), Some(&completion));
     }
 
     pub(crate) fn session() -> SessionSigningKey {

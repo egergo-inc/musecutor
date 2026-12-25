@@ -1615,9 +1615,14 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
         } => {
             let _outcome: FinalOutcome = state
                 .pending_streams
-                .offer_final(&command_id, stream_final, audit.clone())
+                .offer_final(&command_id, stream_final.clone(), audit.clone())
                 .await;
             if let Ok(mut store) = state.store.lock() {
+                // The final frame's completion metadata (exit
+                // state, byte counts, output hashes, never
+                // content) lands in the coordinator audit entry
+                // beside the executor's report (#367).
+                let completion = crate::AuditCompletion::from(&stream_final);
                 let _ = store.record_audit(
                     &command_id,
                     &audit.jti,
@@ -1627,6 +1632,7 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
                     &audit.purpose,
                     &audit.command,
                     audit.at,
+                    Some(&completion),
                 );
             }
             Some(ChannelFrame::Ack { command_id })
@@ -1801,6 +1807,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
             "Executor channel reconnect superseded previous connection.",
             "channel-reconnect",
             now(),
+            None,
         );
     }
     // Pump dispatched frames out and executor frames in. The
@@ -1882,6 +1889,7 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
                                 &audit.purpose,
                                 &audit.command,
                                 audit.at,
+                                None,
                             );
                         }
                         let ack = ChannelFrame::Ack { command_id };
@@ -2119,8 +2127,8 @@ pub(crate) mod tests {
                     cancelled: false,
                     stdout_bytes: 5,
                     stderr_bytes: 0,
-                    stdout_sha384_hex: "ab".to_owned(),
-                    stderr_sha384_hex: "cd".to_owned(),
+                    stdout_sha384_hex: "ab".repeat(48),
+                    stderr_sha384_hex: "cd".repeat(48),
                 },
                 audit: AuditReport {
                     jti: "j".to_owned(),
@@ -2139,6 +2147,18 @@ pub(crate) mod tests {
             events.recv().await,
             Some(crate::pending_streams::StreamEvent::Final { complete: true, .. })
         ));
+        // The coordinator audit entry carries the final frame's
+        // completion metadata (#367).
+        let entries = state.store.lock().unwrap().recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        let completion = entries[0].completion.as_ref().unwrap();
+        assert_eq!(completion.exit_code, Some(0));
+        assert_eq!(completion.stdout_bytes, 5);
+        assert_eq!(completion.stderr_bytes, 0);
+        assert_eq!(
+            completion.stdout_sha384_hex.as_deref(),
+            Some("ab".repeat(48).as_str())
+        );
     }
 
     #[tokio::test]
