@@ -69,6 +69,13 @@ landed; re-review before first production use and after #68/#58.
     the session id, absolute 15-minute expiry checked on load.
   - Open: provider second-factor enrollment unverified (#9
     remainder, external).
+  - Fixed in #356: the unauthenticated login route inserted one
+    in-flight pending-auth entry per hit with no size cap, so a
+    login flood inside one 10-minute expiry window grew
+    coordinator memory without bound and amplified into a
+    provider discovery fetch per hit. Live entries are now capped
+    at 64, the route refuses with 503 before discovery when full,
+    and existing in-flight logins are never evicted.
 - Executor: local policy independence, audit-before-execute,
   environment clearing, timeout kill, path handling in file
   receiver (traversal, symlink, overwrite).

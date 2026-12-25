@@ -16,6 +16,7 @@
   - Server `--help` never shows environment values
   - Server configuration errors never echo a rejected secret value
   - Ephemeral session seeds exist on disk only in the client session file, mode `0600`, and are never printed or logged
+  - Unauthenticated login hits cannot grow in-flight OIDC pending-auth state without bound: live entries are capped, refusal happens before provider discovery, and in-flight approver logins are never evicted by later hits (#356)
 - Compromise levels
   - Master-token leak
     - Attacker can create session requests
