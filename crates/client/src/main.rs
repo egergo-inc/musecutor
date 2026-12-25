@@ -8,7 +8,11 @@
 //! non-secret metadata (machine, user, expiry, `jti`) as JSON.
 //! Seed material never reaches stdout, stderr, or any log.
 //! `run-command` reads the session file back and refuses
-//! group/other-readable files.
+//! group/other-readable files. With `--plain` it writes the
+//! command's stdout/stderr to its own stdout/stderr
+//! incrementally as streamed chunks arrive, like a local
+//! command, and exits with the command's exit code; without
+//! it, it prints the assembled `{response, audit}` JSON.
 //!
 //! Configuration is one clap derive struct: `--base-url` or
 //! `MUSECUTOR_BASE_URL` names the coordinator, and the bearer
@@ -24,8 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use musecutor_client::{
-    Session, Transport, build_session_request, create_session_file, read_session_file,
-    token_metadata, write_session_file,
+    Session, Transport, build_session_request, create_session_file, process_exit_code,
+    read_session_file, token_metadata, write_session_file,
 };
 
 /// Agent-VM client for requesting sessions and running commands.
@@ -87,6 +91,11 @@ enum Command {
         /// the flag is inside the signed proof.
         #[arg(long)]
         elevate: bool,
+        /// Print plain stdout/stderr as the command produces
+        /// it, like a local command, instead of the JSON
+        /// response; exit with the command's exit code.
+        #[arg(long)]
+        plain: bool,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -156,6 +165,7 @@ fn run_command(
     purpose: &[String],
     argv: &[String],
     elevate: bool,
+    plain: bool,
 ) -> ExitCode {
     let session_file = match read_session_file(session_file_path) {
         Ok(session_file) => session_file,
@@ -193,6 +203,35 @@ fn run_command(
         "env": [],
         "timeout_secs": 120,
     });
+    if plain {
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
+        let stderr = std::io::stderr();
+        let mut out = stdout.lock();
+        let mut err = stderr.lock();
+        return match transport.command_plain(
+            &session,
+            &token,
+            &jti,
+            &command,
+            &purpose,
+            now(),
+            elevate,
+            &mut out,
+            &mut err,
+        ) {
+            Ok(outcome) => {
+                let _ = out.flush();
+                let _ = err.flush();
+                ExitCode::from(process_exit_code(outcome.exit_code))
+            }
+            Err(error) => {
+                let _ = out.flush();
+                eprintln!("command failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match transport.command(&session, &token, &jti, &command, &purpose, now(), elevate) {
         Ok(response) => {
             println!("{response}");
@@ -234,10 +273,18 @@ fn main() -> ExitCode {
     match args.command {
         Command::RunCommand {
             elevate,
+            plain,
             session_file,
             purpose,
             argv,
-        } => run_command(args.base_url, &session_file, &purpose, &argv, elevate),
+        } => run_command(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &argv,
+            elevate,
+            plain,
+        ),
         Command::StartSession {
             machine,
             user,
@@ -467,6 +514,7 @@ mod tests {
             "musecutor-client",
             "run-command",
             "--elevate",
+            "--plain",
             "session.json",
             "check",
             "disk",
@@ -478,6 +526,7 @@ mod tests {
         .expect("run-command parses");
         let Command::RunCommand {
             elevate,
+            plain,
             session_file,
             purpose,
             argv,
@@ -486,6 +535,7 @@ mod tests {
             panic!("expected run-command");
         };
         assert!(elevate);
+        assert!(plain);
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["check", "disk"]);
         assert_eq!(argv, ["df", "-h", "/"]);
