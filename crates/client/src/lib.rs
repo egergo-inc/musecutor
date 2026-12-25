@@ -459,6 +459,66 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     #[test]
+    fn curl_command_quotes_body_and_omits_seeds() {
+        let session = Session::from_seeds("request-3".to_owned(), [5_u8; 32], [6_u8; 32]);
+        let token = fixture_token();
+        let command = serde_json::json!({
+            "argv": ["echo", "it's $HOME `whoami`"],
+            "cwd": null,
+            "env": [],
+            "timeout_secs": 120,
+        });
+        let rendered = curl_command(
+            "https://coordinator.example/",
+            &session,
+            &token,
+            "test-jti",
+            &command,
+            "Say it's fine.",
+            NOW,
+            false,
+        )
+        .unwrap();
+        assert!(rendered.starts_with(
+            "curl -sS -X POST 'https://coordinator.example/v1/commands' \
+             -H 'Content-Type: application/json' --data-raw '"
+        ));
+        // Embedded single quotes are shell-escaped, never bare.
+        assert!(rendered.contains("it'\\''s"));
+        // Neither seed is present; token equality is checked on
+        // the unquoted body below.
+        let (ed_seed, ml_seed) = session.export_seeds();
+        assert!(!rendered.contains(&ed_seed));
+        assert!(!rendered.contains(&ml_seed));
+        // Unquoting the body yields the exact request JSON and a
+        // proof that verifies against the command bytes.
+        let quoted = rendered
+            .split_once("--data-raw ")
+            .unwrap()
+            .1
+            .strip_prefix('\'')
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        let body_json = quoted.replace("'\\''", "'");
+        let body: serde_json::Value = serde_json::from_str(&body_json).unwrap();
+        assert_eq!(body["token"], token);
+        assert_eq!(body["command"], command);
+        let proof: ProofOfPossession = serde_json::from_value(body["proof"].clone()).unwrap();
+        verify_pop(
+            &session.signing_key.verifying_key(),
+            &proof,
+            &serde_json::to_vec(&command).unwrap(),
+            NOW,
+            MAX_PROOF_AGE_SECS,
+            &mut MemoryNonceStore::default(),
+        )
+        .unwrap();
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote("plain"), "'plain'");
+    }
+
+    #[test]
     fn assemble_command_lines_streams_chunks_to_final() {
         use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
@@ -1008,6 +1068,78 @@ pub fn assemble_command_lines(
     ))
 }
 
+/// Build the exact JSON body `POST /v1/commands` expects:
+/// capability token, dual-signed proof of possession, and the
+/// command. The proof covers the serialized command, the
+/// purpose, and the elevate flag. No session seed material is
+/// in the body; the token and proof are credential material
+/// until the proof goes stale.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] on RNG, validation, or serialization
+/// failure.
+#[allow(clippy::too_many_arguments)]
+pub fn command_request_body(
+    session: &Session,
+    token: &str,
+    jti: &str,
+    command: &serde_json::Value,
+    purpose: &str,
+    now: i64,
+    elevate: bool,
+) -> Result<serde_json::Value, ClientError> {
+    let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
+    let proof = build_command_proof(session, jti, &body, purpose, now, elevate)?;
+    Ok(serde_json::json!({
+        "token": token,
+        "proof": proof,
+        "command": command,
+    }))
+}
+
+/// Quote one argument for a POSIX shell: wrap in single quotes
+/// and escape embedded single quotes as `'\''`, so no byte of
+/// the argument is interpreted by the shell.
+#[must_use]
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Render the `run-command` request as one shell-quoted `curl`
+/// command line, for operators who want to send it themselves.
+/// The body is exactly what [`Transport::command`] posts, token
+/// and proof included; session seeds never appear. The proof
+/// carries a fresh nonce and timestamp, so the printed command
+/// must be run promptly and cannot be replayed once used or
+/// stale. Treat the output as a credential until then.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] on RNG, validation, or serialization
+/// failure.
+#[allow(clippy::too_many_arguments)]
+pub fn curl_command(
+    base_url: &str,
+    session: &Session,
+    token: &str,
+    jti: &str,
+    command: &serde_json::Value,
+    purpose: &str,
+    now: i64,
+    elevate: bool,
+) -> Result<String, ClientError> {
+    let body = command_request_body(session, token, jti, command, purpose, now, elevate)?;
+    let body = serde_json::to_string(&body).map_err(|_| ClientError::Serialize)?;
+    let url = format!("{}/v1/commands", base_url.trim_end_matches('/'));
+    Ok(format!(
+        "curl -sS -X POST {} -H {} --data-raw {}",
+        shell_quote(&url),
+        shell_quote("Content-Type: application/json"),
+        shell_quote(&body),
+    ))
+}
+
 /// Outcome of a plain (local-style) command relay: the exit
 /// state the client process itself should exit with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1371,16 +1503,11 @@ impl Transport {
         elevate: bool,
         consume: impl FnOnce(&mut dyn std::io::BufRead) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
-        let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
-        let proof = build_command_proof(session, jti, &body, purpose, now, elevate)?;
+        let body = command_request_body(session, token, jti, command, purpose, now, elevate)?;
         let url = format!("{}/v1/commands", self.base_url.trim_end_matches('/'));
         let mut response = Self::agent()?
             .post(&url)
-            .send_json(serde_json::json!({
-                "token": token,
-                "proof": proof,
-                "command": command,
-            }))
+            .send_json(body)
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
