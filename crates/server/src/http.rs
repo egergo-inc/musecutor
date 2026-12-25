@@ -1013,6 +1013,39 @@ async fn handle_channel_socket(mut socket: WebSocket, state: AppState) {
     }
 }
 
+/// Drain newly expired session requests after each HTTP
+/// request and edit their Discord messages to the expired
+/// status (#288), mirroring the approval and denial edits.
+/// Expiry is lazy, so the edit fires on the first request that
+/// applies it; edit failure never affects the response.
+async fn drain_expired_notifications(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let response = next.run(request).await;
+    let expired = match state.store.lock() {
+        Ok(mut store) => store.take_expired_unnotified(),
+        Err(_) => Vec::new(),
+    };
+    if let Some(notifier) = &state.notifier
+        && !expired.is_empty()
+    {
+        let notifier = Arc::clone(notifier);
+        tokio::task::spawn_blocking(move || {
+            for request in &expired {
+                if let Some(message_id) = &request.discord_message_id {
+                    let _ = notifier.edit(
+                        message_id,
+                        &crate::notify::status_message(request, "expired"),
+                    );
+                }
+            }
+        });
+    }
+    response
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 pub fn router(state: AppState) -> Router {
@@ -1044,6 +1077,10 @@ pub fn router(state: AppState) -> Router {
                 .with_prefix_with_host(true),
         ))
         .layer(crate::ui::session_layer(session_store))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            drain_expired_notifications,
+        ))
         .with_state(state)
 }
 
@@ -1432,6 +1469,76 @@ pub(crate) mod tests {
             pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingNotifier {
+        edits: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl crate::notify::Notifier for RecordingNotifier {
+        fn send(&self, _message: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn edit(&self, message_id: &str, message: &str) -> Result<(), String> {
+            self.edits
+                .lock()
+                .unwrap()
+                .push((message_id.to_owned(), message.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn expiry_edits_discord_message() {
+        let notifier = Arc::new(RecordingNotifier::default());
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        state.notifier = Some(Arc::clone(&notifier) as Arc<dyn crate::notify::Notifier>);
+        // Seed a pending request dated at the test epoch, long
+        // past its pending expiry by wall-clock time, with a
+        // recorded Discord message.
+        {
+            let mut store = state.store.lock().unwrap();
+            store
+                .create_request(
+                    &config(),
+                    TOKEN,
+                    &request(false, None),
+                    None,
+                    None,
+                    crate::tests::NOW,
+                )
+                .unwrap();
+            store.set_discord_message_id("req-1", "msg-1").unwrap();
+        }
+        let app = router(state);
+        // Polling applies lazy expiry; the proof is stale so the
+        // poll itself is rejected, but the expiry edit must fire.
+        let body = serde_json::json!({ "proof": request(false, None).proof }).to_string();
+        let response = app
+            .oneshot(
+                Request::post("/v1/session-requests/req-1/poll")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // The edit runs on a blocking task; wait for it.
+        for _ in 0..100 {
+            if !notifier.edits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let edits = notifier.edits.lock().unwrap().clone();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, "msg-1");
+        assert!(edits[0].1.contains("expired"), "{}", edits[0].1);
+        assert!(edits[0].1.contains("carol@host-b"), "{}", edits[0].1);
     }
 
     fn urlencoding(value: &str) -> String {

@@ -170,6 +170,8 @@
   - Executor dial-out loop still uses captured-output execution, not the streaming handler; wiring it is the #68/#223 remainder
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
+  - Expiry edits the Discord request message: lazy expiry queues newly expired requests carrying a Discord message identifier exactly once, HTTP middleware drains the queue after each request and edits on a blocking task (#288)
+  - Store and HTTP tests verify expiry queues the edit once, requests without a Discord message queue nothing, and a poll applying expiry fires the expired-status edit
   - Repository contains no deployment files or processes and assumes no reverse proxy, container runtime, or process supervisor
   - Keygen writes issuer seeds and the master token to 0600 files
   - Keygen prints public-key fingerprints and the master-token hash, never the master token

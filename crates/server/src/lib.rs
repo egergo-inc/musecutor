@@ -259,6 +259,12 @@ pub struct AuditRecord {
 pub struct Store {
     conn: Connection,
     last_create_attempt: Option<i64>,
+    /// Requests newly expired by lazy expiry whose Discord
+    /// status edit has not been sent yet (#288). Drained by the
+    /// HTTP layer after each request; expiry itself stays lazy,
+    /// so a request nobody touches sends no edit, exactly as it
+    /// flips no status.
+    expired_unnotified: Vec<StoredRequest>,
 }
 
 /// Versioned schema migrations, applied in order. The database
@@ -378,6 +384,7 @@ impl Store {
         Ok(Self {
             conn,
             last_create_attempt: None,
+            expired_unnotified: Vec::new(),
         })
     }
 
@@ -417,6 +424,45 @@ impl Store {
     }
 
     fn expire_pending(&mut self, now: i64) -> Result<(), ServerError> {
+        // Collect the newly expiring rows first so the HTTP layer
+        // can edit their Discord messages to the expired status
+        // (#288), mirroring the approval and denial edits.
+        let expiring: Vec<StoredRequest> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT request_id, machine, user, sudo, ttl_secs, purpose,
+                            ed25519_public_key, ml_dsa_65_public_key, status,
+                            created_at, expires_at, requestor_ip, peer_ip, discord_message_id
+                     FROM session_requests
+                     WHERE status = 'pending' AND expires_at <= ?1
+                       AND discord_message_id IS NOT NULL",
+                )
+                .map_err(|_| ServerError::Store)?;
+            let rows = stmt
+                .query_map(params![now], |row| {
+                    let status: String = row.get(8)?;
+                    Ok(StoredRequest {
+                        request_id: row.get(0)?,
+                        machine: row.get(1)?,
+                        user: row.get(2)?,
+                        sudo: row.get(3)?,
+                        ttl_secs: row.get(4)?,
+                        purpose: row.get(5)?,
+                        ed25519_public_key: row.get(6)?,
+                        ml_dsa_65_public_key: row.get(7)?,
+                        status: RequestStatus::parse(&status).unwrap_or(RequestStatus::Expired),
+                        created_at: row.get(9)?,
+                        expires_at: row.get(10)?,
+                        requestor_ip: row.get(11)?,
+                        peer_ip: row.get(12)?,
+                        discord_message_id: row.get(13)?,
+                    })
+                })
+                .map_err(|_| ServerError::Store)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ServerError::Store)?
+        };
         self.conn
             .execute(
                 "UPDATE session_requests SET status = 'expired'
@@ -424,7 +470,16 @@ impl Store {
                 params![now],
             )
             .map_err(|_| ServerError::Store)?;
+        self.expired_unnotified.extend(expiring);
         Ok(())
+    }
+
+    /// Drain requests newly expired since the last drain, for
+    /// Discord status edits (#288). Each expired request is
+    /// returned exactly once; requests without a Discord message
+    /// identifier are never queued.
+    pub fn take_expired_unnotified(&mut self) -> Vec<StoredRequest> {
+        std::mem::take(&mut self.expired_unnotified)
     }
 
     /// Validate and store a new pending session request.
@@ -1190,6 +1245,37 @@ pub(crate) mod tests {
         assert_eq!(fetched.status, RequestStatus::Expired);
         assert_eq!(fetched.requestor_ip.as_deref(), Some("203.0.113.9"));
         assert_eq!(fetched.peer_ip.as_deref(), Some("10.0.0.1"));
+        // No Discord message was recorded, so expiry queues no
+        // status edit (#288).
+        assert_eq!(store.take_expired_unnotified().len(), 0);
+    }
+
+    #[test]
+    fn expiry_queues_discord_status_edit_once() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        store.set_discord_message_id("req-1", "msg-1").unwrap();
+        // Not yet expired: nothing queued.
+        store.get_request("req-1", NOW + 60).unwrap();
+        assert_eq!(store.take_expired_unnotified().len(), 0);
+        // Lazy expiry queues the request exactly once, carrying
+        // the Discord message identifier for the status edit.
+        let fetched = store
+            .get_request("req-1", NOW + PENDING_EXPIRY_SECS + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.status, RequestStatus::Expired);
+        let queued = store.take_expired_unnotified();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].request_id, "req-1");
+        assert_eq!(queued[0].discord_message_id.as_deref(), Some("msg-1"));
+        // Drained: a later touch queues nothing again.
+        store
+            .get_request("req-1", NOW + PENDING_EXPIRY_SECS + 120)
+            .unwrap();
+        assert_eq!(store.take_expired_unnotified().len(), 0);
     }
 
     #[test]

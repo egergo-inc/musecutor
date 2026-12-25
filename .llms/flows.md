@@ -23,6 +23,7 @@
   - Server rate-limits session requests
   - Server allows one pending request at a time
   - Pending request expires after approximately 5 minutes
+  - Expiry edits the Discord request message to the expired status, fired when lazy expiry is first applied; edit failure never blocks the triggering request (#288)
   - Server stores the pending request
   - Server sends the Discord request ping
 - Approval flow
