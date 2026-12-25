@@ -252,6 +252,61 @@ pub async fn run(config: DialOutConfig) {
     }
 }
 
+/// TLS connector for the channel dial-out: webpki (Mozilla)
+/// roots, plus every PEM certificate in the file named by
+/// `SSL_CERT_FILE` when that variable is set and non-empty,
+/// mirroring the client transport. A TLS-intercepting egress
+/// proxy presents certificates signed by its own CA,
+/// distributed exactly through `SSL_CERT_FILE`; trusting it in
+/// addition to (never instead of) the webpki roots keeps both
+/// the proxied and the direct route working. An unreadable or
+/// certificate-free `SSL_CERT_FILE` is a loud error, not a
+/// silent fallback. Plain `ws://` URLs ignore the connector.
+fn tls_connector() -> Result<tokio_tungstenite::Connector, String> {
+    let extra = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty());
+    let roots = root_cert_store(extra.as_deref().map(std::path::Path::new))?;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+}
+
+/// Root certificate store: webpki roots plus the PEM
+/// certificates in `ssl_cert_file`, when given.
+fn root_cert_store(
+    ssl_cert_file: Option<&std::path::Path>,
+) -> Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        roots
+            .add(cert.clone())
+            .map_err(|e| format!("webpki root: {e}"))?;
+    }
+    if let Some(path) = ssl_cert_file {
+        let pem =
+            std::fs::read(path).map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.display()))?;
+        let mut added = 0_usize;
+        for cert in rustls_pemfile::certs(&mut &pem[..]) {
+            let cert = cert.map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.display()))?;
+            roots
+                .add(cert)
+                .map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.display()))?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(format!(
+                "SSL_CERT_FILE {}: no certificates found",
+                path.display()
+            ));
+        }
+    }
+    Ok(roots)
+}
+
 /// Spawn one dispatched command as its own blocking task
 /// (#223: one task per command), so a long command never stalls
 /// ping, ack, or further dispatch handling in the channel loop.
@@ -326,9 +381,11 @@ async fn connect_once(
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
 ) -> Result<(), String> {
-    let (mut socket, _) = tokio_tungstenite::connect_async(&config.url)
-        .await
-        .map_err(|err| err.to_string())?;
+    let connector = tls_connector()?;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async_tls_with_config(&config.url, None, false, Some(connector))
+            .await
+            .map_err(|err| err.to_string())?;
     let coordinator = config
         .coordinator_keys
         .first()
@@ -818,7 +875,7 @@ mod tests {
         CONCURRENCY_STDERR, CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound,
         POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, bounded_result, drain_outbound,
         forward_or_reject, handle_or_reject, needs_helper, rejection_result, result_frame_len,
-        spawn_command,
+        root_cert_store, spawn_command,
     };
     use crate::result_buffer::BufferedResult;
 
@@ -1171,5 +1228,36 @@ mod tests {
             });
         }
         assert_eq!(kinds, ["ws-ping", "ws-pong", "pong", "stream", "result"]);
+    }
+    #[test]
+    fn root_store_is_webpki_plus_ssl_cert_file() {
+        use base64ct::{Base64, Encoding};
+
+        let webpki = root_cert_store(None).unwrap();
+        assert_eq!(webpki.len(), webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+
+        // Re-encode one webpki root as PEM, standing in for an
+        // egress-proxy CA bundle named by SSL_CERT_FILE.
+        let der = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let encoded = Base64::encode_string(der);
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-executor-ssl-cert-file-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, &pem).unwrap();
+        let combined = root_cert_store(Some(&path)).unwrap();
+        assert!(combined.len() >= webpki.len());
+        std::fs::remove_file(&path).unwrap();
+
+        // A certificate-free file is a loud error, not a fallback.
+        std::fs::write(&path, "not a pem file\n").unwrap();
+        assert!(root_cert_store(Some(&path)).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }
