@@ -84,7 +84,7 @@
   - Executor dial-out runs one blocking task per dispatched command (captured execution and helper forwarding are blocking), at most 4 concurrently; dispatches beyond the limit are refused and logged, never queued unboundedly
   - A long command does not stall the executor channel loop: ping, ack, and further dispatches are handled while commands run
   - Executor dial-out splits the socket after welcome: a reader task decrypts inbound frames into a bounded queue (16), a priority writer task is the only writer to the sink, and the Noise transport is shared under a mutex locked per frame
-  - Command outcomes return on a bounded queue (16) that lives across connections; a command finishing while disconnected buffers its result on the next connection and it resends with the unacked set
+  - Command outcomes return on a bounded queue (16) that lives across connections; a command finishing while disconnected buffers its outcome on the next connection and it resends with the unacked set
   - The executor nonce store is shared across command tasks and connections under a mutex, so replay checks hold under concurrency and reconnect
   - Test `command_tasks_run_concurrently_and_refuse_over_limit` verifies a slow command occupies its slot without blocking the spawner, over-limit dispatch is refused, and the slot frees when the outcome arrives
   - Protocol `split_chunks` helper splits payloads into 18 KiB raw chunks so encoded frames fit the cap
@@ -106,7 +106,7 @@
   - Protocol priority helper ranks control (including cancel and stream ack) first, then stream chunks, then result and stream final, then dispatch, then file
   - Executor channel writer is a dedicated tokio task, the only writer to the socket sink once connected; the channel loop queues outbound frames, WebSocket pings, and WebSocket pongs on a bounded queue (16) and never writes inline
   - Executor priority writer drains the outbound queue into a protocol `PriorityQueue` backlog after every send and writes the soonest frame: control first, then stream chunks, results and stream finals, dispatch, file chunks, FIFO within a class; a frame already being written is never preempted and nothing is dropped, producers backpressure on the bounded queue
-  - Hello, welcome, and the unacked-result resend are direct writes before the socket split, with the dial-out task the only writer by construction
+  - Hello, welcome, and the unacked-outcome resend are direct writes before the socket split, with the dial-out task the only writer by construction
   - Priority queue tests verify lowest-priority-first with FIFO within a class and reopening a drained class; executor writer test verifies a backlog of result, stream chunk, ping, and pongs drains as ping, pongs, stream, result
   - Server channel pump holds outbound frames in a protocol `PriorityQueue` backlog mirroring the executor writer: dispatch drains into it before each write and re-drains after every send, so control arriving mid-write jumps queued bulk; pong and result ack queue through the same backlog instead of writing inline; a frame already being written is never preempted
   - Test `dispatch_drain_orders_control_before_bulk` verifies a bulk-first dispatch backlog drains as cancel, ping, stream chunk
@@ -122,7 +122,7 @@
   - Registry dispatch queues the frame, then signals that connection's `Notify` with `notify_one`; a dispatch racing the drain stores a permit the next wait consumes, and several dispatches coalesce into one wakeup that drains the whole queue
   - Supersede registers a fresh `Notify` with the new connection, so dispatch wakes only the current connection's pump; a failed dispatch signals nothing
   - Test `dispatch_notifies_only_the_current_connection` verifies waiter wakeup, stored-permit wakeup, supersede isolation, and silent failed dispatch
-  - Executor result buffer is memory-only until coordinator ack
+  - Executor outcome buffer is memory-only until coordinator ack, holding captured results and stream finals keyed by `command_id`; a stream final lost with the channel resends on reconnect after any queued stream chunks, completing the waiter and recording audit, with chunks lost in flight declared through the final totals (#68)
   - A result whose serialized frame exceeds the 32 KiB cap is bounded before buffering or sending: captured output is dropped, stderr carries an explicit dropped-output marker, and exit status, timeout flag, and audit report are kept so the coordinator waiter completes and server-side audit is recorded (#202 interim until the #68 wiring deletes the whole-output Result frame)
   - An oversized buffered result found on reconnect resend is replaced in the buffer by its bounded form, so resends cannot fail encrypt and tear the channel down in a loop
   - If the audit report alone overflows the frame, its command and then purpose are truncated with a marker in the sent report; the executor-local audit log remains untruncated ground truth
@@ -174,8 +174,9 @@
   - Channel-handler stream test verifies a queued chunk and its duplicate are both stream-acknowledged at the advanced offset with one relayed event, unknown commands get no acknowledgement, and the final frame relays complete and is acked
   - Executor dial-out dispatch runs unflagged commands through the verified streaming handler (#68/#223): one tokio task per command, chunks forwarded in order as stream frames through a bounded queue that lives across connections (output backpressures while disconnected, drains on reconnect), and the stream-final frame queued only after every chunk
   - Executor dial-out keeps a cancel registry by `command_id` across connections; a cancel frame signals the streaming command, which kills its process group and answers with a cancelled final; unknown, finished, and elevated helper commands have no entry and ignore cancel
-  - Elevated commands still run captured through the root helper, and verification, policy, helper, and concurrency rejections still complete as captured rejection result frames; streamed finals are not buffered for unacked resend yet
+  - Elevated commands still run captured through the root helper, and verification, policy, helper, and concurrency rejections still complete as captured rejection result frames; streamed finals are buffered for unacked resend like captured results, and queued stream chunks drain to the writer before a final frame so the relay never sees the final first
   - The streaming handler locks the shared nonce store only for verification, never across execution
+  - Outcome-buffer tests verify captured and stream-final store/pending/ack, and the dial-out streamed-outcome test verifies the final frame is buffered until ack
   - Denial edits the Discord request message
   - Approval edits the Discord request message and sends a separate mint ping
   - Expiry edits the Discord request message: lazy expiry queues newly expired requests carrying a Discord message identifier exactly once, HTTP middleware drains the queue after each request and edits on a blocking task (#288)
