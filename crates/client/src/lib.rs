@@ -13,6 +13,8 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
+pub mod transfer;
+
 /// Why client construction failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClientError {
