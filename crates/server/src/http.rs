@@ -247,80 +247,61 @@ fn log_command_timing(
     );
 }
 
-#[allow(clippy::too_many_lines)]
-/// Drain one registered stream relay into the captured
-/// response shape the command route still returns (#68
-/// interim): chunks assemble per stream in offset order
-/// (the relay already deduped by offset), and the final
-/// event completes with its exit/timeout state and audit
-/// report. An incomplete final appends an explicit marker
-/// naming the received and total byte counts instead of
-/// silently presenting partial output as whole. Returns
-/// `None` when the relay closes without a final event.
-/// Incremental chunked-HTTP relay to the client replaces
-/// this assembly in the #68 remainder.
-async fn collect_stream(
-    mut events: tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
-) -> Option<(
-    musecutor_protocol::channel::CommandResponse,
-    musecutor_protocol::channel::AuditReport,
-)> {
-    use musecutor_protocol::stream::OutputStream;
-
+/// One NDJSON relay line for a stream event (#68): chunk
+/// records carry the protocol chunk unchanged (stream, byte
+/// offset, base64url data, binary-safe), and the final record
+/// carries the stream final, audit report, and whether every
+/// counted byte was received.
+fn stream_event_line(event: &crate::pending_streams::StreamEvent) -> axum::body::Bytes {
     use crate::pending_streams::StreamEvent;
-
-    let mut stdout: Vec<u8> = Vec::new();
-    let mut stderr: Vec<u8> = Vec::new();
-    while let Some(event) = events.recv().await {
-        match event {
-            StreamEvent::Chunk(chunk) => {
-                let Ok(bytes) = chunk.data_bytes() else {
-                    continue;
-                };
-                match chunk.stream {
-                    OutputStream::Stdout => stdout.extend_from_slice(&bytes),
-                    OutputStream::Stderr => stderr.extend_from_slice(&bytes),
-                }
-            }
-            StreamEvent::Final {
-                stream_final,
-                audit,
-                complete,
-            } => {
-                let mut stderr_text = String::from_utf8_lossy(&stderr).into_owned();
-                if !complete {
-                    use std::fmt::Write as _;
-                    let _ = write!(
-                        stderr_text,
-                        "[musecutor: streamed output incomplete: received {} of {} stdout bytes and {} of {} stderr bytes]",
-                        stdout.len(),
-                        stream_final.stdout_bytes,
-                        stderr.len(),
-                        stream_final.stderr_bytes,
-                    );
-                }
-                return Some((
-                    musecutor_protocol::channel::CommandResponse {
-                        jti: audit.jti.clone(),
-                        exit_code: stream_final.exit_code,
-                        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                        stderr: stderr_text,
-                        timed_out: stream_final.timed_out,
-                    },
-                    audit,
-                ));
-            }
-        }
-    }
-    None
+    let value = match event {
+        StreamEvent::Chunk(chunk) => serde_json::json!({"type": "chunk", "chunk": chunk}),
+        StreamEvent::Final {
+            stream_final,
+            audit,
+            complete,
+        } => serde_json::json!({
+            "type": "final",
+            "stream_final": stream_final,
+            "audit": audit,
+            "complete": complete,
+        }),
+    };
+    let mut line = serde_json::to_vec(&value).unwrap_or_default();
+    line.push(b'\n');
+    axum::body::Bytes::from(line)
 }
 
-/// Wait for whichever completion the executor sends (#68):
-/// a captured result, or streamed chunks plus a final frame
-/// assembled by [`collect_stream`]. One 130-second deadline
-/// covers both waits; `None` on expiry or when both queues
-/// close without completing.
-async fn wait_completion(
+/// One NDJSON relay line for a captured result (elevated
+/// helper commands and rejections still answer whole).
+fn result_line(
+    response: &musecutor_protocol::channel::CommandResponse,
+    audit: &musecutor_protocol::channel::AuditReport,
+) -> axum::body::Bytes {
+    let mut line = serde_json::to_vec(
+        &serde_json::json!({"type": "result", "response": response, "audit": audit}),
+    )
+    .unwrap_or_default();
+    line.push(b'\n');
+    axum::body::Bytes::from(line)
+}
+
+/// Relay one dispatched command to the client incrementally
+/// over chunked HTTP (#68): stream chunks are written as
+/// NDJSON lines as they arrive, never assembled first, so a
+/// slow command's output reaches the client while it runs
+/// and the bounded relay queue backpressures the executor
+/// when the client is slow. A captured result is one result
+/// line. One 130-second deadline covers both waits; expiry
+/// ends the body with an explicit error line and cancels the
+/// relay registration so further chunks answer cancel. A
+/// client disconnect drops the line receiver, the relay task
+/// ends, and dropping the stream-event receiver makes the
+/// next offered chunk answer cancel to the executor.
+#[allow(clippy::too_many_arguments)]
+fn command_relay_response(
+    state: &AppState,
+    command_id: String,
     receiver: Option<
         std::sync::mpsc::Receiver<(
             musecutor_protocol::channel::CommandResponse,
@@ -328,34 +309,93 @@ async fn wait_completion(
         )>,
     >,
     stream_events: Option<tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>>,
-) -> Option<(
-    musecutor_protocol::channel::CommandResponse,
-    musecutor_protocol::channel::AuditReport,
-)> {
-    let result_wait = async move {
-        match receiver {
-            Some(receiver) => tokio::task::spawn_blocking(move || {
-                receiver.recv_timeout(std::time::Duration::from_secs(130))
-            })
+    timing: crate::proxy::CommandTiming,
+    dispatch_started: Instant,
+    started: Instant,
+) -> Response {
+    let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
+    let pending_streams = Arc::clone(&state.pending_streams);
+    let pending_results = Arc::clone(&state.pending_results);
+    tokio::spawn(async move {
+        // The captured-result waiter is a blocking receiver;
+        // forward it onto a oneshot the relay can select on.
+        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
+        if let Some(receiver) = receiver {
+            tokio::task::spawn_blocking(move || {
+                let _ = result_tx.send(receiver.recv().ok());
+            });
+        }
+        let mut stream_events = stream_events;
+        let deadline = tokio::time::sleep(Duration::from_secs(130));
+        tokio::pin!(deadline);
+        let outcome = loop {
+            tokio::select! {
+                event = async {
+                    match &mut stream_events {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match event {
+                    Some(event @ crate::pending_streams::StreamEvent::Chunk(_)) => {
+                        if line_tx.send(stream_event_line(&event)).await.is_err() {
+                            break "client_disconnected";
+                        }
+                    }
+                    Some(event @ crate::pending_streams::StreamEvent::Final { .. }) => {
+                        let _ = line_tx.send(stream_event_line(&event)).await;
+                        break "completed";
+                    }
+                    None => stream_events = None,
+                },
+                result = &mut result_rx => {
+                    if let Ok(Some((response, audit))) = result {
+                        let _ = line_tx.send(result_line(&response, &audit)).await;
+                        break "completed";
+                    }
+                    // Result waiter closed without a result;
+                    // only the stream relay or deadline can
+                    // still complete this command.
+                    if stream_events.is_none() {
+                        break "accepted_no_result";
+                    }
+                    // Park this branch: replace with a
+                    // never-ready oneshot.
+                    let (_tx, rx) = tokio::sync::oneshot::channel();
+                    result_rx = rx;
+                }
+                () = &mut deadline => {
+                    let mut line = serde_json::to_vec(&serde_json::json!({
+                        "type": "error",
+                        "error": "accepted_no_result",
+                        "command_id": command_id,
+                    }))
+                    .unwrap_or_default();
+                    line.push(b'\n');
+                    let _ = line_tx.send(axum::body::Bytes::from(line)).await;
+                    break "accepted_no_result";
+                }
+            }
+        };
+        if outcome != "completed" {
+            pending_streams.cancel(&command_id);
+            if let Ok(mut pending) = pending_results.lock() {
+                pending.cancel(&command_id);
+            }
+        }
+        log_command_timing(outcome, timing, dispatch_started.elapsed(), started);
+    });
+    let stream = futures_util::stream::unfold(line_rx, |mut line_rx| async move {
+        line_rx
+            .recv()
             .await
-            .ok()
-            .and_then(Result::ok),
-            None => None,
-        }
-    };
-    let stream_wait = async move {
-        match stream_events {
-            Some(events) => collect_stream(events).await,
-            None => None,
-        }
-    };
-    tokio::pin!(result_wait);
-    tokio::pin!(stream_wait);
-    tokio::select! {
-        result = &mut result_wait => result,
-        streamed = &mut stream_wait => streamed,
-        () = tokio::time::sleep(std::time::Duration::from_secs(130)) => None,
-    }
+            .map(|line| (Ok::<_, std::convert::Infallible>(line), line_rx))
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -446,34 +486,15 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Err(_) => false,
     };
     if dispatched {
-        let dispatch_started = Instant::now();
-        let completed = wait_completion(receiver, stream_events).await;
-        if let Some((response, audit)) = completed {
-            log_command_timing("completed", timing, dispatch_started.elapsed(), started);
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({"response": response, "audit": audit})),
-            )
-                .into_response();
-        }
-        state.pending_streams.cancel(&command_id);
-        log_command_timing(
-            "accepted_no_result",
+        return command_relay_response(
+            &state,
+            command_id,
+            receiver,
+            stream_events,
             timing,
-            dispatch_started.elapsed(),
+            Instant::now(),
             started,
         );
-        return (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({
-                "verified": true,
-                "dispatched": true,
-                "machine": claims.scope.machine,
-                "jti": claims.jti,
-                "command_id": command_id,
-            })),
-        )
-            .into_response();
     }
     if let Ok(mut pending) = state.pending_results.lock() {
         pending.cancel(&command_id);
@@ -1348,14 +1369,14 @@ pub(crate) mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn collect_stream_assembles_chunks_and_marks_incomplete() {
-        use musecutor_protocol::channel::AuditReport;
+    #[test]
+    fn relay_lines_frame_chunks_final_and_result() {
+        use musecutor_protocol::channel::{AuditReport, CommandResponse};
         use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
         use crate::pending_streams::StreamEvent;
 
-        let audit = || AuditReport {
+        let audit = AuditReport {
             jti: "j".to_owned(),
             machine: "host-a".to_owned(),
             user: "carol".to_owned(),
@@ -1364,76 +1385,53 @@ pub(crate) mod tests {
             command: "true".to_owned(),
             at: 0,
         };
-        let final_frame = |stdout_bytes, stderr_bytes| StreamFinal {
-            exit_code: Some(3),
-            timed_out: false,
-            cancelled: false,
-            stdout_bytes,
-            stderr_bytes,
-            stdout_sha384_hex: "ab".to_owned(),
-            stderr_sha384_hex: "cd".to_owned(),
-        };
-        // Complete stream: chunks assemble per stream, final
-        // exit state and audit carry through.
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        tx.send(StreamEvent::Chunk(StreamChunk::new(
-            OutputStream::Stdout,
-            0,
-            b"hel",
-        )))
-        .await
-        .unwrap();
-        tx.send(StreamEvent::Chunk(StreamChunk::new(
-            OutputStream::Stderr,
-            0,
-            b"err",
-        )))
-        .await
-        .unwrap();
-        tx.send(StreamEvent::Chunk(StreamChunk::new(
+        // Chunk line: protocol chunk unchanged, binary-safe
+        // base64url, newline-terminated NDJSON.
+        let line = super::stream_event_line(&StreamEvent::Chunk(StreamChunk::new(
             OutputStream::Stdout,
             3,
-            b"lo",
-        )))
-        .await
-        .unwrap();
-        tx.send(StreamEvent::Final {
-            stream_final: final_frame(5, 3),
-            audit: audit(),
-            complete: true,
-        })
-        .await
-        .unwrap();
-        let (response, report) = super::collect_stream(rx).await.expect("final completes");
-        assert_eq!(response.stdout, "hello");
-        assert_eq!(response.stderr, "err");
-        assert_eq!(response.exit_code, Some(3));
-        assert_eq!(report.jti, "j");
-        // Incomplete final: partial output is marked with the
-        // received and total counts, never presented as whole.
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        tx.send(StreamEvent::Chunk(StreamChunk::new(
-            OutputStream::Stdout,
-            0,
-            b"hel",
-        )))
-        .await
-        .unwrap();
-        tx.send(StreamEvent::Final {
-            stream_final: final_frame(5, 0),
-            audit: audit(),
+            &[0, 159, 255],
+        )));
+        assert!(line.ends_with(b"\n"));
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(value["type"], "chunk");
+        assert_eq!(value["chunk"]["stream"], "stdout");
+        assert_eq!(value["chunk"]["offset"], 3);
+        let chunk: StreamChunk = serde_json::from_value(value["chunk"].clone()).unwrap();
+        assert_eq!(chunk.data_bytes().unwrap(), vec![0, 159, 255]);
+        // Final line carries totals, audit, and completeness.
+        let line = super::stream_event_line(&StreamEvent::Final {
+            stream_final: StreamFinal {
+                exit_code: Some(3),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes: 5,
+                stderr_bytes: 0,
+                stdout_sha384_hex: "ab".to_owned(),
+                stderr_sha384_hex: "cd".to_owned(),
+            },
+            audit: audit.clone(),
             complete: false,
-        })
-        .await
-        .unwrap();
-        let (response, _) = super::collect_stream(rx).await.expect("final completes");
-        assert_eq!(response.stdout, "hel");
-        assert!(response.stderr.contains("streamed output incomplete"));
-        assert!(response.stderr.contains("3 of 5 stdout bytes"));
-        // Relay closing without a final completes nothing.
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        drop(tx);
-        assert!(super::collect_stream(rx).await.is_none());
+        });
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(value["type"], "final");
+        assert_eq!(value["stream_final"]["exit_code"], 3);
+        assert_eq!(value["complete"], false);
+        assert_eq!(value["audit"]["jti"], "j");
+        // Captured result line keeps the whole response shape.
+        let line = super::result_line(
+            &CommandResponse {
+                jti: "j".to_owned(),
+                exit_code: Some(0),
+                stdout: "ok".to_owned(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+            &audit,
+        );
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(value["type"], "result");
+        assert_eq!(value["response"]["stdout"], "ok");
     }
 
     #[tokio::test]

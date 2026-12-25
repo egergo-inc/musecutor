@@ -99,7 +99,11 @@
   - Channel frame types include stream chunks, stream finals, cancel, stream acks, and file chunks
   - Server channel handler offers stream and stream-final frames to the pending-stream relay registry and answers queued, duplicate, gap, and malformed chunks with a stream ack at the receiver state (#181); unknown commands are never acknowledged, a gone relay consumer answers with cancel, and the final frame records audit (deduped by `command_id`) and is answered with the result ack
   - Server channel handler still ignores cancel, stream-ack, and file frames; streamed frames for unregistered commands are dropped unacknowledged
-  - Command route registers both the captured-result waiter and the pending-stream relay before dispatch, and completes from whichever the executor sends: a whole result, or streamed chunks plus a final frame assembled per stream into the captured response shape (interim until incremental chunked-HTTP relay); an incomplete final appends a marker naming received and total byte counts, one 130-second deadline covers both waits, and timeout or offline dispatch cancels the relay registration so further chunks answer cancel
+  - Command route registers both the captured-result waiter and the pending-stream relay before dispatch, then answers a chunked `application/x-ndjson` body relaying whichever the executor sends incrementally (#68): `chunk` records carrying the protocol chunk unchanged as they arrive, one `final` record with stream final, audit, and completeness, or one `result` record for a captured whole result; output is never assembled server-side first
+  - Command relay backpressure is the bounded pending-stream queue plus a bounded line queue, so a slow client suspends chunk offering and backpressures the executor instead of dropping output; client disconnect ends the relay task and dropping the stream-event receiver makes the next offered chunk answer cancel to the executor
+  - One 130-second deadline covers both relay waits; expiry ends the body with an explicit `error` record (`accepted_no_result` with the command ID) and cancels the relay and result registrations so further chunks answer cancel; executor offline still fails fast with 503 before any body streams
+  - Client `Transport::command` receives the NDJSON relay line by line (`assemble_command_lines`): chunk records append per stream at their byte offset (gap or duplicate offset is a transport error), the final record completes the same `{response, audit}` shape with an incomplete-output marker naming received and total counts when `complete` is false, a `result` record completes whole, and an `error` record or truncated body is a transport error
+  - Relay framing tests verify server chunk/final/result NDJSON lines (binary-safe chunk data round-trips) and client assembly of chunked, incomplete, captured, gap, error, and truncated bodies
   - `collect_stream` test verifies per-stream chunk assembly with final exit state and audit, incomplete-final marking with counts, and relay closing without a final completing nothing
   - Executor dial-out loop ignores stream, stream-final, stream-ack, and file frames; cancel frames signal the named live streaming command
   - Channel reconnect supersede is audit-logged server-side
@@ -486,8 +490,8 @@
   - Code never deletes audit history
   - Audit entries are the accountability record
   - Audit-log rotation and backup are deployment-owned, outside this repo
-  - Commands are synchronous request/response at the client; unflagged executor output streams over the channel and the coordinator assembles it interim
-  - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; executor dispatch and cancel are wired, stream-ack resume, incremental HTTP relay, and client incremental receive remain
+  - Commands are one HTTP request at the client whose chunked NDJSON response streams unflagged executor output incrementally; the client assembles per stream as records arrive
+  - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; executor dispatch, cancel, incremental HTTP relay, and client incremental receive are wired; stream-ack resume remains
   - Command cancellation semantics are decided with #68: highest-priority cancel frame, process-group kill, cancelled final frame; executor cancel wiring is done for unflagged commands
   - File upload semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the upload path is not
   - File download semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the download path is not

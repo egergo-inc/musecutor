@@ -91,7 +91,7 @@
   - Elevate-flagged command whose helper forwarding fails (no socket, helper unreachable, helper rejection) completes promptly with a rejection result naming the failure class; nothing executes and the client does not hang to the coordinator timeout (#279)
   - Dispatch refused for executor concurrency limit, verification failure, or local policy likewise completes promptly with a rejection result naming the failure class; nothing executes (#279)
   - Executor executes the command
-  - Executor streams unflagged stdout/stderr chunks as produced, tagged by command, stream, and byte offset (#68); intended: the coordinator relays them incrementally to the client over a chunked HTTP response with the same record framing, binary-safe (interim assembly today)
+  - Executor streams unflagged stdout/stderr chunks as produced, tagged by command, stream, and byte offset (#68); the coordinator relays them incrementally to the client over a chunked HTTP response as NDJSON records with the same chunk framing, binary-safe, and the client receives line by line
   - A final frame reports exit status, timeout/cancellation state, and total bytes per stream after every chunk; the streaming handler appends an audit completion record with byte counts, output hash, and capped output content (#297)
   - Client disconnect makes the coordinator send the highest-priority cancel frame and the executor kills the unflagged command's process group; intended (#68): channel drop resumes from the last acknowledged offset per stream
   - Executor writes command to audit log

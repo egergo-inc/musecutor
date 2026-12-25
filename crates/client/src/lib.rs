@@ -456,6 +456,75 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
 
+    #[test]
+    fn assemble_command_lines_streams_chunks_to_final() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        let audit = serde_json::json!({"jti": "j", "machine": "host-a"});
+        let chunk_line = |stream, offset, data: &[u8]| {
+            serde_json::json!({"type": "chunk", "chunk": StreamChunk::new(stream, offset, data)})
+                .to_string()
+        };
+        let final_line = |complete: bool| {
+            serde_json::json!({
+                "type": "final",
+                "stream_final": StreamFinal {
+                    exit_code: Some(3),
+                    timed_out: false,
+                    cancelled: false,
+                    stdout_bytes: 5,
+                    stderr_bytes: 3,
+                    stdout_sha384_hex: "ab".to_owned(),
+                    stderr_sha384_hex: "cd".to_owned(),
+                },
+                "audit": audit,
+                "complete": complete,
+            })
+            .to_string()
+        };
+        let body = [
+            chunk_line(OutputStream::Stdout, 0, b"hel"),
+            chunk_line(OutputStream::Stderr, 0, b"err"),
+            chunk_line(OutputStream::Stdout, 3, b"lo"),
+            final_line(true),
+        ]
+        .join("\n");
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(value["response"]["stdout"], "hello");
+        assert_eq!(value["response"]["stderr"], "err");
+        assert_eq!(value["response"]["exit_code"], 3);
+        assert_eq!(value["audit"]["jti"], "j");
+        // Incomplete final marks partial output with counts.
+        let body = [
+            chunk_line(OutputStream::Stdout, 0, b"hel"),
+            final_line(false),
+        ]
+        .join("\n");
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(value["response"]["stdout"], "hel");
+        assert!(
+            value["response"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("3 of 5 stdout bytes")
+        );
+        // Captured result record completes whole.
+        let body = serde_json::json!({
+            "type": "result",
+            "response": {"jti": "j", "exit_code": 0, "stdout": "ok", "stderr": "", "timed_out": false},
+            "audit": audit,
+        })
+        .to_string();
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(value["response"]["stdout"], "ok");
+        // Gap offset, error record, and truncation all fail.
+        let body = chunk_line(OutputStream::Stdout, 5, b"world");
+        assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
+        let body = serde_json::json!({"type": "error", "error": "accepted_no_result"}).to_string();
+        assert!(assemble_command_lines(std::io::Cursor::new(body)).is_err());
+        assert!(assemble_command_lines(std::io::Cursor::new("")).is_err());
+    }
+
     fn fixture_token() -> String {
         let claims = serde_json::json!({
             "iss": "musecutor",
@@ -679,6 +748,114 @@ pub struct PollOutcome {
     pub token: Option<String>,
 }
 
+/// Assemble one command's NDJSON relay lines incrementally
+/// (#68): chunk records append per stream at their byte
+/// offset as they arrive, the final record completes with
+/// exit state and audit, and a captured result record (the
+/// elevated helper path) completes whole. The returned shape
+/// is the same `{response, audit}` object the route returned
+/// before incremental relay. An incomplete final appends an
+/// explicit marker naming received and total byte counts
+/// instead of presenting partial output as whole; an error
+/// record, a gap or duplicate offset, or end of body without
+/// a final/result record is a transport error.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Transport`] on malformed lines,
+/// offset gaps, error records, or truncated bodies.
+pub fn assemble_command_lines(
+    reader: impl std::io::BufRead,
+) -> Result<serde_json::Value, ClientError> {
+    use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr: Vec<u8> = Vec::new();
+    for line in reader.lines() {
+        let line = line.map_err(|e| ClientError::Transport(e.to_string()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| ClientError::Transport(format!("malformed relay line: {e}")))?;
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("chunk") => {
+                let chunk: StreamChunk =
+                    serde_json::from_value(value.get("chunk").cloned().unwrap_or_default())
+                        .map_err(|e| ClientError::Transport(format!("malformed chunk: {e}")))?;
+                let bytes = chunk
+                    .data_bytes()
+                    .map_err(|_| ClientError::Transport("malformed chunk data".to_owned()))?;
+                let target = match chunk.stream {
+                    OutputStream::Stdout => &mut stdout,
+                    OutputStream::Stderr => &mut stderr,
+                };
+                if chunk.offset != target.len() as u64 {
+                    return Err(ClientError::Transport(format!(
+                        "stream offset gap: expected {}, got {}",
+                        target.len(),
+                        chunk.offset
+                    )));
+                }
+                target.extend_from_slice(&bytes);
+            }
+            Some("final") => {
+                let stream_final: StreamFinal =
+                    serde_json::from_value(value.get("stream_final").cloned().unwrap_or_default())
+                        .map_err(|e| ClientError::Transport(format!("malformed final: {e}")))?;
+                let audit = value.get("audit").cloned().unwrap_or_default();
+                let complete = value
+                    .get("complete")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let mut stderr_text = String::from_utf8_lossy(&stderr).into_owned();
+                if !complete {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        stderr_text,
+                        "[musecutor: streamed output incomplete: received {} of {} stdout bytes and {} of {} stderr bytes]",
+                        stdout.len(),
+                        stream_final.stdout_bytes,
+                        stderr.len(),
+                        stream_final.stderr_bytes,
+                    );
+                }
+                return Ok(serde_json::json!({
+                    "response": {
+                        "jti": audit.get("jti").cloned().unwrap_or_default(),
+                        "exit_code": stream_final.exit_code,
+                        "stdout": String::from_utf8_lossy(&stdout),
+                        "stderr": stderr_text,
+                        "timed_out": stream_final.timed_out,
+                    },
+                    "audit": audit,
+                }));
+            }
+            Some("result") => {
+                return Ok(serde_json::json!({
+                    "response": value.get("response").cloned().unwrap_or_default(),
+                    "audit": value.get("audit").cloned().unwrap_or_default(),
+                }));
+            }
+            Some("error") => {
+                let error = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(ClientError::Transport(format!(
+                    "command relay error: {error}"
+                )));
+            }
+            _ => {
+                return Err(ClientError::Transport("unknown relay line type".to_owned()));
+            }
+        }
+    }
+    Err(ClientError::Transport(
+        "command relay ended without a final record".to_owned(),
+    ))
+}
+
 impl Transport {
     /// Root certificates for TLS: the webpki (Mozilla) roots,
     /// plus every PEM certificate in the file named by
@@ -815,9 +992,12 @@ impl Transport {
         )
     }
 
-    /// Send a verified command. No bearer token on this
-    /// route; the capability token and proof are the authority.
-    /// `elevate` flags this one command for root execution.
+    /// Send a verified command and receive its output
+    /// incrementally over the chunked NDJSON relay (#68),
+    /// assembling the same `{response, audit}` shape. No
+    /// bearer <redacted> on this route; the capability token and
+    /// proof are the authority. `elevate` flags this one
+    /// command for root execution.
     ///
     /// # Errors
     ///
@@ -836,15 +1016,26 @@ impl Transport {
     ) -> Result<serde_json::Value, ClientError> {
         let body = serde_json::to_vec(command).map_err(|_| ClientError::Serialize)?;
         let proof = build_command_proof(session, jti, &body, purpose, now, elevate)?;
-        self.post_json(
-            "/v1/commands",
-            false,
-            &serde_json::json!({
+        let url = format!("{}/v1/commands", self.base_url.trim_end_matches('/'));
+        let mut response = Self::agent()?
+            .post(&url)
+            .send_json(serde_json::json!({
                 "token": token,
                 "proof": proof,
                 "command": command,
-            }),
-        )
+            }))
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.body_mut().read_to_string().unwrap_or_default();
+            let text = text.trim();
+            return Err(ClientError::Transport(if text.is_empty() {
+                format!("http status {status}")
+            } else {
+                format!("http status {status}: {text}")
+            }));
+        }
+        assemble_command_lines(std::io::BufReader::new(response.body_mut().as_reader()))
     }
 }
 
