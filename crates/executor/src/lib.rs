@@ -247,6 +247,78 @@ pub fn append_audit_completion(
     append_audit_line(path, &entry.to_json_line()?)
 }
 
+/// Outcome record for one file transfer, appended to the same
+/// audit log after the transfer ends (#58). The start entry is
+/// written before any file opens and blocks the transfer on
+/// audit failure; this second line records whether the transfer
+/// completed (with the trailer size and whole-file SHA-384) or
+/// aborted (with the reason and bytes moved before the abort).
+/// The identifying fields repeat the start entry so each line
+/// stands alone. File content is never recorded.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditTransferOutcome {
+    /// Record kind: `transfer_completion` or `transfer_abort`.
+    pub event: &'static str,
+    /// Token identifier.
+    pub jti: String,
+    /// Target machine.
+    pub machine: String,
+    /// Target Unix user.
+    pub user: String,
+    /// Whether root execution was approved (always refused for
+    /// transfers in v1, recorded for shape parity).
+    pub sudo: bool,
+    /// One-sentence purpose from the signed manifest.
+    pub purpose: String,
+    /// Direction/path/size text from the start entry.
+    pub command: String,
+    /// Outcome time, Unix seconds.
+    pub at: i64,
+    /// Transfer identifier from the signed manifest.
+    pub transfer_id: String,
+    /// Upload or download, relative to the executor.
+    pub direction: musecutor_protocol::transfer::TransferDirection,
+    /// Absolute path of the single regular file.
+    pub path: String,
+    /// Bytes moved: the trailer size on completion, the count
+    /// reached before an abort otherwise.
+    pub bytes_transferred: u64,
+    /// Whole-file SHA-384, unpadded base64url, on completion;
+    /// absent on abort, where no whole file was verified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha384: Option<String>,
+    /// Why the transfer aborted; absent on completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<musecutor_protocol::transfer::TransferAbortReason>,
+}
+
+impl AuditTransferOutcome {
+    /// Render as one JSON line for append-only audit logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError::Unauthorized`] if serialization fails.
+    pub fn to_json_line(&self) -> Result<String, ExecutorError> {
+        serde_json::to_string(self).map_err(|_| ExecutorError::Unauthorized)
+    }
+}
+
+/// Append one transfer outcome record as a JSON line with
+/// fsync, like [`append_audit`]. The transfer has already ended
+/// when this is called, so callers report failure without
+/// undoing the landed file or the abort.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Unauthorized`] on any I/O or
+/// serialization failure.
+pub fn append_audit_transfer_outcome(
+    path: &std::path::Path,
+    entry: &AuditTransferOutcome,
+) -> Result<(), ExecutorError> {
+    append_audit_line(path, &entry.to_json_line()?)
+}
+
 fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorError> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -617,6 +689,72 @@ impl PreparedTransfer {
     }
 }
 
+impl PreparedTransfer {
+    fn outcome(
+        &self,
+        event: &'static str,
+        at: i64,
+        bytes_transferred: u64,
+        sha384: Option<String>,
+        abort_reason: Option<musecutor_protocol::transfer::TransferAbortReason>,
+    ) -> AuditTransferOutcome {
+        AuditTransferOutcome {
+            event,
+            jti: self.entry.jti.clone(),
+            machine: self.entry.machine.clone(),
+            user: self.entry.user.clone(),
+            sudo: self.entry.sudo,
+            purpose: self.entry.purpose.clone(),
+            command: self.entry.command.clone(),
+            at,
+            transfer_id: self.manifest.transfer_id.clone(),
+            direction: self.manifest.direction,
+            path: self.manifest.path.clone(),
+            bytes_transferred,
+            sha384,
+            abort_reason,
+        }
+    }
+
+    /// Completion record from the verified end-of-transfer
+    /// trailer. The trailer must name this transfer and carry a
+    /// well-formed whole-file SHA-384, so a completion line can
+    /// never be recorded for a different or unverified file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError::Policy`] on a trailer for another
+    /// transfer or a malformed hash.
+    pub fn completion_entry(
+        &self,
+        at: i64,
+        trailer: &musecutor_protocol::transfer::TransferTrailer,
+    ) -> Result<AuditTransferOutcome, ExecutorError> {
+        if trailer.transfer_id != self.manifest.transfer_id || !trailer.sha384_well_formed() {
+            return Err(ExecutorError::Policy);
+        }
+        Ok(self.outcome(
+            "transfer_completion",
+            at,
+            trailer.size,
+            Some(trailer.sha384.clone()),
+            None,
+        ))
+    }
+
+    /// Abort record: the reason and the bytes moved before the
+    /// abort. No hash is recorded; no whole file was verified.
+    #[must_use]
+    pub fn abort_entry(
+        &self,
+        at: i64,
+        reason: musecutor_protocol::transfer::TransferAbortReason,
+        bytes_transferred: u64,
+    ) -> AuditTransferOutcome {
+        self.outcome("transfer_abort", at, bytes_transferred, None, Some(reason))
+    }
+}
+
 /// One opened, verified transfer: the upload receiver or the
 /// download sender the channel wiring feeds chunks through.
 pub enum OpenedTransfer {
@@ -739,8 +877,10 @@ pub fn prepare_transfer(
 /// entry (failure blocks the transfer), and open the upload
 /// receiver or download sender. `resume_offset` applies to
 /// downloads only; uploads resume from the retained temp
-/// file the receiver rehashes on open. Channel frames,
-/// coordinator relay, and completion/abort audit are the
+/// file the receiver rehashes on open. The prepared transfer
+/// is returned with the opened half so the caller can append
+/// the completion or abort audit record when the transfer
+/// ends; channel frames and coordinator relay are the
 /// remaining #58 wiring.
 ///
 /// # Errors
@@ -757,7 +897,7 @@ pub async fn open_transfer(
     signed: &musecutor_protocol::transfer::SignedTransferManifest,
     now: i64,
     resume_offset: u64,
-) -> Result<(OpenedTransfer, musecutor_protocol::channel::AuditReport), TransferOpenError> {
+) -> Result<(OpenedTransfer, PreparedTransfer), TransferOpenError> {
     let prepared = prepare_transfer(
         policy,
         issuer,
@@ -783,7 +923,7 @@ pub async fn open_transfer(
             .map_err(TransferOpenError::Download)?,
         ),
     };
-    Ok((opened, prepared.audit_report()))
+    Ok((opened, prepared))
 }
 
 /// Verify one command at the executor, independently of the proxy.
@@ -1111,6 +1251,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn transfer_open_verifies_audits_and_opens_both_directions() {
         use base64ct::{Base64UrlUnpadded, Encoding};
         use musecutor_protocol::transfer::TransferDirection;
@@ -1128,7 +1269,7 @@ mod tests {
         // Upload: verified, audit start appended, receiver lands bytes.
         let (token, keys, signed, instance) = transfer_fixture(&dir, TransferDirection::Upload);
         let (ed, ml) = keys.split_once(' ').unwrap();
-        let (opened, audit) = open_transfer(
+        let (opened, prepared) = open_transfer(
             &instance,
             &issuer().verifying_key(),
             &audit_path,
@@ -1141,8 +1282,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(audit.purpose, "Move the report for review.");
-        assert!(audit.command.starts_with("upload "), "{}", audit.command);
+        assert_eq!(prepared.entry.purpose, "Move the report for review.");
+        assert!(
+            prepared.entry.command.starts_with("upload "),
+            "{}",
+            prepared.entry.command
+        );
         let OpenedTransfer::Upload(mut receiver) = opened else {
             panic!("expected upload receiver");
         };
@@ -1152,14 +1297,40 @@ mod tests {
             std::fs::read(dir.join("report.txt")).unwrap(),
             b"transfer bytes\n"
         );
+        // A trailer for another transfer records no completion.
+        let wrong = musecutor_protocol::transfer::TransferTrailer {
+            transfer_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            size: 15,
+            sha384: signed.manifest.sha384.clone().unwrap(),
+        };
+        assert_eq!(
+            prepared.completion_entry(NOW, &wrong).err(),
+            Some(ExecutorError::Policy)
+        );
+        let trailer = musecutor_protocol::transfer::TransferTrailer {
+            transfer_id: signed.manifest.transfer_id.clone(),
+            size: 15,
+            sha384: signed.manifest.sha384.clone().unwrap(),
+        };
+        append_audit_transfer_outcome(
+            &audit_path,
+            &prepared.completion_entry(NOW, &trailer).unwrap(),
+        )
+        .unwrap();
         let logged = std::fs::read_to_string(&audit_path).unwrap();
-        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert_eq!(logged.lines().count(), 2, "{logged}");
         assert!(logged.contains("Move the report for review."), "{logged}");
+        assert!(
+            logged.contains("\"event\":\"transfer_completion\""),
+            "{logged}"
+        );
+        assert!(logged.contains(&trailer.sha384), "{logged}");
+        assert!(!logged.contains("abort_reason"), "{logged}");
 
         // Download of the landed file streams and trailers.
         let (token, keys, signed, instance) = transfer_fixture(&dir, TransferDirection::Download);
         let (ed, ml) = keys.split_once(' ').unwrap();
-        let (opened, audit) = open_transfer(
+        let (opened, prepared) = open_transfer(
             &instance,
             &issuer().verifying_key(),
             &audit_path,
@@ -1172,13 +1343,44 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(audit.command.starts_with("download "), "{}", audit.command);
+        assert!(
+            prepared.entry.command.starts_with("download "),
+            "{}",
+            prepared.entry.command
+        );
         let OpenedTransfer::Download(mut sender) = opened else {
             panic!("expected download sender");
         };
         let chunk = sender.next_chunk().unwrap().unwrap();
         assert_eq!(chunk.data, b"transfer bytes\n");
-        assert_eq!(sender.finish().unwrap().size, 15);
+        let trailer = sender.finish().unwrap();
+        assert_eq!(trailer.size, 15);
+        // An abort record carries the reason and bytes moved,
+        // and no whole-file hash.
+        append_audit_transfer_outcome(
+            &audit_path,
+            &prepared.abort_entry(
+                NOW,
+                musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                chunk.data.len() as u64,
+            ),
+        )
+        .unwrap();
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        let abort_line = logged.lines().last().unwrap();
+        assert!(
+            abort_line.contains("\"event\":\"transfer_abort\""),
+            "{abort_line}"
+        );
+        assert!(
+            abort_line.contains("\"abort_reason\":\"cancelled\""),
+            "{abort_line}"
+        );
+        assert!(
+            abort_line.contains("\"bytes_transferred\":15"),
+            "{abort_line}"
+        );
+        assert!(!abort_line.contains("sha384"), "{abort_line}");
 
         // A tampered manifest path is refused before audit/open.
         let (token, keys, mut signed, instance) =
@@ -1218,6 +1420,76 @@ mod tests {
         );
         assert_eq!(refused.err(), Some(ExecutorError::Unauthorized));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_outcome_entries_record_completion_and_abort() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        use musecutor_protocol::transfer::{
+            TransferAbortReason, TransferDirection, TransferManifest, TransferTrailer,
+        };
+        let prepared = PreparedTransfer {
+            claims: Claims {
+                iss: "musecutor".to_owned(),
+                aud: "host-b".to_owned(),
+                scope: Scope {
+                    machine: "host-b".to_owned(),
+                    user: "carol".to_owned(),
+                    sudo: false,
+                },
+                iat: NOW,
+                exp: NOW + 900,
+                jti: "jti-1".to_owned(),
+                cnf: Cnf::from(session().verifying_key().public_key().thumbprint()),
+            },
+            manifest: TransferManifest {
+                transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
+                direction: TransferDirection::Upload,
+                machine: "host-b".to_owned(),
+                user: "carol".to_owned(),
+                path: "/srv/report.txt".to_owned(),
+                size: Some(15),
+                sha384: Some(Base64UrlUnpadded::encode_string(&[9; 48])),
+                mode: None,
+                overwrite: false,
+                purpose: "Move the report for review.".to_owned(),
+            },
+            entry: AuditEntry {
+                jti: "jti-1".to_owned(),
+                machine: "host-b".to_owned(),
+                user: "carol".to_owned(),
+                sudo: false,
+                purpose: "Move the report for review.".to_owned(),
+                command: "upload /srv/report.txt (15 bytes)".to_owned(),
+                at: NOW,
+            },
+        };
+        let trailer = TransferTrailer {
+            transfer_id: prepared.manifest.transfer_id.clone(),
+            size: 15,
+            sha384: Base64UrlUnpadded::encode_string(&[9; 48]),
+        };
+        let done = prepared.completion_entry(NOW + 5, &trailer).unwrap();
+        assert_eq!(done.event, "transfer_completion");
+        assert_eq!(done.bytes_transferred, 15);
+        assert_eq!(done.sha384.as_deref(), Some(trailer.sha384.as_str()));
+        assert!(done.abort_reason.is_none());
+        let malformed = TransferTrailer {
+            sha384: "not-a-hash".to_owned(),
+            ..trailer.clone()
+        };
+        assert_eq!(
+            prepared.completion_entry(NOW, &malformed).err(),
+            Some(ExecutorError::Policy)
+        );
+        let aborted = prepared.abort_entry(NOW + 6, TransferAbortReason::HashMismatch, 15);
+        let line = aborted.to_json_line().unwrap();
+        assert!(line.contains("\"event\":\"transfer_abort\""), "{line}");
+        assert!(
+            line.contains("\"abort_reason\":\"hash_mismatch\""),
+            "{line}"
+        );
+        assert!(!line.contains("sha384"), "{line}");
     }
 
     fn streaming_request() -> (String, musecutor_protocol::channel::CommandRequest) {
