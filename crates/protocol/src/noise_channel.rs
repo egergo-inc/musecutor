@@ -15,6 +15,17 @@ pub use snow::TransportState;
 /// Noise protocol name: XK with Curve25519, `ChaChaPoly`, `BLAKE2s`.
 pub const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 
+/// Deadline for the whole pre-registration channel phase at
+/// both ends (#365): on the coordinator, the XK exchange, the
+/// encrypted Hello, the allowlist check, and the Welcome send;
+/// on the executor, the WebSocket connect, the XK exchange,
+/// Hello, and Welcome. A peer that stalls inside the phase is
+/// dropped (coordinator) or fails the attempt into backoff
+/// (executor) instead of holding the connection indefinitely.
+/// The registered pump phase has no such deadline; the 30-second
+/// keepalive ping governs it.
+pub const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Why a channel handshake or message failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChannelError {
@@ -155,9 +166,17 @@ pub fn decrypt_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, coordinator_handshake, encrypt_frame,
-        executor_handshake, generate_static_keypair, into_transport, remote_static,
+        HANDSHAKE_DEADLINE, MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, coordinator_handshake,
+        encrypt_frame, executor_handshake, generate_static_keypair, into_transport, remote_static,
     };
+
+    #[test]
+    fn handshake_deadline_is_fifteen_seconds() {
+        // Both ends share this one constant; pinning the value
+        // keeps a silent widening (or a zero that would break
+        // every connect) a deliberate, reviewed edit.
+        assert_eq!(HANDSHAKE_DEADLINE, std::time::Duration::from_secs(15));
+    }
 
     #[test]
     fn xk_handshake_and_transport_round_trip() {

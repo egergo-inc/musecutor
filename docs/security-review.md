@@ -101,6 +101,13 @@ landed; re-review before first production use and after #68/#58.
   - Verified: Noise XK with pinned static keys both ways,
     allowlist by `(machine, user)`, reverse-connect only,
     channel is identity only and every command re-verifies.
+  - Hardened in #365: the pre-registration phase (XK, Hello,
+    allowlist, Welcome; executor side also the WebSocket
+    connect) runs under a shared 15-second deadline at both
+    ends, so an unauthenticated peer cannot hold upgraded
+    sockets open indefinitely and a stalled coordinator fails
+    the executor attempt into backoff instead of wedging its
+    reconnect loop.
 - Client relay intake: coordinator NDJSON line buffering.
   - Finding fixed in #366: command assembly, plain relay, and
     transfer records read relay lines with `BufRead::lines()`,
