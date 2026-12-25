@@ -9,7 +9,7 @@ use ed25519_dalek::SigningKey as EdSigningKey;
 use ml_dsa::{MlDsa65, Seed, SigningKey as MlSigningKey};
 use musecutor_protocol::pop::{ProofOfPossession, SessionSigningKey, sign_pop, sign_pop_elevated};
 use serde::{Deserialize, Serialize};
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
@@ -617,6 +617,39 @@ mod tests {
     }
 
     #[test]
+    fn relay_line_cap_refuses_oversized_lines() {
+        // One byte past the cap, with no newline: both command
+        // consumers refuse it as a transport error instead of
+        // buffering it whole, and plain mode writes nothing.
+        let oversized = "x".repeat(MAX_RELAY_LINE_BYTES + 1);
+        let err = assemble_command_lines(std::io::Cursor::new(oversized.clone())).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let (mut out, mut err_writer) = (Vec::new(), Vec::new());
+        let err =
+            stream_command_lines_plain(std::io::Cursor::new(oversized), &mut out, &mut err_writer)
+                .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(out.is_empty() && err_writer.is_empty());
+        // A line exactly at the cap still parses: a final
+        // record padded with trailing JSON whitespace.
+        let mut at_cap = serde_json::json!({
+            "type": "final",
+            "stream_final": {
+                "exit_code": 0, "timed_out": false, "cancelled": false,
+                "stdout_bytes": 0, "stderr_bytes": 0,
+                "stdout_sha384_hex": "", "stderr_sha384_hex": "",
+            },
+            "audit": {},
+            "complete": true,
+        })
+        .to_string();
+        at_cap.push_str(&" ".repeat(MAX_RELAY_LINE_BYTES - at_cap.len()));
+        assert_eq!(at_cap.len(), MAX_RELAY_LINE_BYTES);
+        let value = assemble_command_lines(std::io::Cursor::new(at_cap)).unwrap();
+        assert_eq!(value["response"]["exit_code"], 0);
+    }
+
+    #[test]
     fn plain_relay_writes_chunks_incrementally_and_maps_exit() {
         use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
         use std::cell::RefCell;
@@ -1009,6 +1042,88 @@ pub struct PollOutcome {
     pub token: Option<String>,
 }
 
+/// Maximum bytes in one coordinator NDJSON relay line the
+/// client will buffer (#366). The largest legitimate record
+/// is a chunk carrying 18 KiB raw (24 KiB base64url) plus JSON
+/// overhead, and final/result/ack/trailer records are bounded
+/// by the 32 KiB channel frame shape, so 128 KiB leaves ample
+/// headroom while keeping a compromised or malfunctioning
+/// coordinator from making the client allocate an unbounded
+/// single line before any parsing or offset check runs.
+pub(crate) const MAX_RELAY_LINE_BYTES: usize = 128 * 1024;
+
+/// Iterator over NDJSON relay lines, each at most
+/// [`MAX_RELAY_LINE_BYTES`] bytes excluding the newline. An
+/// over-cap line yields one transport error and ends the
+/// iteration; allocation stays bounded by the cap however
+/// much the peer sends without a newline, unlike
+/// [`std::io::BufRead::lines`].
+pub(crate) struct BoundedLines<R> {
+    reader: R,
+    done: bool,
+}
+
+/// Wrap `reader` in a [`BoundedLines`] iterator.
+pub(crate) fn bounded_lines<R: std::io::BufRead>(reader: R) -> BoundedLines<R> {
+    BoundedLines {
+        reader,
+        done: false,
+    }
+}
+
+impl<R: std::io::BufRead> Iterator for BoundedLines<R> {
+    type Item = Result<String, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        // Read at most cap + 2 bytes: a cap-sized line plus its
+        // newline is legitimate, anything longer is refused
+        // without buffering the rest.
+        let limit = u64::try_from(MAX_RELAY_LINE_BYTES + 2).unwrap_or(u64::MAX);
+        let mut bytes: Vec<u8> = Vec::new();
+        let read = self
+            .reader
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut bytes);
+        match read {
+            Err(e) => {
+                self.done = true;
+                Some(Err(ClientError::Transport(e.to_string())))
+            }
+            Ok(0) => {
+                self.done = true;
+                None
+            }
+            Ok(_) => {
+                let has_newline = bytes.last() == Some(&b'\n');
+                if has_newline {
+                    bytes.pop();
+                    if bytes.last() == Some(&b'\r') {
+                        bytes.pop();
+                    }
+                }
+                if bytes.len() > MAX_RELAY_LINE_BYTES {
+                    self.done = true;
+                    return Some(Err(ClientError::Transport(format!(
+                        "relay line exceeds {MAX_RELAY_LINE_BYTES} bytes"
+                    ))));
+                }
+                if let Ok(line) = String::from_utf8(bytes) {
+                    Some(Ok(line))
+                } else {
+                    self.done = true;
+                    Some(Err(ClientError::Transport(
+                        "relay line is not valid UTF-8".to_owned(),
+                    )))
+                }
+            }
+        }
+    }
+}
+
 /// Assemble one command's NDJSON relay lines incrementally
 /// (#68): chunk records append per stream at their byte
 /// offset as they arrive, and the final record completes
@@ -1024,8 +1139,9 @@ pub struct PollOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Transport`] on malformed lines,
-/// offset gaps, error records, or truncated bodies.
+/// Returns [`ClientError::Transport`] on malformed or
+/// over-cap lines, offset gaps, error records, or truncated
+/// bodies.
 pub fn assemble_command_lines(
     reader: impl std::io::BufRead,
 ) -> Result<serde_json::Value, ClientError> {
@@ -1033,8 +1149,8 @@ pub fn assemble_command_lines(
 
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr: Vec<u8> = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|e| ClientError::Transport(e.to_string()))?;
+    for line in bounded_lines(reader) {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -1239,8 +1355,8 @@ pub fn stream_command_lines_plain(
     };
     let mut stdout_len: u64 = 0;
     let mut stderr_len: u64 = 0;
-    for line in reader.lines() {
-        let line = line.map_err(|e| ClientError::Transport(e.to_string()))?;
+    for line in bounded_lines(reader) {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }

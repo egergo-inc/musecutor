@@ -118,6 +118,9 @@
   - Client-IP tests cover no trust configured, trusted single hop, multi-hop mixed trust, spoofed headers from an untrusted peer, and malformed headers
   - Reverse-proxy rate limiting of failed authentication remains a deployment choice outside this repo
   - Approval spam stays bounded by the post-authentication create rate limit
+- Client relay intake
+  - Every coordinator NDJSON relay line the client reads (command assembly, plain relay, transfer records) is capped at 128 KiB (`MAX_RELAY_LINE_BYTES`, #366); an over-cap line is a transport error with allocation bounded by the cap, so a compromised or malfunctioning coordinator cannot make the client buffer an unbounded single line before parsing or offset checks run
+  - Tests verify over-cap refusal at the command and transfer consumers and that a line exactly at the cap still parses
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
   - Replay recording happens only for fully valid proofs
