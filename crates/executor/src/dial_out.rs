@@ -459,9 +459,9 @@ fn spawn_streaming(
 }
 
 /// Record one finished command in the result buffer, bounding
-/// oversized output first, and return the `Result` frame to send
-/// now. Captured results are buffered for unacked resend;
-/// streamed finals are sent directly.
+/// oversized output first, and return the frame to send now.
+/// Captured results and streamed finals are both buffered for
+/// unacked resend on reconnect.
 fn apply_outcome(
     buffer: &mut crate::result_buffer::ResultBuffer,
     command_id: String,
@@ -490,15 +490,28 @@ fn apply_outcome(
                 audit: result.audit,
             }
         }
-        // Streamed finals are not buffered yet: unacked-final
-        // resend and resume from stream acknowledgements are
-        // the #68/#181 remainder. Chunks already queued ahead
-        // of this frame on the stream queue.
-        Outcome::Streamed(stream_final, audit) => ChannelFrame::StreamFinal {
-            command_id,
-            stream_final,
-            audit,
-        },
+        // Streamed finals are buffered until the coordinator
+        // ack, like captured results (#68): a final lost with
+        // the channel resends on reconnect, completing the
+        // waiter and recording audit, with any chunks lost in
+        // flight declared through the final totals. Resume of
+        // the chunks themselves from stream acknowledgements
+        // is the #68/#181 remainder. Chunks already queued
+        // ahead of this frame on the stream queue.
+        Outcome::Streamed(stream_final, audit) => {
+            buffer.store_final(
+                &command_id,
+                crate::result_buffer::BufferedStreamFinal {
+                    stream_final: stream_final.clone(),
+                    audit: audit.clone(),
+                },
+            );
+            ChannelFrame::StreamFinal {
+                command_id,
+                stream_final,
+                audit,
+            }
+        }
     }
 }
 
@@ -594,6 +607,31 @@ async fn connect_once(
                 command_id,
                 response: result.response,
                 audit: result.audit,
+            },
+        )
+        .await?;
+    }
+    // Queued stream chunks go out before resent finals: a
+    // command that finished while disconnected queued its
+    // chunks ahead of its outcome, and the relay must see the
+    // chunks before the final or it declares them lost.
+    while let Ok(frame) = stream_rx.try_recv() {
+        send_frame(&mut socket, &mut transport, &frame).await?;
+    }
+    // Resend stream finals the coordinator never acked (#68).
+    let resend_finals: Vec<(String, crate::result_buffer::BufferedStreamFinal)> = buffer
+        .pending_finals()
+        .into_iter()
+        .map(|(id, buffered)| (id.to_owned(), buffered.clone()))
+        .collect();
+    for (command_id, buffered) in resend_finals {
+        send_frame(
+            &mut socket,
+            &mut transport,
+            &ChannelFrame::StreamFinal {
+                command_id,
+                stream_final: buffered.stream_final,
+                audit: buffered.audit,
             },
         )
         .await?;
@@ -878,6 +916,19 @@ async fn channel_loop(
                 let Some((command_id, handled)) = outcome else {
                     return Err("outcome queue closed".to_owned());
                 };
+                // Chunks queued ahead of this outcome reach the
+                // writer before its final frame: the streaming
+                // handler drains its forwarder before reporting
+                // the outcome, so every chunk of a finished
+                // command is already on the stream queue, and
+                // the relay must not see the final first.
+                while let Ok(stream_frame) = stream_rx.try_recv() {
+                    queue_outbound(
+                        outbound_tx,
+                        Outbound::Frame(Box::new(stream_frame)),
+                    )
+                    .await?;
+                }
                 let frame = apply_outcome(buffer, command_id, handled);
                 queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
             }
@@ -1364,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn streamed_outcome_becomes_stream_final_frame() {
+    fn streamed_outcome_becomes_buffered_stream_final_frame() {
         let result = buffered(String::new(), String::new(), "true".to_owned());
         let stream_final = musecutor_protocol::stream::StreamFinal {
             exit_code: Some(0),
@@ -1392,7 +1443,15 @@ mod tests {
             }
             other => panic!("stream final expected, got {other:?}"),
         }
-        assert!(buffer.pending().is_empty(), "finals are not buffered yet");
+        assert!(buffer.pending().is_empty());
+        // The final is buffered for unacked resend until the
+        // coordinator ack drops it (#68).
+        let pending = buffer.pending_finals();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "c9");
+        assert_eq!(pending[0].1.stream_final.stdout_bytes, 3);
+        assert!(buffer.ack("c9"));
+        assert!(buffer.is_empty());
     }
 
     #[tokio::test]

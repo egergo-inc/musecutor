@@ -51,7 +51,7 @@
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
   - Implemented: the executor outbound writer schedules its backlog by frame priority, control first and FIFO within a class; the coordinator-side pump is still FIFO
   - Command results are buffered in executor memory only until coordinator ack, lost on executor restart
-  - Buffered results resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
+  - Buffered captured results and stream finals resend on reconnect until acked; the coordinator dedups by `command_id` application key, no envelope sequence numbers
   - Implemented interim: a result too large for one frame is bounded before buffering (output dropped with an explicit marker, audit report kept) until the #68 end-to-end wiring deletes the whole-output Result frame; it never resend-loops
   - Decided (#68): streaming is the only output mode; chunks are tagged by command, stream, and byte offset within that stream, and a final frame reports exit status, timeout/cancellation state, and total bytes per stream
   - Decided (#68): backpressure never drops; bounded queues at executor and coordinator stop pipe reads when full and the command blocks on write, with the timeout applying while blocked
