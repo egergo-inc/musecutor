@@ -1,0 +1,98 @@
+- Boundary
+  - This file states what a deployment must provide; the deployment itself is external to this repo (#415)
+  - This repo contains no deployment files or processes and assumes no reverse proxy product, container runtime, or process supervisor
+  - Whoever deploys supplies process supervision, restart on crash, log capture, TLS termination, backups, and log rotation
+  - Every requirement below is a property of the binaries and configuration in this repo, not of any one deployment
+- Binaries and platform
+  - Release binaries are `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`, with `SHA256SUMS` covering every binary
+  - Release binaries require no GLIBC symbol version newer than 2.35
+  - Building from source uses the pinned Rust toolchain in `rust-toolchain.toml` and the committed `Cargo.lock`
+  - The binaries require a Unix-like host: Unix users and groups, Unix sockets, file modes, and process groups
+  - All deployed components come from the same release or commit; mixed-version operation is untested
+  - Configuration precedence is command-line flag over `MUSECUTOR_*` environment variable over default, for every binary that takes configuration
+  - Secret configuration values are environment-only and are rejected as command-line arguments, because argv is world-readable
+- Topology
+  - Exactly one coordinator process (`musecutor-server`) serves a deployment; its UI session store, pending-auth state, and executor channel registry are in-process memory, so a second process would not share them
+  - One executor instance (`musecutor-executor`) runs per `(machine, user)` identity, as that Unix user, with its own channel key, state, and audit log
+  - The root helper (`musecutor-root-helper`) is optional per host and is required only where sudo sessions must elevate; it runs as root, opens no network listener, and serves a local Unix socket
+  - The client (`musecutor-client`) runs wherever sessions are requested from; it needs no listener and no stored state beyond the per-session file it writes
+  - Executors dial out to the coordinator and hold the channel open; no executor listening port is opened or forwarded
+  - The coordinator holds no SSH keys and never dials executors; the only inbound coordinator connections are HTTP requests and executor channel connections
+  - An executor on the coordinator's own host reverse-connects like any other executor
+- Coordinator configuration
+  - `MUSECUTOR_MASTER_TOKEN_SHA384_HEX` is required, environment-only, and exactly 96 hex digits; startup fails without it
+  - `MUSECUTOR_ALLOWED_MACHINES` and `MUSECUTOR_ALLOWED_USERS` name every machine and user a session request may name; an unnamed machine or user is rejected before storage, so an empty list rejects everything
+  - Issuer signing requires all of `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_SEED_FILE`, and `MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE`; a partial set silently disables minting, so a deployment sets all three
+  - The approval UI requires all of `MUSECUTOR_OIDC_ISSUER`, `MUSECUTOR_OIDC_CLIENT_ID`, `MUSECUTOR_OIDC_REDIRECT_URI`, and the environment-only `MUSECUTOR_OIDC_CLIENT_SECRET`; a partial set disables login
+  - The executor channel requires `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE` and `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form; without the key file no executor can connect, and an instance absent from the allowlist is refused
+  - `MUSECUTOR_BIND` defaults to `127.0.0.1:8125`, `MUSECUTOR_DB` defaults to `musecutor.sqlite3`, and `MUSECUTOR_ISS` defaults to `musecutor`
+  - `MUSECUTOR_APPROVAL_BASE` is the public base URL approval links are built from and is required for usable notification links
+  - `MUSECUTOR_DISCORD_WEBHOOK_URL` is optional and environment-only; without it no request or mint ping is sent and approval relies on the UI pending page
+  - `MUSECUTOR_OIDC_TWO_FACTOR_ACR` is optional and names the `acr_values` sent when sudo approval forces fresh authentication, for providers that need it
+  - `MUSECUTOR_TRUSTED_PROXIES` lists the proxy addresses and CIDR ranges whose `X-Forwarded-For` headers are honoured for requestor-IP recording; unset trusts none, and only actual proxy hops are listed
+  - Coordinator outbound URLs (webhook, approval base, OIDC issuer, OIDC redirect) must be `https://`, with plaintext `http://` accepted only to loopback
+  - The coordinator runs as a non-root user that can read its seed and channel key files and write its database directory, and nothing else needs its privileges
+- Executor configuration
+  - Required per instance: `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`, and `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX` (64 hex digits pinning the coordinator channel key)
+  - The executor process user must resolve to `MUSECUTOR_USER`'s uid and gid or startup refuses; the code never switches uid or gid
+  - Intended deployment starts each executor with the full supplementary group set of its user; group initialization is the external supervisor's job
+  - `MUSECUTOR_CHANNEL_URL` is `wss://` to the coordinator channel endpoint, with plaintext `ws://` accepted only to a loopback host
+  - `MUSECUTOR_AUDIT_LOG` defaults to `musecutor-audit.jsonl`; each instance needs its own audit path in a directory its user can write
+  - `MUSECUTOR_HELPER_SOCKET` is optional; configuring it advertises elevation availability and enables sudo sessions, and omitting it makes the instance refuse sudo sessions outright
+  - File transfer requires both `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` and `MUSECUTOR_TRANSFER_MAX_CONCURRENT`, with no invented defaults; without both, every transfer start is refused as policy
+  - The executor has no health endpoint; its log lines report channel connect, clean disconnect, and connection failure
+- Root helper configuration
+  - Required: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS` naming at least one user, `MUSECUTOR_ISSUER_KID`, and both issuer public key files; an empty sudo allowlist refuses startup
+  - `MUSECUTOR_HELPER_SOCKET` defaults to `/run/musecutor/helper.sock`; the socket's parent directory must exist and be writable by the helper before it starts
+  - `MUSECUTOR_HELPER_SOCKET_GROUP` names the group granted connect access (socket mode `0660`); the executor user must be in that group when the helper runs as root, and without a group the socket is owner-only `0600`
+  - The helper audit log path is distinct from every executor audit path, so root-owned and user-owned records never share a file
+  - The helper must be running before an elevate-flagged command arrives; the executor connects per command, so a helper restart needs no executor restart
+- Client configuration
+  - The client needs a coordinator base URL (`--base-url` or `MUSECUTOR_BASE_URL`), `https://` except plaintext `http://` to loopback, and the environment-only `MUSECUTOR_BEARER_TOKEN`
+  - The bearer value the client sends is a vault surrogate; external vault substitution swaps it for the real master token only on approved egress to the registered public host over HTTPS with a publicly trusted certificate
+  - `start-session` needs a writable directory for the `0600` session file it creates and never overwrites
+  - The vault wrapper `scripts/musecutor-wrapped.py` needs `MUSECUTOR_CREDENTIAL_NAME` naming the vault credential and finds the client through `MUSECUTOR_CLIENT_BIN`, defaulting to `musecutor-client` on `PATH`
+- Keys and secrets provisioning
+  - `musecutor-keygen <output-dir> <kid>` writes the two issuer seed files and the master token as `0600` files, refuses to overwrite, and prints public-key fingerprints and the master-token hash, never the token
+  - `musecutor-channel-keygen <output-dir>` writes a `0600` channel private key and its public key and prints the public key hex for pinning, refusing to overwrite; the coordinator and every executor instance each get their own channel keypair
+  - Provisioning exchanges only public material: issuer public keys and the kid to every executor and helper, each executor channel public key into the coordinator allowlist, and the coordinator channel public key hex into every executor
+  - The kid configured on the coordinator, every executor, and every helper is the same kid the issuer seeds were generated under
+  - Private key files (issuer seeds, coordinator and executor channel keys) are regular files with no group or other permission bits, readable only by their process user; startup refuses looser files
+  - The master token goes into the vault and its SHA-384 hash into coordinator configuration; the plaintext token file is deleted after vaulting
+  - Issuer seeds live outside the repo, mode `0600`, readable only by the coordinator user; there is no deliberate seed backup and recovery from loss is rotation
+  - Webhook URL and OIDC client secret are secret configuration, supplied through the environment only and never committed
+- Network and TLS
+  - The coordinator itself serves plain HTTP on its bind address and terminates no TLS; a public deployment puts external TLS termination in front of it and keeps the plain listener reachable only through that terminator or loopback
+  - One public HTTPS origin serves the session API (`/v1/session-requests`, poll, `/v1/commands`, `/v1/transfers`), the executor channel (`GET /v1/channel`), the approval UI (`/ui/...`), and `GET /healthz`
+  - The TLS certificate is publicly trusted, because client and executor verify against the webpki roots; a private or intercepting CA is trusted only when its PEM bundle is named by `SSL_CERT_FILE` in the client and executor environments, in addition to the webpki roots
+  - An unreadable or certificate-free `SSL_CERT_FILE` fails client and executor TLS setup loudly; there is no silent fallback
+  - Whatever fronts the coordinator passes WebSocket upgrades to `/v1/channel` and holds those connections open indefinitely; the executor sends a keepalive ping every 30 seconds, so idle timeouts must exceed that or not cut upgraded connections
+  - The fronting layer does not buffer streamed responses: command and transfer answers are chunked NDJSON relayed incrementally and carry `x-accel-buffering: no`
+  - The fronting layer allows request bodies of at least 1 MiB, the largest legitimate upload batch, and response durations past the 130-second command relay wait; transfer downloads run as long as the file takes
+  - The fronting layer does not throttle executor reconnect bursts; executor backoff doubles from 1 second to a 60-second cap after a coordinator outage
+  - Executors need outbound TCP to the coordinator channel endpoint and DNS resolution for its hostname; clients need outbound HTTPS to the coordinator origin
+  - The coordinator needs outbound HTTPS to the OIDC provider (discovery, token exchange, JWKS) and to the Discord webhook host when notifications are configured
+  - UI session and CSRF cookies are `Secure`, so the approval UI is usable only over the public HTTPS origin, never over the plain listener
+  - Failed-authentication rate limiting at the fronting layer is a deployment choice; the coordinator bounds approval spam with its post-authentication create rate limit and has no failed-authentication limit
+- OIDC provider requirements
+  - The provider supports a confidential client with the authorization code flow and PKCE, `state`, and `nonce`
+  - The registered redirect URI is the public callback URL routing to the coordinator's `/ui/callback`, and `MUSECUTOR_OIDC_REDIRECT_URI` carries exactly that value
+  - The provider issues ID tokens for scopes `openid`, `profile`, and `groups`, with a `groups` claim; only principals whose groups contain `admins` can use the approval UI
+  - Sudo approval requires `auth_time` within 5 minutes and an `amr` claim containing `totp`, `webauthn`, or `mfa`; the provider must enroll a second factor and report it that way, and must honour `prompt=login` re-authentication
+- Storage and durability
+  - The coordinator database is a local SQLite file, created and tightened to `0600`, in a directory only the coordinator user writes; schema migrations apply automatically and in order when the store opens
+  - Backing up the database file and its journal sidecar is external; losing the database loses pending requests, the approved-session registry, seen nonces, and coordinator audit metadata, and approved sessions then fail registry checks
+  - Executor and helper audit logs are append-only owner-only JSON lines with fsync per entry; code never deletes or prunes them, so rotation, backup, and disk capacity for capped output content (64 KiB recorded prefix per stream per command) are deployment-owned
+  - Transfer temp files land in the destination directory on the executor for uploads and on the client for downloads, so those directories need space for the largest transferred file
+  - Process stdout and stderr are the operational log; capture and retention are external, and secret configuration values never appear in it
+- Clocks
+  - Coordinator, executor, helper, client, and OIDC provider clocks are synchronized; proof freshness allows 60 seconds of age plus 60 seconds of future skew, and token expiry and sudo `auth_time` checks assume the same clock
+- Restart and upgrade behaviour
+  - Coordinator restart drops executor channels (executors reconnect with backoff), UI sessions, in-flight logins, and in-flight command and transfer relays; pending requests, the registry, and seen nonces survive in the database
+  - Executor restart loses its memory-only nonce store and buffered unacknowledged stream chunks; a command interrupted that way reports an unknown outcome
+  - Helper restart loses its memory-only nonce store; the accepted replay risk and its bounds are stated in `security.md`
+  - Upgrading replaces the binaries and restarts the processes; the database is backed up before an upgrade because migrations run on open and shipped migrations are never edited
+  - `GET /healthz` answers `ok` without authentication and is the coordinator readiness probe; executor readiness is visible as a connected instance on the UI executors page
+- Command execution environment
+  - Commands run argv-form with a cleared environment plus `PATH=/usr/local/bin:/usr/bin:/bin` plus spec additions, null stdin, and the executor's working directory unless the spec names one; tools a command needs are installed on the executor host under that PATH or named absolutely
+  - Unflagged commands run as the executor user and elevate-flagged commands as root through the helper; host file permissions and group memberships are therefore the execution boundary the deployment maintains

@@ -41,7 +41,7 @@
   - Server binary tests verify secret flags are rejected without echoing values, malformed hash errors do not echo the value, help hides secret flags and environment values, list flags trim entries, and positional arguments are rejected
   - Client binary configuration is one clap derive struct in `crates/client/src/main.rs`
   - `musecutor-keygen` argument parsing is unchanged by the server clap adoption
-  - Process hardening and supervision are external to this repo; requirements are stated in `architecture.md`
+  - Process hardening and supervision are external to this repo; runtime requirements are stated in `runtime.md`
   - Approval UI core lives in `musecutor_server::ui`
   - Application sessions use `tower-sessions` 0.15.0 with its in-memory store
   - OIDC state, nonce, and PKCE verifier values in the hand-built authorize flow are each 32 random bytes from `getrandom` 0.4.4

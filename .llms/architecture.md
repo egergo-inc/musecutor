@@ -125,9 +125,5 @@
   - Discord ping parses no mentions: caller-chosen purpose or scope text cannot ping `@everyone`, `@here`, a role, or a user (#347)
   - Approval never happens from Discord
   - Discord ping on every mint
-- Process hardening requirements for whoever deploys this
-  - Server runs as a non-root user
-  - Issuer keys readable only by the server user
-  - Master token stored only as a hash
-  - Reverse proxy, if any, must support long-lived `wss://` connections to the channel endpoint without idle-timeout cuts
-  - Process supervision is external to this repo
+- Deployment boundary
+  - Deployment is external to this repo; `runtime.md` states the runtime requirements a deployment must satisfy
