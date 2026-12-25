@@ -101,6 +101,7 @@
   - Proxy tests verify tampered registry fields and session keys are rejected
   - Proxy tests verify commands verify one second before expiry and are rejected at expiry
   - Error responses carry only a coarse error code
+  - Session-request create/poll bodies cap at 32 KiB and UI form posts at 4 KiB; command and transfer bodies are not capped by the router (#363)
   - Approval page HTML-escapes request fields
   - Every response carries `nosniff`, `no-referrer`, frame denial (`X-Frame-Options: DENY` plus CSP `frame-ancestors 'none'`), and `Cache-Control: no-store` (#362)
   - CSRF comparison does not early-exit on first differing byte

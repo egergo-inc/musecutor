@@ -107,6 +107,13 @@ landed; re-review before first production use and after #68/#58.
     AEAD tag; message and frame size are now capped at that
     bound on the coordinator upgrade and the executor
     dial-out.
+- Request size: small-route body limits, streaming routes
+  uncapped by the router.
+  - Fixed in #363: create/poll and UI form posts accepted
+    the 2 MiB extractor default although legitimate bodies
+    are a few KiB; they now cap at 32 KiB and 4 KiB, with
+    command/transfer/channel routes unchanged per the #58
+    no-global-limit constraint.
 - Runtime environment: process hardening, seed file permissions,
   backup encryption, Discord webhook secrecy, log contents (no tokens).
   - Repo states requirements only; deployment is external.

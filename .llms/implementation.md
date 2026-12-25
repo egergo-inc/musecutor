@@ -272,7 +272,7 @@
   - The aws-lc-rs provider is chosen because its default key-exchange groups include X25519MLKEM768
   - Root helper and keygen binaries make no TLS connections and install no provider
   - Executor `tokio` 1.55.0 features are macros, rt-multi-thread, net, time, sync, process, io-util, and fs
-  - Router sets no explicit global body limit or request timeout layer
+  - Router sets no explicit global body limit or request timeout layer; body limits sit on the small routes only (#363): session-request create and poll cap bodies at 32 KiB (several times the largest legitimate dual-signed body) and UI form posts at 4 KiB, while command, transfer, and channel routes carry no cap here, and a router test verifies oversized create/poll/form bodies are refused with 413 while a legitimate create body still reaches the handler
   - Every HTTP response carries security headers from the outermost middleware layer, error and redirect responses included: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `Cache-Control: no-store`, so the approval UI cannot be framed, request IDs and OIDC codes cannot leak through `Referer`, bodies are not sniffed, and a poll response carrying the minted token is never cached; a router test verifies the headers on a public route and a UI redirect (#362)
   - UI session cookie is `musecutor_session`, scoped to `/ui`, Secure, HttpOnly, SameSite=Lax, set by the `tower-sessions` layer
   - UI session store expiry is 15 minutes of inactivity; the stored session also carries an absolute 15-minute expiry checked on every load

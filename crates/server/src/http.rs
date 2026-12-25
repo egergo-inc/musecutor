@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Form, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1947,27 +1947,59 @@ async fn security_headers(
     response
 }
 
+/// Body cap for the small JSON routes (session-request
+/// create and poll). The largest legitimate body carries an
+/// ML-DSA-65 public key and a dual-signed proof, a few KiB
+/// of base64url; 32 KiB is several times that and far below
+/// the extractor default (#363).
+const SMALL_JSON_BODY_LIMIT: usize = 32 * 1024;
+
+/// Body cap for UI form posts: a CSRF token and at most a
+/// TTL and a sudo flag (#363).
+const UI_FORM_BODY_LIMIT: usize = 4 * 1024;
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
+/// Body limits sit on the small routes only; command and
+/// transfer routes stream or accept large bodies and carry
+/// no cap here (#58 design constraint, #363).
 pub fn router(state: AppState) -> Router {
     let session_store = state.session_store.clone();
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/v1/session-requests", post(create))
-        .route("/v1/session-requests/{request_id}/poll", post(poll))
+        .route(
+            "/v1/session-requests",
+            post(create).layer(DefaultBodyLimit::max(SMALL_JSON_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/session-requests/{request_id}/poll",
+            post(poll).layer(DefaultBodyLimit::max(SMALL_JSON_BODY_LIMIT)),
+        )
         .route("/v1/commands", post(command))
         .route("/v1/transfers", post(transfer_start))
         .route("/v1/transfers/{transfer_id}/chunks", post(transfer_chunks))
         .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
-        .route("/ui/requests/{request_id}/approve", post(ui_approve))
-        .route("/ui/requests/{request_id}/deny", post(ui_deny))
+        .route(
+            "/ui/requests/{request_id}/approve",
+            post(ui_approve).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/requests/{request_id}/deny",
+            post(ui_deny).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
         .route("/ui/audit", get(ui_audit))
         .route("/ui/executors", get(ui_executors))
         .route("/ui/sessions", get(ui_sessions))
         .route("/ui/pending", get(ui_pending))
-        .route("/ui/logout", post(ui_logout))
-        .route("/ui/sessions/{jti}/revoke", post(ui_revoke))
+        .route(
+            "/ui/logout",
+            post(ui_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/sessions/{jti}/revoke",
+            post(ui_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
         .layer(axum_csrf::CsrfLayer::new(
@@ -2472,6 +2504,62 @@ pub(crate) mod tests {
             );
             assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn small_routes_refuse_oversized_bodies() {
+        let app = router(test_state(tower_sessions::MemoryStore::default()));
+        // Oversized create and poll bodies are refused by the
+        // extractor limit before any handler runs.
+        for path in ["/v1/session-requests", "/v1/session-requests/req-1/poll"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(
+                            "192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                        ))
+                        .body(Body::from("x".repeat(SMALL_JSON_BODY_LIMIT + 1)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        // An oversized UI form post is refused the same way.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/ui/logout")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={}",
+                        "x".repeat(UI_FORM_BODY_LIMIT)
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // A legitimate-size create body still reaches the
+        // handler (unauthorized without a bearer token, not a
+        // size refusal).
+        let body = serde_json::to_string(&request(false, None)).unwrap();
+        assert!(body.len() < SMALL_JSON_BODY_LIMIT);
+        let response = app
+            .oneshot(
+                Request::post("/v1/session-requests")
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(
+                        "192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
