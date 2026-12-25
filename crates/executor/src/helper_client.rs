@@ -105,9 +105,9 @@ pub fn forward_elevated(
 /// so a helper that loses output mid-stream fails closed
 /// instead of presenting truncated output as complete.
 ///
-/// The helper streams chunk replies for this request;
-/// dial-out dispatch does not call this yet, so elevated
-/// commands there still run captured.
+/// Dial-out dispatch routes elevate-flagged commands
+/// through this consumer, and the helper streams chunk
+/// replies for this request.
 ///
 /// # Errors
 ///

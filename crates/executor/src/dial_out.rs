@@ -103,28 +103,65 @@ fn rejection_result(
     )
 }
 
-/// Forward one elevate-flagged command to the root helper,
-/// converting every forwarding failure (no socket configured,
-/// helper unreachable, helper rejection) into a prompt
-/// rejection result. The command never runs unprivileged.
-fn forward_or_reject(
+/// Forward one elevate-flagged command to the root helper
+/// through the streaming consumer (#68): chunks go out as
+/// `Stream` frames tagged with `command_id`, in arrival
+/// order, through the same bounded queue unflagged streaming
+/// uses, so a full queue backpressures the helper connection
+/// instead of dropping output. Every forwarding failure (no
+/// socket configured, helper unreachable, helper rejection,
+/// or a non-streaming reply sequence) converts into a prompt
+/// captured rejection result; the command never runs
+/// unprivileged. The helper still executes captured and
+/// replies `done`, which is not a streaming sequence, so
+/// until helper streaming execution lands elevated commands
+/// fail closed here as helper-unavailable rather than
+/// presenting captured output as streamed. A cancel signal
+/// is honoured when the next chunk arrives: the consumer
+/// then refuses it, dropping the helper connection, which
+/// is the helper's cancellation signal.
+fn forward_elevated_streaming_or_reject(
     policy: &crate::Policy,
     helper_socket: Option<&std::path::Path>,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
-) -> (CommandResponse, AuditReport) {
-    match helper_socket {
-        Some(socket) => match crate::helper_client::forward_elevated(socket, request) {
-            Ok(done) => done,
-            Err(err) => rejection_result(policy, request, now, true, err.rejection_stderr()),
-        },
-        None => rejection_result(policy, request, now, true, NO_HELPER_STDERR),
+    command_id: &str,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Outcome {
+    let Some(socket) = helper_socket else {
+        let (response, audit) = rejection_result(policy, request, now, true, NO_HELPER_STDERR);
+        return Outcome::Captured(response, audit);
+    };
+    let forwarded =
+        crate::helper_client::forward_elevated_streaming(socket, request, &mut |chunk| {
+            if *cancel.borrow() {
+                return false;
+            }
+            // Blocking send is the backpressure: this runs on
+            // a blocking task, and a full stream queue parks
+            // it (and with it the helper read) until the
+            // channel loop drains, never dropping a chunk.
+            stream_tx
+                .blocking_send(ChannelFrame::Stream {
+                    command_id: command_id.to_owned(),
+                    chunk,
+                })
+                .is_ok()
+        });
+    match forwarded {
+        Ok((stream_final, audit)) => Outcome::Streamed(stream_final, audit),
+        Err(err) => {
+            let (response, audit) =
+                rejection_result(policy, request, now, true, err.rejection_stderr());
+            Outcome::Captured(response, audit)
+        }
     }
 }
 
 /// How one dispatched command finished: a captured result
-/// (elevated helper path and every rejection) or a streamed
-/// final whose chunks already went out as `Stream` frames.
+/// (every rejection) or a streamed final whose chunks
+/// already went out as `Stream` frames.
 enum Outcome {
     /// Whole-output result frame payload.
     Captured(CommandResponse, AuditReport),
@@ -483,6 +520,60 @@ fn spawn_streaming(
         let _ = outcome_tx.send((command_id, outcome)).await;
     });
     true
+}
+
+/// Spawn one elevate-flagged command as its own blocking
+/// task running the streaming helper consumer (#68); helper
+/// forwarding is blocking socket IO, so it never runs on the
+/// channel loop. Returns `false` without spawning when every
+/// concurrency slot is taken. The cancel sender is
+/// registered before spawning and removed when the command
+/// finishes, whatever the outcome; a cancel is honoured
+/// when the next helper chunk arrives.
+#[allow(clippy::too_many_arguments)]
+fn spawn_elevated_streaming(
+    command_slots: &Arc<tokio::sync::Semaphore>,
+    cancels: &CancelRegistry,
+    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    command_id: String,
+    policy: Arc<crate::Policy>,
+    helper_socket: Option<std::path::PathBuf>,
+    request: musecutor_protocol::channel::CommandRequest,
+    now: i64,
+) -> bool {
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    cancels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(command_id.clone(), cancel_tx);
+    let task_cancels = Arc::clone(cancels);
+    let task_id = command_id.clone();
+    let removal_id = command_id.clone();
+    let stream_tx = stream_tx.clone();
+    let accepted = spawn_command(command_slots, outcome_tx, command_id, move || {
+        let outcome = forward_elevated_streaming_or_reject(
+            &policy,
+            helper_socket.as_deref(),
+            &request,
+            now,
+            &task_id,
+            &stream_tx,
+            &cancel_rx,
+        );
+        task_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&task_id);
+        outcome
+    });
+    if !accepted {
+        cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&removal_id);
+    }
+    accepted
 }
 
 /// Record one finished command in the result buffer, bounding
@@ -886,19 +977,16 @@ async fn channel_loop(
                         let refused = request.clone();
                         let refused_id = command_id.clone();
                         let accepted = if needs_helper(&request) {
-                            spawn_command(
+                            spawn_elevated_streaming(
                                 command_slots,
+                                cancels,
                                 outcome_tx,
+                                stream_tx,
                                 command_id,
-                                move || {
-                                    let (response, audit) = forward_or_reject(
-                                        &policy,
-                                        helper_socket.as_deref(),
-                                        &request,
-                                        now,
-                                    );
-                                    Outcome::Captured(response, audit)
-                                },
+                                policy,
+                                helper_socket,
+                                *request,
+                                now,
                             )
                         } else {
                             spawn_streaming(
@@ -938,11 +1026,13 @@ async fn channel_loop(
                     }
                     ChannelFrame::Cancel { command_id } => {
                         // Highest-priority control: signal the
-                        // streaming command's process group to
-                        // die; it answers with a cancelled
-                        // final. Unknown or already-finished
-                        // commands, and elevated helper
-                        // commands, have no entry and are
+                        // streaming command to stop; an
+                        // unflagged command's process group
+                        // dies and it answers with a cancelled
+                        // final, an elevated command drops its
+                        // helper connection when the next chunk
+                        // arrives. Unknown or already-finished
+                        // commands have no entry and are
                         // ignored.
                         let sender = cancels
                             .lock()
@@ -1202,8 +1292,8 @@ mod tests {
     use super::{
         CONCURRENCY_STDERR, CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound,
         Outcome, POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, bounded_result, drain_outbound,
-        forward_or_reject, handle_streaming_or_reject, needs_helper, rejection_result,
-        result_frame_len, root_cert_store, spawn_command,
+        forward_elevated_streaming_or_reject, handle_streaming_or_reject, needs_helper,
+        rejection_result, result_frame_len, root_cert_store, spawn_command,
     };
     use crate::result_buffer::BufferedResult;
 
@@ -1333,6 +1423,9 @@ mod tests {
 
     #[test]
     fn helper_forwarding_failure_returns_rejection_result_frame() {
+        // Runs outside a tokio runtime: the streaming
+        // consumer's blocking chunk send is never reached on
+        // these failure paths.
         // No socket configured and unreachable socket both
         // complete promptly with a rejection Result frame
         // (exit code none, explicit stderr), never an Err the
@@ -1347,7 +1440,14 @@ mod tests {
                 "[musecutor: root helper unavailable; elevated command not executed]",
             ),
         ] {
-            let (response, audit) = forward_or_reject(&policy, socket, &request, 42);
+            let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let Outcome::Captured(response, audit) = forward_elevated_streaming_or_reject(
+                &policy, socket, &request, 42, "c1", &stream_tx, &cancel_rx,
+            ) else {
+                panic!("forwarding failure is a captured rejection, not a streamed final");
+            };
+            assert!(stream_rx.try_recv().is_err(), "no chunk for a rejection");
             assert_eq!(response.jti, "j1");
             assert_eq!(response.exit_code, None);
             assert_eq!(response.stdout, "");
@@ -1399,8 +1499,19 @@ mod tests {
             )
             .unwrap();
         });
-        let (response, audit) =
-            forward_or_reject(&test_policy(), Some(&path), &elevated_request(), 42);
+        let (stream_tx, _stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let Outcome::Captured(response, audit) = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            Some(&path),
+            &elevated_request(),
+            42,
+            "c1",
+            &stream_tx,
+            &cancel_rx,
+        ) else {
+            panic!("helper rejection is a captured rejection, not a streamed final");
+        };
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(response.exit_code, None);
@@ -1409,6 +1520,183 @@ mod tests {
             "[musecutor: root helper rejected the elevated command; not executed]"
         );
         assert!(audit.sudo);
+    }
+
+    /// Serve one fake helper connection: read the request
+    /// line, write `replies` as JSON lines, return the socket
+    /// path and server thread.
+    fn fake_helper(
+        tag: &str,
+        replies: Vec<serde_json::Value>,
+    ) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-helper-{tag}-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut stream = reader.into_inner();
+            for reply in &replies {
+                // The consumer may drop the connection first
+                // (cancel); a broken pipe there is expected.
+                if writeln!(stream, "{reply}").is_err() {
+                    break;
+                }
+            }
+        });
+        (path, server)
+    }
+
+    fn stream_chunk_reply(offset: u64, text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "stream_chunk", "chunk": {
+            "stream": "stdout", "offset": offset,
+            "data": musecutor_protocol::stream::StreamChunk::new(
+                musecutor_protocol::stream::OutputStream::Stdout, offset, text.as_bytes(),
+            ).data,
+        }})
+    }
+
+    fn stream_final_reply(stdout_bytes: u64) -> serde_json::Value {
+        serde_json::json!({"type": "stream_final",
+            "stream_final": {"exit_code": 0, "timed_out": false, "cancelled": false,
+                "stdout_bytes": stdout_bytes, "stderr_bytes": 0,
+                "stdout_sha384_hex": "ab", "stderr_sha384_hex": "cd"},
+            "audit": {"jti": "j1", "machine": "host-a", "user": "carol", "sudo": true,
+                "purpose": "Restart the service.", "command": "systemctl restart svc", "at": 42}})
+    }
+
+    #[test]
+    fn elevated_streaming_forwards_chunks_then_final() {
+        // Dial-out wiring (#68): helper stream chunks go out
+        // as Stream frames in order, tagged with the command
+        // id, and the outcome is the streamed final.
+        let (path, server) = fake_helper(
+            "stream",
+            vec![
+                stream_chunk_reply(0, "hel"),
+                stream_chunk_reply(3, "lo"),
+                stream_final_reply(5),
+            ],
+        );
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let outcome = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            Some(&path),
+            &elevated_request(),
+            42,
+            "c9",
+            &stream_tx,
+            &cancel_rx,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let Outcome::Streamed(stream_final, audit) = outcome else {
+            panic!("streaming helper reply is a streamed final, not a captured result");
+        };
+        assert_eq!(stream_final.stdout_bytes, 5);
+        assert!(audit.sudo);
+        for (offset, text) in [(0, "hel"), (3, "lo")] {
+            let frame = stream_rx.try_recv().expect("chunk frame queued");
+            let musecutor_protocol::channel::ChannelFrame::Stream { command_id, chunk } = frame
+            else {
+                panic!("chunk goes out as a Stream frame");
+            };
+            assert_eq!(command_id, "c9");
+            assert_eq!(chunk.offset, offset);
+            assert_eq!(chunk.data_bytes().unwrap(), text.as_bytes());
+        }
+        assert!(stream_rx.try_recv().is_err(), "no extra frames");
+    }
+
+    #[test]
+    fn elevated_captured_done_reply_fails_closed() {
+        // The helper still executes captured until its
+        // streaming execution lands (#68 remainder): its
+        // `done` reply is not a streaming sequence, so the
+        // wiring fails closed with the unavailable rejection
+        // and forwards no chunk, instead of presenting
+        // captured output as streamed.
+        let (path, server) = fake_helper(
+            "done",
+            vec![serde_json::json!({"type": "done",
+                "response": {"jti": "j1", "exit_code": 0, "stdout": "hi",
+                    "stderr": "", "timed_out": false},
+                "audit": {"jti": "j1", "machine": "host-a", "user": "carol",
+                    "sudo": true, "purpose": "Restart the service.",
+                    "command": "systemctl restart svc", "at": 42}})],
+        );
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let outcome = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            Some(&path),
+            &elevated_request(),
+            42,
+            "c9",
+            &stream_tx,
+            &cancel_rx,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let Outcome::Captured(response, audit) = outcome else {
+            panic!("captured done reply fails closed as a rejection");
+        };
+        assert_eq!(response.exit_code, None);
+        assert_eq!(response.stdout, "");
+        assert_eq!(
+            response.stderr,
+            "[musecutor: root helper unavailable; elevated command not executed]"
+        );
+        assert!(audit.sudo);
+        assert!(stream_rx.try_recv().is_err(), "no chunk forwarded");
+    }
+
+    #[test]
+    fn elevated_cancel_refuses_next_chunk() {
+        // A cancel signalled before the first chunk arrives
+        // refuses it, drops the helper connection, and
+        // completes with the cancelled rejection; nothing is
+        // forwarded.
+        let (path, server) = fake_helper(
+            "cancel",
+            vec![stream_chunk_reply(0, "hi"), stream_final_reply(2)],
+        );
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        cancel_tx.send(true).unwrap();
+        let outcome = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            Some(&path),
+            &elevated_request(),
+            42,
+            "c9",
+            &stream_tx,
+            &cancel_rx,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let Outcome::Captured(response, _) = outcome else {
+            panic!("cancelled elevated command is a captured rejection");
+        };
+        assert_eq!(response.exit_code, None);
+        assert_eq!(
+            response.stderr,
+            "[musecutor: elevated command cancelled; output consumer went away]"
+        );
+        assert!(
+            stream_rx.try_recv().is_err(),
+            "cancelled chunk not forwarded"
+        );
     }
 
     #[tokio::test]
