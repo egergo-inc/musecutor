@@ -21,6 +21,16 @@
   - `security.md` describes compromise levels, invariants, and rejected alternatives
   - `implementation.md` describes language, crates, client integration, and open implementation details
   - `plan.md` is the ordered remaining-work plan, every line issue-linked
+- Worker coordination
+  - Parallel workers claim a slice before starting it; unclaimed "next slice" selection duplicated work (#307 vs #308)
+  - Coordination is an internal worker process, not repo tooling: no claim script or other machinery lives in this repo, workers use their existing GitHub access
+  - A claim is a bot comment on the slice's issue carrying the `<!-- musecutor-claim:v1 -->` marker with worker, slice, branch, claimed-at, and expires-at fields
+  - Claims name a slice, not the whole issue; distinct slices of one issue may run in parallel, the same slice may not
+  - Before starting, a worker checks the issue's claims; an unexpired, unreleased claim by another worker means picking a different slice
+  - Comment posting has no compare-and-swap, so a claimant re-reads the issue after posting; the earliest claim comment wins a race and a later claimant releases its own claim and yields
+  - Claims expire after two hours by default so a dead worker frees its slice; renewal is a fresh claim comment by the same worker before expiry
+  - Filing the PR releases the claim with a `<!-- musecutor-release:v1 -->` comment naming the PR; the open PR is then the visible claim
+  - Abandoning a slice releases its claim the same way, without a PR
 - Plan convention
   - `plan.md` lines state what remains, each with its GitHub issue
   - Partial progress rewrites the line to the remainder in the same PR
