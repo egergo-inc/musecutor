@@ -83,6 +83,7 @@
   - OIDC provider compromise
     - Attacker may impersonate Gergo in the approval UI
     - Sudo fresh-factor checks reduce session-hijack impact
+    - Sudo approval refuses an `auth_time` more than 60 seconds in the future instead of reading it as a negative age that stays fresh (#423)
     - Recovery requires OIDC provider credential and session revocation
   - Approved-session misuse
     - Approval does not prevent misuse inside the approved scope
