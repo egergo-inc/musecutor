@@ -36,7 +36,12 @@ use musecutor_client::{
 #[command(version)]
 struct Args {
     /// Coordinator base URL.
-    #[arg(long, env = "MUSECUTOR_BASE_URL", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "MUSECUTOR_BASE_URL",
+        hide_env_values = true,
+        global = true
+    )]
     base_url: Option<String>,
 
     /// Bearer value for session-request create and poll.
@@ -119,6 +124,26 @@ where
     Args::from_arg_matches(&matches)
 }
 
+/// Resolve the configuration `start-session` needs, naming only
+/// what is actually missing. `--base-url` satisfies the base URL
+/// requirement exactly as `MUSECUTOR_BASE_URL` does, so a caller
+/// who passed the flag and lacks only the bearer token is told
+/// about the token alone, not sent hunting for an environment
+/// variable they already replaced with the flag.
+fn require_start_session_config(
+    base_url: Option<String>,
+    bearer_token: Option<String>,
+) -> Result<(String, String), &'static str> {
+    match (base_url, bearer_token) {
+        (Some(base_url), Some(bearer_token)) => Ok((base_url, bearer_token)),
+        (Some(_), None) => Err("MUSECUTOR_BEARER_TOKEN must be set"),
+        (None, Some(_)) => Err("--base-url or MUSECUTOR_BASE_URL must be set"),
+        (None, None) => {
+            Err("--base-url or MUSECUTOR_BASE_URL, and MUSECUTOR_BEARER_TOKEN, must be set")
+        }
+    }
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -154,7 +179,7 @@ fn run_command(
         return ExitCode::FAILURE;
     };
     let Some(base_url) = base_url else {
-        eprintln!("MUSECUTOR_BASE_URL must be set");
+        eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
         return ExitCode::FAILURE;
     };
     let transport = Transport {
@@ -227,9 +252,12 @@ fn start_session(
     purpose_parts: &[String],
 ) -> ExitCode {
     let purpose = purpose_parts.join(" ");
-    let (Some(base_url), Some(bearer_token)) = (base_url, bearer_token) else {
-        eprintln!("MUSECUTOR_BASE_URL and MUSECUTOR_BEARER_TOKEN must be set");
-        return ExitCode::FAILURE;
+    let (base_url, bearer_token) = match require_start_session_config(base_url, bearer_token) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
     };
     let transport = Transport {
         base_url,
@@ -325,7 +353,7 @@ fn poll_for_token(
 mod tests {
     use clap::CommandFactory;
 
-    use super::{Args, Command, parse_args_from};
+    use super::{Args, Command, parse_args_from, require_start_session_config};
 
     #[test]
     fn parses_start_session_shape() {
@@ -364,6 +392,55 @@ mod tests {
         assert_eq!(ttl_secs, Some(600));
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["inspect", "the", "service"]);
+    }
+
+    #[test]
+    fn base_url_flag_after_subcommand_is_accepted() {
+        let args = parse_args_from([
+            "musecutor-client",
+            "start-session",
+            "--base-url",
+            "https://example.invalid",
+            "host-a",
+            "alice",
+            "--session-file",
+            "session.json",
+            "purpose",
+        ])
+        .expect("base-url after subcommand parses");
+        assert_eq!(args.base_url.as_deref(), Some("https://example.invalid"));
+    }
+
+    #[test]
+    fn base_url_flag_satisfies_config_and_missing_token_is_named_alone() {
+        // The reported failure: `--base-url` given, no token in the
+        // environment. The error must name only the token.
+        let error = require_start_session_config(Some("https://example.invalid".to_owned()), None)
+            .expect_err("missing token is an error");
+        assert_eq!(error, "MUSECUTOR_BEARER_TOKEN must be set");
+        assert!(!error.contains("BASE_URL"));
+    }
+
+    #[test]
+    fn missing_base_url_names_flag_and_env() {
+        let error = require_start_session_config(None, Some("token".to_owned()))
+            .expect_err("missing base url is an error");
+        assert_eq!(error, "--base-url or MUSECUTOR_BASE_URL must be set");
+        assert!(!error.contains("BEARER"));
+    }
+
+    #[test]
+    fn missing_both_names_both_and_present_both_resolves() {
+        let error = require_start_session_config(None, None).expect_err("missing both is an error");
+        assert!(error.contains("--base-url"));
+        assert!(error.contains("MUSECUTOR_BEARER_TOKEN"));
+        let (base_url, bearer_token) = require_start_session_config(
+            Some("https://example.invalid".to_owned()),
+            Some("token".to_owned()),
+        )
+        .expect("both present resolves");
+        assert_eq!(base_url, "https://example.invalid");
+        assert_eq!(bearer_token, "token");
     }
 
     #[test]
