@@ -18,6 +18,13 @@
 //! it; the output carries the token and a fresh proof, never
 //! the session seeds, and must be run promptly because the
 //! proof nonce and freshness window make it single-use.
+//! `upload` and `download` move one file each over the
+//! transfer transport: the machine and user come from the
+//! session token's metadata, the manifest is dual-signed
+//! with the session key, and success prints non-secret JSON
+//! metadata only (transfer ID, size and hash, or the landed
+//! destination). Each run starts a fresh transfer ID;
+//! resuming a retained transfer by ID is a later slice.
 //!
 //! Configuration is one clap derive struct: `--base-url` or
 //! `MUSECUTOR_BASE_URL` names the coordinator, and the bearer
@@ -32,8 +39,9 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
 use musecutor_client::{
-    Session, Transport, build_session_request, create_session_file, curl_command,
+    Session, SessionMetadata, Transport, build_session_request, create_session_file, curl_command,
     process_exit_code, read_session_file, token_metadata, write_session_file,
 };
 
@@ -133,6 +141,76 @@ enum Command {
         #[arg(last = true, required = true, num_args = 1..)]
         argv: Vec<String>,
     },
+    /// Upload one local file to the session's machine.
+    ///
+    /// The destination path is absolute on the executor and
+    /// its parent must already exist. An existing destination
+    /// is refused unless `--overwrite` is given. Success
+    /// prints the transfer ID, size, and SHA-384 as JSON.
+    Upload {
+        /// Replace an existing destination file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Permission bits for the landed file, octal, at
+        /// most `777`; without it the executor umask decides.
+        #[arg(long, value_name = "OCTAL", value_parser = parse_octal_mode)]
+        mode: Option<u32>,
+        /// Session file written by `start-session`.
+        session_file: PathBuf,
+        /// One-sentence purpose recorded in the audit log.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+        /// Local source file, then absolute destination path
+        /// on the executor, after `--`.
+        #[arg(last = true, required = true, num_args = 2)]
+        paths: Vec<String>,
+    },
+    /// Download one file from the session's machine.
+    ///
+    /// The source path is absolute on the executor; the local
+    /// destination's parent must already exist and an
+    /// existing destination is refused unless `--overwrite`
+    /// is given. Bytes land only after the trailer size and
+    /// SHA-384 verify. Success prints the transfer ID and
+    /// destination as JSON.
+    Download {
+        /// Replace an existing local destination file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Permission bits for the landed local file, octal,
+        /// at most `777`; without it the local umask decides.
+        #[arg(long, value_name = "OCTAL", value_parser = parse_octal_mode)]
+        mode: Option<u32>,
+        /// Largest download accepted, in bytes; a chunk
+        /// crossing the cap aborts and deletes the temp file.
+        /// Without it any size is accepted: that is the
+        /// caller's explicit decision, no default is invented.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+        /// Session file written by `start-session`.
+        session_file: PathBuf,
+        /// One-sentence purpose recorded in the audit log.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+        /// Absolute source path on the executor, then local
+        /// destination file, after `--`.
+        #[arg(last = true, required = true, num_args = 2)]
+        paths: Vec<String>,
+    },
+}
+
+/// Parse an octal permission mode for `--mode`: 1-3 octal
+/// digits, at most `0o777`. Decimal-looking input such as
+/// `644` means exactly the permission bits `0o644`, as with
+/// `chmod`; `888`, `1000`, and empty input are refused here
+/// instead of reaching the manifest or the local receiver.
+fn parse_octal_mode(text: &str) -> Result<u32, String> {
+    let mode = u32::from_str_radix(text, 8)
+        .map_err(|_| "mode must be octal permission bits, at most 777".to_owned())?;
+    if text.is_empty() || mode > 0o777 {
+        return Err("mode must be octal permission bits, at most 777".to_owned());
+    }
+    Ok(mode)
 }
 
 /// Parse configuration, rejecting the bearer value supplied on
@@ -189,7 +267,7 @@ fn now() -> i64 {
 
 fn load_session(
     session_file_path: &std::path::Path,
-) -> Result<(musecutor_client::Session, String, String), ExitCode> {
+) -> Result<(musecutor_client::Session, String, SessionMetadata), ExitCode> {
     let session_file = match read_session_file(session_file_path) {
         Ok(session_file) => session_file,
         Err(musecutor_client::ClientError::Io) => {
@@ -210,7 +288,7 @@ fn load_session(
         eprintln!("session file seeds are invalid");
         return Err(ExitCode::FAILURE);
     };
-    Ok((session, token, metadata.jti))
+    Ok((session, token, metadata))
 }
 
 fn command_json(argv: &[String]) -> serde_json::Value {
@@ -230,10 +308,11 @@ fn run_command(
     elevate: bool,
     plain: bool,
 ) -> ExitCode {
-    let (session, token, jti) = match load_session(session_file_path) {
+    let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
+    let jti = &metadata.jti;
     let Some(base_url) = base_url else {
         eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
         return ExitCode::FAILURE;
@@ -253,7 +332,7 @@ fn run_command(
         return match transport.command_plain(
             &session,
             &token,
-            &jti,
+            jti,
             &command,
             &purpose,
             now(),
@@ -273,7 +352,7 @@ fn run_command(
             }
         };
     }
-    match transport.command(&session, &token, &jti, &command, &purpose, now(), elevate) {
+    match transport.command(&session, &token, jti, &command, &purpose, now(), elevate) {
         Ok(response) => {
             println!("{response}");
             command_exit_code(&response)
@@ -292,7 +371,7 @@ fn print_curl_command(
     argv: &[String],
     elevate: bool,
 ) -> ExitCode {
-    let (session, token, jti) = match load_session(session_file_path) {
+    let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
@@ -306,7 +385,7 @@ fn print_curl_command(
         &base_url,
         &session,
         &token,
-        &jti,
+        &metadata.jti,
         &command,
         &purpose,
         now(),
@@ -318,6 +397,150 @@ fn print_curl_command(
         }
         Err(error) => {
             eprintln!("curl command failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Shared setup for `upload`/`download`: load the session,
+/// require the base URL, and build the transport. No bearer
+/// token travels on transfer routes; the capability token
+/// inside the signed request and the dual-signed manifest
+/// are the authority, exactly as on the command route.
+fn transfer_setup(
+    base_url: Option<String>,
+    session_file_path: &std::path::Path,
+) -> Result<(Session, String, SessionMetadata, Transport), ExitCode> {
+    let (session, token, metadata) = load_session(session_file_path)?;
+    let Some(base_url) = base_url else {
+        eprintln!("--base-url or MUSECUTOR_BASE_URL must be set");
+        return Err(ExitCode::FAILURE);
+    };
+    Ok((
+        session,
+        token,
+        metadata,
+        Transport {
+            base_url,
+            bearer_token: String::new(),
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_file(
+    base_url: Option<String>,
+    session_file_path: &std::path::Path,
+    purpose: &[String],
+    paths: &[String],
+    overwrite: bool,
+    mode: Option<u32>,
+) -> ExitCode {
+    let (session, token, metadata, transport) = match transfer_setup(base_url, session_file_path) {
+        Ok(setup) => setup,
+        Err(code) => return code,
+    };
+    let purpose = purpose.join(" ");
+    let prepared = match prepare_upload(
+        &session,
+        &token,
+        &UploadParams {
+            machine: &metadata.machine,
+            user: &metadata.user,
+            path: &paths[1],
+            source: std::path::Path::new(&paths[0]),
+            mode,
+            overwrite,
+            // Fresh transfer ID per run; resuming a retained
+            // upload by ID is not silently half-wired here.
+            transfer_id: None,
+            purpose: &purpose,
+        },
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("upload preparation failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match transport.transfer_upload(&session, &metadata.jti, &prepared) {
+        Ok(trailer) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "transfer_id": trailer.transfer_id,
+                    "path": paths[1],
+                    "size": trailer.size,
+                    "sha384": trailer.sha384,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "upload failed (transfer_id {}): {error}",
+                prepared.transfer_id()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_file(
+    base_url: Option<String>,
+    session_file_path: &std::path::Path,
+    purpose: &[String],
+    paths: &[String],
+    overwrite: bool,
+    mode: Option<u32>,
+    max_bytes: Option<u64>,
+) -> ExitCode {
+    let (session, token, metadata, transport) = match transfer_setup(base_url, session_file_path) {
+        Ok(setup) => setup,
+        Err(code) => return code,
+    };
+    let purpose = purpose.join(" ");
+    let mut prepared = match prepare_download(
+        &session,
+        &token,
+        &DownloadParams {
+            machine: &metadata.machine,
+            user: &metadata.user,
+            path: &paths[0],
+            destination: std::path::Path::new(&paths[1]),
+            mode,
+            overwrite,
+            max_bytes,
+            // Fresh transfer ID per run; resuming a retained
+            // temp file by ID is the #335/#339 slice, not
+            // silently half-wired here.
+            transfer_id: None,
+            purpose: &purpose,
+        },
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("download preparation failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match transport.transfer_download(&mut prepared) {
+        Ok(destination) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "transfer_id": prepared.transfer_id(),
+                    "destination": destination.display().to_string(),
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "download failed (transfer_id {}): {error}",
+                prepared.transfer_id()
+            );
             ExitCode::FAILURE
         }
     }
@@ -370,6 +593,36 @@ fn main() -> ExitCode {
             purpose,
             argv,
         } => print_curl_command(args.base_url, &session_file, &purpose, &argv, elevate),
+        Command::Upload {
+            overwrite,
+            mode,
+            session_file,
+            purpose,
+            paths,
+        } => upload_file(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &paths,
+            overwrite,
+            mode,
+        ),
+        Command::Download {
+            overwrite,
+            mode,
+            max_bytes,
+            session_file,
+            purpose,
+            paths,
+        } => download_file(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &paths,
+            overwrite,
+            mode,
+            max_bytes,
+        ),
         Command::StartSession {
             machine,
             user,
@@ -503,7 +756,10 @@ fn poll_for_token(
 mod tests {
     use clap::CommandFactory;
 
-    use super::{Args, Command, command_exit_code, parse_args_from, require_start_session_config};
+    use super::{
+        Args, Command, command_exit_code, parse_args_from, parse_octal_mode,
+        require_start_session_config,
+    };
 
     #[test]
     fn parses_start_session_shape() {
@@ -725,6 +981,119 @@ mod tests {
         ] {
             assert_eq!(code(v), format!("{:?}", std::process::ExitCode::FAILURE));
         }
+    }
+
+    #[test]
+    fn parses_upload_and_download_shapes() {
+        let args = parse_args_from([
+            "musecutor-client",
+            "upload",
+            "--overwrite",
+            "--mode",
+            "640",
+            "session.json",
+            "upload",
+            "the",
+            "report",
+            "--",
+            "/tmp/report.bin",
+            "/home/carol/report.bin",
+        ])
+        .expect("upload parses");
+        let Command::Upload {
+            overwrite,
+            mode,
+            session_file,
+            purpose,
+            paths,
+        } = args.command
+        else {
+            panic!("expected upload");
+        };
+        assert!(overwrite);
+        assert_eq!(mode, Some(0o640));
+        assert_eq!(session_file, std::path::PathBuf::from("session.json"));
+        assert_eq!(purpose, ["upload", "the", "report"]);
+        assert_eq!(paths, ["/tmp/report.bin", "/home/carol/report.bin"]);
+
+        let args = parse_args_from([
+            "musecutor-client",
+            "download",
+            "--max-bytes",
+            "1048576",
+            "session.json",
+            "fetch",
+            "the",
+            "log",
+            "--",
+            "/var/log/app.log",
+            "/tmp/app.log",
+        ])
+        .expect("download parses");
+        let Command::Download {
+            overwrite,
+            mode,
+            max_bytes,
+            purpose,
+            paths,
+            ..
+        } = args.command
+        else {
+            panic!("expected download");
+        };
+        assert!(!overwrite);
+        assert_eq!(mode, None);
+        assert_eq!(max_bytes, Some(1_048_576));
+        assert_eq!(purpose, ["fetch", "the", "log"]);
+        assert_eq!(paths, ["/var/log/app.log", "/tmp/app.log"]);
+
+        // Exactly two paths: one or three after `--` refuse.
+        for argv in [
+            vec![
+                "musecutor-client",
+                "upload",
+                "session.json",
+                "p",
+                "--",
+                "only",
+            ],
+            vec![
+                "musecutor-client",
+                "download",
+                "session.json",
+                "p",
+                "--",
+                "a",
+                "b",
+                "c",
+            ],
+        ] {
+            assert!(parse_args_from(argv).is_err());
+        }
+    }
+
+    #[test]
+    fn octal_mode_parser_refuses_non_octal_and_wide_modes() {
+        assert_eq!(parse_octal_mode("644"), Ok(0o644));
+        assert_eq!(parse_octal_mode("777"), Ok(0o777));
+        assert_eq!(parse_octal_mode("0"), Ok(0));
+        for bad in ["", "888", "1000", "rwx", "-1", "64a"] {
+            assert!(parse_octal_mode(bad).is_err(), "{bad}");
+        }
+        assert!(
+            parse_args_from([
+                "musecutor-client",
+                "upload",
+                "--mode",
+                "888",
+                "session.json",
+                "p",
+                "--",
+                "a",
+                "/b",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
