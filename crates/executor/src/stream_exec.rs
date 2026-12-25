@@ -46,20 +46,20 @@ const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Per-stream running total and hash for the final frame/audit.
 #[derive(Clone)]
-struct StreamStats {
-    bytes: u64,
+pub(crate) struct StreamStats {
+    pub(crate) bytes: u64,
     hasher: Sha384,
 }
 
 impl StreamStats {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             bytes: 0,
             hasher: Sha384::new(),
         }
     }
 
-    fn record(&mut self, data: &[u8]) {
+    pub(crate) fn record(&mut self, data: &[u8]) {
         self.bytes += u64::try_from(data.len()).unwrap_or(u64::MAX);
         self.hasher.update(data);
     }
@@ -102,7 +102,7 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-fn final_frame(
+pub(crate) fn final_frame(
     exit_code: Option<i32>,
     timed_out: bool,
     cancelled: bool,
