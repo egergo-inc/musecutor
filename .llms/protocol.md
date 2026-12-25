@@ -23,6 +23,9 @@
   - Maximum TTL is 2 hours
   - Sudo TTL is capped at 30 minutes
   - Sudo cap applies regardless of requested TTL
+  - Lifetime caps are enforced on the claims at minting and at every verifier (coordinator proxy, executor, root helper, transfer), not only at session-request intake (#421)
+  - A correctly signed token minted outside the approval flow therefore cannot outlive 2 hours, or 30 minutes with sudo (#421)
+  - Token `iat` more than the 60-second clock-skew allowance in the future is refused at the proxy, executor, helper, and transfer verifiers, so future-dating cannot stretch the usable window past the lifetime cap (#421)
   - No refresh token exists
   - Renewal requires a new request
   - Renewal requires a new approval

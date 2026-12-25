@@ -19,14 +19,14 @@ use sha2::{Digest, Sha384};
 
 use crate::types::HybridPublicKey;
 
+pub use crate::types::MAX_CLOCK_SKEW_SECS;
+
 const POP_DOMAIN: &[u8] = b"musecutor/pop/v1\0";
 /// Maximum accepted proof age in seconds, applied by every verifier
 /// (coordinator, executor, root helper). Kept short because executor
 /// and helper nonce stores are memory-only by decision (#203): the
 /// replay window after a restart is this age plus the skew allowance.
 pub const MAX_PROOF_AGE_SECS: i64 = 60;
-/// Clock skew allowance for proofs dated slightly in the future.
-pub const MAX_CLOCK_SKEW_SECS: i64 = 60;
 /// Minimum nonce length in bytes.
 pub const MIN_NONCE_LEN: usize = 16;
 /// Maximum purpose length in characters.

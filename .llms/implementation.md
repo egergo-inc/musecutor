@@ -542,6 +542,8 @@
 - Open implementation details
   - Decided 2026-12-24: there is no session idle timeout
   - Absolute TTL bounds the approved window: 30 minutes default, 2 hours maximum, sudo capped at 30 minutes
+  - Lifetime caps live in the protocol crate (`MAX_SESSION_LIFETIME_SECS`, `MAX_SUDO_SESSION_LIFETIME_SECS` in `crates/protocol/src/types.rs`); server intake constants alias them, `Claims::validate` enforces the cap at minting and verification, and `Claims::validate_at` adds expiry and the 60-second future-`iat` skew bound at the proxy, executor command, and executor transfer verifiers (#421)
+  - Tests verify at-cap acceptance and one-second-past refusal for plain and sudo claims, extreme-timestamp overflow refusal, future-`iat` and expiry boundaries, correctly signed overlong tokens refused at verification and minting, and future-dated tokens refused at the executor (#421)
   - Idle expiry is rejected because it adds registry state and a second clock for marginal gain
   - Hybrid `cnf` thumbprint is SHA-384 over domain-separated labeled keys
   - Discord webhook URL is runtime configuration, never committed

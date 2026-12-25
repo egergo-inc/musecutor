@@ -52,11 +52,20 @@
     - Test evidence (#419): the raw database file contains slices of the minted token while the session is live and none of them after revocation, and a poll at the expiry boundary returns no token with the stored value cleared
     - Accepted metadata disclosure (#419): purposes, coordinator audit command text with completion counts and hashes (never output content), requestor and peer IPs, Discord message identifiers, and public keys are retained with the request, registry, and audit history; whether coordinator audit should also carry output content stays with #405 and #406
   - Full coordinator server RCE
-    - Attacker reaches issuer keys
-    - Attacker reaches approved-session registry
-    - Attacker reaches proxy identity
-    - Attacker can mint arbitrary sessions
-    - Recovery requires issuer-key rotation on every executor
+    - Attacker reaches issuer seeds, the registry database, the channel private key, the Discord webhook, the OIDC client secret, and the master-token hash
+    - Attacker does not reach the master token itself, client session seeds, approver OIDC credentials or second factor, or SSH keys, because the coordinator holds none of those
+    - Attacker can mint arbitrary sessions without approval and insert matching registry records
+    - Each minted token is still bounded by the claims lifetime caps enforced at every verifier: at most 2 hours, at most 30 minutes with sudo, and never future-dated past the clock-skew allowance (#421)
+    - The per-token bound does not bound the incident: while the RCE persists the attacker re-mints, so recovery, not expiry, ends the compromise
+    - Executor local policy still bounds scope: machine audience must match, a plain instance executes only as its own user, and sudo executes only where a root helper is configured and the user is on its allowlist
+    - Executor files are reachable only through commands as the instance user, or as root through an allowlisted helper; there is no direct executor file access from the coordinator
+    - Offline minting bypasses the approval UI and the Discord mint ping, and a directly impersonated channel bypasses coordinator audit; the executor audit log still records every command and transfer start
+    - Accepted: detection of offline-minted sessions is after-the-fact executor audit review; there is no executor-side alerting in v1
+    - Recovery requires stopping the server and rebuilding it from a clean state before it mints again; deployment mechanics are external (#415)
+    - Recovery requires issuer-key rotation: new seeds and `kid` on the server, new public keys on every executor and root helper, after which old-issuer tokens fail everywhere they were updated
+    - Current configuration names a single `kid` per side, so rotation is a hard cutover per executor, not an overlap; an executor missed by rotation keeps trusting the compromised issuer and the attacker can keep minting bounded tokens for it until it is updated
+    - Recovery requires rotating the channel keypair and the executor coordinator pin, wiping or revoking registry and pending-request state, and rotating the master token, Discord webhook, and OIDC client secret
+    - Recovery requires reviewing executor audit logs for the compromise window, because coordinator-side records cannot show offline-minted sessions
     - This is the accepted cost of merging coordinator and session manager
   - Coordinator root compromise
     - Server separation does not survive host root compromise

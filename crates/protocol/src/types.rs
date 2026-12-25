@@ -10,6 +10,17 @@ pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
 /// Hybrid thumbprint length in bytes before base64url encoding.
 pub const HYBRID_THUMBPRINT_LEN: usize = 48;
+/// Maximum capability-token lifetime (`exp - iat`) in seconds.
+/// Enforced on the claims themselves at minting and at every
+/// verifier, not only at session-request intake, so a token
+/// minted outside the approval flow (server RCE, leaked issuer
+/// seeds) still cannot outlive this bound.
+pub const MAX_SESSION_LIFETIME_SECS: i64 = 2 * 60 * 60;
+/// Maximum sudo capability-token lifetime (`exp - iat`) in seconds.
+pub const MAX_SUDO_SESSION_LIFETIME_SECS: i64 = 30 * 60;
+/// Clock-skew allowance for timestamps dated slightly in the
+/// future, shared by proofs of possession and token `iat`.
+pub const MAX_CLOCK_SKEW_SECS: i64 = 60;
 
 const HYBRID_THUMBPRINT_DOMAIN: &[u8] = b"musecutor/hybrid-session-key/v1";
 
@@ -122,13 +133,24 @@ pub enum ClaimsError {
     AudienceMismatch,
     /// `exp` is not after `iat`.
     ExpiryNotAfterIssuedAt,
+    /// `exp - iat` exceeds the session lifetime cap (the sudo cap
+    /// when `sudo` is set).
+    LifetimeTooLong,
+    /// `iat` is further in the future than the clock-skew allowance.
+    IssuedInFuture,
+    /// `exp` has been reached.
+    Expired,
     /// The `cnf` thumbprint is not unpadded base64url for 48 bytes.
     BadThumbprint,
 }
 
 impl Claims {
-    /// Check structural well-formedness. This does not authenticate the
-    /// claims; signature and registry checks happen before claims are read.
+    /// Check structural well-formedness and the lifetime cap. This
+    /// does not authenticate the claims; signature and registry
+    /// checks happen before claims are read. The lifetime cap lives
+    /// here so minting and every verifier enforce the same bound: a
+    /// correctly signed token minted outside the approval flow
+    /// cannot carry a longer lifetime than an approved one.
     ///
     /// # Errors
     ///
@@ -148,10 +170,41 @@ impl Claims {
         if self.exp <= self.iat {
             return Err(ClaimsError::ExpiryNotAfterIssuedAt);
         }
+        let cap = if self.scope.sudo {
+            MAX_SUDO_SESSION_LIFETIME_SECS
+        } else {
+            MAX_SESSION_LIFETIME_SECS
+        };
+        match self.exp.checked_sub(self.iat) {
+            Some(lifetime) if lifetime <= cap => {}
+            _ => return Err(ClaimsError::LifetimeTooLong),
+        }
         let decoded = Base64UrlUnpadded::decode_vec(&self.cnf.hybrid_thumbprint)
             .map_err(|_| ClaimsError::BadThumbprint)?;
         if decoded.len() != HYBRID_THUMBPRINT_LEN {
             return Err(ClaimsError::BadThumbprint);
+        }
+        Ok(())
+    }
+
+    /// Check the claims against the verifier's clock: well-formed
+    /// and within the lifetime cap ([`Claims::validate`]), not
+    /// expired, and not issued further in the future than the
+    /// clock-skew allowance. The future-`iat` bound matters with
+    /// the lifetime cap: without it a token minted outside the
+    /// approval flow could be future-dated and usable from now
+    /// until its far-off `exp`, defeating the cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClaimsError`] describing the first failed check.
+    pub fn validate_at(&self, now: i64) -> Result<(), ClaimsError> {
+        self.validate()?;
+        if self.iat > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(ClaimsError::IssuedInFuture);
+        }
+        if now >= self.exp {
+            return Err(ClaimsError::Expired);
         }
         Ok(())
     }
@@ -221,5 +274,42 @@ mod tests {
         let mut bad = claims();
         bad.scope.user.clear();
         assert_eq!(bad.validate(), Err(ClaimsError::EmptyString));
+    }
+
+    #[test]
+    fn lifetime_caps_bound_claims() {
+        // Exactly at the plain cap is accepted, one second past refused.
+        let mut at_cap = claims();
+        at_cap.exp = at_cap.iat + MAX_SESSION_LIFETIME_SECS;
+        assert_eq!(at_cap.validate(), Ok(()));
+        at_cap.exp += 1;
+        assert_eq!(at_cap.validate(), Err(ClaimsError::LifetimeTooLong));
+
+        // Sudo claims get the tighter cap, well under the plain cap.
+        let mut sudo = claims();
+        sudo.scope.sudo = true;
+        sudo.exp = sudo.iat + MAX_SUDO_SESSION_LIFETIME_SECS;
+        assert_eq!(sudo.validate(), Ok(()));
+        sudo.exp += 1;
+        assert_eq!(sudo.validate(), Err(ClaimsError::LifetimeTooLong));
+
+        // Extreme timestamps cannot wrap past the cap.
+        let mut extreme = claims();
+        extreme.iat = i64::MIN;
+        extreme.exp = i64::MAX;
+        assert_eq!(extreme.validate(), Err(ClaimsError::LifetimeTooLong));
+    }
+
+    #[test]
+    fn validate_at_bounds_future_iat_and_expiry() {
+        let claims = claims();
+        // Issued exactly one skew allowance ahead is accepted.
+        assert_eq!(claims.validate_at(claims.iat - MAX_CLOCK_SKEW_SECS), Ok(()));
+        assert_eq!(
+            claims.validate_at(claims.iat - MAX_CLOCK_SKEW_SECS - 1),
+            Err(ClaimsError::IssuedInFuture)
+        );
+        assert_eq!(claims.validate_at(claims.exp - 1), Ok(()));
+        assert_eq!(claims.validate_at(claims.exp), Err(ClaimsError::Expired));
     }
 }

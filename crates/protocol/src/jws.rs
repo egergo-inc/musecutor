@@ -405,6 +405,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_overlong_lifetime_even_when_correctly_signed() {
+        use crate::types::ClaimsError;
+        // Sudo claims at the 30-minute cap verify; one second past
+        // is refused at verification even with both signatures
+        // valid, and minting refuses it too. This is the bound on
+        // a token minted outside the approval flow.
+        assert!(verify_value(&sign_payload(&serde_json::to_vec(&claims()).unwrap())).is_ok());
+        let mut overlong = claims();
+        overlong.exp += 1;
+        assert_eq!(
+            verify_value(&sign_payload(&serde_json::to_vec(&overlong).unwrap())),
+            Err(JwsError::Claims(ClaimsError::LifetimeTooLong))
+        );
+        assert_eq!(
+            sign_claims(&issuer(), &overlong),
+            Err(JwsError::Claims(ClaimsError::LifetimeTooLong))
+        );
+        // Plain claims get the 2-hour cap, not the sudo cap.
+        let mut plain = claims();
+        plain.scope.sudo = false;
+        plain.exp = plain.iat + crate::types::MAX_SESSION_LIFETIME_SECS + 1;
+        assert_eq!(
+            verify_value(&sign_payload(&serde_json::to_vec(&plain).unwrap())),
+            Err(JwsError::Claims(ClaimsError::LifetimeTooLong))
+        );
+    }
+
+    #[test]
     fn rejects_signature_count_changes() {
         let mut value = token_value();
         value["signatures"].as_array_mut().unwrap().pop();

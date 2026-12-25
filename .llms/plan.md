@@ -27,7 +27,6 @@
   - #417 security review: master-token leak remainder: session-request row retention and approval-spam bounds beyond the create rate limit
   - #418 security review: issuer-key leak
   - #420 security review: database write
-  - #421 security review: server RCE
   - #423 security review: OIDC provider compromise
   - #428 security: cancel in-flight commands and downloads on session revocation
   - #429 security: audit record must carry exact argv, cwd, and env
