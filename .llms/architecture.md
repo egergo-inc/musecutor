@@ -56,7 +56,7 @@
   - Decided (#68): streaming is the only output mode; chunks are tagged by command, stream, and byte offset within that stream, and a final frame reports exit status, timeout/cancellation state, and total bytes per stream
   - Decided (#68): backpressure never drops; bounded queues at executor and coordinator stop pipe reads when full and the command blocks on write, with the timeout applying while blocked
   - Decided (#68): client disconnect cancels and kills the process group, with no detached execution in v1; channel drop lets the command run to timeout and resumes from the last acknowledged offset per stream
-  - Decided (#68): audit records byte counts and output hash, not output content; no full-output retention for replay and no disk spool
+  - Decided 2026-12-25 (#297), superseding the #68 counts-and-hash-only decision: the executor-local audit completion record records output content as a capped 64 KiB prefix per stream, unpadded base64url, with a truncated flag, alongside full byte counts and SHA-384 of the complete output; no full-output retention for replay and no disk spool beyond the audit record
   - Implemented: protocol stream frame types, the executor tokio streaming core, and the coordinator pending-stream relay registry wired into the channel handler with stream-ack replies; HTTP route relay, client receive, and dial-out wiring are not implemented yet
   - Channel loss mid-command lets everything, elevated included, run to its timeout and buffers the result
 - Server routes

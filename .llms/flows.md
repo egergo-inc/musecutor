@@ -92,7 +92,7 @@
   - Dispatch refused for executor concurrency limit, verification failure, or local policy likewise completes promptly with a rejection result naming the failure class; nothing executes (#279)
   - Executor executes the command
   - Intended (#68): executor streams stdout/stderr chunks as produced, tagged by command, stream, and byte offset, and the coordinator relays them incrementally to the client over a chunked HTTP response with the same record framing, binary-safe
-  - Intended (#68): a final frame reports exit status, timeout/cancellation state, and total bytes per stream; the streaming handler already appends an audit completion record with byte counts and output hash, not content, and end-to-end wiring is the remainder
+  - Intended (#68): a final frame reports exit status, timeout/cancellation state, and total bytes per stream; the streaming handler already appends an audit completion record with byte counts, output hash, and capped output content (#297), and end-to-end wiring is the remainder
   - Intended (#68): client disconnect makes the coordinator send the highest-priority cancel frame and the executor kills the process group; channel drop resumes from the last acknowledged offset per stream
   - Executor writes command to audit log
   - Executor writes purpose to audit log

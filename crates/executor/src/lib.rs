@@ -118,14 +118,24 @@ impl AuditEntry {
     }
 }
 
-/// Completion record for one streamed command, appended to the
-/// same audit log after execution (#68). The start entry is
-/// written before execution and remains the record that blocks
-/// execution on audit failure; this second line records how the
-/// command ended and the per-stream byte counts and SHA-384 of
-/// its output, never the output content. The identifying fields
-/// repeat the start entry so each line stands alone.
+/// Cap on output content recorded per stream in one audit
+/// completion record (#297). Recorded content is the stream
+/// prefix up to this many bytes; the record's full byte counts
+/// and SHA-384 still cover the complete output, so truncation
+/// is detectable. The cap bounds audit-log growth from one
+/// flooding command.
+pub const AUDIT_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+/// Completion record for one command, appended to the same audit
+/// log after execution (#68, output content #297). The start
+/// entry is written before execution and remains the record
+/// that blocks execution on audit failure; this second line
+/// records how the command ended, the per-stream byte counts
+/// and SHA-384 of its complete output, and the output content
+/// itself as a capped prefix. The identifying fields repeat
+/// the start entry so each line stands alone.
 #[derive(Clone, Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // distinct record flags, serialized by name
 pub struct AuditCompletion {
     /// Record kind, always `completion`.
     pub event: &'static str,
@@ -157,6 +167,45 @@ pub struct AuditCompletion {
     pub stdout_sha384_hex: String,
     /// SHA-384 hex of all stderr bytes, in offset order.
     pub stderr_sha384_hex: String,
+    /// Recorded stdout content prefix, unpadded base64url
+    /// (binary-safe), at most [`AUDIT_OUTPUT_CAP_BYTES`] bytes
+    /// once decoded.
+    pub stdout_base64url: String,
+    /// Recorded stderr content prefix, unpadded base64url
+    /// (binary-safe), at most [`AUDIT_OUTPUT_CAP_BYTES`] bytes
+    /// once decoded.
+    pub stderr_base64url: String,
+    /// Whether stdout content was cut at the cap (or a stream
+    /// gap ended the recorded prefix): recorded bytes are fewer
+    /// than `stdout_bytes`.
+    pub stdout_truncated: bool,
+    /// Whether stderr content was cut at the cap (or a stream
+    /// gap ended the recorded prefix): recorded bytes are fewer
+    /// than `stderr_bytes`.
+    pub stderr_truncated: bool,
+}
+
+/// Encode the recorded prefix of one output stream for the
+/// audit completion record: at most [`AUDIT_OUTPUT_CAP_BYTES`]
+/// bytes, unpadded base64url, plus whether content was cut.
+fn recorded_output(bytes: &[u8]) -> (String, bool) {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    let recorded = &bytes[..bytes.len().min(AUDIT_OUTPUT_CAP_BYTES)];
+    (
+        Base64UrlUnpadded::encode_string(recorded),
+        recorded.len() < bytes.len(),
+    )
+}
+
+/// SHA-384 hex of `bytes`, matching the stream final frame.
+fn sha384_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha384};
+    use std::fmt::Write as _;
+    let mut hex = String::new();
+    for byte in Sha384::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 impl AuditCompletion {
@@ -250,11 +299,22 @@ impl PreparedCommand {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn completion_entry(
         &self,
-        stream_final: &musecutor_protocol::stream::StreamFinal,
         at: i64,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        cancelled: bool,
+        stdout_bytes: u64,
+        stderr_bytes: u64,
+        stdout_sha384_hex: String,
+        stderr_sha384_hex: String,
+        recorded_stdout: &[u8],
+        recorded_stderr: &[u8],
     ) -> AuditCompletion {
+        let (stdout_base64url, stdout_cut) = recorded_output(recorded_stdout);
+        let (stderr_base64url, stderr_cut) = recorded_output(recorded_stderr);
         AuditCompletion {
             event: "completion",
             jti: self.entry.jti.clone(),
@@ -264,13 +324,21 @@ impl PreparedCommand {
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
             at,
-            exit_code: stream_final.exit_code,
-            timed_out: stream_final.timed_out,
-            cancelled: stream_final.cancelled,
-            stdout_bytes: stream_final.stdout_bytes,
-            stderr_bytes: stream_final.stderr_bytes,
-            stdout_sha384_hex: stream_final.stdout_sha384_hex.clone(),
-            stderr_sha384_hex: stream_final.stderr_sha384_hex.clone(),
+            exit_code,
+            timed_out,
+            cancelled,
+            stdout_bytes,
+            stderr_bytes,
+            stdout_sha384_hex,
+            stderr_sha384_hex,
+            stdout_base64url,
+            stderr_base64url,
+            // Truncated also when a stream gap ended the
+            // recorded prefix short of the complete output.
+            stdout_truncated: stdout_cut
+                || u64::try_from(recorded_stdout.len()).unwrap_or(u64::MAX) < stdout_bytes,
+            stderr_truncated: stderr_cut
+                || u64::try_from(recorded_stderr.len()).unwrap_or(u64::MAX) < stderr_bytes,
         }
     }
 }
@@ -354,6 +422,33 @@ pub fn handle_command(
     let prepared = prepare_command(policy, issuer, request, now, nonces)?;
     append_audit(audit_path, &prepared.entry)?;
     let output = execute(&prepared.spec)?;
+    // Completion record with output content (#297), like the
+    // streaming handler: failure is logged, not fatal, since
+    // the command already ran under the start entry.
+    let completed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(prepared.entry.at, |d| {
+            i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
+        });
+    if append_audit_completion(
+        audit_path,
+        &prepared.completion_entry(
+            completed_at,
+            output.exit_code,
+            output.timed_out,
+            false,
+            u64::try_from(output.stdout_raw.len()).unwrap_or(u64::MAX),
+            u64::try_from(output.stderr_raw.len()).unwrap_or(u64::MAX),
+            sha384_hex(&output.stdout_raw),
+            sha384_hex(&output.stderr_raw),
+            &output.stdout_raw,
+            &output.stderr_raw,
+        ),
+    )
+    .is_err()
+    {
+        eprintln!("audit completion append failed; start entry remains the record");
+    }
     Ok((
         musecutor_protocol::channel::CommandResponse {
             jti: prepared.claims.jti.clone(),
@@ -366,14 +461,60 @@ pub fn handle_command(
     ))
 }
 
+/// Spawn the audit-recording tee for one streamed command:
+/// returns the inner chunk sender to hand to the streaming core
+/// and a handle yielding the recorded (stdout, stderr) capped
+/// prefixes once the inner queue closes. Chunks pass to the
+/// caller's queue unchanged; dropping the caller's receiver
+/// ends the forwarder, dropping the inner receiver and thereby
+/// cancelling execution.
+type ChunkSender = tokio::sync::mpsc::Sender<musecutor_protocol::stream::StreamChunk>;
+/// Inner sender plus handle yielding recorded (stdout, stderr).
+type RecordingForwarder = (ChunkSender, tokio::task::JoinHandle<(Vec<u8>, Vec<u8>)>);
+
+fn spawn_recording_forwarder(chunks: ChunkSender) -> RecordingForwarder {
+    let (inner_tx, mut inner_rx) = tokio::sync::mpsc::channel::<
+        musecutor_protocol::stream::StreamChunk,
+    >(stream_exec::STREAM_CHUNK_QUEUE_CAPACITY);
+    let forwarder = tokio::spawn(async move {
+        use musecutor_protocol::stream::OutputStream;
+        let mut recorded_stdout: Vec<u8> = Vec::new();
+        let mut recorded_stderr: Vec<u8> = Vec::new();
+        while let Some(chunk) = inner_rx.recv().await {
+            if let Ok(data) = chunk.data_bytes() {
+                let recorded = match chunk.stream {
+                    OutputStream::Stdout => &mut recorded_stdout,
+                    OutputStream::Stderr => &mut recorded_stderr,
+                };
+                // Only a contiguous prefix is recorded: a chunk
+                // past a gap (abandoned at timeout/grace) does
+                // not extend it, and the record's truncated flag
+                // then reports the shortfall against the totals.
+                if chunk.offset == u64::try_from(recorded.len()).unwrap_or(u64::MAX)
+                    && recorded.len() < AUDIT_OUTPUT_CAP_BYTES
+                {
+                    let take = data.len().min(AUDIT_OUTPUT_CAP_BYTES - recorded.len());
+                    recorded.extend_from_slice(&data[..take]);
+                }
+            }
+            if chunks.send(chunk).await.is_err() {
+                break;
+            }
+        }
+        (recorded_stdout, recorded_stderr)
+    });
+    (inner_tx, forwarder)
+}
+
 /// Handle one forwarded command with streaming output (#68):
 /// the same verification, local policy, execution-identity, and
 /// audit-before-execution rules as [`handle_command`], then the
 /// tokio streaming core emits offset-tagged chunks into the
 /// caller's bounded queue and this returns the final frame plus
 /// audit report. After execution a completion record with the
-/// final frame's byte counts and output hashes (never content)
-/// is appended to the same audit log; its failure is logged but
+/// final frame's byte counts and output hashes plus the
+/// recorded output content prefix (#297) is appended to the
+/// same audit log; its failure is logged but
 /// does not discard the final frame, since the command already
 /// ran under the start entry. The dial-out loop does not call
 /// this yet; wiring it (task per command, cancel/ack frames,
@@ -403,7 +544,15 @@ pub async fn handle_command_streaming(
 > {
     let prepared = prepare_command(policy, issuer, request, now, nonces)?;
     append_audit(audit_path, &prepared.entry)?;
-    let stream_final = stream_exec::execute_streaming(&prepared.spec, chunks, cancel).await?;
+    // Tee the chunk queue: a forwarder records each stream's
+    // capped prefix for the audit completion record while
+    // passing chunks to the caller unchanged, preserving
+    // backpressure. Dropping the caller's receiver ends the
+    // forwarder, which drops the inner receiver and cancels
+    // execution, as a direct queue drop did before.
+    let (inner_tx, forwarder) = spawn_recording_forwarder(chunks);
+    let stream_final = stream_exec::execute_streaming(&prepared.spec, inner_tx, cancel).await?;
+    let (recorded_stdout, recorded_stderr) = forwarder.await.unwrap_or_default();
     let completed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(prepared.entry.at, |d| {
@@ -411,7 +560,18 @@ pub async fn handle_command_streaming(
         });
     if append_audit_completion(
         audit_path,
-        &prepared.completion_entry(&stream_final, completed_at),
+        &prepared.completion_entry(
+            completed_at,
+            stream_final.exit_code,
+            stream_final.timed_out,
+            stream_final.cancelled,
+            stream_final.stdout_bytes,
+            stream_final.stderr_bytes,
+            stream_final.stdout_sha384_hex.clone(),
+            stream_final.stderr_sha384_hex.clone(),
+            &recorded_stdout,
+            &recorded_stderr,
+        ),
     )
     .is_err()
     {
@@ -1104,7 +1264,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn streaming_handler_verifies_audits_and_streams() {
+        use base64ct::Encoding as _;
         use musecutor_protocol::stream::OutputStream;
 
         let (me, request) = streaming_request();
@@ -1144,8 +1306,8 @@ mod tests {
         assert_eq!(stdout, b"out");
         assert_eq!(stderr, b"err");
         // Start entry was appended before execution, and a
-        // completion record after it carries byte counts and
-        // output hashes, not content.
+        // completion record after it carries byte counts,
+        // output hashes, and the output content itself.
         let logged = std::fs::read_to_string(&audit_path).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines.len(), 2, "{logged}");
@@ -1167,6 +1329,22 @@ mod tests {
             completion["stderr_sha384_hex"],
             stream_final.stderr_sha384_hex
         );
+        assert_eq!(
+            base64ct::Base64UrlUnpadded::decode_vec(
+                completion["stdout_base64url"].as_str().unwrap()
+            )
+            .unwrap(),
+            b"out"
+        );
+        assert_eq!(
+            base64ct::Base64UrlUnpadded::decode_vec(
+                completion["stderr_base64url"].as_str().unwrap()
+            )
+            .unwrap(),
+            b"err"
+        );
+        assert_eq!(completion["stdout_truncated"], false);
+        assert_eq!(completion["stderr_truncated"], false);
         let _ = std::fs::remove_file(&audit_path);
 
         // A replayed proof is refused and queues nothing.
@@ -1198,6 +1376,95 @@ mod tests {
         .await;
         assert_eq!(replay.unwrap_err(), ExecutorError::Unauthorized);
         while chunk_rx.try_recv().is_ok() {}
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn recorded_output_is_binary_safe_and_capped() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        let (encoded, truncated) = recorded_output(&[0xff, 0xfe, 0x00, b'a']);
+        assert!(!truncated);
+        assert_eq!(
+            Base64UrlUnpadded::decode_vec(&encoded).unwrap(),
+            [0xff, 0xfe, 0x00, b'a']
+        );
+        let big = vec![b'x'; AUDIT_OUTPUT_CAP_BYTES + 1];
+        let (encoded, truncated) = recorded_output(&big);
+        assert!(truncated);
+        assert_eq!(
+            Base64UrlUnpadded::decode_vec(&encoded).unwrap().len(),
+            AUDIT_OUTPUT_CAP_BYTES
+        );
+    }
+
+    #[test]
+    fn captured_handler_records_binary_output_in_audit() {
+        use base64ct::Encoding as _;
+
+        // Binary stdout/stderr through the captured path: the
+        // completion record holds the exact bytes, where the
+        // response strings are lossy.
+        let (me, mut request) = streaming_request();
+        let command = serde_json::json!({
+            "argv": ["sh", "-c", "printf '\\377\\376out'; printf '\\001err' >&2"],
+            "cwd": null,
+            "env": [],
+            "timeout_secs": 10
+        });
+        let body = serde_json::to_vec(&command).unwrap();
+        request.proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            &body,
+            NOW,
+            &[43; 16],
+            "Capture binary output.",
+        )
+        .unwrap();
+        request.command = command;
+        let mut instance = policy(false);
+        instance.user = Some(me);
+        let audit_path =
+            std::env::temp_dir().join(format!("musecutor-captured-handler-{}", std::process::id()));
+        let _ = std::fs::remove_file(&audit_path);
+        let (response, _audit) = handle_command(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut MemoryNonceStore::default(),
+        )
+        .unwrap();
+        assert_eq!(response.exit_code, Some(0));
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        let completion: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(completion["event"], "completion");
+        assert_eq!(completion["stdout_bytes"], 5);
+        assert_eq!(completion["stderr_bytes"], 4);
+        assert_eq!(
+            base64ct::Base64UrlUnpadded::decode_vec(
+                completion["stdout_base64url"].as_str().unwrap()
+            )
+            .unwrap(),
+            [0xff, 0xfe, b'o', b'u', b't']
+        );
+        assert_eq!(
+            base64ct::Base64UrlUnpadded::decode_vec(
+                completion["stderr_base64url"].as_str().unwrap()
+            )
+            .unwrap(),
+            [0x01, b'e', b'r', b'r']
+        );
+        assert_eq!(completion["stdout_truncated"], false);
+        assert_eq!(
+            completion["stdout_sha384_hex"],
+            sha384_hex(&[0xff, 0xfe, b'o', b'u', b't'])
+        );
         let _ = std::fs::remove_file(&audit_path);
     }
 
@@ -1407,6 +1674,12 @@ pub struct CommandOutput {
     pub stdout: String,
     /// Standard error, lossy UTF-8.
     pub stderr: String,
+    /// Standard output, exact bytes, for the audit record.
+    #[serde(skip)]
+    pub stdout_raw: Vec<u8>,
+    /// Standard error, exact bytes, for the audit record.
+    #[serde(skip)]
+    pub stderr_raw: Vec<u8>,
     /// Whether the timeout killed the command.
     pub timed_out: bool,
 }
@@ -1630,6 +1903,8 @@ pub fn execute(spec: &CommandSpec) -> Result<CommandOutput, ExecutorError> {
         exit_code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout_raw: stdout,
+        stderr_raw: stderr,
         timed_out,
     })
 }
