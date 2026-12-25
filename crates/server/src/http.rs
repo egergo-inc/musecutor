@@ -763,6 +763,7 @@ async fn ui_sessions(
             axum::response::Html(crate::ui::render_sessions(
                 &sessions,
                 &csrf_form_token(&csrf),
+                now(),
             )),
         )
             .into_response(),
