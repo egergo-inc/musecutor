@@ -365,7 +365,24 @@ fn command_relay_response(
                         let _ = line_tx.send(stream_event_line(&event)).await;
                         break "completed";
                     }
-                    None => stream_events = None,
+                    None => {
+                        // The relay registration was dropped
+                        // under the command: session revocation
+                        // cancelled it (#428). End the body
+                        // promptly with an explicit error
+                        // instead of waiting out the deadline;
+                        // the executor already got the cancel
+                        // frame from the revoking path.
+                        let mut line = serde_json::to_vec(&serde_json::json!({
+                            "type": "error",
+                            "error": "session_revoked",
+                            "command_id": command_id,
+                        }))
+                        .unwrap_or_default();
+                        line.push(b'\n');
+                        let _ = line_tx.send(axum::body::Bytes::from(line)).await;
+                        break "session_revoked";
+                    }
                 },
                 () = &mut deadline => {
                     let mut line = serde_json::to_vec(&serde_json::json!({
@@ -414,6 +431,92 @@ fn ndjson_response(line_rx: tokio::sync::mpsc::Receiver<axum::body::Bytes>) -> R
         axum::body::Body::from_stream(stream),
     )
         .into_response()
+}
+
+/// Whether the registry still holds session `jti` active
+/// and unexpired at `now`. Callers hold the store lock
+/// across this check, relay registration, and dispatch, and
+/// revocation flips the record and cancels relays under
+/// the same lock, so a dispatch either registers before
+/// revocation (and is cancelled by it) or observes the
+/// revoked record here and never dispatches (#428).
+fn session_still_active(store: &Store, jti: &str, now: i64) -> bool {
+    store.registry_record(jti).is_ok_and(|record| {
+        record.is_some_and(|record| record.status == "active" && now < record.expires_at)
+    })
+}
+
+/// Cancel every in-flight relay admitted under session
+/// `jti` and dispatch the matching cancel/abort frame to
+/// its executor (#428): `Cancel` for commands (the executor
+/// kills the process group, elevated commands drop the
+/// helper connection), a cancelled `TransferAbort` for
+/// downloads and uploads (the executor cancels the download
+/// task or deletes the upload temp file). Held uploads are
+/// also unregistered so no later batch can dispatch; a
+/// batch already dispatching when revocation lands keeps
+/// its session lock, so it stays held, its next batch
+/// re-checks the registry and is refused, and the expiry
+/// sweep unregisters it. Unknown or already-finished work ignores the
+/// frames on the executor. Returns how many command and
+/// transfer relays were cancelled.
+fn cancel_in_flight(state: &AppState, jti: &str) -> (usize, usize) {
+    let commands = state.pending_streams.cancel_session(jti);
+    for (command_id, session) in &commands {
+        if let Ok(registry) = state.channel_registry.lock() {
+            let _ = registry.dispatch(
+                &session.machine,
+                &session.user,
+                ChannelFrame::Cancel {
+                    command_id: command_id.clone(),
+                },
+            );
+        }
+    }
+    let transfers = state.pending_transfers.cancel_session(jti);
+    for (transfer_id, session) in &transfers {
+        if let Ok(registry) = state.channel_registry.lock() {
+            let _ = registry.dispatch(
+                &session.machine,
+                &session.user,
+                ChannelFrame::TransferAbort {
+                    transfer_id: transfer_id.clone(),
+                    reason: musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                },
+            );
+        }
+    }
+    // Held uploads: unregister and abort every one admitted
+    // under the session that is not mid-batch (their relay
+    // was already cancelled above, so this abort is a
+    // duplicate the executor ignores when the first one
+    // landed). A mid-batch upload holds its session lock and
+    // stays held; its next batch re-checks the registry and
+    // is refused, and the expiry sweep unregisters it.
+    let held: Vec<Arc<tokio::sync::Mutex<UploadSession>>> = {
+        let mut sessions = state
+            .upload_sessions
+            .lock()
+            .expect("upload sessions poisoned");
+        let ids: Vec<String> = sessions
+            .iter()
+            .filter(|(_, session)| session.try_lock().is_ok_and(|session| session.jti == jti))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter().filter_map(|id| sessions.remove(id)).collect()
+    };
+    for session in held {
+        if let Ok(session) = session.try_lock() {
+            session
+                .relay
+                .dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Cancelled);
+            session
+                .relay
+                .pending_transfers
+                .cancel(&session.relay.transfer_id);
+        }
+    }
+    (commands.len(), transfers.len())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -474,11 +577,29 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         Ok(command_id) => command_id,
         Err(err) => return error_response(err),
     };
+    // Hold the store lock across the still-active recheck,
+    // relay registration, and dispatch (#428): revocation
+    // flips the record and cancels relays under the same
+    // lock, so this command either registers before
+    // revocation and is cancelled by it, or observes the
+    // revoked record and never dispatches. Dispatch is a
+    // non-blocking queue send, so the lock is brief.
+    let store_guard = state.store.lock().expect("store mutex poisoned");
+    if !session_still_active(&store_guard, &claims.jti, now) {
+        return error_response(ServerError::Unauthorized);
+    }
     // Register the stream relay before dispatch (#68): the
     // executor's chunks and final frame complete this route,
     // and chunk acknowledgements flow from the channel
     // handler.
-    let stream_events = match state.pending_streams.register(&command_id) {
+    let stream_events = match state.pending_streams.register_for_session(
+        &command_id,
+        crate::pending_streams::RelaySession {
+            jti: claims.jti.clone(),
+            machine: claims.scope.machine.clone(),
+            user: claims.scope.user.clone(),
+        },
+    ) {
         Ok(events) => events,
         // No relay, no dispatch (#396): a full registry is a
         // rate refusal, a duplicate ID a conflict. Dispatching
@@ -509,6 +630,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         }
         Err(_) => false,
     };
+    drop(store_guard);
     if dispatched {
         return command_relay_response(
             &state,
@@ -786,96 +908,125 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     {
         return error_response(ServerError::Unauthorized);
     }
-    // Resume replay: an admitted upload under the same
-    // session and manifest is replaced, so the executor's
-    // retained temp file answers the new start with its
-    // received offset. Anything else holding the transfer
-    // ID is a conflict.
-    if direction == TransferDirection::Upload {
-        let held = state
-            .upload_sessions
-            .lock()
-            .expect("upload sessions poisoned")
-            .get(&transfer_id)
-            .cloned();
-        if let Some(held) = held {
-            let same = held.try_lock().is_ok_and(|session| {
-                session.jti == claims.jti
-                    && session.signed_manifest == start.request.signed_manifest
-            });
-            if !same {
-                return error_response(ServerError::Duplicate);
-            }
-            state
+    // Scoped so the store guard is out of the future
+    // before the upload acknowledgement await below.
+    let (events, relay) = {
+        // Hold the store lock across the still-active recheck,
+        // relay registration, and dispatch (#428), like the
+        // command route: revocation flips the record and
+        // cancels relays under the same lock, so this transfer
+        // either registers before revocation and is aborted by
+        // it, or observes the revoked record and never
+        // dispatches.
+        let store_guard = state.store.lock().expect("store mutex poisoned");
+        if !session_still_active(&store_guard, &claims.jti, now()) {
+            return error_response(ServerError::Unauthorized);
+        }
+        // Resume replay: an admitted upload under the same
+        // session and manifest is replaced, so the executor's
+        // retained temp file answers the new start with its
+        // received offset. Anything else holding the transfer
+        // ID is a conflict.
+        if direction == TransferDirection::Upload {
+            let held = state
                 .upload_sessions
                 .lock()
                 .expect("upload sessions poisoned")
-                .remove(&transfer_id);
+                .get(&transfer_id)
+                .cloned();
+            if let Some(held) = held {
+                let same = held.try_lock().is_ok_and(|session| {
+                    session.jti == claims.jti
+                        && session.signed_manifest == start.request.signed_manifest
+                });
+                if !same {
+                    return error_response(ServerError::Duplicate);
+                }
+                state
+                    .upload_sessions
+                    .lock()
+                    .expect("upload sessions poisoned")
+                    .remove(&transfer_id);
+                state.pending_transfers.cancel(&transfer_id);
+            }
+        }
+        // Register the relay before dispatch, like the command
+        // route: executor frames can only arrive for a
+        // registered transfer. A download registers at the
+        // client's resume offset so resent chunks dedup.
+        let resume_offset = if direction == TransferDirection::Download {
+            start.resume_offset
+        } else {
+            0
+        };
+        let events = match state.pending_transfers.register_at_for_session(
+            &transfer_id,
+            resume_offset,
+            crate::pending_transfers::RelaySession {
+                jti: claims.jti.clone(),
+                machine: claims.scope.machine.clone(),
+                user: claims.scope.user.clone(),
+            },
+        ) {
+            Ok(events) => events,
+            Err(crate::pending_transfers::RegisterError::Full) => {
+                return error_response(ServerError::RateLimited);
+            }
+            Err(crate::pending_transfers::RegisterError::Duplicate) => {
+                return error_response(ServerError::Duplicate);
+            }
+        };
+        let relay = TransferRelay {
+            channel_registry: Arc::clone(&state.channel_registry),
+            pending_transfers: Arc::clone(&state.pending_transfers),
+            machine: claims.scope.machine.clone(),
+            user: claims.scope.user.clone(),
+            transfer_id: transfer_id.clone(),
+        };
+        let forward = musecutor_protocol::transfer::TransferRequest {
+            token: start.request.token,
+            signed_manifest: start.request.signed_manifest.clone(),
+            session_ed25519_public_key: Base64UrlUnpadded::encode_string(
+                &record.ed25519_public_key,
+            ),
+            session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+                &record.ml_dsa_65_public_key,
+            ),
+        };
+        if !relay.dispatch(ChannelFrame::TransferStart {
+            request: Box::new(forward),
+            // Forward the download resume offset so the executor
+            // streams only the unacknowledged tail (#349); uploads
+            // carry zero, the retained temp file answering instead.
+            resume_offset,
+        }) {
             state.pending_transfers.cancel(&transfer_id);
+            // Executor offline: fail fast, no stale queue, shaped
+            // like the command route's offline answer.
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "verified": true,
+                    "dispatched": false,
+                    "error": "executor_offline",
+                    "machine": claims.scope.machine,
+                    "jti": claims.jti,
+                    "transfer_id": transfer_id,
+                })),
+            )
+                .into_response();
         }
-    }
-    // Register the relay before dispatch, like the command
-    // route: executor frames can only arrive for a
-    // registered transfer. A download registers at the
-    // client's resume offset so resent chunks dedup.
-    let resume_offset = if direction == TransferDirection::Download {
-        start.resume_offset
-    } else {
-        0
+        (events, relay)
     };
-    let events = match state
-        .pending_transfers
-        .register_at(&transfer_id, resume_offset)
-    {
-        Ok(events) => events,
-        Err(crate::pending_transfers::RegisterError::Full) => {
-            return error_response(ServerError::RateLimited);
-        }
-        Err(crate::pending_transfers::RegisterError::Duplicate) => {
-            return error_response(ServerError::Duplicate);
-        }
-    };
-    let relay = TransferRelay {
-        channel_registry: Arc::clone(&state.channel_registry),
-        pending_transfers: Arc::clone(&state.pending_transfers),
-        machine: claims.scope.machine.clone(),
-        user: claims.scope.user.clone(),
-        transfer_id: transfer_id.clone(),
-    };
-    let forward = musecutor_protocol::transfer::TransferRequest {
-        token: start.request.token,
-        signed_manifest: start.request.signed_manifest.clone(),
-        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&record.ed25519_public_key),
-        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
-            &record.ml_dsa_65_public_key,
-        ),
-    };
-    if !relay.dispatch(ChannelFrame::TransferStart {
-        request: Box::new(forward),
-        // Forward the download resume offset so the executor
-        // streams only the unacknowledged tail (#349); uploads
-        // carry zero, the retained temp file answering instead.
-        resume_offset,
-    }) {
-        state.pending_transfers.cancel(&transfer_id);
-        // Executor offline: fail fast, no stale queue, shaped
-        // like the command route's offline answer.
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "verified": true,
-                "dispatched": false,
-                "error": "executor_offline",
-                "machine": claims.scope.machine,
-                "jti": claims.jti,
-                "transfer_id": transfer_id,
-            })),
-        )
-            .into_response();
-    }
     if direction == TransferDirection::Download {
         let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
-        tokio::spawn(transfer_download_task(relay, events, line_tx));
+        // Expiry bounds the download (#428): the relay task
+        // aborts on the executor and ends the body when the
+        // session's remaining lifetime runs out, instead of
+        // streaming past the approved window.
+        let remaining =
+            Duration::from_secs(u64::try_from(claims.exp.saturating_sub(now())).unwrap_or(0));
+        tokio::spawn(transfer_download_task(relay, events, line_tx, remaining));
         return ndjson_response(line_rx);
     }
     // Upload: hold the admitted upload for chunk batches,
@@ -939,11 +1090,26 @@ async fn transfer_download_task(
     relay: TransferRelay,
     mut events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
     line_tx: tokio::sync::mpsc::Sender<axum::body::Bytes>,
+    session_remaining: Duration,
 ) {
     use crate::pending_transfers::TransferEvent;
 
+    let expiry = tokio::time::sleep(session_remaining);
+    tokio::pin!(expiry);
     loop {
         tokio::select! {
+            () = &mut expiry => {
+                // Session expiry bounds the download (#428),
+                // like revocation: abort on the executor and
+                // end the body with an explicit error record.
+                relay.dispatch_abort(
+                    musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                );
+                let _ = line_tx
+                    .send(transfer_error_line("session_expired", &relay.transfer_id))
+                    .await;
+                break;
+            }
             () = line_tx.closed() => {
                 relay.dispatch_abort(
                     musecutor_protocol::transfer::TransferAbortReason::Cancelled,
@@ -1552,7 +1718,16 @@ async fn ui_revoke(
         return error_response(ServerError::Store);
     };
     match store.revoke(&jti) {
-        Ok(_) => axum::response::Redirect::to("/ui/sessions").into_response(),
+        Ok(_) => {
+            // Cancel in-flight work while still holding the
+            // store lock (#428): command and transfer starts
+            // register and dispatch under the same lock, so
+            // nothing admitted under this session can slip
+            // past the flip unregistered. Cancelling is
+            // non-blocking queue sends only.
+            let _ = cancel_in_flight(&state, &jti);
+            axum::response::Redirect::to("/ui/sessions").into_response()
+        }
         Err(err) => error_response(err),
     }
 }
@@ -2400,6 +2575,153 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn revoke_cancels_in_flight_command_and_download() {
+        // #428: cancelling a session drops only its relays,
+        // dispatches Cancel for its command and a cancelled
+        // TransferAbort for its download, and ends the
+        // command relay body promptly with an explicit
+        // session_revoked error instead of the 130-second
+        // deadline.
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.channel_registry.lock().unwrap().register(
+            "host-a",
+            "carol",
+            false,
+            0,
+            sender,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let session = |jti: &str| crate::pending_streams::RelaySession {
+            jti: jti.to_owned(),
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+        };
+        let command_events = state
+            .pending_streams
+            .register_for_session("c1", session("jti-1"))
+            .unwrap();
+        let _other_command = state
+            .pending_streams
+            .register_for_session("c2", session("jti-2"))
+            .unwrap();
+        let transfer_session = |jti: &str| crate::pending_transfers::RelaySession {
+            jti: jti.to_owned(),
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+        };
+        let mut download_events = state
+            .pending_transfers
+            .register_at_for_session("t1", 0, transfer_session("jti-1"))
+            .unwrap();
+        let _other_download = state
+            .pending_transfers
+            .register_at_for_session("t2", 0, transfer_session("jti-2"))
+            .unwrap();
+        let response = command_relay_response(
+            &state,
+            "c1".to_owned(),
+            command_events,
+            crate::proxy::CommandTiming::default(),
+            Instant::now(),
+            Instant::now(),
+        );
+        assert_eq!(cancel_in_flight(&state, "jti-1"), (1, 1));
+        // Executor frames: cancel the command, abort the
+        // download, nothing for the other session.
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ChannelFrame::Cancel { command_id }) if command_id == "c1"
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ChannelFrame::TransferAbort {
+                transfer_id,
+                reason: musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+            }) if transfer_id == "t1"
+        ));
+        assert!(receiver.try_recv().is_err());
+        // The download relay queue closes; the other
+        // session's relays stay registered.
+        assert!(download_events.recv().await.is_none());
+        assert!(state.pending_streams.cancel("c2"));
+        assert!(state.pending_transfers.cancel("t2"));
+        // The command body ends now, not at the deadline.
+        let body = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::body::to_bytes(response.into_body(), 4096),
+        )
+        .await
+        .expect("relay ends promptly on revocation")
+        .unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(line["type"], "error");
+        assert_eq!(line["error"], "session_revoked");
+        assert_eq!(line["command_id"], "c1");
+    }
+
+    #[tokio::test]
+    async fn download_expiry_aborts_and_ends_body() {
+        // #428: session expiry bounds an in-flight download
+        // like revocation does: a cancelled abort reaches
+        // the executor, the body ends with an explicit
+        // session_expired error, and the relay unregisters.
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.channel_registry.lock().unwrap().register(
+            "host-a",
+            "carol",
+            false,
+            0,
+            sender,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let events = state
+            .pending_transfers
+            .register_at_for_session(
+                "t1",
+                0,
+                crate::pending_transfers::RelaySession {
+                    jti: "jti-1".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+            )
+            .unwrap();
+        let relay = TransferRelay {
+            channel_registry: Arc::clone(&state.channel_registry),
+            pending_transfers: Arc::clone(&state.pending_transfers),
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            transfer_id: "t1".to_owned(),
+        };
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(transfer_download_task(
+            relay,
+            events,
+            line_tx,
+            Duration::from_millis(20),
+        ));
+        let line = tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
+            .await
+            .expect("expiry ends the download promptly")
+            .expect("error line");
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["error"], "session_expired");
+        assert_eq!(value["transfer_id"], "t1");
+        task.await.unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ChannelFrame::TransferAbort {
+                transfer_id,
+                reason: musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+            }) if transfer_id == "t1"
+        ));
+        assert!(!state.pending_transfers.cancel("t1"));
     }
 
     #[test]
