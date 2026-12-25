@@ -729,6 +729,71 @@ def main():
                 "executor audit log records command purpose",
             )
 
+            # --- large streamed output, both streams ---
+            # Well over the 32 KiB channel frame cap on stdout
+            # and stderr: the whole output must survive the
+            # executor stream, the coordinator NDJSON relay,
+            # and client assembly byte-exact (#68, #328).
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            stdout_len = 200_000
+            stderr_len = 50_000
+            result = run_command(
+                "E2E large streamed output check.",
+                [
+                    "sh", "-c",
+                    f"head -c {stdout_len} /dev/zero | tr '\\0' x; "
+                    f"head -c {stderr_len} /dev/zero | tr '\\0' y >&2",
+                ],
+            )
+            check(
+                result.returncode == 0,
+                "large streamed command exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            payload = json.loads(result.stdout)
+            response = payload["response"]
+            check(
+                response["stdout"] == "x" * stdout_len,
+                "large streamed stdout is byte-exact "
+                f"({len(response['stdout'])} of {stdout_len} bytes)",
+            )
+            check(
+                response["stderr"] == "y" * stderr_len,
+                "large streamed stderr is byte-exact "
+                f"({len(response['stderr'])} of {stderr_len} bytes)",
+            )
+            with open(audit_log) as handle:
+                completions = [
+                    json.loads(line) for line in handle
+                    if line.strip()
+                ]
+            completion = [
+                entry for entry in completions
+                if entry.get("event") == "completion"
+                and entry.get("purpose")
+                == "E2E large streamed output check."
+            ]
+            check(
+                len(completion) == 1,
+                "executor audit log has one large-output "
+                f"completion record ({len(completion)})",
+            )
+            completion = completion[0]
+            check(
+                completion["stdout_bytes"] == stdout_len
+                and completion["stderr_bytes"] == stderr_len,
+                "audit completion byte counts match streamed "
+                f"output ({completion['stdout_bytes']}/"
+                f"{completion['stderr_bytes']})",
+            )
+            check(
+                completion["stdout_truncated"] is True
+                and completion["stderr_truncated"] is False,
+                "audit output cap truncates only the stream "
+                "over the cap",
+            )
+            print("ok: large streamed output byte-exact")
+
             # --- revoke, next command refused ---
             status, _, page = browser.request("GET", f"{base}/ui/sessions")
             check(status == 200 and "active" in page, "sessions page loads")
