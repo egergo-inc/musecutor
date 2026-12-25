@@ -348,6 +348,10 @@
   - Server, executor, and client packages each depend on `musecutor-protocol`
   - Server, executor, and client packages also depend directly on `ed25519-dalek` and `ml-dsa`
   - All binaries have real `main` functions; there are no skeleton binaries
+  - Every executable answers `--version` (and `-V`) with `<name> <package version> (<git hash> <commit date>)` (#462): the four clap binaries take `musecutor_protocol::version::VERSION_STRING` as their clap version, and the two keygen binaries print `musecutor_protocol::version::version_line` for a leading `--version`/`-V` argument
+  - The version string is assembled by `crates/protocol/build.rs` at build time from the package version plus the `MUSECUTOR_GIT_HASH` and `MUSECUTOR_GIT_COMMIT_DATE` environment variables; a variable missing or empty at build time reports as `unknown`, and the build script never probes a checkout
+  - Release CI sets `MUSECUTOR_GIT_HASH` to the commit being built and `MUSECUTOR_GIT_COMMIT_DATE` to that commit's committer date (`git log -1 --format=%cI`) for the release build, so release binaries name their exact commit
+  - Protocol version tests verify the version string carries package version, git hash, and commit date in that order
   - Protocol library implements types, JWS, proof of possession, signed file-transfer manifest, channel frames, stream frame types, Noise channel, allowlist, helper protocol, chunking, frame priority, and the writer priority queue
   - Protocol library re-exports pinned `ml-dsa` as `musecutor_protocol::ml_dsa`
   - Protocol JWS and proof-of-possession code signs and verifies with ML-DSA-65

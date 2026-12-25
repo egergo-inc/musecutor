@@ -42,7 +42,7 @@ fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
 /// Per-host executor configuration.
 #[derive(Debug, Parser)]
 #[command(
-    version,
+    version = musecutor_protocol::version::VERSION_STRING,
     about = "Per-host executor: reverse-connects to the coordinator"
 )]
 struct Args {

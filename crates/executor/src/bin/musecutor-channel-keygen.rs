@@ -18,6 +18,13 @@ fn write_new(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Res
 }
 
 fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!(
+            "{}",
+            musecutor_protocol::version::version_line("musecutor-channel-keygen")
+        );
+        return ExitCode::SUCCESS;
+    }
     let Some(dir) = std::env::args().nth(1) else {
         eprintln!("usage: musecutor-channel-keygen <output-dir>");
         return ExitCode::FAILURE;
