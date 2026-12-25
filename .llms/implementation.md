@@ -206,7 +206,8 @@
   - Executor loads policy and issuer public keys from configuration
   - Server stores reported audit entries for the UI
   - Client binary starts a session and polls for approval
-  - Executor audit entries append as JSON lines with fsync
+  - Executor and root-helper audit entries append as JSON lines with fsync to an owner-only regular file: creation mode `0600`, an existing loose file is tightened to `0600` before append, and a symlink or non-regular file at the audit path is refused instead of appended through (#293)
+  - Audit append test verifies a created log is exactly `0600`, an existing `0664` log is tightened to `0600` with prior contents kept, a symlink target is not appended through, and a directory path is refused
   - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_results, pending_streams, client_ip
   - Trusted-proxy config is `MUSECUTOR_TRUSTED_PROXIES`, comma-separated addresses and CIDR ranges; unset or empty trusts none and forwarded headers are ignored
   - Malformed `MUSECUTOR_TRUSTED_PROXIES` fails server startup rather than silently widening or narrowing trust
@@ -347,7 +348,7 @@
   - End-to-end Discord webhook points at the stub, which records the session-request ping, approval status edit, and mint ping
   - End-to-end transport is plain `http://`/`ws://` on localhost, because outer TLS is the deployment layer; the Noise channel still runs end to end
   - End-to-end test verifies wrong master token refusal, login redirect chain, approval page and CSRF approve, session file mode `0600`, `run-command` echo and whoami as the executor user, executor audit purpose recording, UI revocation refusing the next command, and UI denial failing `start-session` and discarding its session file
-  - Root helper in the end-to-end test runs as root, via passwordless sudo when the harness is not root; the harness requests a sudo session, approves it with sudo granted (stub provider issues fresh second-factor claims), runs `run-command --elevate whoami` through the helper, and asserts the helper audit log records the elevated command purpose
+  - Root helper in the end-to-end test runs as root, via passwordless sudo when the harness is not root; the harness requests a sudo session, approves it with sudo granted (stub provider issues fresh second-factor claims), runs `run-command --elevate whoami` through the helper, and asserts the helper audit log records the elevated command purpose, reading the root-owned owner-only log back through sudo when the harness is not root
   - End-to-end harness prints server, executor, and helper log tails on failure and terminates spawned processes either way
 - ML-DSA implementation
   - Chosen crate is RustCrypto `ml-dsa`
@@ -450,7 +451,7 @@
   - TLS hybrid key-exchange support at the terminator is a deployment property to verify outside this repo (#150)
   - Executor identity is `(machine, user)`; each instance runs as the user it executes as, with its own Noise key, state, and audit log; coordinator routes by that identity
   - Root helper is a separate privileged process; supervision of both is external to this repo
-  - Executor audit log is append-only JSON lines with fsync
+  - Executor audit log is append-only owner-only JSON lines with fsync (#293)
   - Decided 2026-12-24: no audit-log retention or pruning in code
   - Code never deletes audit history
   - Audit entries are the accountability record

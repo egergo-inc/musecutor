@@ -199,10 +199,29 @@ pub fn append_audit_completion(
 
 fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorError> {
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    // The audit log records command text and purposes, so it is
+    // owner-only regardless of umask or the mode an existing file
+    // was created with. O_NOFOLLOW refuses a symlink at the audit
+    // path instead of appending through it; O_NONBLOCK keeps a
+    // FIFO at the path from blocking the open before the
+    // regular-file check below refuses it.
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
+        .map_err(|_| ExecutorError::Unauthorized)?;
+    if !file
+        .metadata()
+        .map_err(|_| ExecutorError::Unauthorized)?
+        .is_file()
+    {
+        return Err(ExecutorError::Unauthorized);
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|_| ExecutorError::Unauthorized)?;
     writeln!(file, "{line}").map_err(|_| ExecutorError::Unauthorized)?;
     file.sync_all().map_err(|_| ExecutorError::Unauthorized)
@@ -1338,6 +1357,67 @@ mod execute_tests {
                 other => panic!("grandchild {grandchild} survived timeout kill: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn audit_append_is_owner_only_and_refuses_symlink() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = std::env::temp_dir().join(format!("musecutor-audit-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = AuditEntry {
+            jti: "jti-1".to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo: false,
+            purpose: "Check audit permissions.".to_owned(),
+            command: "true".to_owned(),
+            at: 1_800_000_000,
+        };
+
+        // A newly created audit log is exactly 0600.
+        let created = dir.join("created.jsonl");
+        append_audit(&created, &entry).unwrap();
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // An existing loose audit log is tightened before append.
+        let loose = dir.join("loose.jsonl");
+        std::fs::write(&loose, "existing\n").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o664)).unwrap();
+        append_audit(&loose, &entry).unwrap();
+        assert_eq!(
+            std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            std::fs::read_to_string(&loose)
+                .unwrap()
+                .starts_with("existing\n")
+        );
+
+        // A symlink at the audit path is refused and its target is
+        // not appended through.
+        let target = dir.join("target.jsonl");
+        std::fs::write(&target, "target\n").unwrap();
+        let link = dir.join("link.jsonl");
+        symlink(&target, &link).unwrap();
+        assert_eq!(
+            append_audit(&link, &entry).unwrap_err(),
+            ExecutorError::Unauthorized
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target\n");
+
+        // A directory at the audit path is refused as non-regular.
+        assert_eq!(
+            append_audit(&dir, &entry).unwrap_err(),
+            ExecutorError::Unauthorized
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
