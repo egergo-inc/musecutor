@@ -94,6 +94,7 @@
   - Sudo TTL above 30 minutes is rejected, not clamped
   - Tampering with any request field invalidates the proof
   - Create and poll proof nonces are replay-checked against SQLite
+  - Seen-nonce rows are pruned past the proof freshness window on every recording path, so nonce storage cannot grow without bound under approved-session use (#397)
   - Registry insertion and request approval flip are one transaction
   - Revoked sessions return no token on poll
   - Registry tests verify narrowed sudo and TTL land in both the record and the claims

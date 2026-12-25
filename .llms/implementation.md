@@ -583,6 +583,8 @@
   - Root helper owns its memory-only nonce replay store and authoritative audit log
   - Executor nonce replay store is memory-only across reconnects and lost on executor restart; accepted risk in `security.md` (#203)
   - Server command nonce replay store is SQLite-backed
+  - Both server nonce recording paths (session-request and command/transfer proxy) prune `seen_nonces` rows older than the proof freshness window before inserting, indexed by migration v7 on `seen_at`, so the table stays bounded by the window instead of growing per executed command (#397); a prune failure on the proxy path fails closed and refuses the proof
+  - Tests verify proxy-path replay refusal inside the window, independence across `jti`, and pruning past the window leaving only the fresh row
   - No sudo binary and no stored password; approval with fresh second factor is the authentication
   - `sudo: true` is a capability; elevation is per command, flagged in the proof of possession, and the flag controls helper use
   - Unflagged commands run as the executor process user; `claims.user` must equal it or the command is refused before spawn, with no uid/gid switching
