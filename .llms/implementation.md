@@ -51,6 +51,7 @@
   - `library_authorize_url` builds an authorize URL through `openidconnect` 4.1.0 over ureq
   - Login route does not call `library_authorize_url`
   - OIDC token exchange and JWKS verification use `openidconnect` 4.1.0 over ureq in the callback route
+  - Principal `amr` comes from the standard ID-token claim through the crate's core-claims accessor, not additional claims; `groups` is the only additional claim consumed
   - Approved-session registry table is `approved_sessions`
   - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo
   - Approval link base is `MUSECUTOR_APPROVAL_BASE` configuration
@@ -245,8 +246,9 @@
   - Client subcommands keep their shapes: `start-session <machine> <user> [--sudo] [--ttl SECS] --session-file <path> <purpose...>` and `run-command <session.json> <purpose...> -- <argv...>`
   - Client config tests verify both subcommand shapes including argv flags after `--`, missing session-file/purpose rejection, bearer-on-command-line rejection without echo, and help hiding the bearer flag
   - Root helper configuration is one clap derive struct in `crates/executor/src/bin/musecutor-root-helper.rs`; CLI flag overrides environment variable overrides default (#230)
-  - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`
+  - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_HELPER_SOCKET_GROUP`
   - Root helper audit log defaults to `musecutor-audit.jsonl` and socket to `/run/musecutor/helper.sock`; empty sudo allowlist still refuses startup
+  - Helper socket mode is set explicitly after bind: `0660` chgrp'd to `MUSECUTOR_HELPER_SOCKET_GROUP` when configured (the unprivileged executor needs group write to connect to a root-owned socket), else owner-only `0600`; unknown group refuses startup
   - Root helper configuration carries no secret values: issuer keys are public and only paths are configured, so no helper field is env-only or `hide_env_values`
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
@@ -326,7 +328,7 @@
   - End-to-end Discord webhook points at the stub, which records the session-request ping, approval status edit, and mint ping
   - End-to-end transport is plain `http://`/`ws://` on localhost, because outer TLS is the deployment layer; the Noise channel still runs end to end
   - End-to-end test verifies wrong master token refusal, login redirect chain, approval page and CSRF approve, session file mode `0600`, `run-command` echo and whoami as the executor user, executor audit purpose recording, UI revocation refusing the next command, and UI denial failing `start-session` and discarding its session file
-  - Root helper in the end-to-end test runs as the current user and binds its socket; elevated execution is not exercised because the client has no elevate flag yet
+  - Root helper in the end-to-end test runs as root, via passwordless sudo when the harness is not root; the harness requests a sudo session, approves it with sudo granted (stub provider issues fresh second-factor claims), runs `run-command --elevate whoami` through the helper, and asserts the helper audit log records the elevated command purpose
   - End-to-end harness prints server, executor, and helper log tails on failure and terminates spawned processes either way
 - ML-DSA implementation
   - Chosen crate is RustCrypto `ml-dsa`

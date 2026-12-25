@@ -145,8 +145,6 @@ impl PendingAuths {
 pub struct ProviderClaims {
     /// Group memberships.
     pub groups: Option<Vec<String>>,
-    /// Authentication methods references.
-    pub amr: Option<Vec<String>>,
 }
 
 impl openidconnect::AdditionalClaims for ProviderClaims {}
@@ -246,12 +244,13 @@ pub fn exchange_code(
             .into_iter()
             .collect(),
         auth_time: claims.auth_time().map_or(0, |time| time.timestamp()),
-        amr: additional
-            .amr
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
+        // `amr` is a standard ID-token claim, so the
+        // openidconnect crate captures it in the core claims,
+        // not in additional claims.
+        amr: claims
+            .auth_method_refs()
+            .as_ref()
+            .map_or_default(|refs| refs.iter().map(|r| (**r).clone()).collect()),
     })
 }
 
