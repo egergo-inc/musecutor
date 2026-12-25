@@ -22,7 +22,6 @@
   - #412 production key generation, only on explicit go-ahead
   - #413 commit issuer public keys with SHA-384 fingerprints
   - #414 pin coordinator Noise backup keypair on every executor
-  - #415 state deployment runtime requirements in the repo; deployment itself is external
   - #416 test revocation live before a second host; first-host rollout itself is external
   - #353 e2e: file upload and download byte-exact through real binaries
   - #417 security review: master-token leak

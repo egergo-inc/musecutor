@@ -28,4 +28,6 @@ Design and implementation truth lives in `.llms/` (unordered
 dashed lists, updated with every change). This repo is
 deployment-agnostic: it contains no deployment files or
 processes and assumes no reverse proxy, container runtime, or
-process supervisor. Deployment is handled outside the repo.
+process supervisor. Deployment is handled outside the repo;
+`.llms/runtime.md` states the runtime requirements a
+deployment must satisfy.

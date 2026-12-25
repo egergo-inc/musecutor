@@ -22,6 +22,7 @@
   - `flows.md` describes session request, approval, polling, command execution, revocation, and expiry flows
   - `security.md` describes compromise levels, invariants, and rejected alternatives
   - `implementation.md` describes language, crates, client integration, and open implementation details
+  - `runtime.md` describes what a deployment must provide: binaries, configuration, network, storage, and restart behaviour
   - `plan.md` is the ordered remaining-work plan, every line issue-linked
 - Worker coordination
   - Parallel workers claim a task before starting it; unclaimed "next task" selection duplicated work (#307 vs #308)
