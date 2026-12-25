@@ -55,6 +55,7 @@
   - Approved-session registry table is `approved_sessions`
   - Discord webhook URL is `MUSECUTOR_DISCORD_WEBHOOK_URL` configuration, never in the repo
   - Approval link base is `MUSECUTOR_APPROVAL_BASE` configuration
+  - Coordinator configured URLs (`MUSECUTOR_DISCORD_WEBHOOK_URL`, `MUSECUTOR_APPROVAL_BASE`, `MUSECUTOR_OIDC_ISSUER`, `MUSECUTOR_OIDC_REDIRECT_URI`) are validated at parse time by `parse_https_url`: `https://` required, plaintext `http://` only to loopback (`localhost` or a loopback IP literal, resolution not consulted); userinfo, fragment, missing host, and malformed authority or port are refused, and the refusal never echoes the value (#394)
   - Webhook delivery uses `ureq` 3.6.0 with JSON
   - Command-proxy verification core is `musecutor_server::proxy`
   - Executor channel is implemented over `GET /v1/channel`
