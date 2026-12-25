@@ -128,6 +128,7 @@
   - Channel keygen writes private key 0600 and prints public hex for pinning
   - Channel endpoint runs Noise XK, checks allowlist, registers connection
   - Noise frames cap plaintext at 32 KiB
+  - The largest legitimate wire frame is `MAX_WIRE_FRAME_BYTES` (32 KiB plaintext plus the 16-byte ChaChaPoly tag); the coordinator channel upgrade and the executor dial-out both cap WebSocket message and frame size at it instead of the 64 MiB/16 MiB library defaults, and a protocol test verifies a maximum plaintext frame encrypts to exactly the cap (#344)
   - Executor reconnect backoff doubles from 1s to a 60s cap, reset on connect
   - Executor logs one line when the channel connects (after the welcome frame, naming machine and user), one when a connection ends cleanly, and the error when a connection fails, so current channel state is readable from its log (#291)
   - Executor sends a WebSocket keepalive ping every 30 seconds while connected (first ping 30 seconds after connect, missed ticks delay instead of bursting), queued control-class through the priority writer; the server channel pump answers each ping with a pong carrying the same payload, so an idle channel is not cut by reverse-proxy idle timeouts (#268)

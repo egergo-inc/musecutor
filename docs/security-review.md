@@ -98,6 +98,12 @@ landed; re-review before first production use and after #68/#58.
   - Verified: Noise XK with pinned static keys both ways,
     allowlist by `(machine, user)`, reverse-connect only,
     channel is identity only and every command re-verifies.
+  - Fixed in #344: both channel ends accepted the WebSocket
+    library defaults (64 MiB message, 16 MiB frame) although
+    no legitimate Noise wire frame exceeds 32 KiB plus the
+    AEAD tag; message and frame size are now capped at that
+    bound on the coordinator upgrade and the executor
+    dial-out.
 - Runtime environment: process hardening, seed file permissions,
   backup encryption, Discord webhook secrecy, log contents (no tokens).
   - Repo states requirements only; deployment is external.
