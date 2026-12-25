@@ -23,8 +23,13 @@
 //! session token's metadata, the manifest is dual-signed
 //! with the session key, and success prints non-secret JSON
 //! metadata only (transfer ID, size and hash, or the landed
-//! destination). Each run starts a fresh transfer ID;
-//! resuming a retained transfer by ID is a later slice.
+//! destination). Omitting `upload --transfer-id` starts a
+//! fresh transfer; supplying the transfer ID a failed run
+//! printed resumes that upload from a new process,
+//! re-preparing the same manifest under the same ID so the
+//! executor's retained offset is honoured and only the
+//! unacknowledged tail is sent. `download` starts a fresh
+//! transfer ID each run.
 //!
 //! Configuration is one clap derive struct: `--base-url` or
 //! `MUSECUTOR_BASE_URL` names the coordinator, and the bearer
@@ -146,7 +151,12 @@ enum Command {
     /// The destination path is absolute on the executor and
     /// its parent must already exist. An existing destination
     /// is refused unless `--overwrite` is given. Success
-    /// prints the transfer ID, size, and SHA-384 as JSON.
+    /// prints the transfer ID, path, size, and SHA-384 as
+    /// JSON; a transfer failure names the transfer ID, and
+    /// supplying that ID with `--transfer-id` in a new
+    /// invocation, with the same session, purpose, source,
+    /// destination, mode, and overwrite, resumes the upload
+    /// from the executor's retained offset.
     Upload {
         /// Replace an existing destination file.
         #[arg(long)]
@@ -155,6 +165,12 @@ enum Command {
         /// most `777`; without it the executor umask decides.
         #[arg(long, value_name = "OCTAL", value_parser = parse_octal_mode)]
         mode: Option<u32>,
+        /// Existing transfer ID to resume, as printed by the
+        /// failed run; without it a fresh transfer ID is
+        /// generated. A malformed ID is refused before any
+        /// transfer starts.
+        #[arg(long = "transfer-id", value_name = "ID")]
+        transfer_id: Option<String>,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -435,6 +451,7 @@ fn upload_file(
     paths: &[String],
     overwrite: bool,
     mode: Option<u32>,
+    transfer_id: Option<&str>,
 ) -> ExitCode {
     let (session, token, metadata, transport) = match transfer_setup(base_url, session_file_path) {
         Ok(setup) => setup,
@@ -451,9 +468,16 @@ fn upload_file(
             source: std::path::Path::new(&paths[0]),
             mode,
             overwrite,
-            // Fresh transfer ID per run; resuming a retained
-            // upload by ID is not silently half-wired here.
-            transfer_id: None,
+            // A supplied transfer ID re-prepares the same
+            // manifest under that ID (a malformed ID is
+            // refused by preparation before anything is
+            // sent), the start acknowledgement then names
+            // the executor's retained offset, and the
+            // transport sends only the tail from there;
+            // that is what makes resume work from a new
+            // process with nothing but the printed ID.
+            // Omitting it generates a fresh transfer ID.
+            transfer_id,
             purpose: &purpose,
         },
     ) {
@@ -596,6 +620,7 @@ fn main() -> ExitCode {
         Command::Upload {
             overwrite,
             mode,
+            transfer_id,
             session_file,
             purpose,
             paths,
@@ -606,6 +631,7 @@ fn main() -> ExitCode {
             &paths,
             overwrite,
             mode,
+            transfer_id.as_deref(),
         ),
         Command::Download {
             overwrite,
@@ -991,6 +1017,8 @@ mod tests {
             "--overwrite",
             "--mode",
             "640",
+            "--transfer-id",
+            "BwcHBwcHBwcHBwcHBwcHBw",
             "session.json",
             "upload",
             "the",
@@ -1003,6 +1031,7 @@ mod tests {
         let Command::Upload {
             overwrite,
             mode,
+            transfer_id,
             session_file,
             purpose,
             paths,
@@ -1012,6 +1041,10 @@ mod tests {
         };
         assert!(overwrite);
         assert_eq!(mode, Some(0o640));
+        // The supplied ID is carried through exactly as
+        // printed by the failed run; preparation validates
+        // its shape before sending.
+        assert_eq!(transfer_id.as_deref(), Some("BwcHBwcHBwcHBwcHBwcHBw"));
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["upload", "the", "report"]);
         assert_eq!(paths, ["/tmp/report.bin", "/home/carol/report.bin"]);
@@ -1070,6 +1103,36 @@ mod tests {
         ] {
             assert!(parse_args_from(argv).is_err());
         }
+    }
+
+    #[test]
+    fn parses_upload_without_transfer_id() {
+        // Omitted ID: a fresh transfer, refuse-overwrite
+        // and executor-umask defaults.
+        let args = parse_args_from([
+            "musecutor-client",
+            "upload",
+            "session.json",
+            "upload",
+            "the",
+            "report",
+            "--",
+            "/tmp/report.bin",
+            "/home/carol/report.bin",
+        ])
+        .expect("upload without transfer ID parses");
+        let Command::Upload {
+            overwrite,
+            mode,
+            transfer_id,
+            ..
+        } = args.command
+        else {
+            panic!("expected upload");
+        };
+        assert!(!overwrite);
+        assert_eq!(mode, None);
+        assert_eq!(transfer_id, None);
     }
 
     #[test]
