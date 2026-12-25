@@ -259,6 +259,8 @@
   - Client binary starts a session and polls for approval
   - Executor and root-helper audit entries append as JSON lines with fsync to an owner-only regular file: creation mode `0600`, an existing loose file is tightened to `0600` before append, and a symlink or non-regular file at the audit path is refused instead of appended through (#293)
   - Audit append test verifies a created log is exactly `0600`, an existing `0664` log is tightened to `0600` with prior contents kept, a symlink target is not appended through, and a directory path is refused
+  - Coordinator database file is owner-only: `Store::open` creates it mode `0600`, tightens an existing loose regular file to `0600` before SQLite opens it, and refuses a symlink or non-regular file at the database path instead of opening through it; the SQLite journal sidecar inherits the database file's permissions (#388)
+  - Database-file test verifies a created database is exactly `0600`, an existing `0644` database is tightened to `0600` and reopens with its migrated schema, a symlink target is untouched, and a directory path is refused
   - Server modules live in separate files: http, ui, notify, proxy, oidc, channel_registry, pending_streams, pending_transfers, client_ip
   - Trusted-proxy config is `MUSECUTOR_TRUSTED_PROXIES`, comma-separated addresses and CIDR ranges; unset or empty trusts none and forwarded headers are ignored
   - Malformed `MUSECUTOR_TRUSTED_PROXIES` fails server startup rather than silently widening or narrowing trust

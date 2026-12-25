@@ -444,6 +444,39 @@ fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// The database holds session requests, the approved-session
+/// registry, seen nonces, and coordinator audit entries, so the
+/// file is owner-only regardless of umask or the mode an existing
+/// file was created with: created mode `0600`, an existing loose
+/// regular file tightened to `0600` before SQLite opens it, and a
+/// symlink or non-regular file at the path refused instead of
+/// opened through. `O_NOFOLLOW` refuses the symlink at open time;
+/// `O_NONBLOCK` keeps a FIFO at the path from blocking the open
+/// before the regular-file check refuses it. SQLite creates its
+/// journal sidecar with the database file's permissions, so the
+/// sidecar inherits owner-only. The in-memory path SQLite treats
+/// specially is left alone.
+fn ensure_owner_only_db_file(path: &Path) -> Result<(), ServerError> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    if path.as_os_str() == ":memory:" {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| ServerError::Store)?;
+    if !file.metadata().map_err(|_| ServerError::Store)?.is_file() {
+        return Err(ServerError::Store);
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| ServerError::Store)
+}
+
 impl Store {
     /// Open or create the store at `path`.
     ///
@@ -452,6 +485,7 @@ impl Store {
     /// Returns [`ServerError::Store`] if the database cannot be opened
     /// or migrated.
     pub fn open(path: &Path) -> Result<Self, ServerError> {
+        ensure_owner_only_db_file(path)?;
         let conn = Connection::open(path).map_err(|_| ServerError::Store)?;
         Self::init(conn)
     }
@@ -1278,6 +1312,41 @@ pub(crate) mod tests {
         // The stored value is the SHA-384 hash, never the token itself.
         let expected: [u8; 48] = Sha384::digest(TOKEN.as_bytes()).into();
         assert_eq!(config.master_token_sha384, expected);
+    }
+
+    #[test]
+    fn database_file_is_owner_only_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-server-db-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        // A created database is exactly 0600.
+        let path = dir.join("created.sqlite3");
+        drop(Store::open(&path).unwrap());
+        assert_eq!(mode(&path), 0o600);
+
+        // An existing loose database is tightened, contents kept:
+        // reopening sees the schema the first open migrated.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(Store::open(&path).unwrap());
+        assert_eq!(mode(&path), 0o600);
+
+        // A symlink at the path is refused, target untouched.
+        let target = dir.join("target.sqlite3");
+        std::fs::write(&target, b"not a database").unwrap();
+        let link = dir.join("link.sqlite3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Store::open(&link).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"not a database");
+
+        // A directory at the path is refused.
+        assert!(Store::open(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
