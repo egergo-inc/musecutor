@@ -119,25 +119,80 @@ fn forward_or_reject(
     }
 }
 
-/// Run one unflagged command, converting verification and
-/// policy rejection into a prompt rejection result instead of
-/// an `Err` the channel loop would drop, hanging the
-/// coordinator waiter until its timeout.
-fn handle_or_reject(
+/// How one dispatched command finished: a captured result
+/// (elevated helper path and every rejection) or a streamed
+/// final whose chunks already went out as `Stream` frames.
+enum Outcome {
+    /// Whole-output result frame payload.
+    Captured(CommandResponse, AuditReport),
+    /// Streamed command end; chunks preceded it.
+    Streamed(musecutor_protocol::stream::StreamFinal, AuditReport),
+}
+
+/// Bounded chunk queue between one streaming command and its
+/// frame forwarder; a full queue backpressures the command's
+/// pipes, never drops output (#68).
+const CHUNK_QUEUE_CAPACITY: usize = 16;
+
+/// Bounded stream-frame queue between command tasks and the
+/// channel loop. It lives across connections, so output
+/// produced while the channel is down backpressures instead
+/// of being dropped, and drains on reconnect; resume from
+/// stream acknowledgements remains (#68/#181).
+const STREAM_QUEUE_CAPACITY: usize = 16;
+
+/// Run one unflagged command through the verified streaming
+/// handler (#68/#223): chunks are forwarded as `Stream`
+/// frames tagged with `command_id`, in order, and the final
+/// frame is queued only after every chunk. Verification and
+/// policy rejection become a prompt captured rejection
+/// result, never an `Err` the channel loop would drop,
+/// hanging the coordinator waiter until its timeout.
+#[allow(clippy::too_many_arguments)]
+async fn handle_streaming_or_reject(
     policy: &crate::Policy,
     issuer: &musecutor_protocol::jws::IssuerVerifyingKey,
     audit_log: &std::path::Path,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
-    nonces: &mut musecutor_protocol::pop::MemoryNonceStore,
-) -> (CommandResponse, AuditReport) {
-    match crate::handle_command(policy, issuer, audit_log, request, now, nonces) {
-        Ok(done) => done,
+    nonces: &std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>,
+    command_id: &str,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> Outcome {
+    let (chunk_tx, mut chunk_rx) =
+        tokio::sync::mpsc::channel::<musecutor_protocol::stream::StreamChunk>(CHUNK_QUEUE_CAPACITY);
+    let forward_id = command_id.to_owned();
+    let forward_tx = stream_tx.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(chunk) = chunk_rx.recv().await {
+            let frame = ChannelFrame::Stream {
+                command_id: forward_id.clone(),
+                chunk,
+            };
+            if forward_tx.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    let handled = crate::handle_command_streaming(
+        policy, issuer, audit_log, request, now, nonces, chunk_tx, cancel,
+    )
+    .await;
+    // The chunk sender is gone once the handler returns, so
+    // the forwarder drains what remains and ends; awaiting it
+    // keeps every chunk ahead of the final frame.
+    let _ = forwarder.await;
+    match handled {
+        Ok((stream_final, audit)) => Outcome::Streamed(stream_final, audit),
         Err(crate::ExecutorError::Unauthorized) => {
-            rejection_result(policy, request, now, false, UNAUTHORIZED_STDERR)
+            let (response, audit) =
+                rejection_result(policy, request, now, false, UNAUTHORIZED_STDERR);
+            Outcome::Captured(response, audit)
         }
         Err(crate::ExecutorError::Policy) => {
-            rejection_result(policy, request, now, false, POLICY_STDERR)
+            let (response, audit) = rejection_result(policy, request, now, false, POLICY_STDERR);
+            Outcome::Captured(response, audit)
         }
     }
 }
@@ -169,10 +224,14 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 16;
 const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One finished command: identifier plus handler outcome.
-type CommandOutcome = (
-    String,
-    Result<(CommandResponse, AuditReport), crate::ExecutorError>,
-);
+type CommandOutcome = (String, Outcome);
+
+/// Live streaming commands by `command_id`, for `Cancel`
+/// frames. Lives across connections: a cancel arriving on a
+/// reconnected channel still reaches a command started
+/// before the drop.
+type CancelRegistry =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>>;
 
 /// What the channel loop hands the priority writer task: the
 /// writer is the only task that writes to the socket sink once
@@ -219,9 +278,14 @@ pub async fn run(config: DialOutConfig) {
     // replay, and a command finishing while disconnected still
     // buffers its result for the next connection.
     let mut buffer = crate::result_buffer::ResultBuffer::default();
-    let nonces = Arc::new(std::sync::Mutex::new(
-        musecutor_protocol::pop::MemoryNonceStore::default(),
-    ));
+    let nonces: Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>> =
+        Arc::new(std::sync::Mutex::new(
+            Box::new(musecutor_protocol::pop::MemoryNonceStore::default())
+                as Box<dyn musecutor_protocol::pop::NonceStore + Send>,
+        ));
+    let cancels: CancelRegistry = Arc::new(std::sync::Mutex::default());
+    let (stream_tx, mut stream_rx) =
+        tokio::sync::mpsc::channel::<ChannelFrame>(STREAM_QUEUE_CAPACITY);
     let command_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COMMANDS));
     let (outcome_tx, mut outcome_rx) =
         tokio::sync::mpsc::channel::<CommandOutcome>(OUTCOME_QUEUE_CAPACITY);
@@ -230,7 +294,10 @@ pub async fn run(config: DialOutConfig) {
             &config,
             &mut buffer,
             &nonces,
+            &cancels,
             &command_slots,
+            &stream_tx,
+            &mut stream_rx,
             &outcome_tx,
             &mut outcome_rx,
         )
@@ -320,7 +387,7 @@ fn spawn_command<F>(
     work: F,
 ) -> bool
 where
-    F: FnOnce() -> Result<(CommandResponse, AuditReport), crate::ExecutorError> + Send + 'static,
+    F: FnOnce() -> Outcome + Send + 'static,
 {
     let Ok(permit) = Arc::clone(command_slots).try_acquire_owned() else {
         return false;
@@ -336,39 +403,102 @@ where
     true
 }
 
+/// Spawn one unflagged command as its own tokio task running
+/// the streaming handler (#223/#68). Returns `false` without
+/// spawning when every concurrency slot is taken. The cancel
+/// sender is registered before spawning and removed when the
+/// command finishes, whatever the outcome.
+#[allow(clippy::too_many_arguments)]
+fn spawn_streaming(
+    command_slots: &Arc<tokio::sync::Semaphore>,
+    cancels: &CancelRegistry,
+    outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    command_id: String,
+    policy: Arc<crate::Policy>,
+    issuer: Arc<musecutor_protocol::jws::IssuerVerifyingKey>,
+    audit_log: Arc<std::path::PathBuf>,
+    request: musecutor_protocol::channel::CommandRequest,
+    now: i64,
+    nonces: Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>>,
+) -> bool {
+    let Ok(permit) = Arc::clone(command_slots).try_acquire_owned() else {
+        return false;
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    cancels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(command_id.clone(), cancel_tx);
+    let cancels = Arc::clone(cancels);
+    let outcome_tx = outcome_tx.clone();
+    let stream_tx = stream_tx.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let outcome = handle_streaming_or_reject(
+            &policy,
+            &issuer,
+            &audit_log,
+            &request,
+            now,
+            &nonces,
+            &command_id,
+            &stream_tx,
+            cancel_rx,
+        )
+        .await;
+        cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&command_id);
+        // Bounded send is the backpressure: a full outcome
+        // queue parks this finished task, never the loop.
+        let _ = outcome_tx.send((command_id, outcome)).await;
+    });
+    true
+}
+
 /// Record one finished command in the result buffer, bounding
 /// oversized output first, and return the `Result` frame to send
-/// now (`None` when the command was rejected; nothing is
-/// buffered or sent, as before).
+/// now. Captured results are buffered for unacked resend;
+/// streamed finals are sent directly.
 fn apply_outcome(
     buffer: &mut crate::result_buffer::ResultBuffer,
     command_id: String,
-    handled: Result<(CommandResponse, AuditReport), crate::ExecutorError>,
-) -> Option<ChannelFrame> {
-    if let Ok((response, audit)) = handled {
-        // Bound before buffering: the buffer must never hold
-        // a result the channel cannot carry, or every
-        // reconnect resend fails the same way and tears the
-        // channel down.
-        let (result, bounded) = bounded_result(
-            &command_id,
-            crate::result_buffer::BufferedResult { response, audit },
-        );
-        if bounded {
-            eprintln!(
-                "oversized result for command {command_id} exceeded \
-                     channel frame cap; output dropped, bounded result sent"
+    outcome: Outcome,
+) -> ChannelFrame {
+    match outcome {
+        Outcome::Captured(response, audit) => {
+            // Bound before buffering: the buffer must never hold
+            // a result the channel cannot carry, or every
+            // reconnect resend fails the same way and tears the
+            // channel down.
+            let (result, bounded) = bounded_result(
+                &command_id,
+                crate::result_buffer::BufferedResult { response, audit },
             );
+            if bounded {
+                eprintln!(
+                    "oversized result for command {command_id} exceeded \
+                         channel frame cap; output dropped, bounded result sent"
+                );
+            }
+            buffer.store(&command_id, result.clone());
+            ChannelFrame::Result {
+                command_id,
+                response: result.response,
+                audit: result.audit,
+            }
         }
-        buffer.store(&command_id, result.clone());
-        Some(ChannelFrame::Result {
+        // Streamed finals are not buffered yet: unacked-final
+        // resend and resume from stream acknowledgements are
+        // the #68/#181 remainder. Chunks already queued ahead
+        // of this frame on the stream queue.
+        Outcome::Streamed(stream_final, audit) => ChannelFrame::StreamFinal {
             command_id,
-            response: result.response,
-            audit: result.audit,
-        })
-    } else {
-        eprintln!("dispatched command rejected");
-        None
+            stream_final,
+            audit,
+        },
     }
 }
 
@@ -376,8 +506,11 @@ fn apply_outcome(
 async fn connect_once(
     config: &DialOutConfig,
     buffer: &mut crate::result_buffer::ResultBuffer,
-    nonces: &Arc<std::sync::Mutex<musecutor_protocol::pop::MemoryNonceStore>>,
+    nonces: &Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>>,
+    cancels: &CancelRegistry,
     command_slots: &Arc<tokio::sync::Semaphore>,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
 ) -> Result<(), String> {
@@ -484,7 +617,10 @@ async fn connect_once(
         config,
         buffer,
         nonces,
+        cancels,
         command_slots,
+        stream_tx,
+        stream_rx,
         outcome_tx,
         outcome_rx,
         &outbound_tx,
@@ -605,8 +741,11 @@ async fn queue_outbound(
 async fn channel_loop(
     config: &DialOutConfig,
     buffer: &mut crate::result_buffer::ResultBuffer,
-    nonces: &Arc<std::sync::Mutex<musecutor_protocol::pop::MemoryNonceStore>>,
+    nonces: &Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>>,
+    cancels: &CancelRegistry,
     command_slots: &Arc<tokio::sync::Semaphore>,
+    stream_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
     outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
@@ -648,60 +787,77 @@ async fn channel_loop(
                         let issuer = Arc::clone(&config.issuer);
                         let audit_log = Arc::clone(&config.audit_log);
                         let helper_socket = config.helper_socket.clone();
-                        let nonces = Arc::clone(nonces);
                         // Kept for the concurrency refusal below:
-                        // spawn_command consumes the request in
-                        // its closure even when it refuses.
+                        // spawning consumes the request even when
+                        // it refuses.
                         let refused = request.clone();
                         let refused_id = command_id.clone();
-                        let accepted = spawn_command(
-                            command_slots,
-                            outcome_tx,
-                            command_id,
-                            move || {
-                                if needs_helper(&request) {
-                                    Ok(forward_or_reject(
+                        let accepted = if needs_helper(&request) {
+                            spawn_command(
+                                command_slots,
+                                outcome_tx,
+                                command_id,
+                                move || {
+                                    let (response, audit) = forward_or_reject(
                                         &policy,
                                         helper_socket.as_deref(),
                                         &request,
                                         now,
-                                    ))
-                                } else {
-                                    let mut nonces = nonces
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    Ok(handle_or_reject(
-                                        &policy,
-                                        &issuer,
-                                        &audit_log,
-                                        &request,
-                                        now,
-                                        &mut nonces,
-                                    ))
-                                }
-                            },
-                        );
+                                    );
+                                    Outcome::Captured(response, audit)
+                                },
+                            )
+                        } else {
+                            spawn_streaming(
+                                command_slots,
+                                cancels,
+                                outcome_tx,
+                                stream_tx,
+                                command_id,
+                                policy,
+                                issuer,
+                                audit_log,
+                                *request,
+                                now,
+                                Arc::clone(nonces),
+                            )
+                        };
                         if !accepted {
                             eprintln!(
                                 "dispatched command refused: \
                                  concurrency limit reached"
                             );
-                            let rejection = rejection_result(
+                            let (response, audit) = rejection_result(
                                 &config.policy,
                                 &refused,
                                 now,
                                 refused.proof.payload.elevate,
                                 CONCURRENCY_STDERR,
                             );
-                            if let Some(frame) =
-                                apply_outcome(buffer, refused_id, Ok(rejection))
-                            {
-                                queue_outbound(
-                                    outbound_tx,
-                                    Outbound::Frame(Box::new(frame)),
-                                )
+                            let frame = apply_outcome(
+                                buffer,
+                                refused_id,
+                                Outcome::Captured(response, audit),
+                            );
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
                                 .await?;
-                            }
+                        }
+                    }
+                    ChannelFrame::Cancel { command_id } => {
+                        // Highest-priority control: signal the
+                        // streaming command's process group to
+                        // die; it answers with a cancelled
+                        // final. Unknown or already-finished
+                        // commands, and elevated helper
+                        // commands, have no entry and are
+                        // ignored.
+                        let sender = cancels
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&command_id)
+                            .cloned();
+                        if let Some(sender) = sender {
+                            let _ = sender.send(true);
                         }
                     }
                     ChannelFrame::Ack { command_id } => {
@@ -712,13 +868,18 @@ async fn channel_loop(
                     None => return Err("connection closed".to_owned()),
                 }
             }
+            stream_frame = stream_rx.recv() => {
+                let Some(frame) = stream_frame else {
+                    return Err("stream queue closed".to_owned());
+                };
+                queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+            }
             outcome = outcome_rx.recv() => {
                 let Some((command_id, handled)) = outcome else {
                     return Err("outcome queue closed".to_owned());
                 };
-                if let Some(frame) = apply_outcome(buffer, command_id, handled) {
-                    queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
-                }
+                let frame = apply_outcome(buffer, command_id, handled);
+                queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
             }
         }
     }
@@ -873,9 +1034,9 @@ mod tests {
 
     use super::{
         CONCURRENCY_STDERR, CommandOutcome, NO_HELPER_STDERR, OVERSIZED_RESULT_STDERR, Outbound,
-        POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, bounded_result, drain_outbound,
-        forward_or_reject, handle_or_reject, needs_helper, rejection_result, result_frame_len,
-        root_cert_store, spawn_command,
+        Outcome, POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, bounded_result, drain_outbound,
+        forward_or_reject, handle_streaming_or_reject, needs_helper, rejection_result,
+        result_frame_len, root_cert_store, spawn_command,
     };
     use crate::result_buffer::BufferedResult;
 
@@ -1032,8 +1193,11 @@ mod tests {
             assert_eq!(audit.command, "systemctl restart svc");
             assert_eq!(audit.at, 42);
             let mut buffer = crate::result_buffer::ResultBuffer::default();
-            let frame = apply_outcome(&mut buffer, "c1".to_owned(), Ok((response, audit)))
-                .expect("rejection produces a result frame");
+            let frame = apply_outcome(
+                &mut buffer,
+                "c1".to_owned(),
+                Outcome::Captured(response, audit),
+            );
             assert!(matches!(
                 frame,
                 musecutor_protocol::channel::ChannelFrame::Result { .. }
@@ -1080,8 +1244,8 @@ mod tests {
         assert!(audit.sudo);
     }
 
-    #[test]
-    fn verification_and_policy_rejection_return_rejection_results() {
+    #[tokio::test]
+    async fn verification_and_policy_rejection_return_rejection_results() {
         // An unverifiable token and a policy refusal both
         // complete promptly with a rejection result naming
         // the class, never an Err the channel loop drops.
@@ -1098,9 +1262,21 @@ mod tests {
         let audit_log = std::path::Path::new("/nonexistent/musecutor-audit.jsonl");
         let mut request = elevated_request();
         request.proof.payload.elevate = false;
-        let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
-        let (response, audit) =
-            handle_or_reject(&policy, &issuer, audit_log, &request, 42, &mut nonces);
+        let nonces: std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>> =
+            std::sync::Mutex::new(
+                Box::new(musecutor_protocol::pop::MemoryNonceStore::default())
+                    as Box<dyn musecutor_protocol::pop::NonceStore + Send>,
+            );
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let Outcome::Captured(response, audit) = handle_streaming_or_reject(
+            &policy, &issuer, audit_log, &request, 42, &nonces, "c1", &stream_tx, cancel_rx,
+        )
+        .await
+        else {
+            panic!("rejection is a captured result, not a streamed final");
+        };
+        assert!(stream_rx.try_recv().is_err(), "no chunk for a rejection");
         assert_eq!(response.exit_code, None);
         assert_eq!(response.stdout, "");
         assert_eq!(response.stderr, UNAUTHORIZED_STDERR);
@@ -1110,8 +1286,11 @@ mod tests {
         assert_eq!(response.stderr, POLICY_STDERR);
         assert!(!audit.sudo);
         let mut buffer = crate::result_buffer::ResultBuffer::default();
-        let frame = apply_outcome(&mut buffer, "c1".to_owned(), Ok((response, audit)))
-            .expect("rejection produces a result frame");
+        let frame = apply_outcome(
+            &mut buffer,
+            "c1".to_owned(),
+            Outcome::Captured(response, audit),
+        );
         assert!(matches!(
             frame,
             musecutor_protocol::channel::ChannelFrame::Result { .. }
@@ -1156,11 +1335,11 @@ mod tests {
             "c1".to_owned(),
             move || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                Ok((slow.response, slow.audit))
+                Outcome::Captured(slow.response, slow.audit)
             }
         ));
         assert!(!spawn_command(&slots, &outcome_tx, "c2".to_owned(), || {
-            Err(crate::ExecutorError::Policy)
+            panic!("refused command must not run")
         }));
         let (command_id, handled) =
             tokio::time::timeout(std::time::Duration::from_secs(5), outcome_rx.recv())
@@ -1168,13 +1347,52 @@ mod tests {
                 .expect("outcome within timeout")
                 .expect("outcome queue open");
         assert_eq!(command_id, "c1");
-        assert_eq!(handled.expect("command ok").0.stdout, "ok");
-        assert!(spawn_command(&slots, &outcome_tx, "c3".to_owned(), || {
-            Err(crate::ExecutorError::Policy)
-        }));
+        let Outcome::Captured(response, _) = handled else {
+            panic!("captured outcome expected");
+        };
+        assert_eq!(response.stdout, "ok");
+        let third = buffered("again".to_owned(), String::new(), "true".to_owned());
+        assert!(spawn_command(
+            &slots,
+            &outcome_tx,
+            "c3".to_owned(),
+            move || { Outcome::Captured(third.response, third.audit) }
+        ));
         let (command_id, handled) = outcome_rx.recv().await.expect("outcome queue open");
         assert_eq!(command_id, "c3");
-        assert!(handled.is_err());
+        assert!(matches!(handled, Outcome::Captured(..)));
+    }
+
+    #[test]
+    fn streamed_outcome_becomes_stream_final_frame() {
+        let result = buffered(String::new(), String::new(), "true".to_owned());
+        let stream_final = musecutor_protocol::stream::StreamFinal {
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            stdout_bytes: 3,
+            stderr_bytes: 0,
+            stdout_sha384_hex: "ab".to_owned(),
+            stderr_sha384_hex: "cd".to_owned(),
+        };
+        let mut buffer = crate::result_buffer::ResultBuffer::default();
+        let frame = apply_outcome(
+            &mut buffer,
+            "c9".to_owned(),
+            Outcome::Streamed(stream_final, result.audit),
+        );
+        match frame {
+            musecutor_protocol::channel::ChannelFrame::StreamFinal {
+                command_id,
+                stream_final,
+                ..
+            } => {
+                assert_eq!(command_id, "c9");
+                assert_eq!(stream_final.stdout_bytes, 3);
+            }
+            other => panic!("stream final expected, got {other:?}"),
+        }
+        assert!(buffer.pending().is_empty(), "finals are not buffered yet");
     }
 
     #[tokio::test]
