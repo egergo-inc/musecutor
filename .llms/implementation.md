@@ -133,7 +133,7 @@
   - CI audits dependencies with cargo-audit
   - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
   - Buffered execution (the captured-output path still used by dial-out and the root helper) drains stdout and stderr in one thread via `poll(2)` (`nix` `poll`/`fs` features, `O_NONBLOCK`); output beyond the pipe buffer does not deadlock
-  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, and executor and server priority writers are done; streaming dispatch wiring and transfer IO remain
+  - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, and executor and server priority writers are done; streaming dispatch wiring and download transfer IO remain
   - README summarizes design and components
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
@@ -271,6 +271,14 @@
   - JWS verifier negative tests live in the `jws.rs` test module and mint correctly dual-signed invalid payloads through a test-only payload signer
   - Proof of possession lives in `crates/protocol/src/pop.rs`
   - Signed file-transfer manifest types, signing, and verification live in `crates/protocol/src/transfer.rs` (#58 first slice; no transfer route, channel frame, executor file handling, or client transport uses them yet)
+  - Executor upload receiver lives in `crates/executor/src/transfer_receiver.rs` (#58): library-level only, the caller verifies JWT, registry, session-key binding, and manifest before constructing it, and no transfer route or channel wiring feeds it yet
+  - Upload receiver requires the destination parent to exist already and the destination to be absent, or a regular file the manifest explicitly overwrites; a symlink destination is refused, never followed
+  - Upload bytes land in a temp file in the destination directory named by transfer ID; a retained temp file is resume state, rehashed on reopen and resumed from its length, and a temp file longer than the manifest size is malformed
+  - Upload chunk dedup is by byte offset (#181): only the next expected chunk appends, an exact resend of received bytes is a duplicate verified against the stored bytes, a chunk past the expected offset is a gap naming that offset, and empty, partially overlapping, inconsistent, or over-size chunks are malformed and write nothing
+  - Upload finish verifies received size and the whole-file SHA-384 before landing; a hash mismatch deletes the temp file, an incomplete finish retains it, and abort deletes it
+  - Upload landing fsyncs the temp file, applies a signed mode exactly (temp file `0o600` until then; no mode means creation `0o666` subject to executor umask), then renames atomically with overwrite or hard-links without replacing when overwrite is false, and fsyncs the destination directory
+  - Upload receiver tests verify sequential landing with mode and hash, gap/duplicate/inconsistent/partial-overlap handling, retained-temp resume, abort deletion, hash-mismatch temp deletion, explicit overwrite, directory and missing-parent refusal, malformed manifest/chunk refusal, and zero-byte landing
+  - Transfer IO in the receiver is tokio `tokio::fs` (#223); download streaming IO remains
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed
   - `/target` is gitignored

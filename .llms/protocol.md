@@ -180,7 +180,7 @@
   - Forged proofs cannot burn a nonce
 - File-transfer manifest (#58)
   - Implemented behaviour: signed manifest types, signing, and verification in `musecutor_protocol::transfer`
-  - Intended behaviour: transfer routes, channel chunk frames, executor file handling, and client transport are not implemented yet
+  - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`; intended behaviour: transfer routes, channel chunk frames, download handling, and client transport are not implemented yet
   - Authentication is one signed manifest, not per-chunk signatures (decided Dec 24, recorded on #58)
   - Manifest is dual-signed by the ephemeral session private keys; both signatures are required, combination rule is AND
   - Manifest payload contains transfer ID, direction, machine, user, path, and one-sentence purpose
