@@ -419,6 +419,10 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE audit_entries ADD COLUMN stderr_bytes INTEGER;
      ALTER TABLE audit_entries ADD COLUMN stdout_sha384_hex TEXT;
      ALTER TABLE audit_entries ADD COLUMN stderr_sha384_hex TEXT;",
+    // v7: index for nonce pruning by age (#397); both nonce
+    // recording paths delete rows past the freshness window.
+    "CREATE INDEX IF NOT EXISTS seen_nonces_seen_at
+         ON seen_nonces (seen_at);",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -509,10 +513,35 @@ impl Store {
         })
     }
 
+    /// Delete nonce rows older than the proof freshness window.
+    /// A proof carrying such a nonce is stale and refused before
+    /// the nonce check, so the row no longer guards anything.
+    fn prune_nonces(&self, now: i64) -> Result<(), ServerError> {
+        self.conn
+            .execute(
+                "DELETE FROM seen_nonces WHERE seen_at < ?1",
+                params![now - POP_MAX_AGE_SECS - musecutor_protocol::pop::MAX_CLOCK_SKEW_SECS],
+            )
+            .map_err(|_| ServerError::Store)?;
+        Ok(())
+    }
+
     pub(crate) fn check_and_record_nonce(&mut self, jti: &str, nonce: &[u8]) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        self.check_and_record_nonce_at(jti, nonce, now)
+    }
+
+    fn check_and_record_nonce_at(&mut self, jti: &str, nonce: &[u8], now: i64) -> bool {
+        // Prune first, like the session-request path: without it
+        // every executed command left a permanent row and the
+        // table grew without bound (#397). A prune failure fails
+        // closed: the nonce is not recorded and the proof is
+        // refused rather than executed unrecorded.
+        if self.prune_nonces(now).is_err() {
+            return false;
+        }
         let inserted = self.conn.execute(
             "INSERT INTO seen_nonces (jti, nonce, seen_at) VALUES (?1, ?2, ?3)",
             params![jti, nonce, now],
@@ -523,12 +552,7 @@ impl Store {
     fn record_nonce(&mut self, proof: &ProofOfPossession, now: i64) -> Result<(), ServerError> {
         let nonce = Base64UrlUnpadded::decode_vec(&proof.payload.nonce)
             .map_err(|_| ServerError::Malformed)?;
-        self.conn
-            .execute(
-                "DELETE FROM seen_nonces WHERE seen_at < ?1",
-                params![now - POP_MAX_AGE_SECS - musecutor_protocol::pop::MAX_CLOCK_SKEW_SECS],
-            )
-            .map_err(|_| ServerError::Store)?;
+        self.prune_nonces(now)?;
         let inserted = self.conn.execute(
             "INSERT INTO seen_nonces (jti, nonce, seen_at) VALUES (?1, ?2, ?3)",
             params![proof.payload.jti, nonce, now],
@@ -1347,6 +1371,29 @@ pub(crate) mod tests {
         assert!(Store::open(&dir).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_nonce_path_prunes_expired_rows_and_refuses_replay() {
+        let mut store = Store::in_memory().unwrap();
+        let nonce = [7_u8; 16];
+        assert!(store.check_and_record_nonce_at("jti-1", &nonce, NOW));
+        // Replay inside the freshness window is refused.
+        assert!(!store.check_and_record_nonce_at("jti-1", &nonce, NOW + 1));
+        // A different nonce under the same jti still records, and
+        // the same nonce under a different jti is independent.
+        assert!(store.check_and_record_nonce_at("jti-1", &[8_u8; 16], NOW + 1));
+        assert!(store.check_and_record_nonce_at("jti-2", &nonce, NOW + 1));
+        // Past the freshness window the old rows are pruned, so
+        // the table does not grow without bound; reuse then
+        // records again (its proof would be stale anyway).
+        let later = NOW + POP_MAX_AGE_SECS + musecutor_protocol::pop::MAX_CLOCK_SKEW_SECS + 2;
+        assert!(store.check_and_record_nonce_at("jti-1", &nonce, later));
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM seen_nonces", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]
