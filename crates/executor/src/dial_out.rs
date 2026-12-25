@@ -33,6 +33,9 @@ pub struct DialOutConfig {
     pub audit_log: std::sync::Arc<std::path::PathBuf>,
     /// Root-helper Unix socket; required for elevated commands.
     pub helper_socket: Option<std::path::PathBuf>,
+    /// Explicit local file-transfer limits; without them every
+    /// transfer start is refused as policy, never defaulted.
+    pub transfer_policy: Option<crate::transfer_policy::TransferPolicy>,
 }
 
 /// Whether a dispatched request must go to the root helper:
@@ -284,6 +287,9 @@ pub async fn run(config: DialOutConfig) {
                 as Box<dyn musecutor_protocol::pop::NonceStore + Send>,
         ));
     let cancels: CancelRegistry = Arc::new(std::sync::Mutex::default());
+    // Active uploads live across connections: a repeated start
+    // after a drop resumes from the received offset (#58/#181).
+    let mut uploads = crate::transfer_dispatch::UploadTransfers::default();
     let (stream_tx, mut stream_rx) =
         tokio::sync::mpsc::channel::<ChannelFrame>(STREAM_QUEUE_CAPACITY);
     let command_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COMMANDS));
@@ -300,6 +306,7 @@ pub async fn run(config: DialOutConfig) {
             &mut stream_rx,
             &outcome_tx,
             &mut outcome_rx,
+            &mut uploads,
         )
         .await
         {
@@ -526,6 +533,7 @@ async fn connect_once(
     stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
+    uploads: &mut crate::transfer_dispatch::UploadTransfers,
 ) -> Result<(), String> {
     let connector = tls_connector()?;
     let (mut socket, _) =
@@ -661,6 +669,7 @@ async fn connect_once(
         stream_rx,
         outcome_tx,
         outcome_rx,
+        uploads,
         &outbound_tx,
         &mut inbound_rx,
     )
@@ -771,6 +780,14 @@ async fn queue_outbound(
         .map_err(|_| "connection closed".to_owned())
 }
 
+/// Current Unix time in seconds for transfer verification
+/// and audit records.
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// The connected channel loop: dispatch spawns command tasks,
 /// outcomes buffer and queue for the priority writer, ping and
 /// ack are handled inline and never wait behind a running
@@ -786,6 +803,7 @@ async fn channel_loop(
     stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
     outcome_tx: &tokio::sync::mpsc::Sender<CommandOutcome>,
     outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
+    uploads: &mut crate::transfer_dispatch::UploadTransfers,
     outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
     inbound_rx: &mut tokio::sync::mpsc::Receiver<Inbound>,
 ) -> Result<(), String> {
@@ -897,6 +915,47 @@ async fn channel_loop(
                         if let Some(sender) = sender {
                             let _ = sender.send(true);
                         }
+                    }
+                    ChannelFrame::TransferStart { request } => {
+                        let frame = uploads
+                            .handle_start(
+                                &config.policy,
+                                &config.issuer,
+                                &config.audit_log,
+                                config.transfer_policy.as_ref(),
+                                &request,
+                                now_unix(),
+                            )
+                            .await;
+                        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            .await?;
+                    }
+                    ChannelFrame::TransferChunk { chunk } => {
+                        let frame = uploads
+                            .handle_chunk(&config.audit_log, &chunk, now_unix())
+                            .await;
+                        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            .await?;
+                    }
+                    ChannelFrame::TransferComplete { trailer } => {
+                        let frame = uploads
+                            .handle_complete(&config.audit_log, &trailer, now_unix())
+                            .await;
+                        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            .await?;
+                    }
+                    ChannelFrame::TransferAbort {
+                        transfer_id,
+                        reason,
+                    } => {
+                        uploads
+                            .handle_abort(
+                                &config.audit_log,
+                                &transfer_id,
+                                reason,
+                                now_unix(),
+                            )
+                            .await;
                     }
                     ChannelFrame::Ack { command_id } => {
                         buffer.ack(&command_id);

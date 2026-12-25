@@ -151,7 +151,7 @@
   - Server `GET /healthz` answers `ok` without authentication
   - Executor library `receive_file_chunk` verifies offset continuity and whole-file SHA-384 before renaming into place
   - Executor dial-out loop does not call `receive_file_chunk`
-  - Channel frame types carry stream chunks, stream finals, cancel, stream acks, file chunks, and transfer start/chunk/acknowledgement/trailer/abort frames; end-to-end streaming and file transfer are not wired
+  - Channel frame types carry stream chunks, stream finals, cancel, stream acks, file chunks, and transfer start/chunk/acknowledgement/trailer/abort frames; executor streaming and upload dispatch are wired, coordinator transfer routes, download dispatch, and client transport are not
   - Executor library `stream_exec::execute_streaming` is the tokio streaming core: `tokio::process` process-group child, offset-tagged chunks into a caller-provided bounded queue, final frame with exit/timeout/cancel state, per-stream byte totals, and per-stream SHA-384
   - Streaming core backpressure: while a chunk waits for queue space neither pipe is read, so the command blocks on write; timeout and cancellation apply while blocked, and a chunk read but not yet queued at timeout/cancel is abandoned as a gap against the final totals
   - Streaming core cancellation: the cancel watch turning true, its sender dropping, or the chunk receiver dropping kills the process group; dropping the execution future before reap also kills the group
@@ -291,9 +291,9 @@
   - JWS signing and verification live in `crates/protocol/src/jws.rs`
   - JWS verifier negative tests live in the `jws.rs` test module and mint correctly dual-signed invalid payloads through a test-only payload signer
   - Proof of possession lives in `crates/protocol/src/pop.rs`
-  - Signed file-transfer manifest types, signing, verification, and transfer frame payloads live in `crates/protocol/src/transfer.rs`, with the frame variants in `crates/protocol/src/channel.rs` (#58; executor transfer preparation verifies the manifest, no transfer route, executor file handling wiring, or client transport uses them yet)
+  - Signed file-transfer manifest types, signing, verification, and transfer frame payloads live in `crates/protocol/src/transfer.rs`, with the frame variants in `crates/protocol/src/channel.rs` (#58; executor transfer preparation verifies the manifest and executor upload dispatch consumes the frames, no transfer route, download dispatch, or client transport uses them yet)
   - Frame priority ranks transfer acknowledgements and aborts as control, transfer trailers with results, transfer starts with dispatch, and transfer chunks lowest with file chunks
-  - Executor upload receiver lives in `crates/executor/src/transfer_receiver.rs` (#58): library-level only, the caller verifies JWT, registry, session-key binding, and manifest before constructing it, and no transfer route or channel wiring feeds it yet
+  - Executor upload receiver lives in `crates/executor/src/transfer_receiver.rs` (#58): the upload dispatch verifies JWT, session-key binding, and manifest before constructing it; no transfer route feeds the dispatch yet
   - Upload receiver requires the destination parent to exist already and the destination to be absent, or a regular file the manifest explicitly overwrites; a symlink destination is refused, never followed
   - Upload bytes land in a temp file in the destination directory named by transfer ID; a retained temp file is resume state, rehashed on reopen and resumed from its length, and a temp file longer than the manifest size is malformed
   - Upload chunk dedup is by byte offset (#181): only the next expected chunk appends, an exact resend of received bytes is a duplicate verified against the stored bytes, a chunk past the expected offset is a gap naming that offset, and empty, partially overlapping, inconsistent, or over-size chunks are malformed and write nothing
@@ -311,6 +311,13 @@
   - Executor transfer outcome audit (#58): `open_transfer` returns the prepared transfer with the opened half, and `PreparedTransfer::completion_entry`/`abort_entry` build the second audit line (`transfer_completion` with trailer size and whole-file SHA-384, or `transfer_abort` with reason and bytes moved, never file content) for `append_audit_transfer_outcome` to fsync-append like the start entry
   - A completion record requires a trailer naming the same transfer ID with a well-formed SHA-384, so no completion line can be recorded for a different or unverified file; an abort record carries no hash
   - Transfer outcome tests verify completion/abort record shape, malformed-trailer refusal, and, through the verified handler, completion and abort lines appended after the start entry
+  - Executor upload channel dispatch lives in `crates/executor/src/transfer_dispatch.rs` (#58/#181): the dial-out loop feeds transfer start/chunk/complete/abort frames to it, active uploads live across reconnects, and a repeated start with the identical verified manifest acknowledges the received offset without a second admission or audit entry
+  - Upload dispatch order is verify, local-policy admission, audit start append, receiver open; refusal at any stage answers a transfer abort naming only the failure class, opens nothing, and writes no audit entry before the start append
+  - Upload dispatch acknowledges accepted, duplicate, and gap chunks with the next expected offset; malformed chunks, unknown transfers, trailer/manifest mismatch, and terminal receiver failures abort, delete the temp file where one exists, and record the abort outcome
+  - Upload completion requires the trailer to match the signed manifest size and SHA-384, an incomplete completion acknowledges the received offset and stays open, and success lands through the receiver, records completion, and acknowledges the full size
+  - Download transfer starts are refused as policy by the upload dispatch until download channel wiring lands; no download file opens and no audit entry is written for the refusal
+  - Executor transfer limits are explicit configuration `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` plus `MUSECUTOR_TRANSFER_MAX_CONCURRENT`, both or neither, with no invented defaults; without them every transfer start is refused as policy, and invalid limits fail executor startup
+  - Upload dispatch tests verify no-limits refusal without audit, gap/duplicate/repeated-start acknowledgement offsets, incomplete completion staying open, landing with completion audit, download and unknown-chunk refusal, and abort deleting the temp file with its audit record
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed
   - `/target` is gitignored

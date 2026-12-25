@@ -8,7 +8,10 @@
 //! `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`,
 //! `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`,
 //! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, optional
-//! `MUSECUTOR_HELPER_SOCKET`. No configuration value is a
+//! `MUSECUTOR_HELPER_SOCKET`, and the explicit file-transfer
+//! limits `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` plus
+//! `MUSECUTOR_TRANSFER_MAX_CONCURRENT` (both or neither;
+//! without them transfers are refused). No configuration value is a
 //! secret: the channel private key stays in its file and only
 //! the path is configured, and the coordinator key is public.
 //! Without a helper socket the instance refuses `sudo: true`
@@ -78,6 +81,21 @@ struct Args {
         value_parser = parse_hex_key
     )]
     coordinator_public_key: [u8; 32],
+    /// Largest single transferred file, in bytes. Requires the
+    /// concurrency limit too; no default is invented.
+    #[arg(
+        long,
+        env = "MUSECUTOR_TRANSFER_MAX_FILE_BYTES",
+        requires = "transfer_max_concurrent"
+    )]
+    transfer_max_file_bytes: Option<u64>,
+    /// Most file transfers active at once.
+    #[arg(
+        long,
+        env = "MUSECUTOR_TRANSFER_MAX_CONCURRENT",
+        requires = "transfer_max_file_bytes"
+    )]
+    transfer_max_concurrent: Option<usize>,
 }
 
 fn main() -> ExitCode {
@@ -131,6 +149,22 @@ fn main() -> ExitCode {
         policy.allow_sudo,
         args.channel_url
     );
+    let transfer_policy = if let (Some(max_file_bytes), Some(max_concurrent)) =
+        (args.transfer_max_file_bytes, args.transfer_max_concurrent)
+    {
+        let Ok(policy) = musecutor_executor::transfer_policy::TransferPolicy::new(
+            musecutor_executor::transfer_policy::TransferLimits {
+                max_file_bytes,
+                max_concurrent,
+            },
+        ) else {
+            eprintln!("invalid transfer limits");
+            return ExitCode::FAILURE;
+        };
+        Some(policy)
+    } else {
+        None
+    };
     let config = musecutor_executor::dial_out::DialOutConfig {
         url: args.channel_url,
         machine: args.machine,
@@ -140,6 +174,7 @@ fn main() -> ExitCode {
         issuer: Arc::new(issuer),
         audit_log: Arc::new(args.audit_log),
         helper_socket: args.helper_socket,
+        transfer_policy,
     };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
@@ -190,6 +225,8 @@ mod tests {
             std::path::PathBuf::from("musecutor-audit.jsonl")
         );
         assert_eq!(args.coordinator_public_key, [0xab; 32]);
+        assert_eq!(args.transfer_max_file_bytes, None);
+        assert_eq!(args.transfer_max_concurrent, None);
     }
 
     #[test]
