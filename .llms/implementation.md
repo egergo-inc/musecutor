@@ -137,6 +137,7 @@
   - If the audit report alone overflows the frame, its command and then purpose are truncated with a marker in the sent report; the executor-local audit log remains untruncated ground truth
   - Tests cover small results unchanged, oversized output dropped to a fitting frame, JSON-escaping inflation bounding, and oversized audit command truncation
   - Executor allowlist config is `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form, with per-instance rotation overlap
+  - Allowlist parsing fails closed (#348): an entry naming no key, the same key pinned twice for one instance, and one key pinned for two different instances are all parse errors failing startup; distinct keys for one instance remain rotation overlap
   - Executor channel endpoint is `GET /v1/channel` WebSocket upgrade
   - Channel frames are tagged JSON: hello, welcome, dispatch, result, ack, stream, stream_final, cancel, stream_ack, file, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints
