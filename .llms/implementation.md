@@ -329,6 +329,7 @@
   - Root helper configuration is one clap derive struct in `crates/executor/src/bin/musecutor-root-helper.rs`; CLI flag overrides environment variable overrides default (#230)
   - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_HELPER_SOCKET_GROUP`
   - Root helper audit log defaults to `musecutor-audit.jsonl` and socket to `/run/musecutor/helper.sock`; empty sudo allowlist still refuses startup
+  - The helper binds each connection to the executor identity: the peer uid from `SO_PEERCRED` must resolve to `claims.user`, failing closed when peer credentials or the user lookup are unavailable, so socket-group membership alone cannot present a sudo token for another user (#436)
   - Helper socket mode is set explicitly after bind: `0660` chgrp'd to `MUSECUTOR_HELPER_SOCKET_GROUP` when configured (the unprivileged executor needs group write to connect to a root-owned socket), else owner-only `0600`; unknown group refuses startup
   - Root helper configuration carries no secret values: issuer keys are public and only paths are configured, so no helper field is env-only or `hide_env_values`
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name

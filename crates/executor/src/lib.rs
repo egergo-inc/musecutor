@@ -659,6 +659,14 @@ pub fn handle_command_streaming_sync(
     ExecutorError,
 > {
     let prepared = prepare_command(policy, issuer, request, now, nonces)?;
+    // Bind the connection to the executor identity (#436):
+    // the peer uid (SO_PEERCRED) must resolve to claims.user,
+    // so socket-group membership alone cannot present a
+    // sudo token for another user. Fail closed when peer
+    // credentials or the user lookup are unavailable.
+    if !peer_uid_matches_user(peer, &prepared.entry.user) {
+        return Err(ExecutorError::Policy);
+    }
     append_audit(audit_path, &prepared.entry)?;
     let outcome = helper_stream::execute_streaming_sync(&prepared.spec, peer, stall_timeout)?;
     let completed_at = std::time::SystemTime::now()
@@ -686,6 +694,18 @@ pub fn handle_command_streaming_sync(
         eprintln!("audit completion append failed; start entry remains the record");
     }
     Ok((outcome, prepared.audit_report()))
+}
+
+/// Whether the Unix-socket peer's uid (`SO_PEERCRED`)
+/// resolves to `user`. False when peer credentials are
+/// unavailable or the user does not resolve: fail closed.
+fn peer_uid_matches_user(peer: &std::os::unix::net::UnixStream, user: &str) -> bool {
+    let Ok(credentials) =
+        nix::sys::socket::getsockopt(peer, nix::sys::socket::sockopt::PeerCredentials)
+    else {
+        return false;
+    };
+    user_lookup::lookup(user).is_some_and(|ids| ids.uid == credentials.uid())
 }
 
 /// A transfer that passed verification and local policy, with
@@ -1878,6 +1898,24 @@ mod tests {
         let mut lines = BufReader::new(executor_end).lines();
         assert!(lines.next().is_none());
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn peer_uid_must_match_claims_user() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let me = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .unwrap()
+            .unwrap()
+            .name;
+        let (helper_end, _executor_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(peer_uid_matches_user(&helper_end, &me));
+        assert!(!peer_uid_matches_user(&helper_end, "root"));
+        assert!(!peer_uid_matches_user(
+            &helper_end,
+            "musecutor-no-such-user"
+        ));
     }
 
     #[test]
