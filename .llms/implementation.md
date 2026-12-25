@@ -264,10 +264,11 @@
   - Coordinator public key is a typed 32-byte field whose `value_parser` requires exactly 64 hex digits; malformed hex fails at parse time
   - Executor configuration carries no secret values: the channel private key stays in its file and only the path is configured, and the coordinator key is public, so no executor field is env-only or `hide_env_values`
   - Client dependency `clap` is pinned exactly at 4.6.7 with `derive` and `env` features
-  - Client `--base-url` flag overrides `MUSECUTOR_BASE_URL`; the field sets `hide_env_values`, so `--help` never shows the current environment value
+  - Client `--base-url` flag overrides `MUSECUTOR_BASE_URL` and satisfies the base-URL requirement on its own; it is a global argument, accepted before or after the subcommand; the field sets `hide_env_values`, so `--help` never shows the current environment value
+  - Client missing-configuration errors name only what is missing: with `--base-url` given and no bearer token, `start-session` reports only `MUSECUTOR_BEARER_TOKEN must be set`; a missing base URL reports `--base-url or MUSECUTOR_BASE_URL must be set`
   - Client bearer value is environment-only (`MUSECUTOR_BEARER_TOKEN`): hidden flag, `hide_env_values`, and parsing rejects a command-line source without echoing the value, as with server secrets
   - Client subcommands keep their shapes: `start-session <machine> <user> [--sudo] [--ttl SECS] --session-file <path> <purpose...>` and `run-command <session.json> <purpose...> -- <argv...>`
-  - Client config tests verify both subcommand shapes including argv flags after `--`, missing session-file/purpose rejection, bearer-on-command-line rejection without echo, and help hiding the bearer flag
+  - Client config tests verify both subcommand shapes including argv flags after `--`, `--base-url` accepted after the subcommand, missing session-file/purpose rejection, bearer-on-command-line rejection without echo, help hiding the bearer flag, and missing-configuration errors naming only the missing piece
   - Root helper configuration is one clap derive struct in `crates/executor/src/bin/musecutor-root-helper.rs`; CLI flag overrides environment variable overrides default (#230)
   - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_HELPER_SOCKET_GROUP`
   - Root helper audit log defaults to `musecutor-audit.jsonl` and socket to `/run/musecutor/helper.sock`; empty sudo allowlist still refuses startup
