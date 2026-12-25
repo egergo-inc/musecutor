@@ -22,16 +22,22 @@
   - `implementation.md` describes language, crates, client integration, and open implementation details
   - `plan.md` is the ordered remaining-work plan, every line issue-linked
 - Worker coordination
-  - Parallel workers claim a slice before starting it; unclaimed "next slice" selection duplicated work (#307 vs #308)
+  - Parallel workers claim a task before starting it; unclaimed "next task" selection duplicated work (#307 vs #308)
+  - The claim unit is the task, and a task is one GitHub issue: the issue number is the canonical name of the work, so two workers cannot claim the same work under different names
+  - Slice names are not claimable: a free-text slice name invented by the claimer has no canonical meaning to another worker
+  - Work too large for one task is split into task issues before any of it is claimed; a parent or remainder issue is never claimed, only its task issues are
+  - Splitting is itself a task with its own issue when it needs doing; the splitter does not thereby claim the resulting tasks
+  - A worker that finds its claimed task too large releases it, splits it into task issues, and claims one of them like any other worker
   - Coordination is an internal worker process, not repo tooling: no claim script or other machinery lives in this repo, workers use their existing GitHub access
-  - A claim is a bot comment on the slice's issue carrying the `<!-- musecutor-claim:v1 -->` marker with worker, slice, branch, claimed-at, and expires-at fields
-  - Claims name a slice, not the whole issue; distinct slices of one issue may run in parallel, the same slice may not
-  - Before starting, a worker checks the issue's claims; an unexpired, unreleased claim by another worker means picking a different slice
+  - A claim is a bot comment on the task issue carrying the `<!-- musecutor-claim:v1 -->` marker with worker, branch, claimed-at, and expires-at fields; there is no slice field, the issue is the claim
+  - Distinct task issues may run in parallel; the same task issue may not
+  - Before starting, a worker checks the task issue's claims; an unexpired, unreleased claim by another worker means picking a different task
   - Comment posting has no compare-and-swap, so a claimant re-reads the issue after posting; the earliest claim comment wins a race and a later claimant releases its own claim and yields
-  - Claims expire after two hours by default so a dead worker frees its slice; renewal is a fresh claim comment by the same worker before expiry
-  - Filing the PR releases the claim with a `<!-- musecutor-release:v1 -->` comment naming the PR; the open PR is then the visible claim
-  - Abandoning a slice releases its claim the same way, without a PR
+  - Claims expire after two hours by default so a dead worker frees its task; renewal is a fresh claim comment by the same worker before expiry
+  - Filing the PR releases the claim with a `<!-- musecutor-release:v1 -->` comment naming the PR; the open PR is then the visible claim on the task
+  - Follow-up work on an open PR (rebase, review comments, CI fix) claims the task issue again, naming the PR, and releases it when done
+  - Abandoning a task releases its claim the same way, without a PR
 - Plan convention
-  - `plan.md` lines state what remains, each with its GitHub issue
+  - `plan.md` lines state what remains, each with its GitHub issue; a line ready to work names a task issue, and a remainder line is split into task issues before claiming
   - Partial progress rewrites the line to the remainder in the same PR
   - Finished lines leave the plan, close their issue, and become spec

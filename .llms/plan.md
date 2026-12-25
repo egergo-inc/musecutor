@@ -4,9 +4,10 @@
   - A line states what remains; a PR finishing part of a line rewrites the line to the remainder in the same PR
   - A finished line leaves this file, its issue closes, and the behaviour becomes spec in the other `.llms/` files
   - New work enters as plan line plus issue before implementation
-  - Undecided lines get no implementation slices before the decision is recorded
-  - A worker claims its slice on the line's issue before starting (see Worker coordination in `index.md`); an active claim by another worker means taking a different slice
-  - Filing the PR releases the claim; the open PR then holds the slice
+  - Undecided lines get no implementation tasks before the decision is recorded
+  - The claim unit is the task: a line ready to work names one task issue, claimed whole before starting (see Worker coordination in `index.md`); an active claim by another worker means taking a different task
+  - A remainder line is split into task issues before any part of it is claimed; the remainder issue itself is not claimable
+  - Filing the PR releases the claim; the open PR then holds the task
 - Remaining, in order
   - #297 remainder: decide whether coordinator/UI audit should also carry output content, and whether the 64 KiB per-stream audit cap should change (executor-local recording landed)
   - #268 remainder: verify live that the executor channel stays up beyond the reverse-proxy idle timeout on the 30-second WebSocket keepalive ping, then close the issue (executor ping and server pong landed)
