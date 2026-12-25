@@ -196,12 +196,30 @@ fn run_command(
     match transport.command(&session, &token, &jti, &command, &purpose, now(), elevate) {
         Ok(response) => {
             println!("{response}");
-            ExitCode::SUCCESS
+            command_exit_code(&response)
         }
         Err(error) => {
             eprintln!("command failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Process exit status for a completed `run-command`: the
+/// command's own exit code, so scripts can branch on it
+/// without parsing the printed JSON. A missing exit code
+/// (timeout, cancellation, rejection) and any out-of-range
+/// value exit 1; a present code is clamped to the `u8`
+/// process range, with a present 0 staying success.
+fn command_exit_code(response: &serde_json::Value) -> ExitCode {
+    match response
+        .get("response")
+        .and_then(|r| r.get("exit_code"))
+        .and_then(serde_json::Value::as_i64)
+    {
+        Some(0) => ExitCode::SUCCESS,
+        Some(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
+        None => ExitCode::FAILURE,
     }
 }
 
@@ -353,7 +371,7 @@ fn poll_for_token(
 mod tests {
     use clap::CommandFactory;
 
-    use super::{Args, Command, parse_args_from, require_start_session_config};
+    use super::{Args, Command, command_exit_code, parse_args_from, require_start_session_config};
 
     #[test]
     fn parses_start_session_shape() {
@@ -515,6 +533,30 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("MUSECUTOR_BEARER_TOKEN"));
         assert!(!rendered.contains("secret-value"));
+    }
+
+    #[test]
+    fn run_command_exit_code_mirrors_command() {
+        // ExitCode has no PartialEq; compare through the
+        // Termination report's debug form.
+        let code = |v: serde_json::Value| format!("{:?}", command_exit_code(&v));
+        assert_eq!(
+            code(serde_json::json!({"response": {"exit_code": 0}})),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            code(serde_json::json!({"response": {"exit_code": 7}})),
+            format!("{:?}", std::process::ExitCode::from(7))
+        );
+        for v in [
+            serde_json::json!({"response": {"exit_code": null, "timed_out": true}}),
+            serde_json::json!({"response": {}}),
+            serde_json::json!({}),
+            serde_json::json!({"response": {"exit_code": 300}}),
+            serde_json::json!({"response": {"exit_code": -1}}),
+        ] {
+            assert_eq!(code(v), format!("{:?}", std::process::ExitCode::FAILURE));
+        }
     }
 
     #[test]

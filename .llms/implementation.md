@@ -200,6 +200,7 @@
   - Verified commands forward over the channel to the `(machine, user)` instance named by the claims
   - Client `run-command` signs from seeds read from the session file written by `start-session`, so the two client halves compose through that file alone
   - Client `run-command --elevate` flags that one command for root execution; the flag is inside both proof signatures, defaults off, and only a `sudo: true` session can use it (helper and executor policy still enforce)
+  - Client `run-command` prints the `{response, audit}` JSON and exits with the command's exit code (present code clamped to the `u8` process range, 0 is success); a missing exit code (timeout, cancellation, rejection), an out-of-range code, and transport failure exit 1 (#322)
   - Client tests verify `--elevate` parses, an elevated command proof carries the flag and verifies, and a plain command proof does not
   - Callback exchanges the code and verifies the ID token
   - Client library `export_seeds` exports session seeds for later command processes
