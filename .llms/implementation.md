@@ -404,8 +404,9 @@
   - Workflow file is `.github/workflows/ci.yml`
   - Workflow runs on pushes to `main`
   - Workflow runs on pull requests
+  - Workflow runs on merge groups (`merge_group`), so the check, end-to-end, and audit jobs report results on the merge group for the merge queue to gate on (#382)
   - Workflow permissions are contents read only, except the release job, which alone gets contents write to create the rolling latest-main release, move its tag, and replace its assets
-  - Main workflow runs group by commit and are never cancelled, so no intermediate main commit is skipped; pull-request runs group by ref and superseded runs are cancelled
+  - Main workflow runs group by commit and are never cancelled, so no intermediate main commit is skipped; merge-group runs group by ref and commit and are never cancelled, so a required check is not cancelled out from under the merge queue; pull-request runs group by ref and superseded runs are cancelled
   - Check, end-to-end, and audit jobs run on `ubuntu-latest`; the release job runs on `ubuntu-22.04`, pinned to the glibc 2.35 floor release so release binaries built in it do not require newer GLIBC symbol versions
   - Workflow uses `actions/checkout@v6`
   - Workflow uses `actions-rust-lang/setup-rust-toolchain@v2`
@@ -426,7 +427,7 @@
   - Release binaries are stored by a separate release job in the same workflow, not a separate workflow
   - Release job needs the check job, so release binaries are built and stored only after format, Clippy, and tests pass
   - Check and release jobs share one Rust cache through the toolchain action's `cache-shared-key: check-release`; the release job restores the cache the check job saved
-  - Release job runs only on pushes to `main`; pull requests run no release job and store no artifacts, because the optimized build on every pull-request push made pull-request CI too slow
+  - Release job runs only on pushes to `main`; pull requests and merge groups run no release job and store no artifacts, because the optimized build on every pull-request push made pull-request CI too slow
   - Release build runs `cargo build --release --locked --workspace`
   - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>`; concurrency grouping main runs by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
   - The newest main commit is also published as a rolling GitHub Release tagged `latest-main` (#374): exactly one such release exists, at the stable URL `https://github.com/egergo/musecutor/releases/tag/latest-main`, with each binary downloadable from `https://github.com/egergo/musecutor/releases/download/latest-main/<binary name>`; an artifact named `musecutor-binaries-latest-main` is no longer uploaded, because every run's copy was a separate artifact and the newest copy went stale whenever merges landed during a build

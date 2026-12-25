@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -11,9 +12,12 @@ permissions:
 concurrency:
   # Main runs group by commit and never cancel, so every main
   # commit gets its release-binaries artifact and no intermediate
-  # commit is skipped by a newer push. Pull-request runs group
-  # by ref and cancel superseded runs; they store no artifacts.
-  group: ci-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  # commit is skipped by a newer push. Merge-group runs group by
+  # ref and commit and never cancel, so a required check is not
+  # cancelled out from under the merge queue. Pull-request runs
+  # group by ref and cancel superseded runs; they store no
+  # artifacts.
+  group: ci-${{ github.ref }}${{ (github.event_name == 'push' || github.event_name == 'merge_group') && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -40,9 +44,11 @@ jobs:
         run: cargo test --workspace --all-features --locked
   release:
     name: release binaries
-    # Main only: the optimized build on every pull-request push
-    # made pull-request CI too slow, and artifacts are for
-    # fetching binaries from main commits.
+    # Main-push only: the optimized build on every pull-request
+    # push made pull-request CI too slow, and artifacts are for
+    # fetching binaries from main commits. Merge groups run the
+    # check, end-to-end, and audit jobs for the queue to gate on,
+    # but no release job: the condition below excludes them.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: check
     # Pinned to the glibc floor release: binaries built on a newer
