@@ -168,7 +168,13 @@ fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = Args::parse();
     // Fail at startup, not at first command, if this instance
-    // was started as the wrong user.
+    // was started as the wrong user, or as root: a plain
+    // executor instance is never root, because root execution
+    // is reachable only through the root helper's elevate path.
+    if musecutor_executor::current_ids().uid == 0 {
+        eprintln!("executor must not run as root; root execution goes through the root helper");
+        return ExitCode::FAILURE;
+    }
     if musecutor_executor::user_lookup::lookup(&args.user)
         != Some(musecutor_executor::current_ids())
     {

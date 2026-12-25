@@ -1553,6 +1553,11 @@ mod tests {
         use base64ct::Encoding as _;
         use musecutor_protocol::stream::OutputStream;
 
+        // Non-elevated execution as root is refused (#422), so
+        // this handler test needs a non-root process user.
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
         let (me, request) = streaming_request();
         let mut instance = policy(false);
         instance.user = Some(me);
@@ -1674,6 +1679,11 @@ mod tests {
         use musecutor_protocol::helper::HelperReply;
         use musecutor_protocol::stream::OutputStream;
 
+        // Non-elevated execution as root is refused (#422), so
+        // this handler test needs a non-root process user.
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
         // The root helper's synchronous handler: same
         // verification and audit rules as the tokio handler,
         // chunk replies written to the executor connection.
@@ -1775,6 +1785,11 @@ mod tests {
     async fn streaming_handler_records_binary_output_in_audit() {
         use base64ct::Encoding as _;
 
+        // Non-elevated execution as root is refused (#422), so
+        // this handler test needs a non-root process user.
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
         // Binary stdout/stderr through the streaming handler:
         // the completion record holds the exact bytes.
         let (me, mut request) = streaming_request();
@@ -2065,10 +2080,16 @@ pub fn current_ids() -> user_lookup::UserIds {
 /// root for elevate-flagged commands (the helper), `claims.user`
 /// otherwise (the executor instance). No privilege switching and
 /// no helper-drops-for-all: a mismatch is a routing/config error.
+/// A non-elevated identity resolving to uid 0 is refused even
+/// when this process is uid 0: root execution is reachable only
+/// through the helper's elevate path (`sudo: true`, fresh-factor
+/// approval, root-owned allowlist), never by configuring a plain
+/// executor instance as root, which would bypass all three.
 ///
 /// # Errors
 ///
-/// Returns [`ExecutorError::Policy`] on mismatch or unknown user.
+/// Returns [`ExecutorError::Policy`] on mismatch, unknown user,
+/// or a non-elevated uid-0 identity.
 pub fn validate_execution_identity(
     elevate: bool,
     claims_user: &str,
@@ -2077,7 +2098,11 @@ pub fn validate_execution_identity(
     let wanted = if elevate {
         user_lookup::UserIds { uid: 0, gid: 0 }
     } else {
-        user_lookup::lookup(claims_user).ok_or(ExecutorError::Policy)?
+        let ids = user_lookup::lookup(claims_user).ok_or(ExecutorError::Policy)?;
+        if ids.uid == 0 || current.uid == 0 {
+            return Err(ExecutorError::Policy);
+        }
+        ids
     };
     if current == wanted {
         Ok(())
@@ -2139,7 +2164,13 @@ mod identity_and_audit_tests {
             validate_execution_identity(true, "carol", other),
             Err(ExecutorError::Policy)
         );
-        assert!(validate_execution_identity(false, "root", root).is_ok());
+        // A plain executor configured as root must not become a
+        // sudo-flag bypass: non-elevated root is refused even
+        // when the process already is root.
+        assert_eq!(
+            validate_execution_identity(false, "root", root),
+            Err(ExecutorError::Policy)
+        );
         assert_eq!(
             validate_execution_identity(false, "root", other),
             Err(ExecutorError::Policy)

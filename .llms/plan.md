@@ -30,7 +30,6 @@
   - #419 security review: database read
   - #420 security review: database write
   - #421 security review: server RCE
-  - #422 security review: executor host root
   - #423 security review: OIDC provider compromise
   - #424 security review: approved-session misuse
   - #425 security review: verifier-policy negative tests audit

@@ -89,6 +89,23 @@ landed; re-review before first production use and after #68/#58.
     after exit, deadlocking on output beyond the pipe buffer
     until the timeout kill. Reader threads now drain both
     streams concurrently; regression test at 1 MiB per stream.
+  - Executor host root (#422): accepted explicitly in
+    `.llms/security.md` as a compromise level; the executor
+    does not survive root on its own host. Blast radius is
+    that host/instance (channel-key impersonation until the
+    pin is removed, local audit untrustworthy), because
+    executor/helper configuration carries issuer public keys
+    only, plus the channel private key: no issuer private
+    keys, master token, session seeds, or OIDC credentials.
+    Recovery is host recovery, session revocation for that
+    machine, and channel-key rotation with old-pin removal;
+    issuer rotation is not required by this level alone.
+  - Fixed in #422: a plain executor instance configured as
+    root would have executed non-elevated sessions as root,
+    bypassing the sudo flag, fresh-factor approval, and the
+    root-owned helper allowlist. Startup now refuses uid 0
+    and non-elevated execution refuses a uid-0 identity even
+    when the process already is uid 0, with tests.
   - Finding: captured output is unbounded and an oversized
     Result frame exceeds the 32 KiB Noise cap, tearing down
     the channel and resend-looping. Filed as #202, decided
