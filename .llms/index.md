@@ -14,8 +14,8 @@
   - Tests are described with the behavior they verify
   - Before opening or amending a pull request, re-read `.llms/` on current `main` and re-apply every applicable rule to the change
   - Official methods come first: libc/`nix` over `/proc` parsing or process spawning
-  - `.llms/*.md` merges with `merge=union` (`.gitattributes`): line additions from both sides merge without conflict, so a moved `main` does not dirty a pull request over `.llms/` alone
-  - Union merges can duplicate a line both sides added; `scripts/check-llms-dupes.py` fails CI on any exact duplicate line within one `.llms/` file, and the duplicate is removed in the change that introduces it
+  - `.llms/` files merge with the normal merge driver, never `merge=union`: union silently duplicates and resurrects lines
+  - `scripts/check-llms-dupes.py` fails CI on any exact duplicate line within one `.llms/` file, and the duplicate is removed in the change that introduces it
 - Files
   - `architecture.md` describes components, trust boundaries, storage, and component shape
   - `protocol.md` describes credentials, token format, signatures, claims, and verification policy
@@ -41,5 +41,8 @@
   - Abandoning a task releases its claim the same way, without a PR
 - Plan convention
   - `plan.md` lines state what remains, each with its GitHub issue; a line ready to work names a task issue, and a remainder line is split into task issues before claiming
+  - `plan.md` holds one line per remaining item, naming exactly one item and its issue; a line never accumulates other items, landed work, or history
+  - A PR deletes only its own item line, or rewrites only that line to its remainder; it never edits another item line, so parallel PRs touch disjoint plan lines
   - Partial progress rewrites the line to the remainder in the same PR
+  - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Finished lines leave the plan, close their issue, and become spec

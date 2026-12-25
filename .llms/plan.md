@@ -1,24 +1,41 @@
 - Plan
   - Ordered remaining work; order is the plan, reordering is a deliberate edit
   - Every line carries its GitHub issue number; no line without an issue, no implementation issue without a line
-  - A line states what remains; a PR finishing part of a line rewrites the line to the remainder in the same PR
+  - One line per remaining item: a line names exactly one item and its issue, and never accumulates other items, landed work, or history
+  - A PR deletes only its own item line, or rewrites only that line to its remainder; it never edits another item line, so parallel PRs delete disjoint lines and merge without conflict
   - A finished line leaves this file, its issue closes, and the behaviour becomes spec in the other `.llms/` files
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation tasks before the decision is recorded
   - The claim unit is the task: a line ready to work names one task issue, claimed whole before starting (see Worker coordination in `index.md`); an active claim by another worker means taking a different task
   - A remainder line is split into task issues before any part of it is claimed; the remainder issue itself is not claimable
+  - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
 - Remaining, in order
-  - #382 remainder: verify live that the merge queue waits for the merge-group check, end-to-end, and audit results before merging (the `merge_group` trigger landed in this change); if a queued pull request still merges in seconds, the required-checks configuration outside this repo is not naming those jobs and needs fixing there
-  - #297 remainder: decide whether coordinator/UI audit should also carry output content, and whether the 64 KiB per-stream audit cap should change (executor-local recording and coordinator stream-final completion metadata #367 landed)
-  - #284 remainder: verify an executor channel connection through TLS-intercepting egress with the merged executor where the intercept is transparent to TCP, then close the issue (SSL_CERT_FILE roots in the executor dial-out landed and the missing-file loud error was verified live 2026-12-25; that day's live attempt from explicit-proxy egress failed before TLS because dial-out connects directly without proxy CONNECT, and the deployed executor environment carries no SSL_CERT_FILE, so the intercepting-egress channel itself is still unverified)
-  - #9 remainder: verify provider second-factor enrollment (external to this repo)
-  - #150 channel transport checks: proxy timeout/rate-limit requirements, X25519MLKEM768, snow audit status (live checks outside this repo)
-  - #20 remainder: production key generation, only on explicit go-ahead (rehearsal script passes)
-  - #19 external deployment, handled outside this repo; repo work is only stating runtime requirements
-  - #21 external first-host rollout, handled outside this repo; revocation tested live before second host
-  - #353 e2e: file upload and download byte-exact through real binaries (client upload/download CLI landed; the harness has no transfer coverage yet)
-  - #22 remainder: security re-review before first production use and after #58, beyond verifier-policy negative tests (#205), proof-of-possession negative tests (#206), registry revocation, exact-matching, and approval-atomicity tests (#221), owner-only audit-log append (#293), allowlist fail-closed parsing (#348), Discord mention hardening (#347), proof-of-possession and transfer-manifest signature-encoding and transplant negative tests (#345), the in-flight OIDC pending-auth cap (#356), channel WebSocket wire-frame caps (#344), response security headers (#362), small-route body limits (#363), the channel handshake deadline at both ends (#365), the client NDJSON relay line cap (#366), explicit body caps on the command and transfer routes (#384), owner-only private key file refusal at startup (#386), the in-flight command/transfer relay registry caps (#396), the owner-only coordinator database file (#388), the client non-HTTPS base-URL refusal (#390), executor channel-URL scheme validation (#392), coordinator outbound URL scheme validation (#394), seen-nonce pruning on the proxy path (#397), and the concurrent pre-registration channel handshake cap (#399)
+  - #404 verify live that the merge queue waits for the merge-group check, end-to-end, and audit results before merging; if a queued pull request still merges in seconds, fix the required-checks configuration outside this repo
+  - #405 decide whether coordinator/UI audit should also carry output content
+  - #406 decide whether the 64 KiB per-stream audit cap should change
+  - #407 verify an executor channel connection through TLS-intercepting egress where the intercept is transparent to TCP
+  - #408 verify provider second-factor enrollment and record the enrolled factor and enforcement
+  - #409 check channel proxy timeout and rate-limit requirements live
+  - #410 verify channel X25519MLKEM768 negotiation live
+  - #411 check snow audit status
+  - #412 production key generation, only on explicit go-ahead
+  - #413 commit issuer public keys with SHA-384 fingerprints
+  - #414 pin coordinator Noise backup keypair on every executor
+  - #415 state deployment runtime requirements in the repo; deployment itself is external
+  - #416 test revocation live before a second host; first-host rollout itself is external
+  - #353 e2e: file upload and download byte-exact through real binaries
+  - #417 security review: master-token leak
+  - #418 security review: issuer-key leak
+  - #419 security review: database read
+  - #420 security review: database write
+  - #421 security review: server RCE
+  - #422 security review: executor host root
+  - #423 security review: OIDC provider compromise
+  - #424 security review: approved-session misuse
+  - #425 security review: verifier-policy negative tests audit
+  - #426 security review: residual classical links accepted or mitigated
+  - #427 security review: final re-review gate before production and after #58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
   - #100 reverse-connect parent, covered by #147 #148 #149 #209
