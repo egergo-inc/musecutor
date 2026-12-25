@@ -283,7 +283,7 @@
   - JWS signing and verification live in `crates/protocol/src/jws.rs`
   - JWS verifier negative tests live in the `jws.rs` test module and mint correctly dual-signed invalid payloads through a test-only payload signer
   - Proof of possession lives in `crates/protocol/src/pop.rs`
-  - Signed file-transfer manifest types, signing, verification, and transfer frame payloads live in `crates/protocol/src/transfer.rs`, with the frame variants in `crates/protocol/src/channel.rs` (#58; no transfer route, executor file handling wiring, or client transport uses them yet)
+  - Signed file-transfer manifest types, signing, verification, and transfer frame payloads live in `crates/protocol/src/transfer.rs`, with the frame variants in `crates/protocol/src/channel.rs` (#58; executor transfer preparation verifies the manifest, no transfer route, executor file handling wiring, or client transport uses them yet)
   - Frame priority ranks transfer acknowledgements and aborts as control, transfer trailers with results, transfer starts with dispatch, and transfer chunks lowest with file chunks
   - Executor upload receiver lives in `crates/executor/src/transfer_receiver.rs` (#58): library-level only, the caller verifies JWT, registry, session-key binding, and manifest before constructing it, and no transfer route or channel wiring feeds it yet
   - Upload receiver requires the destination parent to exist already and the destination to be absent, or a regular file the manifest explicitly overwrites; a symlink destination is refused, never followed
@@ -297,6 +297,9 @@
   - Upload admission refuses a declared size over the cap before any byte lands and an upload with no declared size as malformed; download admission checks cumulative streamed bytes against the same cap through the permit, since a download manifest declares no size
   - A transfer ID already holding a slot is refused as already active, so a resume cannot double-admit one transfer; zero maximum concurrency is invalid limits, zero maximum file bytes admits only empty files
   - Transfer policy tests verify invalid limits, at-cap admission, over-cap refusal holding no slot, missing upload size, concurrency cap, duplicate-ID refusal, drop releasing for resume, and streamed download bytes checked against the cap
+  - Executor `prepare_transfer` verifies a forwarded transfer before any file opens (#58): both issuer signatures, expiry, audience/machine, instance-user and sudo-session local policy, helper refusal, session-key `cnf` binding, the dual-signed manifest against session scope including the v1 root refusal, and execution identity
+  - Executor `open_transfer` appends the audit start entry (purpose and direction/path/size command text) before opening the upload receiver or download sender; verification refusal writes no audit entry and opens nothing, audit failure blocks the transfer
+  - Transfer-open tests verify upload landing and download streaming through the verified handler, audit start recording, tampered-manifest refusal with no audit append, and wrong-session-key `cnf` refusal; the handler test skips as root because root transfer is refused
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed
   - `/target` is gitignored
