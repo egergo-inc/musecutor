@@ -358,8 +358,144 @@ async fn wait_completion(
     }
 }
 
+/// Whether the client asked for the incremental NDJSON relay
+/// (#68) instead of the interim assembled JSON response.
+fn wants_ndjson(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().split(';').next() == Some("application/x-ndjson"))
+        })
+}
+
+/// One NDJSON record line for the incremental relay. Chunk
+/// data stays unpadded base64url inside the chunk object, so
+/// the relay is binary-safe exactly like the channel frames.
+fn ndjson_line(record: &serde_json::Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(record).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+/// Drive one dispatched command's completion into NDJSON
+/// records as they arrive (#68): stream chunks relay
+/// incrementally in arrival order, then one terminal record
+/// (`final`, captured `result`, or `accepted_no_result` on
+/// deadline or relay closure). The bounded output queue is
+/// the backpressure path: a slow client suspends this task,
+/// which suspends the pending-stream relay, which suspends
+/// chunk acknowledgement to the executor. A gone client
+/// (output receiver dropped) cancels both registrations so
+/// further chunks answer cancel on the channel.
+#[allow(clippy::too_many_arguments)]
+async fn relay_ndjson(
+    receiver: Option<
+        std::sync::mpsc::Receiver<(
+            musecutor_protocol::channel::CommandResponse,
+            musecutor_protocol::channel::AuditReport,
+        )>,
+    >,
+    mut stream_events: Option<tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>>,
+    pending_streams: Arc<crate::pending_streams::PendingStreams>,
+    pending_results: Arc<Mutex<crate::pending_results::PendingResults>>,
+    command_id: String,
+    deadline: Duration,
+    output: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    use crate::pending_streams::StreamEvent;
+
+    // Bridge the blocking captured-result waiter into tokio.
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(1);
+    if let Some(receiver) = receiver {
+        tokio::task::spawn_blocking(move || {
+            if let Ok(completed) = receiver.recv_timeout(deadline) {
+                let _ = result_tx.blocking_send(completed);
+            }
+        });
+    }
+    let sleep = tokio::time::sleep(deadline);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            result = result_rx.recv() => {
+                let record = match result {
+                    Some((response, audit)) => {
+                        serde_json::json!({"type": "result", "response": response, "audit": audit})
+                    }
+                    None => serde_json::json!({
+                        "type": "accepted_no_result",
+                        "command_id": command_id,
+                    }),
+                };
+                let _ = output.send(ndjson_line(&record)).await;
+                break;
+            }
+            event = async {
+                match &mut stream_events {
+                    Some(events) => events.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (record, terminal) = match event {
+                    Some(StreamEvent::Chunk(chunk)) => {
+                        (serde_json::json!({"type": "chunk", "chunk": chunk}), false)
+                    }
+                    Some(StreamEvent::Final { stream_final, audit, complete }) => (
+                        serde_json::json!({
+                            "type": "final",
+                            "stream_final": stream_final,
+                            "audit": audit,
+                            "complete": complete,
+                        }),
+                        true,
+                    ),
+                    None => (
+                        serde_json::json!({
+                            "type": "accepted_no_result",
+                            "command_id": command_id,
+                        }),
+                        true,
+                    ),
+                };
+                if output.send(ndjson_line(&record)).await.is_err() {
+                    // Client disconnect: cancel both waiters so
+                    // the next chunk answers cancel (#68).
+                    pending_streams.cancel(&command_id);
+                    if let Ok(mut pending) = pending_results.lock() {
+                        pending.cancel(&command_id);
+                    }
+                    return;
+                }
+                if terminal {
+                    break;
+                }
+            }
+            () = &mut sleep => {
+                let record = serde_json::json!({
+                    "type": "accepted_no_result",
+                    "command_id": command_id,
+                });
+                let _ = output.send(ndjson_line(&record)).await;
+                break;
+            }
+        }
+    }
+    pending_streams.cancel(&command_id);
+    if let Ok(mut pending) = pending_results.lock() {
+        pending.cancel(&command_id);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl IntoResponse {
+async fn command(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
     let started = Instant::now();
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
@@ -447,6 +583,38 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     };
     if dispatched {
         let dispatch_started = Instant::now();
+        if wants_ndjson(&headers) {
+            // Incremental relay (#68): records stream to the
+            // client as chunks arrive over a chunked response;
+            // the timing line logs at dispatch because the
+            // completion now happens in the relay task.
+            log_command_timing("dispatched_ndjson", timing, Duration::ZERO, started);
+            let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            tokio::spawn(relay_ndjson(
+                receiver,
+                stream_events,
+                Arc::clone(&state.pending_streams),
+                Arc::clone(&state.pending_results),
+                command_id.clone(),
+                Duration::from_secs(130),
+                output_tx,
+            ));
+            let body = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+                match output_rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(line)) => {
+                        std::task::Poll::Ready(Some(Ok::<_, std::convert::Infallible>(line)))
+                    }
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }));
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/x-ndjson")],
+                body,
+            )
+                .into_response();
+        }
         let completed = wait_completion(receiver, stream_events).await;
         if let Some((response, audit)) = completed {
             log_command_timing("completed", timing, dispatch_started.elapsed(), started);
@@ -1434,6 +1602,123 @@ pub(crate) mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         drop(tx);
         assert!(super::collect_stream(rx).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ndjson_relay_streams_chunks_then_final() {
+        use musecutor_protocol::channel::AuditReport;
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        let pending_streams = Arc::new(crate::pending_streams::PendingStreams::default());
+        let pending_results =
+            Arc::new(Mutex::new(crate::pending_results::PendingResults::default()));
+        let events = pending_streams.register("c1");
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let relay = tokio::spawn(super::relay_ndjson(
+            None,
+            events,
+            Arc::clone(&pending_streams),
+            Arc::clone(&pending_results),
+            "c1".to_owned(),
+            std::time::Duration::from_secs(30),
+            output_tx,
+        ));
+        // Binary chunk relays before the final exists: the
+        // record arrives while the command is still running.
+        pending_streams
+            .offer_chunk(
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 0, &[0, 159, 255]),
+            )
+            .await;
+        let line = output_rx.recv().await.expect("chunk record");
+        let record: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(record["type"], "chunk");
+        assert_eq!(record["chunk"]["stream"], "stdout");
+        assert_eq!(record["chunk"]["offset"], 0);
+        pending_streams
+            .offer_final(
+                "c1",
+                StreamFinal {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    stdout_bytes: 3,
+                    stderr_bytes: 0,
+                    stdout_sha384_hex: "ab".to_owned(),
+                    stderr_sha384_hex: "cd".to_owned(),
+                },
+                AuditReport {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                    sudo: false,
+                    purpose: "Test.".to_owned(),
+                    command: "true".to_owned(),
+                    at: 0,
+                },
+            )
+            .await;
+        let line = output_rx.recv().await.expect("final record");
+        let record: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(record["type"], "final");
+        assert_eq!(record["complete"], true);
+        assert_eq!(record["stream_final"]["stdout_bytes"], 3);
+        relay.await.unwrap();
+        assert!(output_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ndjson_relay_deadline_and_disconnect_cancel() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk};
+
+        // Deadline with no completion: one terminal record.
+        let pending_streams = Arc::new(crate::pending_streams::PendingStreams::default());
+        let pending_results =
+            Arc::new(Mutex::new(crate::pending_results::PendingResults::default()));
+        let events = pending_streams.register("c1");
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        super::relay_ndjson(
+            None,
+            events,
+            Arc::clone(&pending_streams),
+            Arc::clone(&pending_results),
+            "c1".to_owned(),
+            std::time::Duration::from_millis(10),
+            output_tx,
+        )
+        .await;
+        let line = output_rx.recv().await.expect("deadline record");
+        let record: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(record["type"], "accepted_no_result");
+        assert_eq!(record["command_id"], "c1");
+
+        // Client disconnect: the next chunk's record cannot
+        // be delivered, so the relay cancels the registration
+        // and a later chunk is unknown (answered cancel by
+        // the channel handler while it was registered).
+        let events = pending_streams.register("c2");
+        let (output_tx, output_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let relay = tokio::spawn(super::relay_ndjson(
+            None,
+            events,
+            Arc::clone(&pending_streams),
+            Arc::clone(&pending_results),
+            "c2".to_owned(),
+            std::time::Duration::from_secs(30),
+            output_tx,
+        ));
+        drop(output_rx);
+        pending_streams
+            .offer_chunk("c2", StreamChunk::new(OutputStream::Stdout, 0, b"x"))
+            .await;
+        relay.await.unwrap();
+        assert_eq!(
+            pending_streams
+                .offer_chunk("c2", StreamChunk::new(OutputStream::Stdout, 1, b"y"))
+                .await,
+            crate::pending_streams::RelayOutcome::UnknownCommand
+        );
     }
 
     #[tokio::test]
