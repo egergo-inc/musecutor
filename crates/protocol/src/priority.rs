@@ -1,8 +1,10 @@
 //! Frame priority for channel writer scheduling.
 //!
-//! Control frames (hello, welcome, ack, stream ack, cancel,
-//! ping, pong) go first, then stream chunks, then results and
-//! stream finals, then dispatch, then file chunks. Cancellation
+//! Control frames (hello, welcome, ack, stream ack, transfer
+//! ack, transfer abort, cancel, ping, pong) go first, then stream
+//! chunks, then results, stream finals, and transfer trailers,
+//! then dispatch and transfer starts, then file chunks.
+//! Cancellation
 //! is highest priority (#68); a stream final ranks below its
 //! chunks so queued chunks are written before it. Prevents bulk
 //! data from delaying acks, cancellation, and keepalives.
@@ -19,13 +21,17 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Welcome { .. }
         | ChannelFrame::Ack { .. }
         | ChannelFrame::StreamAck { .. }
+        | ChannelFrame::TransferAck { .. }
+        | ChannelFrame::TransferAbort { .. }
         | ChannelFrame::Cancel { .. }
         | ChannelFrame::Ping { .. }
         | ChannelFrame::Pong { .. } => 0,
         ChannelFrame::Stream { .. } => 1,
-        ChannelFrame::Result { .. } | ChannelFrame::StreamFinal { .. } => 2,
-        ChannelFrame::Dispatch { .. } => 3,
-        ChannelFrame::File { .. } => 4,
+        ChannelFrame::Result { .. }
+        | ChannelFrame::StreamFinal { .. }
+        | ChannelFrame::TransferComplete { .. } => 2,
+        ChannelFrame::Dispatch { .. } | ChannelFrame::TransferStart { .. } => 3,
+        ChannelFrame::File { .. } | ChannelFrame::TransferChunk { .. } => 4,
     }
 }
 

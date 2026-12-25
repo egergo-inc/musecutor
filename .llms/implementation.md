@@ -151,7 +151,7 @@
   - Server `GET /healthz` answers `ok` without authentication
   - Executor library `receive_file_chunk` verifies offset continuity and whole-file SHA-384 before renaming into place
   - Executor dial-out loop does not call `receive_file_chunk`
-  - Channel frame types carry stream chunks, stream finals, cancel, stream acks, and file chunks; end-to-end streaming and file transfer are not wired
+  - Channel frame types carry stream chunks, stream finals, cancel, stream acks, file chunks, and transfer start/chunk/acknowledgement/trailer/abort frames; end-to-end streaming and file transfer are not wired
   - Executor library `stream_exec::execute_streaming` is the tokio streaming core: `tokio::process` process-group child, offset-tagged chunks into a caller-provided bounded queue, final frame with exit/timeout/cancel state, per-stream byte totals, and per-stream SHA-384
   - Streaming core backpressure: while a chunk waits for queue space neither pipe is read, so the command blocks on write; timeout and cancellation apply while blocked, and a chunk read but not yet queued at timeout/cancel is abandoned as a gap against the final totals
   - Streaming core cancellation: the cancel watch turning true, its sender dropping, or the chunk receiver dropping kills the process group; dropping the execution future before reap also kills the group
@@ -282,7 +282,8 @@
   - JWS signing and verification live in `crates/protocol/src/jws.rs`
   - JWS verifier negative tests live in the `jws.rs` test module and mint correctly dual-signed invalid payloads through a test-only payload signer
   - Proof of possession lives in `crates/protocol/src/pop.rs`
-  - Signed file-transfer manifest types, signing, and verification live in `crates/protocol/src/transfer.rs` (#58 first slice; no transfer route, channel frame, executor file handling, or client transport uses them yet)
+  - Signed file-transfer manifest types, signing, verification, and transfer frame payloads live in `crates/protocol/src/transfer.rs`, with the frame variants in `crates/protocol/src/channel.rs` (#58; no transfer route, executor file handling wiring, or client transport uses them yet)
+  - Frame priority ranks transfer acknowledgements and aborts as control, transfer trailers with results, transfer starts with dispatch, and transfer chunks lowest with file chunks
   - Executor upload receiver lives in `crates/executor/src/transfer_receiver.rs` (#58): library-level only, the caller verifies JWT, registry, session-key binding, and manifest before constructing it, and no transfer route or channel wiring feeds it yet
   - Upload receiver requires the destination parent to exist already and the destination to be absent, or a regular file the manifest explicitly overwrites; a symlink destination is refused, never followed
   - Upload bytes land in a temp file in the destination directory named by transfer ID; a retained temp file is resume state, rehashed on reopen and resumed from its length, and a temp file longer than the manifest size is malformed
