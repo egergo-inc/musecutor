@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use musecutor_executor::{Policy, issuer_verifying_key};
+use musecutor_protocol::key_file::read_owner_only;
 
 fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
     if hex.len() != 64 {
@@ -135,11 +136,11 @@ fn main() -> ExitCode {
         eprintln!("invalid issuer public keys");
         return ExitCode::FAILURE;
     };
-    let Some(private_key) = std::fs::read(&args.channel_private_key_file)
+    let Some(private_key) = read_owner_only(&args.channel_private_key_file)
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
     else {
-        eprintln!("cannot read channel private key");
+        eprintln!("cannot read channel private key (owner-only 0600 file required)");
         return ExitCode::FAILURE;
     };
     eprintln!(
