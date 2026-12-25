@@ -46,6 +46,11 @@ jobs:
     # Pinned to the glibc floor release: binaries built on a newer
     # runner can require newer GLIBC symbol versions than 2.35.
     runs-on: ubuntu-22.04
+    # Only this job writes: publishing the rolling latest-main
+    # release below creates the release, moves its tag, and
+    # replaces its assets. Every other job stays read-only.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v2
@@ -78,22 +83,38 @@ jobs:
           path: dist/
           if-no-files-found: error
       - name: Check commit is still latest main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: latest-main
         run: |
           head=$(git ls-remote origin refs/heads/main | cut -f1)
           if [ "$head" = "$GITHUB_SHA" ]; then
             echo "is_latest=true" >> "$GITHUB_OUTPUT"
           else
+            echo "main has moved to $head; not publishing $GITHUB_SHA as latest-main"
             echo "is_latest=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Upload latest-main release binaries
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.latest-main.outputs.is_latest == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: musecutor-binaries-latest-main
-          path: dist/
-          if-no-files-found: error
+      # Rolling GitHub Release tagged latest-main: one release with
+      # a stable URL whose assets are replaced in place, published
+      # from the dist/ this job just built. An artifact named
+      # latest-main was not a singleton (every run uploaded its own
+      # copy) and went stale whenever merges landed during a build.
+      # The head re-check directly above is the ordering guard: a
+      # newer commit's run still has to pass check and rebuild
+      # before it can publish, so it cannot overtake this publish.
+      - name: Publish rolling latest-main release
+        if: steps.latest-main.outputs.is_latest == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Release binaries built from main commit $GITHUB_SHA. This is a rolling release: the latest-main tag and its assets are replaced by each newer main commit that finishes publishing while still head. Per-commit artifacts on the workflow run remain the immutable record."
+          if gh release view latest-main --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # Assets first, tag and title last, so the release never
+            # names a commit whose binaries are not uploaded yet.
+            gh release upload latest-main dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest-main" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+            gh release edit latest-main --title "Latest main ($GITHUB_SHA)" --notes "$notes" --prerelease --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create latest-main dist/* --target "$GITHUB_SHA" --title "Latest main ($GITHUB_SHA)" --notes "$notes" --prerelease --repo "$GITHUB_REPOSITORY"
+          fi
   e2e:
     name: end-to-end (all binaries)
     runs-on: ubuntu-latest

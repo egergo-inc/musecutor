@@ -399,7 +399,7 @@
   - Workflow file is `.github/workflows/ci.yml`
   - Workflow runs on pushes to `main`
   - Workflow runs on pull requests
-  - Workflow permissions are contents read only
+  - Workflow permissions are contents read only, except the release job, which alone gets contents write to create the rolling latest-main release, move its tag, and replace its assets
   - Main workflow runs group by commit and are never cancelled, so no intermediate main commit is skipped; pull-request runs group by ref and superseded runs are cancelled
   - Check, end-to-end, and audit jobs run on `ubuntu-latest`; the release job runs on `ubuntu-22.04`, pinned to the glibc 2.35 floor release so release binaries built in it do not require newer GLIBC symbol versions
   - Workflow uses `actions/checkout@v6`
@@ -424,10 +424,13 @@
   - Release job runs only on pushes to `main`; pull requests run no release job and store no artifacts, because the optimized build on every pull-request push made pull-request CI too slow
   - Release build runs `cargo build --release --locked --workspace`
   - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>`; concurrency grouping main runs by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
-  - The newest main commit also stores the same package under the stable name `musecutor-binaries-latest-main`; before that upload the release job re-reads the `main` head and skips the latest-main upload when a newer commit has landed, so a slow older run cannot claim the stable name after a newer commit exists
-  - Each release artifact contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`
-  - Each release artifact contains `SHA256SUMS` with the SHA-256 of every binary in it
-  - Per-commit and latest-main release artifacts from a `main` push are verified present with all six binaries and matching `SHA256SUMS` entries (#254)
+  - The newest main commit is also published as a rolling GitHub Release tagged `latest-main` (#374): exactly one such release exists, at the stable URL `https://github.com/egergo/musecutor/releases/tag/latest-main`, with each binary downloadable from `https://github.com/egergo/musecutor/releases/download/latest-main/<binary name>`; an artifact named `musecutor-binaries-latest-main` is no longer uploaded, because every run's copy was a separate artifact and the newest copy went stale whenever merges landed during a build
+  - The release job itself publishes the rolling release from the `dist/` package it just built and uploaded as the per-commit artifact; there is no separate publish job and no artifact download
+  - Immediately before publishing, the release job re-reads the `main` head and skips publishing when a newer commit has landed, so a slow older run cannot overwrite a newer commit's assets; a newer commit's run still has to pass the check job and rebuild before it can publish, so it cannot overtake a publish already past the re-check
+  - Publishing replaces the release assets in place (`gh release upload --clobber`) before moving the `latest-main` tag to the published commit and updating the release title and notes to name that commit, so the release never names a commit whose binaries are not uploaded yet; the first publish creates the release as a prerelease targeted at that commit
+  - Each release artifact and the rolling latest-main release contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`
+  - Each release artifact and the rolling latest-main release contains `SHA256SUMS` with the SHA-256 of every binary in it
+  - Per-commit release artifacts from a `main` push are verified present with all six binaries and matching `SHA256SUMS` entries (#254); the rolling latest-main release carries the same six binaries and `SHA256SUMS` as its assets
   - Workflow uploads release artifacts with `actions/upload-artifact@v7` and fails when no files are found
   - Before any release artifact upload, the release job reads every packaged binary's highest required `GLIBC_x.y` symbol version with `objdump -T` and fails, naming the binary and required version, when it exceeds the 2.35 floor (#258)
   - Workflow has a separate end-to-end job (#252)
