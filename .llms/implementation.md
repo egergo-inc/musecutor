@@ -307,6 +307,9 @@
   - Executor `prepare_transfer` verifies a forwarded transfer before any file opens (#58): both issuer signatures, expiry, audience/machine, instance-user and sudo-session local policy, helper refusal, session-key `cnf` binding, the dual-signed manifest against session scope including the v1 root refusal, and execution identity
   - Executor `open_transfer` appends the audit start entry (purpose and direction/path/size command text) before opening the upload receiver or download sender; verification refusal writes no audit entry and opens nothing, audit failure blocks the transfer
   - Transfer-open tests verify upload landing and download streaming through the verified handler, audit start recording, tampered-manifest refusal with no audit append, and wrong-session-key `cnf` refusal; the handler test skips as root because root transfer is refused
+  - Executor transfer outcome audit (#58): `open_transfer` returns the prepared transfer with the opened half, and `PreparedTransfer::completion_entry`/`abort_entry` build the second audit line (`transfer_completion` with trailer size and whole-file SHA-384, or `transfer_abort` with reason and bytes moved, never file content) for `append_audit_transfer_outcome` to fsync-append like the start entry
+  - A completion record requires a trailer naming the same transfer ID with a well-formed SHA-384, so no completion line can be recorded for a different or unverified file; an abort record carries no hash
+  - Transfer outcome tests verify completion/abort record shape, malformed-trailer refusal, and, through the verified handler, completion and abort lines appended after the start entry
   - Nonce replay storage is a protocol trait implemented by each verifier
   - `Cargo.lock` is committed
   - `/target` is gitignored
