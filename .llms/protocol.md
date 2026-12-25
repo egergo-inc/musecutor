@@ -182,6 +182,7 @@
   - Implemented behaviour: signed manifest types, signing, and verification in `musecutor_protocol::transfer`
   - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`
   - Implemented behaviour: transfer channel frame types (start, chunk, acknowledgement, trailer, abort) in `musecutor_protocol::channel` with payloads in `musecutor_protocol::transfer`
+  - Implemented behaviour: executor upload channel dispatch verifies and admits a start, acknowledges chunk offsets, lands on a matching trailer, and aborts terminal failures
   - Intended behaviour: transfer routes, download channel wiring, and client transport are not implemented yet
   - Authentication is one signed manifest, not per-chunk signatures (decided Dec 24, recorded on #58)
   - Manifest is dual-signed by the ephemeral session private keys; both signatures are required, combination rule is AND
@@ -202,7 +203,8 @@
   - Verification re-checks structure and purpose, refuses `root`, requires machine and user to match the expected session scope, then verifies both signatures
   - Both signature halves are always evaluated, even when the first fails
   - File transfer as root is refused in v1, including a validly signed root manifest
-  - Intended behaviour: executor verifies JWT, registry record, session-key binding, and manifest before opening anything; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
+  - Implemented behaviour: executor verifies JWT, session-key binding, and manifest before opening an upload; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
+  - Intended behaviour: coordinator registry verification on the transfer route and download dispatch
   - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, and mandatory purpose
   - Transfer start frame carries the capability token, the dual-signed manifest, and the session public keys, exactly as a command dispatch does; the coordinator is a courier, never an authority on scope
   - Transfer chunk frames carry only transfer ID, byte offset, and unpadded base64url data; authentication is the signed manifest, and the offset is the dedup and resume key
