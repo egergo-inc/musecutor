@@ -1,10 +1,13 @@
 use std::time::{Duration, Instant};
 
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
-use musecutor_protocol::pop::{NonceStore, ProofOfPossession, verify_pop};
+use musecutor_protocol::pop::{NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop};
+use musecutor_protocol::transfer::{
+    SignedTransferManifest, TransferManifestError, verify_transfer_manifest,
+};
 use musecutor_protocol::types::Claims;
 
-use crate::{POP_MAX_AGE_SECS, ServerError, Store};
+use crate::{POP_MAX_AGE_SECS, RegistryRecord, ServerError, Store};
 
 /// One command request as presented to the proxy.
 pub struct CommandRequest<'a> {
@@ -84,60 +87,18 @@ pub fn verify_command_timed(
     request: &CommandRequest<'_>,
     now: i64,
 ) -> (Result<Claims, ServerError>, CommandTiming) {
-    let (token, proof, method, path, body) = (
-        request.token,
-        request.proof,
-        request.method,
-        request.path,
-        request.body,
-    );
     let mut timing = CommandTiming::default();
-    let started = Instant::now();
-    let Ok(claims) = verify_claims(issuer, token) else {
-        timing.token_verify = started.elapsed();
-        return (Err(ServerError::Unauthorized), timing);
-    };
-    timing.token_verify = started.elapsed();
-    if now >= claims.exp
-        || proof.payload.jti != claims.jti
-        || proof.payload.method != method
-        || proof.payload.path != path
+    let (claims, _record, session_key) =
+        match verify_token_and_registry(store, issuer, request.token, now, &mut timing) {
+            Ok(verified) => verified,
+            Err(err) => return (Err(err), timing),
+        };
+    if request.proof.payload.jti != claims.jti
+        || request.proof.payload.method != request.method
+        || request.proof.payload.path != request.path
     {
         return (Err(ServerError::Unauthorized), timing);
     }
-    let started = Instant::now();
-    let record = match store.registry_record(&claims.jti) {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            timing.registry = started.elapsed();
-            return (Err(ServerError::Unauthorized), timing);
-        }
-        Err(err) => {
-            timing.registry = started.elapsed();
-            return (Err(err), timing);
-        }
-    };
-    if record.status != "active"
-        || record.machine != claims.scope.machine
-        || record.user != claims.scope.user
-        || record.sudo != claims.scope.sudo
-        || record.cnf_thumbprint != claims.cnf.hybrid_thumbprint
-        || record.expires_at != claims.exp
-    {
-        timing.registry = started.elapsed();
-        return (Err(ServerError::Unauthorized), timing);
-    }
-    let Some(session_key) =
-        crate::session_verifying_key(&record.ed25519_public_key, &record.ml_dsa_65_public_key)
-    else {
-        timing.registry = started.elapsed();
-        return (Err(ServerError::Unauthorized), timing);
-    };
-    if session_key.public_key().thumbprint().to_base64url() != claims.cnf.hybrid_thumbprint {
-        timing.registry = started.elapsed();
-        return (Err(ServerError::Unauthorized), timing);
-    }
-    timing.registry = started.elapsed();
     let mut nonce_store = TimedNonceStore {
         inner: crate::StoreNonceStore { store },
         elapsed: Duration::ZERO,
@@ -145,8 +106,8 @@ pub fn verify_command_timed(
     let started = Instant::now();
     let verified = verify_pop(
         &session_key,
-        proof,
-        body,
+        request.proof,
+        request.body,
         now,
         POP_MAX_AGE_SECS,
         &mut nonce_store,
@@ -158,6 +119,182 @@ pub fn verify_command_timed(
     } else {
         (Err(ServerError::Unauthorized), timing)
     }
+}
+
+/// Verify the capability token and its approved-session
+/// registry record, shared by the command and transfer
+/// routes: both issuer signatures, expiry, an active registry
+/// record matching the claims exactly, and the session-key
+/// binding. Returns the claims, the registry record (whose
+/// session public keys are forwarded to the executor), and
+/// the session verifying key. Stage durations accumulate into
+/// `timing` for the command timing log; transfer verification
+/// passes a throwaway timing.
+fn verify_token_and_registry(
+    store: &mut Store,
+    issuer: &IssuerVerifyingKey,
+    token: &str,
+    now: i64,
+    timing: &mut CommandTiming,
+) -> Result<(Claims, RegistryRecord, SessionVerifyingKey), ServerError> {
+    let started = Instant::now();
+    let claims = verify_claims(issuer, token).map_err(|_| {
+        timing.token_verify = started.elapsed();
+        ServerError::Unauthorized
+    })?;
+    timing.token_verify = started.elapsed();
+    if now >= claims.exp {
+        return Err(ServerError::Unauthorized);
+    }
+    let started = Instant::now();
+    let record = match store.registry_record(&claims.jti) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            timing.registry = started.elapsed();
+            return Err(ServerError::Unauthorized);
+        }
+        Err(err) => {
+            timing.registry = started.elapsed();
+            return Err(err);
+        }
+    };
+    if record.status != "active"
+        || record.machine != claims.scope.machine
+        || record.user != claims.scope.user
+        || record.sudo != claims.scope.sudo
+        || record.cnf_thumbprint != claims.cnf.hybrid_thumbprint
+        || record.expires_at != claims.exp
+    {
+        timing.registry = started.elapsed();
+        return Err(ServerError::Unauthorized);
+    }
+    let Some(session_key) =
+        crate::session_verifying_key(&record.ed25519_public_key, &record.ml_dsa_65_public_key)
+    else {
+        timing.registry = started.elapsed();
+        return Err(ServerError::Unauthorized);
+    };
+    if session_key.public_key().thumbprint().to_base64url() != claims.cnf.hybrid_thumbprint {
+        timing.registry = started.elapsed();
+        return Err(ServerError::Unauthorized);
+    }
+    timing.registry = started.elapsed();
+    Ok((claims, record, session_key))
+}
+
+/// Verify one file-transfer start at the coordinator (#58).
+///
+/// The signed manifest is the transfer's proof of possession:
+/// checks, in order, are both issuer signatures, expiry, an
+/// active registry record matching the claims exactly, the
+/// session-key binding, and the dual-signed manifest against
+/// the session key and the claims scope. The manifest
+/// direction selects the upload or download handling; there
+/// is one start route for both (#337). The executor repeats every check
+/// independently before opening anything; the coordinator is
+/// a courier, never an authority on scope, and verifying here
+/// keeps an unverified transfer from occupying a relay
+/// registration or reaching an executor at all. There is no
+/// nonce: the manifest names a client-generated transfer ID,
+/// and replaying a start for the same ID is the resume path,
+/// refused while a relay for it is already registered.
+///
+/// Error mapping: a malformed manifest or purpose is
+/// [`ServerError::Malformed`], a signature failure is
+/// [`ServerError::Unauthorized`] like every other signature
+/// failure at the proxy, and a scope mismatch or a `root`
+/// transfer is [`ServerError::Policy`].
+///
+/// # Errors
+///
+/// Returns [`ServerError`] on any failed check.
+pub fn verify_transfer(
+    store: &mut Store,
+    issuer: &IssuerVerifyingKey,
+    token: &str,
+    signed_manifest: &SignedTransferManifest,
+    now: i64,
+) -> Result<(Claims, RegistryRecord), ServerError> {
+    let mut timing = CommandTiming::default();
+    let (claims, record, session_key) =
+        verify_token_and_registry(store, issuer, token, now, &mut timing)?;
+    verify_transfer_manifest(
+        &session_key,
+        signed_manifest,
+        &claims.scope.machine,
+        &claims.scope.user,
+    )
+    .map_err(|err| match err {
+        TransferManifestError::Purpose | TransferManifestError::Malformed => ServerError::Malformed,
+        TransferManifestError::Signature => ServerError::Unauthorized,
+        TransferManifestError::ScopeMismatch | TransferManifestError::RootRefused => {
+            ServerError::Policy
+        }
+    })?;
+    Ok((claims, record))
+}
+
+/// Verify one upload chunk-batch proof (#337).
+///
+/// The transfer ID in the route is never authority to
+/// inject chunks: each batch is dual-signed fresh over the
+/// canonical re-serialization of the batch object, bound to
+/// the session `jti` the upload was admitted under, the
+/// chunks route path, and the manifest purpose. Checks: an
+/// active, unexpired registry record for that `jti`, the
+/// proof naming exactly that `jti`, method, path, and
+/// purpose, and the dual-signed proof of possession with
+/// replay-checked nonce against the registry session keys.
+/// Revocation or expiry between batches therefore stops
+/// the upload at the next batch.
+///
+/// # Errors
+///
+/// Returns [`ServerError::Unauthorized`] on any failed
+/// check.
+pub fn verify_transfer_batch(
+    store: &mut Store,
+    jti: &str,
+    proof: &ProofOfPossession,
+    path: &str,
+    batch_bytes: &[u8],
+    purpose: &str,
+    now: i64,
+) -> Result<(), ServerError> {
+    let record = match store.registry_record(jti) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err(ServerError::Unauthorized),
+        Err(err) => return Err(err),
+    };
+    if record.status != "active" || now >= record.expires_at {
+        return Err(ServerError::Unauthorized);
+    }
+    if proof.payload.jti != jti
+        || proof.payload.method != "POST"
+        || proof.payload.path != path
+        || proof.payload.purpose != purpose
+        || proof.payload.elevate
+    {
+        return Err(ServerError::Unauthorized);
+    }
+    let Some(session_key) =
+        crate::session_verifying_key(&record.ed25519_public_key, &record.ml_dsa_65_public_key)
+    else {
+        return Err(ServerError::Unauthorized);
+    };
+    if session_key.public_key().thumbprint().to_base64url() != record.cnf_thumbprint {
+        return Err(ServerError::Unauthorized);
+    }
+    let mut nonce_store = crate::StoreNonceStore { store };
+    verify_pop(
+        &session_key,
+        proof,
+        batch_bytes,
+        now,
+        POP_MAX_AGE_SECS,
+        &mut nonce_store,
+    )
+    .map_err(|_| ServerError::Unauthorized)
 }
 
 #[cfg(test)]
@@ -493,6 +630,186 @@ mod tests {
         );
         assert_eq!(
             attempt(&mut store, &token, &jti, 72, NOW + 901),
+            Err(crate::ServerError::Unauthorized)
+        );
+    }
+
+    fn manifest(
+        direction: musecutor_protocol::transfer::TransferDirection,
+    ) -> musecutor_protocol::transfer::TransferManifest {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        use musecutor_protocol::transfer::TransferDirection;
+        use sha2::{Digest, Sha384};
+
+        let upload = direction == TransferDirection::Upload;
+        musecutor_protocol::transfer::TransferManifest {
+            transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
+            direction,
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            path: "/home/carol/report.txt".to_owned(),
+            size: upload.then_some(5),
+            sha384: upload.then(|| Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello"))),
+            mode: None,
+            overwrite: false,
+            purpose: "Transfer the report for review.".to_owned(),
+        }
+    }
+
+    #[test]
+    fn verified_transfer_both_directions() {
+        use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
+
+        let (mut store, _jti, token) = approved();
+        for direction in [TransferDirection::Upload, TransferDirection::Download] {
+            let signed = sign_transfer_manifest(&session(), &manifest(direction)).unwrap();
+            let (claims, record) =
+                verify_transfer(&mut store, &issuer().verifying_key(), &token, &signed, NOW)
+                    .unwrap();
+            assert_eq!(claims.scope.machine, "host-b");
+            assert_eq!(record.user, "carol");
+            assert_eq!(signed.manifest.direction, direction);
+        }
+    }
+
+    #[test]
+    fn verified_transfer_batch_and_replay_rejection() {
+        let (mut store, jti, _token) = approved();
+        let path = "/v1/transfers/abc/chunks";
+        let batch = br#"{"chunks":[],"trailer":null}"#;
+        let proof = sign_pop(
+            &session(),
+            &jti,
+            "POST",
+            path,
+            batch,
+            NOW,
+            &[90; 16],
+            "Transfer the report for review.",
+        )
+        .unwrap();
+        verify_transfer_batch(
+            &mut store,
+            &jti,
+            &proof,
+            path,
+            batch,
+            "Transfer the report for review.",
+            NOW,
+        )
+        .unwrap();
+        // Replay of the same batch proof fails.
+        assert_eq!(
+            verify_transfer_batch(
+                &mut store,
+                &jti,
+                &proof,
+                path,
+                batch,
+                "Transfer the report for review.",
+                NOW,
+            ),
+            Err(crate::ServerError::Unauthorized)
+        );
+        // A proof bound to another purpose or path fails
+        // before the nonce is consumed.
+        for (proof_path, purpose, nonce) in [
+            (
+                "/v1/transfers/other/chunks",
+                "Transfer the report for review.",
+                91,
+            ),
+            (path, "Another purpose entirely.", 92),
+        ] {
+            let proof = sign_pop(
+                &session(),
+                &jti,
+                "POST",
+                proof_path,
+                batch,
+                NOW,
+                &[nonce; 16],
+                purpose,
+            )
+            .unwrap();
+            assert_eq!(
+                verify_transfer_batch(
+                    &mut store,
+                    &jti,
+                    &proof,
+                    path,
+                    batch,
+                    "Transfer the report for review.",
+                    NOW,
+                ),
+                Err(crate::ServerError::Unauthorized)
+            );
+        }
+        // Revocation stops the next batch.
+        store.revoke(&jti).unwrap();
+        let proof = sign_pop(
+            &session(),
+            &jti,
+            "POST",
+            path,
+            batch,
+            NOW,
+            &[93; 16],
+            "Transfer the report for review.",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_transfer_batch(
+                &mut store,
+                &jti,
+                &proof,
+                path,
+                batch,
+                "Transfer the report for review.",
+                NOW,
+            ),
+            Err(crate::ServerError::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn transfer_manifest_failures_map_to_proxy_errors() {
+        use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
+
+        let (mut store, jti, token) = approved();
+        let verify = |store: &mut Store, signed: &SignedTransferManifest| {
+            verify_transfer(store, &issuer().verifying_key(), &token, signed, NOW).map(|_| ())
+        };
+        // Tampered after signing: signature failure.
+        let mut signed =
+            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+        signed.manifest.path = "/home/carol/other.txt".to_owned();
+        assert_eq!(
+            verify(&mut store, &signed),
+            Err(crate::ServerError::Unauthorized)
+        );
+        // Validly signed for another scope: policy refusal.
+        let mut scoped = manifest(TransferDirection::Upload);
+        scoped.machine = "host-c".to_owned();
+        let signed = sign_transfer_manifest(&session(), &scoped).unwrap();
+        assert_eq!(verify(&mut store, &signed), Err(crate::ServerError::Policy));
+        // Malformed purpose inside an otherwise signed
+        // manifest: malformed. Signing refuses it, so sign a
+        // good manifest and blank the purpose; the structural
+        // check fires before the signature check.
+        let mut signed =
+            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+        signed.manifest.purpose.clear();
+        assert_eq!(
+            verify(&mut store, &signed),
+            Err(crate::ServerError::Malformed)
+        );
+        // Revocation blocks transfers like commands.
+        let signed =
+            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+        store.revoke(&jti).unwrap();
+        assert_eq!(
+            verify(&mut store, &signed),
             Err(crate::ServerError::Unauthorized)
         );
     }

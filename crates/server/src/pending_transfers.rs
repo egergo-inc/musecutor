@@ -9,9 +9,15 @@
 //! malformed chunks are answered with the current
 //! acknowledgement offset so the executor can drop or resume
 //! correctly after a reconnect. Upload acknowledgements are
-//! relayed only when they advance, so a resent or regressed
+//! relayed when they advance, so a resent or regressed
 //! acknowledgement cannot move a client resume point
-//! backwards. A full queue suspends the offering task
+//! backwards; the first acknowledgement and one explicitly
+//! expected acknowledgement are relayed even when they do
+//! not advance, because the start acknowledgement (the
+//! admission and resume offset, possibly zero) and the
+//! completion acknowledgement (the full size, already
+//! acknowledged by the last chunk) are the only signals
+//! those transitions happened. A full queue suspends the offering task
 //! instead of dropping a frame, which is the coordinator
 //! half of the decided backpressure rule; the HTTP relay
 //! draining the queue is what ultimately unblocks the
@@ -19,8 +25,8 @@
 //!
 //! The channel handler offers transfer frames to this
 //! registry and answers download chunks with transfer acks
-//! (#181). Transfer routes and client transport register and
-//! drain relays in later #58 slices.
+//! (#181). The transfer routes register and drain relays
+//! (#336); client transport is a later #58 slice.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -98,10 +104,12 @@ pub enum ChunkOutcome {
 /// Outcome of offering one upload acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AckOutcome {
-    /// Advancing acknowledgement queued for the client.
+    /// Acknowledgement queued for the client: it advanced,
+    /// or it was the first or an explicitly expected
+    /// acknowledgement.
     Queued,
     /// Acknowledgement did not advance past the last relayed
-    /// offset; not queued again.
+    /// offset and none was expected; not queued again.
     Duplicate,
     /// No relay is registered for this transfer.
     UnknownTransfer,
@@ -126,6 +134,11 @@ pub enum TerminalOutcome {
 struct PendingTransfer {
     next_chunk_offset: u64,
     acked_offset: u64,
+    // Relay the next acknowledgement even when it does not
+    // advance: set at registration for the start
+    // acknowledgement and by `expect_ack` before a completion
+    // trailer is dispatched, cleared once one is queued.
+    relay_next_ack: bool,
     sender: mpsc::Sender<TransferEvent>,
 }
 
@@ -150,6 +163,19 @@ impl PendingTransfers {
         self.register_with_capacity(transfer_id, TRANSFER_RELAY_QUEUE_CAPACITY)
     }
 
+    /// Register a download relay at the client's resume
+    /// offset: chunks the executor resends at or below it
+    /// dedup as duplicates and are acknowledged at the
+    /// resume offset, and only the next expected chunk
+    /// queues toward the client (#337).
+    pub fn register_at(
+        &self,
+        transfer_id: &str,
+        resume_offset: u64,
+    ) -> Option<mpsc::Receiver<TransferEvent>> {
+        self.register_with_capacity_at(transfer_id, TRANSFER_RELAY_QUEUE_CAPACITY, resume_offset)
+    }
+
     /// Register a relay with an explicit queue capacity.
     /// A capacity of zero is treated as one, matching the
     /// bounded-channel minimum.
@@ -162,10 +188,20 @@ impl PendingTransfers {
         transfer_id: &str,
         capacity: usize,
     ) -> Option<mpsc::Receiver<TransferEvent>> {
+        self.register_with_capacity_at(transfer_id, capacity, 0)
+    }
+
+    fn register_with_capacity_at(
+        &self,
+        transfer_id: &str,
+        capacity: usize,
+        resume_offset: u64,
+    ) -> Option<mpsc::Receiver<TransferEvent>> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let entry = Arc::new(tokio::sync::Mutex::new(PendingTransfer {
-            next_chunk_offset: 0,
+            next_chunk_offset: resume_offset,
             acked_offset: 0,
+            relay_next_ack: true,
             sender,
         }));
         let mut entries = self.entries.lock().expect("pending transfers poisoned");
@@ -189,6 +225,23 @@ impl PendingTransfers {
             .expect("pending transfers poisoned")
             .remove(transfer_id)
             .is_some()
+    }
+
+    /// Expect one acknowledgement for `transfer_id` to be
+    /// relayed even when it does not advance past the last
+    /// relayed offset. The transfer route calls this before
+    /// dispatching an upload completion trailer: the
+    /// executor answers a landed upload with an
+    /// acknowledgement at the full size, which the last chunk
+    /// acknowledgement already reached, and that answer is
+    /// the only landing confirmation. Returns whether a
+    /// relay is registered for the transfer.
+    pub async fn expect_ack(&self, transfer_id: &str) -> bool {
+        let Some(entry) = self.entry(transfer_id) else {
+            return false;
+        };
+        entry.lock().await.relay_next_ack = true;
+        true
     }
 
     fn entry(&self, transfer_id: &str) -> Option<Arc<tokio::sync::Mutex<PendingTransfer>>> {
@@ -251,17 +304,20 @@ impl PendingTransfers {
     }
 
     /// Offer one upload acknowledgement from the executor.
-    /// Only an acknowledgement advancing past the last
-    /// relayed offset is queued; queueing suspends while
-    /// the bounded relay queue is full, and the relayed
-    /// offset advances only once queue space is reserved.
+    /// An acknowledgement advancing past the last relayed
+    /// offset is queued, as is the first acknowledgement and
+    /// one made expected with [`Self::expect_ack`]; any other
+    /// non-advancing acknowledgement is a duplicate. Queueing
+    /// suspends while the bounded relay queue is full, and
+    /// the relayed offset advances only once queue space is
+    /// reserved.
     pub async fn offer_ack(&self, ack: TransferAck) -> AckOutcome {
         let transfer_id = ack.transfer_id.clone();
         let Some(entry) = self.entry(&transfer_id) else {
             return AckOutcome::UnknownTransfer;
         };
         let mut pending = entry.lock().await;
-        if ack.next_offset <= pending.acked_offset {
+        if ack.next_offset <= pending.acked_offset && !pending.relay_next_ack {
             return AckOutcome::Duplicate;
         }
         let sender = pending.sender.clone();
@@ -270,7 +326,8 @@ impl PendingTransfers {
             self.remove_if_same(&transfer_id, &entry);
             return AckOutcome::ReceiverGone;
         };
-        pending.acked_offset = ack.next_offset;
+        pending.acked_offset = pending.acked_offset.max(ack.next_offset);
+        pending.relay_next_ack = false;
         permit.send(TransferEvent::Ack(ack));
         AckOutcome::Queued
     }
@@ -425,6 +482,37 @@ mod tests {
             Some(TransferEvent::Ack(TransferAck { next_offset: 9, .. }))
         ));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn first_and_expected_acks_relay_without_advancing() {
+        let pending = PendingTransfers::default();
+        let mut events = pending.register("t1").unwrap();
+        let ack = |next_offset| TransferAck {
+            transfer_id: "t1".to_owned(),
+            next_offset,
+        };
+        // The start acknowledgement at zero is the admission
+        // signal and relays even though nothing advanced.
+        assert_eq!(pending.offer_ack(ack(0)).await, AckOutcome::Queued);
+        assert_eq!(pending.offer_ack(ack(0)).await, AckOutcome::Duplicate);
+        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Queued);
+        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Duplicate);
+        // The completion acknowledgement repeats the full
+        // size; expected, it relays once as the landing
+        // confirmation, then duplicates drop again.
+        assert!(pending.expect_ack("t1").await);
+        assert!(!pending.expect_ack("nope").await);
+        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Queued);
+        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Duplicate);
+        let mut offsets = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let TransferEvent::Ack(ack) = event else {
+                panic!("ack event expected");
+            };
+            offsets.push(ack.next_offset);
+        }
+        assert_eq!(offsets, vec![0, 5, 5]);
     }
 
     #[tokio::test]
