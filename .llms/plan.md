@@ -5,6 +5,8 @@
   - A finished line leaves this file, its issue closes, and the behaviour becomes spec in the other `.llms/` files
   - New work enters as plan line plus issue before implementation
   - Undecided lines get no implementation slices before the decision is recorded
+  - A worker claims its slice on the line's issue before starting (see Worker coordination in `index.md`); an active claim by another worker means taking a different slice
+  - Filing the PR releases the claim; the open PR then holds the slice
 - Remaining, in order
   - #297 remainder: decide whether coordinator/UI audit should also carry output content, and whether the 64 KiB per-stream audit cap should change (executor-local recording landed)
   - #268 remainder: verify live that the executor channel stays up beyond the reverse-proxy idle timeout on the 30-second WebSocket keepalive ping, then close the issue (executor ping and server pong landed)
