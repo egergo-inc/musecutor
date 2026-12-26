@@ -59,6 +59,7 @@
 - Keys and secrets provisioning
   - `musecutor-keygen <output-dir> <kid>` writes the two issuer seed files and the master token as `0600` files, refuses to overwrite, and prints public-key fingerprints and the master-token hash, never the token
   - `musecutor-channel-keygen <output-dir>` writes a `0600` channel private key and its public key and prints the public key hex for pinning, refusing to overwrite; the coordinator and every executor instance each get their own channel keypair
+  - Executor and root-helper issuer public key files reference the committed `keys/issuer-2026-12/` public keys for kid `issuer-2026-12`, verified against `keys/issuer-2026-12/SHA384SUMS` before provisioning
   - Provisioning exchanges only public material: issuer public keys and the kid to every executor and helper, each executor channel public key into the coordinator allowlist, and the coordinator channel public key hex into every executor
   - The kid configured on the coordinator, every executor, and every helper is the same kid the issuer seeds were generated under
   - Private key files (issuer seeds, coordinator and executor channel keys) are regular files with no group or other permission bits, readable only by their process user; startup refuses looser files

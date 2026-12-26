@@ -19,7 +19,6 @@
   - #409 check channel proxy timeout and rate-limit requirements live
   - #410 verify channel X25519MLKEM768 negotiation live
   - #412 production key generation, only on explicit go-ahead
-  - #413 commit issuer public keys with SHA-384 fingerprints
   - #414 generate the coordinator Noise backup keypair and pin its public key on every executor in deployment
   - #416 test revocation live before a second host; first-host rollout itself is external
   - #432 decision: accepted second-factor `amr` vocabulary for sudo approval

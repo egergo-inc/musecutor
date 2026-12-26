@@ -593,7 +593,7 @@
   - Planned rotation trusts old and new kid during overlap: server, executor, and root helper accept optional previous-issuer kid and public key files (`MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`), all three together or none, previous kid distinct from current, and tests verify old-kid, new-kid, post-overlap refusal, and same-kid refusal
   - Emergency rotation configures no previous key and revokes all sessions by hard cutover; no epoch mechanism is implemented
   - Ceremony rehearsal script generates a second kid on throwaway keys and checks fingerprints differ
-  - Intended ceremony commits issuer public keys to the repo with SHA-384 fingerprints; no issuer public keys are committed yet
+  - Issuer public keys for kid `issuer-2026-12` are committed at `keys/issuer-2026-12/issuer-ed25519.pub` and `keys/issuer-2026-12/issuer-ml-dsa-65.pub` with SHA-384 fingerprints in `keys/issuer-2026-12/SHA384SUMS` (lowercase hex of the raw public bytes, the keygen print format); no private material is in the repo
   - Intended ceremony pre-generates a coordinator Noise backup keypair pinned on every executor from day one
   - Executor binary configures the primary coordinator pin from `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX` and an optional backup pin from `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (#414); both pins reach dial-out, a backup pin equal to the primary refuses startup, and tests verify primary-only, primary-plus-backup, and duplicate-pin refusal
   - Intended ceremony pastes the keygen master token into the vault, then deletes the 0600 file
