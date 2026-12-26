@@ -257,6 +257,7 @@
   - Client `start-session` requires `--session-file <path>`; there is no default session-file path
   - Client `start-session` creates the session file with `create_new` and mode exactly `0600` before sending the session request, refusing to overwrite any existing file or symlink, so a taken or unwritable path fails before approval is spent
   - Client `start-session` removes the reserved session file on request failure, denial, poll failure, approval timeout, or session-file write failure
+  - Client approval-poll timing is `poll_delay` in client `main.rs` (#487): 500 ms initial delay doubling to a 5 s cap within a 300 s window enforced by deadline, and a client test pins the sub-second start, doubling, cap, exact window coverage, and bounded poll count (61-70 polls)
   - Session file is JSON containing `request_id`, `token`, `ed25519_seed`, and `ml_dsa_65_seed`, the seeds unpadded base64url
   - Client `start-session` stdout is metadata JSON only: `machine`, `user`, `expiry`, and `jti` read unverified from the token claims for display; it contains neither the token nor any seed material
   - Session seeds are never printed or logged by the client; the session-file type is not `Debug`

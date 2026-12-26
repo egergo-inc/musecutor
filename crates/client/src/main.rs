@@ -41,7 +41,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
@@ -762,6 +762,25 @@ fn start_session(
     )
 }
 
+/// First approval-poll delay: sub-second, so a fast approval is
+/// picked up almost immediately instead of after a fixed wait.
+const POLL_INITIAL_DELAY: Duration = Duration::from_millis(500);
+/// Approval-poll delay cap: the previous fixed interval, so the
+/// steady-state poll rate never exceeds what it was.
+const POLL_MAX_DELAY: Duration = Duration::from_secs(5);
+/// Total approval-poll window, matching the pending-request
+/// lifetime: unchanged from the fixed-interval schedule.
+const POLL_WINDOW: Duration = Duration::from_secs(300);
+
+/// Delay before approval poll number `attempt` (0-based): starts
+/// at [`POLL_INITIAL_DELAY`], doubles each attempt, and caps at
+/// [`POLL_MAX_DELAY`].
+fn poll_delay(attempt: u32) -> Duration {
+    POLL_INITIAL_DELAY
+        .saturating_mul(1_u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(POLL_MAX_DELAY)
+}
+
 fn poll_for_token(
     transport: &Transport,
     session: &Session,
@@ -774,8 +793,14 @@ fn poll_for_token(
         let _ = std::fs::remove_file(session_file_path);
     };
     eprintln!("request {} pending approval", session.request_id);
-    for _ in 0..60 {
-        std::thread::sleep(Duration::from_secs(5));
+    let started = Instant::now();
+    let mut attempt = 0_u32;
+    while let Some(remaining) = POLL_WINDOW
+        .checked_sub(started.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+    {
+        std::thread::sleep(poll_delay(attempt).min(remaining));
+        attempt += 1;
         match transport.poll(session, purpose, now()) {
             Ok(outcome) => {
                 if let Some(token) = outcome.token {
@@ -819,9 +844,34 @@ mod tests {
     use clap::CommandFactory;
 
     use super::{
-        Args, Command, command_exit_code, parse_args_from, parse_octal_mode,
-        require_start_session_config, session_expired,
+        Args, Command, POLL_INITIAL_DELAY, POLL_MAX_DELAY, POLL_WINDOW, command_exit_code,
+        parse_args_from, parse_octal_mode, poll_delay, require_start_session_config,
+        session_expired,
     };
+
+    #[test]
+    fn poll_delay_starts_sub_second_doubles_and_caps() {
+        assert_eq!(poll_delay(0), POLL_INITIAL_DELAY);
+        assert!(poll_delay(0) < std::time::Duration::from_secs(1));
+        assert_eq!(poll_delay(1), std::time::Duration::from_secs(1));
+        assert_eq!(poll_delay(2), std::time::Duration::from_secs(2));
+        assert_eq!(poll_delay(3), std::time::Duration::from_secs(4));
+        assert_eq!(poll_delay(4), POLL_MAX_DELAY);
+        assert_eq!(poll_delay(100), POLL_MAX_DELAY);
+        // The schedule covers the unchanged poll window with a
+        // bounded poll count: a handful of fast early polls, then
+        // the capped interval, never an unbounded burst.
+        let mut elapsed = std::time::Duration::ZERO;
+        let mut polls = 0_u32;
+        while elapsed < POLL_WINDOW {
+            elapsed +=
+                poll_delay(polls).min(POLL_WINDOW.checked_sub(elapsed).expect("within window"));
+            polls += 1;
+        }
+        assert_eq!(elapsed, POLL_WINDOW);
+        assert!(polls > 60, "early polls are extra: {polls}");
+        assert!(polls <= 70, "poll count stays bounded: {polls}");
+    }
 
     #[test]
     fn parses_start_session_shape() {

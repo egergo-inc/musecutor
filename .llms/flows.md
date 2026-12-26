@@ -50,6 +50,7 @@
   - Server sends the Discord mint ping
 - Poll flow
   - Client polls with the master token
+  - Client approval polling starts after 500 ms and doubles the delay each poll (500 ms, 1 s, 2 s, 4 s) up to a 5 s cap, inside the unchanged 300 s poll window, so a fast approval is picked up sub-second while the steady-state poll rate and total window match the previous fixed 5 s schedule (#487)
   - Poll route is `POST /v1/session-requests/{request_id}/poll`
   - Poll is dual-signed by the session private keys
   - Server returns pending status before approval
