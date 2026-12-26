@@ -23,7 +23,6 @@
   - #414 generate the coordinator Noise backup keypair and pin its public key on every executor in deployment
   - #416 test revocation live before a second host; first-host rollout itself is external
   - #417 security review: master-token leak remainder: session-request row retention and approval-spam bounds beyond the create rate limit
-  - #438 security: issuer-key rotation has no dual-kid overlap or epoch mechanism
   - #430 approval UI: wire stale-sudo re-authentication through the OIDC provider
   - #432 decision: accepted second-factor `amr` vocabulary for sudo approval
   - #433 decision: approver subject allowlist in addition to the admins group

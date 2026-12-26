@@ -4,6 +4,7 @@
 //! of possession; it never trusts scope asserted by the coordinator server.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 pub mod backoff;
 pub mod dial_out;
@@ -45,18 +46,53 @@ pub fn issuer_verifying_key(
     ed25519_public_key: &[u8],
     ml_dsa_65_public_key: &[u8],
 ) -> Result<IssuerVerifyingKey, ExecutorError> {
-    let ed_bytes: [u8; 32] = ed25519_public_key
-        .try_into()
-        .map_err(|_| ExecutorError::Unauthorized)?;
-    let ml_bytes: [u8; 1952] = ml_dsa_65_public_key
-        .try_into()
-        .map_err(|_| ExecutorError::Unauthorized)?;
-    let encoded_ml: EncodedVerifyingKey<MlDsa65> = ml_bytes.into();
-    Ok(IssuerVerifyingKey {
-        kid: kid.to_owned(),
-        ed25519: EdVerifyingKey::from_bytes(&ed_bytes).map_err(|_| ExecutorError::Unauthorized)?,
-        ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
-    })
+    IssuerVerifyingKey::from_public_bytes(kid, ed25519_public_key, ml_dsa_65_public_key)
+        .ok_or(ExecutorError::Unauthorized)
+}
+
+/// Load the current issuer verifying key from its public key
+/// files, plus the previous issuer key when all three
+/// previous-key settings are set for planned rotation overlap.
+/// Shared by the executor and root helper startup paths.
+///
+/// # Errors
+///
+/// Returns a startup message naming the unreadable or invalid
+/// key files, or the incomplete previous-key configuration.
+pub fn load_issuer_verifying_key(
+    kid: &str,
+    ed25519_public_key_file: &Path,
+    ml_dsa_65_public_key_file: &Path,
+    previous_kid: Option<&str>,
+    previous_ed25519_public_key_file: Option<&Path>,
+    previous_ml_dsa_65_public_key_file: Option<&Path>,
+) -> Result<IssuerVerifyingKey, &'static str> {
+    let (Ok(ed_key), Ok(ml_key)) = (
+        std::fs::read(ed25519_public_key_file),
+        std::fs::read(ml_dsa_65_public_key_file),
+    ) else {
+        return Err("cannot read issuer public key files");
+    };
+    let mut issuer =
+        issuer_verifying_key(kid, &ed_key, &ml_key).map_err(|_| "invalid issuer public keys")?;
+    match (
+        previous_kid,
+        previous_ed25519_public_key_file,
+        previous_ml_dsa_65_public_key_file,
+    ) {
+        (None, None, None) => Ok(issuer),
+        (Some(kid), Some(ed_path), Some(ml_path)) => {
+            let (Ok(ed_key), Ok(ml_key)) = (std::fs::read(ed_path), std::fs::read(ml_path)) else {
+                return Err("cannot read previous issuer public key files");
+            };
+            issuer = issuer_verifying_key(kid, &ed_key, &ml_key)
+                .ok()
+                .and_then(|previous| issuer.with_previous(previous))
+                .ok_or("invalid previous issuer public keys")?;
+            Ok(issuer)
+        }
+        _ => Err("previous issuer kid and both previous public key files must be set together"),
+    }
 }
 
 /// Local policy for one executor instance or the root helper.

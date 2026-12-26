@@ -24,7 +24,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use musecutor_executor::{Policy, issuer_verifying_key};
+use musecutor_executor::{Policy, load_issuer_verifying_key};
 use musecutor_protocol::key_file::read_owner_only;
 
 fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
@@ -64,6 +64,17 @@ struct Args {
     /// Issuer ML-DSA-65 public key file.
     #[arg(long, env = "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE")]
     issuer_ml_dsa_65_public_key_file: PathBuf,
+    /// Previous issuer key identifier, trusted only during
+    /// planned rotation overlap; set with both previous
+    /// public key files, or not at all.
+    #[arg(long, env = "MUSECUTOR_PREVIOUS_ISSUER_KID")]
+    previous_issuer_kid: Option<String>,
+    /// Previous issuer Ed25519 public key file.
+    #[arg(long, env = "MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE")]
+    previous_issuer_ed25519_public_key_file: Option<PathBuf>,
+    /// Previous issuer ML-DSA-65 public key file.
+    #[arg(long, env = "MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE")]
+    previous_issuer_ml_dsa_65_public_key_file: Option<PathBuf>,
     /// Audit log path, appended as JSON lines.
     #[arg(
         long,
@@ -219,16 +230,19 @@ fn main() -> ExitCode {
         allow_sudo: args.helper_socket.is_some(),
         require_elevate: false,
     };
-    let (Ok(ed_key), Ok(ml_key)) = (
-        std::fs::read(&args.issuer_ed25519_public_key_file),
-        std::fs::read(&args.issuer_ml_dsa_65_public_key_file),
-    ) else {
-        eprintln!("cannot read issuer public key files");
-        return ExitCode::FAILURE;
-    };
-    let Ok(issuer) = issuer_verifying_key(&args.issuer_kid, &ed_key, &ml_key) else {
-        eprintln!("invalid issuer public keys");
-        return ExitCode::FAILURE;
+    let issuer = match load_issuer_verifying_key(
+        &args.issuer_kid,
+        &args.issuer_ed25519_public_key_file,
+        &args.issuer_ml_dsa_65_public_key_file,
+        args.previous_issuer_kid.as_deref(),
+        args.previous_issuer_ed25519_public_key_file.as_deref(),
+        args.previous_issuer_ml_dsa_65_public_key_file.as_deref(),
+    ) {
+        Ok(issuer) => issuer,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
     };
     let Some(private_key) = read_owner_only(&args.channel_private_key_file)
         .ok()
@@ -435,6 +449,9 @@ mod tests {
             "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE",
             "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX",
             "MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX",
+            "MUSECUTOR_PREVIOUS_ISSUER_KID",
+            "MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE",
+            "MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE",
         ] {
             assert!(help.contains(name), "help missing {name}");
         }
