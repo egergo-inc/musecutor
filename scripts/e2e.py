@@ -752,6 +752,49 @@ def main():
             stub.wait_message("session minted")
             print("ok: Discord mint ping")
 
+            # --- next-UI JSON snapshots over the same session ---
+            for name in ("pending", "sessions", "audit", "executors"):
+                status, _, body = browser.request(
+                    "GET", f"{base}/ui/next/api/{name}"
+                )
+                snapshot = json.loads(body) if status == 200 else {}
+                check(
+                    status == 200 and "server_time" in snapshot,
+                    f"next-UI {name} snapshot serves ({status})",
+                )
+            status, _, body = browser.request(
+                "GET", f"{base}/ui/next/api/requests/{request_id}"
+            )
+            snapshot = json.loads(body) if status == 200 else {}
+            check(
+                snapshot.get("request", {}).get("status") == "approved",
+                "next-UI request snapshot shows approved status",
+            )
+            status, _, body = browser.request(
+                "GET", f"{base}/ui/next/api/sessions"
+            )
+            snapshot = json.loads(body) if status == 200 else {}
+            check(
+                any(
+                    entry.get("jti") == jti
+                    and entry.get("status") == "active"
+                    for entry in snapshot.get("sessions", [])
+                ),
+                "next-UI sessions snapshot lists the minted session",
+            )
+            check(
+                "token" not in body and "public_key" not in body,
+                "next-UI sessions snapshot carries no token material",
+            )
+            status, _, body = Browser().request(
+                "GET", f"{base}/ui/next/api/pending"
+            )
+            check(
+                status == 401
+                and json.loads(body).get("error") == "unauthorized",
+                f"next-UI snapshot unauthenticated is JSON 401 ({status})",
+            )
+
             def run_command(
                 purpose, argv, session=None, elevate=False,
                 timeout_secs=None,

@@ -2353,6 +2353,288 @@ async fn ui_executors(
         .into_response()
 }
 
+/// JSON error for the next-UI snapshot API (#610): `fetch()`
+/// callers get a stable machine-readable code, never the login
+/// redirect the HTML pages use.
+fn next_json_error(status: StatusCode, error: &'static str) -> Response {
+    (status, Json(ErrorBody { error })).into_response()
+}
+
+/// One pending session request in a next-UI snapshot: exactly
+/// the fields the current pending and approval pages show,
+/// plus the session-key fingerprint. Key material itself and
+/// the Discord message identifier never leave the server.
+#[derive(Serialize)]
+struct NextRequestSnapshot {
+    request_id: String,
+    machine: String,
+    user: String,
+    sudo: bool,
+    ttl_secs: i64,
+    purpose: String,
+    status: &'static str,
+    created_at: i64,
+    expires_at: i64,
+    requestor_ip: Option<String>,
+    peer_ip: Option<String>,
+    fingerprint: String,
+}
+
+impl From<&crate::StoredRequest> for NextRequestSnapshot {
+    fn from(request: &crate::StoredRequest) -> Self {
+        Self {
+            request_id: request.request_id.clone(),
+            machine: request.machine.clone(),
+            user: request.user.clone(),
+            sudo: request.sudo,
+            ttl_secs: request.ttl_secs,
+            purpose: request.purpose.clone(),
+            status: match request.status {
+                crate::RequestStatus::Pending => "pending",
+                crate::RequestStatus::Denied => "denied",
+                crate::RequestStatus::Expired => "expired",
+                crate::RequestStatus::Approved => "approved",
+            },
+            created_at: request.created_at,
+            expires_at: request.expires_at,
+            requestor_ip: request.requestor_ip.clone(),
+            peer_ip: request.peer_ip.clone(),
+            fingerprint: crate::ui::fingerprint(request),
+        }
+    }
+}
+
+/// One approved session in a next-UI snapshot: the sessions
+/// page fields with the status derived at snapshot time. The
+/// minted token, request hash, and session keys never leave
+/// the server.
+#[derive(Serialize)]
+struct NextSessionSnapshot {
+    jti: String,
+    request_id: String,
+    machine: String,
+    user: String,
+    sudo: bool,
+    purpose: String,
+    approver_subject: Option<String>,
+    status: &'static str,
+    issued_at: i64,
+    expires_at: i64,
+}
+
+/// One audit entry in a next-UI snapshot: the audit page
+/// fields, with recorded output as the stored capped
+/// base64url prefixes so the client decodes exactly what the
+/// server recorded.
+#[derive(Serialize)]
+struct NextAuditSnapshot {
+    jti: String,
+    machine: String,
+    user: String,
+    sudo: bool,
+    purpose: String,
+    command: String,
+    at: i64,
+    rejection_reason: Option<String>,
+    completion: Option<crate::AuditCompletion>,
+}
+
+/// One connected executor in a next-UI snapshot: the
+/// executors page fields.
+#[derive(Serialize)]
+struct NextExecutorSnapshot {
+    machine: String,
+    user: String,
+    elevation_available: bool,
+    protocol_version: u32,
+    package_version: String,
+    connected_at: i64,
+    last_seen_at: i64,
+}
+
+/// Snapshot envelope: `server_time` (Unix seconds) lets the
+/// client render countdowns without trusting its own clock.
+#[derive(Serialize)]
+struct NextSnapshot<T> {
+    server_time: i64,
+    #[serde(flatten)]
+    body: T,
+}
+
+#[derive(Serialize)]
+struct NextPendingBody {
+    requests: Vec<NextRequestSnapshot>,
+}
+
+#[derive(Serialize)]
+struct NextRequestBody {
+    request: NextRequestSnapshot,
+}
+
+#[derive(Serialize)]
+struct NextSessionsBody {
+    sessions: Vec<NextSessionSnapshot>,
+}
+
+#[derive(Serialize)]
+struct NextAuditBody {
+    entries: Vec<NextAuditSnapshot>,
+}
+
+#[derive(Serialize)]
+struct NextExecutorsBody {
+    executors: Vec<NextExecutorSnapshot>,
+}
+
+/// Authenticate a next-UI snapshot request with the same UI
+/// session cookie as the HTML pages; unauthenticated callers
+/// get a JSON 401, never a redirect a `fetch()` cannot act on.
+async fn next_ui_authenticated(ui_session: &tower_sessions::Session) -> bool {
+    crate::ui::load_session(ui_session, now()).await.is_some()
+}
+
+async fn next_pending(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let server_time = now();
+    match lock_unpoisoned(&state.store).list_pending(server_time) {
+        Ok(requests) => Json(NextSnapshot {
+            server_time,
+            body: NextPendingBody {
+                requests: requests.iter().map(NextRequestSnapshot::from).collect(),
+            },
+        })
+        .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn next_request(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let server_time = now();
+    match lock_unpoisoned(&state.store).get_request(&request_id, server_time) {
+        Ok(Some(request)) => Json(NextSnapshot {
+            server_time,
+            body: NextRequestBody {
+                request: NextRequestSnapshot::from(&request),
+            },
+        })
+        .into_response(),
+        Ok(None) => next_json_error(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn next_sessions(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let server_time = now();
+    match lock_unpoisoned(&state.store).list_sessions(200) {
+        Ok(sessions) => Json(NextSnapshot {
+            server_time,
+            body: NextSessionsBody {
+                sessions: sessions
+                    .iter()
+                    .map(|session| NextSessionSnapshot {
+                        jti: session.jti.clone(),
+                        request_id: session.request_id.clone(),
+                        machine: session.machine.clone(),
+                        user: session.user.clone(),
+                        sudo: session.sudo,
+                        purpose: session.purpose.clone(),
+                        approver_subject: session.approver_subject.clone(),
+                        status: match session.effective_status(server_time) {
+                            "revoked" => "revoked",
+                            "expired" => "expired",
+                            _ => "active",
+                        },
+                        issued_at: session.issued_at,
+                        expires_at: session.expires_at,
+                    })
+                    .collect(),
+            },
+        })
+        .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn next_audit(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let server_time = now();
+    // Same bound as the audit page: 50 newest entries.
+    match lock_unpoisoned(&state.store).recent_audit(50) {
+        Ok(entries) => Json(NextSnapshot {
+            server_time,
+            body: NextAuditBody {
+                entries: entries
+                    .into_iter()
+                    .map(|entry| NextAuditSnapshot {
+                        jti: entry.jti,
+                        machine: entry.machine,
+                        user: entry.user,
+                        sudo: entry.sudo,
+                        purpose: entry.purpose,
+                        command: entry.command,
+                        at: entry.at,
+                        rejection_reason: entry.rejection_reason,
+                        completion: entry.completion,
+                    })
+                    .collect(),
+            },
+        })
+        .into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn next_executors(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let executors = lock_unpoisoned(&state.channel_registry).connected();
+    Json(NextSnapshot {
+        server_time: now(),
+        body: NextExecutorsBody {
+            executors: executors
+                .into_iter()
+                .map(|executor| NextExecutorSnapshot {
+                    machine: executor.machine,
+                    user: executor.user,
+                    elevation_available: executor.elevation_available,
+                    protocol_version: executor.protocol_version,
+                    package_version: executor.package_version,
+                    connected_at: executor.connected_at,
+                    last_seen_at: executor.last_seen_at,
+                })
+                .collect(),
+        },
+    })
+    .into_response()
+}
+
 /// Move everything dispatch already queued into the priority
 /// backlog. Called before choosing each frame to write and
 /// again after every send, so a control frame (cancel, stream
@@ -3147,6 +3429,11 @@ pub fn router(state: AppState) -> Router {
             "/ui/next/api/logout",
             post(ui_next_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
         )
+        .route("/ui/next/api/pending", get(next_pending))
+        .route("/ui/next/api/requests/{request_id}", get(next_request))
+        .route("/ui/next/api/sessions", get(next_sessions))
+        .route("/ui/next/api/audit", get(next_audit))
+        .route("/ui/next/api/executors", get(next_executors))
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
         .layer(axum_csrf::CsrfLayer::new(
@@ -4467,6 +4754,262 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({"status": "logged_out"}));
+    }
+
+    fn next_ui_seed_request(
+        request_id: &str,
+        nonce: [u8; 16],
+        signed_at: i64,
+    ) -> crate::SessionRequest {
+        use musecutor_protocol::pop::sign_pop;
+        let key = crate::tests::session();
+        let verifying = key.verifying_key();
+        let body = crate::SessionRequestBody {
+            request_id: request_id.to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo: true,
+            ttl_secs: Some(1800),
+            purpose: "Check host-b uptime before deciding on a reboot.".to_owned(),
+            ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+            ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+                verifying.ml_dsa_65.encode().as_slice(),
+            ),
+        };
+        let body_json = serde_json::to_vec(&body).unwrap();
+        let proof = sign_pop(
+            &key,
+            &body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            signed_at,
+            &nonce,
+            &body.purpose,
+        )
+        .unwrap();
+        crate::SessionRequest { body, proof }
+    }
+
+    /// Seed one approved session, one pending request, one
+    /// audit entry, and one connected executor; returns the
+    /// minted token so tests can assert it never appears in a
+    /// snapshot payload.
+    fn seed_next_ui_state(state: &AppState) -> String {
+        let at = now();
+        let mut store = lock_unpoisoned(&state.store);
+        store
+            .create_request(
+                &config(),
+                TOKEN,
+                &next_ui_seed_request("req-approved", [5; 16], at - 20),
+                Some("203.0.113.9"),
+                Some("10.0.0.1"),
+                at - 20,
+            )
+            .unwrap();
+        let intent = crate::ui::ApprovalIntent {
+            request_id: "req-approved".to_owned(),
+            ttl_secs: 900,
+            sudo: true,
+            approver_subject: "approver-1".to_owned(),
+            approver_auth_time: at - 20,
+            approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
+            approver_acr: None,
+        };
+        let issuer = crate::issuer_signing_key("issuer-1", &[7; 32], &[9; 32]).unwrap();
+        let (_jti, token) = store
+            .approve_and_mint(&config(), &intent, &issuer, "musecutor", at - 20, None)
+            .unwrap();
+        store
+            .create_request(
+                &config(),
+                TOKEN,
+                &next_ui_seed_request("req-pending", [6; 16], at),
+                Some("203.0.113.10"),
+                None,
+                at,
+            )
+            .unwrap();
+        let mut completion = crate::AuditCompletion {
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            stdout_bytes: 5,
+            stderr_bytes: 0,
+            stdout_sha384_hex: Some("ab".repeat(48)),
+            stderr_sha384_hex: None,
+            stdout_base64url: None,
+            stderr_base64url: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        completion.attach_recorded_output(b"hello", b"");
+        store
+            .record_audit(
+                "cmd-1",
+                "jti-1",
+                "host-b",
+                "carol",
+                true,
+                "Check host-b uptime before deciding on a reboot.",
+                "uptime",
+                at,
+                Some(&completion),
+                None,
+            )
+            .unwrap();
+        drop(store);
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        lock_unpoisoned(&state.channel_registry).register(
+            "host-b",
+            "carol",
+            true,
+            3,
+            "1.0.0",
+            at,
+            sender,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        token
+    }
+
+    async fn next_ui_session_cookie(session_store: &tower_sessions::MemoryStore) -> String {
+        let seed = tower_sessions::Session::new(
+            None,
+            std::sync::Arc::new(session_store.clone()),
+            Some(tower_sessions::Expiry::OnInactivity(
+                time::Duration::seconds(crate::ui::SESSION_TTL_SECS),
+            )),
+        );
+        crate::ui::store_session(
+            &seed,
+            crate::ui::Principal {
+                subject: "admin".to_owned(),
+                groups: std::collections::HashSet::from(["admins".to_owned()]),
+                auth_time: now(),
+                amr: std::collections::HashSet::from(["pwd".to_owned()]),
+                acr: None,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        seed.save().await.unwrap();
+        format!("musecutor_session={}", seed.id().unwrap())
+    }
+
+    fn assert_next_ui_snapshot_shapes(bodies: &std::collections::HashMap<&str, serde_json::Value>) {
+        for (path, json) in bodies {
+            assert!(json["server_time"].as_i64().is_some(), "{path} server_time");
+        }
+        let pending = &bodies["/ui/next/api/pending"]["requests"][0];
+        assert_eq!(pending["request_id"], "req-pending");
+        assert_eq!(pending["machine"], "host-b");
+        assert_eq!(pending["user"], "carol");
+        assert_eq!(pending["sudo"], true);
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["requestor_ip"], "203.0.113.10");
+        assert!(
+            pending["fingerprint"]
+                .as_str()
+                .is_some_and(|f| !f.is_empty())
+        );
+        let request = &bodies["/ui/next/api/requests/req-pending"]["request"];
+        assert_eq!(request["request_id"], "req-pending");
+        assert_eq!(request["ttl_secs"], 1800);
+        let session = &bodies["/ui/next/api/sessions"]["sessions"][0];
+        assert_eq!(session["request_id"], "req-approved");
+        assert_eq!(session["status"], "active");
+        assert_eq!(session["approver_subject"], "approver-1");
+        assert_eq!(session["sudo"], true);
+        let entry = &bodies["/ui/next/api/audit"]["entries"][0];
+        assert_eq!(entry["command"], "uptime");
+        assert_eq!(entry["completion"]["exit_code"], 0);
+        assert_eq!(entry["completion"]["stdout_bytes"], 5);
+        assert_eq!(entry["completion"]["stdout_base64url"], "aGVsbG8");
+        let executor = &bodies["/ui/next/api/executors"]["executors"][0];
+        assert_eq!(executor["machine"], "host-b");
+        assert_eq!(executor["elevation_available"], true);
+        assert_eq!(executor["protocol_version"], 3);
+        assert_eq!(executor["package_version"], "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn next_ui_snapshots_require_session_and_serve_seeded_state() {
+        let session_store = tower_sessions::MemoryStore::default();
+        let state = test_state(session_store.clone());
+        let token = seed_next_ui_state(&state);
+        let app = router(state);
+        let paths = [
+            "/ui/next/api/pending",
+            "/ui/next/api/requests/req-pending",
+            "/ui/next/api/sessions",
+            "/ui/next/api/audit",
+            "/ui/next/api/executors",
+        ];
+        // Unauthenticated: JSON 401 on every snapshot, never a
+        // login redirect.
+        for path in paths {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"], "unauthorized", "{path}");
+        }
+        let cookie = next_ui_session_cookie(&session_store).await;
+        let mut bodies = std::collections::HashMap::new();
+        for path in paths {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            // No credential material in any payload: not the
+            // minted token, not session keys, not the master
+            // token.
+            assert!(!text.contains(&token), "{path} leaks the minted token");
+            assert!(!text.contains(TOKEN), "{path} leaks the master token");
+            assert!(!text.contains("public_key"), "{path} leaks key fields");
+            assert!(!text.contains("discord"), "{path} leaks notifier fields");
+            bodies.insert(
+                path,
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            );
+        }
+        assert_next_ui_snapshot_shapes(&bodies);
+        // Unknown request id: JSON 404, still authenticated.
+        let response = app
+            .oneshot(
+                Request::get("/ui/next/api/requests/nope")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "not_found");
     }
 
     #[tokio::test]
