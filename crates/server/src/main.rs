@@ -398,6 +398,19 @@ fn previous_issuer(
     }
 }
 
+/// Resolve on SIGTERM/SIGINT for graceful shutdown (#546).
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("listen for SIGTERM");
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("listen for SIGINT");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    eprintln!("shutdown requested; coordinator draining");
+}
+
 #[tokio::main]
 async fn main() {
     // Both aws-lc-rs and ring rustls providers are enabled through
@@ -496,13 +509,20 @@ async fn main() {
         ),
         channel_handshakes: Arc::new(musecutor_server::http::ChannelHandshakeGate::default()),
     });
-    let listener = tokio::net::TcpListener::bind(&args.bind)
+    serve(&args.bind, app).await;
+}
+
+/// Bind and serve until SIGTERM/SIGINT, draining in-flight
+/// requests instead of dropping relays mid-command (#546).
+async fn serve(bind: &str, app: axum::Router) {
+    let listener = tokio::net::TcpListener::bind(bind)
         .await
         .expect("bind public API");
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("serve public API");
 }

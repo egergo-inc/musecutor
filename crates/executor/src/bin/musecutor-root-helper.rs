@@ -168,6 +168,13 @@ fn bind_helper_socket(socket_path: &std::path::Path) -> std::io::Result<UnixList
 }
 
 fn main() -> ExitCode {
+    // Shutdown handling first (#546): a supervisor restart
+    // must cancel a running elevated command and let its
+    // completion audit land, never orphan it.
+    if musecutor_executor::shutdown::install_signal_handlers().is_err() {
+        eprintln!("cannot install shutdown signal handlers");
+        return ExitCode::FAILURE;
+    }
     let args = Args::parse();
     let sudo_allowed_users: HashSet<String> = args
         .sudo_allowed_users
@@ -254,6 +261,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     loop {
+        if musecutor_executor::shutdown::shutdown_requested() {
+            eprintln!("shutdown requested; helper exiting");
+            return ExitCode::SUCCESS;
+        }
         if helper.step(Duration::from_secs(1)).is_err() {
             eprintln!("helper poll loop failed");
             return ExitCode::FAILURE;

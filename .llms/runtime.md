@@ -95,6 +95,7 @@
   - Coordinator, executor, helper, client, and OIDC provider clocks are synchronized; proof freshness allows 60 seconds of age plus 60 seconds of future skew, and token expiry and sudo `auth_time` checks assume the same clock
 - Restart and upgrade behaviour
   - Coordinator restart drops executor channels (executors reconnect with backoff), UI sessions, in-flight logins, and in-flight command and transfer relays; pending requests, the registry, and seen nonces survive in the database
+  - SIGTERM/SIGINT shut every process down gracefully (#546): the coordinator stops accepting and drains in-flight requests, the executor cancels every live command and waits a bounded grace for completion audit records before exiting, and the root helper cancels a running elevated command the same way through its signal flag, so a supervisor restart orphans no running command and every cancelled command leaves a completion audit record
   - Executor restart loses its memory-only nonce store and buffered unacknowledged stream chunks; a command interrupted that way reports an unknown outcome
   - Helper restart loses its memory-only nonce store; the accepted replay risk and its bounds are stated in `security.md`
   - Upgrading replaces the binaries and restarts the processes; the database is backed up before an upgrade because migrations run on open and shipped migrations are never edited
