@@ -38,6 +38,7 @@
   - Issuer signing is enabled only when kid and both issuer seed files are all set, as before
   - Approval UI OIDC is enabled only when issuer, client id, and redirect URI are all set, as before
   - Unreadable or wrong-length channel private key file disables the channel key, as before
+  - Private key files are read through `musecutor_protocol::key_file::read_owner_only`, which refuses non-regular or group/world-accessible files and any file over 1024 bytes before reading it whole (#475)
   - Server binary tests verify secret flags are rejected without echoing values, malformed hash errors do not echo the value, help hides secret flags and environment values, list flags trim entries, and positional arguments are rejected
   - Client binary configuration is one clap derive struct in `crates/client/src/main.rs`
   - `musecutor-keygen` argument parsing is unchanged by the server clap adoption

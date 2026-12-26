@@ -10,6 +10,11 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+/// Largest private key file accepted. Every real key read through
+/// here is a 32-byte seed; the cap leaves generous headroom while
+/// refusing a misconfigured path before it is read into memory.
+pub const MAX_PRIVATE_KEY_FILE_BYTES: u64 = 1024;
+
 /// Read a private key file, refusing anything that is not a
 /// regular file with no group or other permission bits.
 ///
@@ -18,10 +23,11 @@ use std::path::Path;
 ///
 /// # Errors
 /// Returns the underlying I/O error when the file cannot be
-/// opened or read, and `PermissionDenied` when it is not a
-/// regular file or carries group/other permission bits.
+/// opened or read, `PermissionDenied` when it is not a regular
+/// file or carries group/other permission bits, and
+/// `InvalidData` when it exceeds [`MAX_PRIVATE_KEY_FILE_BYTES`].
 pub fn read_owner_only(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
         return Err(io::Error::new(
@@ -29,8 +35,21 @@ pub fn read_owner_only(path: &Path) -> io::Result<Vec<u8>> {
             "private key file must be a regular file with owner-only permissions (0600)",
         ));
     }
+    if metadata.len() > MAX_PRIVATE_KEY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private key file exceeds the maximum accepted size",
+        ));
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(MAX_PRIVATE_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PRIVATE_KEY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private key file exceeds the maximum accepted size",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -39,7 +58,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
-    use super::read_owner_only;
+    use super::{MAX_PRIVATE_KEY_FILE_BYTES, read_owner_only};
 
     fn key_file(name: &str, mode: u32) -> PathBuf {
         let path =
@@ -64,6 +83,23 @@ mod tests {
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn oversize_key_file_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-key-file-{}-oversize",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            vec![7_u8; usize::try_from(MAX_PRIVATE_KEY_FILE_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = read_owner_only(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
