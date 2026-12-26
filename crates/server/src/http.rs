@@ -1411,6 +1411,18 @@ fn login_redirect() -> Response {
     axum::response::Redirect::to("/ui/login").into_response()
 }
 
+/// Fresh-login redirect for stale-sudo re-authentication
+/// (#430): the login route starts a `prompt=login` authorize
+/// request and the callback returns to this pending request.
+/// `request_id` is server-generated and path-safe; the login
+/// route still validates the return path before storing it.
+fn stale_sudo_redirect(request_id: &str) -> Response {
+    axum::response::Redirect::to(&format!(
+        "/ui/login?fresh=1&return_to=/ui/requests/{request_id}"
+    ))
+    .into_response()
+}
+
 async fn ui_request_page(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
@@ -1492,6 +1504,14 @@ async fn ui_approve(
         now(),
     ) {
         Ok(intent) => intent,
+        // Stale second factor on a sudo approval is the one
+        // Unauthorized `approve` returns: send the approver
+        // through a fresh provider login and back to this
+        // request instead of a dead-end 401 (#430). Non-sudo
+        // approval never reaches this branch.
+        Err(ServerError::Unauthorized) if form.sudo.is_some() => {
+            return stale_sudo_redirect(&request_id);
+        }
         Err(err) => return error_response(err),
     };
     match store.approve_and_mint(
@@ -1542,7 +1562,13 @@ async fn ui_deny(
     }
 }
 
-async fn ui_login(State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+struct LoginQuery {
+    fresh: Option<String>,
+    return_to: Option<String>,
+}
+
+async fn ui_login(State(state): State<AppState>, Query(query): Query<LoginQuery>) -> Response {
     let (Some(config), Some(secret)) = (&state.oidc, &state.oidc_client_secret) else {
         return error_response(ServerError::Store);
     };
@@ -1566,8 +1592,19 @@ async fn ui_login(State(state): State<AppState>) -> Response {
     // token exchange.
     let config = config.clone();
     let secret = secret.clone();
-    let request =
-        tokio::task::spawn_blocking(move || crate::oidc::begin_auth(&config, &secret, false)).await;
+    // Fresh second-factor login only on explicit request
+    // (#430); the return path is validated to an internal UI
+    // path or dropped, never trusted as given. The pending-auth
+    // cap above bounds fresh logins like normal ones.
+    let fresh = query.fresh.is_some();
+    let return_to = query
+        .return_to
+        .as_deref()
+        .and_then(crate::oidc::validated_return_path);
+    let request = tokio::task::spawn_blocking(move || {
+        crate::oidc::begin_auth(&config, &secret, fresh, return_to)
+    })
+    .await;
     let Ok(Ok(request)) = request else {
         return error_response(ServerError::Store);
     };
@@ -1615,6 +1652,11 @@ async fn ui_callback(
     let config = config.clone();
     let secret = secret.clone();
     let code = query.code.clone();
+    let return_to = pending
+        .return_to
+        .as_deref()
+        .and_then(crate::oidc::validated_return_path)
+        .unwrap_or_else(|| "/ui/audit".to_owned());
     let principal = tokio::task::spawn_blocking(move || {
         crate::oidc::exchange_code(&config, &secret, &pending, &code)
     })
@@ -1623,7 +1665,7 @@ async fn ui_callback(
         return (StatusCode::UNAUTHORIZED, "login failed").into_response();
     };
     match crate::ui::store_session(&ui_session, principal, now()).await {
-        Ok(()) => axum::response::Redirect::to("/ui/audit").into_response(),
+        Ok(()) => axum::response::Redirect::to(&return_to).into_response(),
         Err(err) => error_response(err),
     }
 }

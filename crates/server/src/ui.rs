@@ -191,6 +191,7 @@ const APPROVAL_TEMPLATE: &str = "<!doctype html><title>Approve session</title>\
     <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{{ ttl_secs }}\"></label>\
     <label>Sudo <input name=\"sudo\" type=\"checkbox\"{% if sudo %} checked{% endif %}></label>\
     <button type=\"submit\">Approve</button></form>\
+    {% if sudo %}<p><a href=\"/ui/login?fresh=1&return_to=/ui/requests/{{ request_id }}\">Re-authenticate for sudo approval</a></p>{% endif %}\
     <form method=\"post\" action=\"/ui/requests/{{ request_id }}/deny\">\
     <input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_token }}\">\
     <button type=\"submit\">Deny</button></form>";
@@ -851,6 +852,22 @@ mod tests {
         assert!(page.contains("/ui/requests/req-1/approve"));
         assert!(page.contains("/ui/requests/req-1/deny"));
         assert!(page.contains("csrf-1"));
+    }
+
+    #[test]
+    fn sudo_page_offers_fresh_reauthentication_returning_here() {
+        let mut store = store_with_pending(true);
+        let pending = store.pending_request(NOW).unwrap().unwrap();
+        let page = render_pending(&pending, "csrf-1");
+        assert!(
+            page.contains("/ui/login?fresh=1&return_to=/ui/requests/req-1"),
+            "{page}"
+        );
+        // Non-sudo approval is unchanged: no re-authentication link.
+        let mut store = store_with_pending(false);
+        let pending = store.pending_request(NOW).unwrap().unwrap();
+        let page = render_pending(&pending, "csrf-1");
+        assert!(!page.contains("fresh=1"), "{page}");
     }
 
     #[test]

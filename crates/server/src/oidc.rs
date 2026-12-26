@@ -30,6 +30,28 @@ pub struct AuthRequest {
     pub code_verifier: String,
     /// Authorization URL to redirect the browser to.
     pub authorize_url: String,
+    /// Validated internal UI path to return to after callback,
+    /// when the login was started from a UI page (#430).
+    pub return_to: Option<String>,
+}
+
+/// Validate a post-login return path: internal UI paths only,
+/// so a crafted login link cannot open-redirect the approver
+/// off-site after callback (#430). Only `/ui/` followed by
+/// path-safe characters is accepted; scheme, authority,
+/// backslash, query, and fragment forms all fail.
+#[must_use]
+pub fn validated_return_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/ui/")?;
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+        || rest.contains("..")
+    {
+        return None;
+    }
+    Some(path.to_owned())
 }
 
 /// Client type `CoreClient::from_provider_metadata` returns, with
@@ -69,8 +91,9 @@ type AuthorizeClient = openidconnect::core::CoreClient<
 ///
 /// `fresh_second_factor` adds `prompt=login`, `acr_values`
 /// requesting two-factor authentication, and `max_age` at the
-/// sudo freshness window, for sudo approval. No route calls
-/// this with `true` yet (#430).
+/// sudo freshness window, for stale-sudo re-authentication
+/// (#430). `return_to` must already be validated by
+/// [`validated_return_path`].
 ///
 /// # Errors
 ///
@@ -79,6 +102,7 @@ pub fn begin_auth(
     config: &OidcConfig,
     client_secret: &str,
     fresh_second_factor: bool,
+    return_to: Option<String>,
 ) -> Result<AuthRequest, String> {
     use openidconnect::core::{CoreClient, CoreProviderMetadata};
     use openidconnect::{ClientId, ClientSecret, IssuerUrl, RedirectUrl};
@@ -97,7 +121,12 @@ pub fn begin_auth(
     .set_redirect_uri(
         RedirectUrl::new(config.redirect_uri.clone()).map_err(|err| err.to_string())?,
     );
-    Ok(authorize_request(&client, config, fresh_second_factor))
+    Ok(authorize_request(
+        &client,
+        config,
+        fresh_second_factor,
+        return_to,
+    ))
 }
 
 /// Build one authorization request from a discovered client. The
@@ -108,6 +137,7 @@ fn authorize_request(
     client: &AuthorizeClient,
     config: &OidcConfig,
     fresh_second_factor: bool,
+    return_to: Option<String>,
 ) -> AuthRequest {
     use openidconnect::core::CoreAuthenticationFlow;
     use openidconnect::{CsrfToken, Nonce, PkceCodeChallenge, Scope};
@@ -139,6 +169,7 @@ fn authorize_request(
         nonce: nonce.secret().clone(),
         code_verifier: pkce_verifier.secret().clone(),
         authorize_url: url.to_string(),
+        return_to,
     }
 }
 
@@ -388,7 +419,12 @@ mod tests {
         use base64ct::{Base64UrlUnpadded, Encoding};
         use sha2::{Digest, Sha256};
 
-        let auth = authorize_request(&discovered_client(), &config(), true);
+        let auth = authorize_request(
+            &discovered_client(),
+            &config(),
+            true,
+            Some("/ui/requests/req-1".to_owned()),
+        );
         // The endpoint is the one from discovery, not a path
         // guessed from the issuer.
         assert!(
@@ -425,8 +461,8 @@ mod tests {
     #[test]
     fn authorize_url_without_fresh_second_factor_omits_prompt_and_acr() {
         let client = discovered_client();
-        let first = authorize_request(&client, &config(), false);
-        let second = authorize_request(&client, &config(), false);
+        let first = authorize_request(&client, &config(), false, None);
+        let second = authorize_request(&client, &config(), false, None);
         let params = query_params(&first.authorize_url);
         assert!(!params.contains_key("prompt"));
         assert!(!params.contains_key("acr_values"));
@@ -445,6 +481,7 @@ mod tests {
             nonce: format!("nonce-{state}"),
             code_verifier: format!("verifier-{state}"),
             authorize_url: format!("https://idp.example/authorize?state={state}"),
+            return_to: None,
         }
     }
 
@@ -507,5 +544,30 @@ mod tests {
         assert!(pending.take("state-0", now + 600).is_none());
         assert!(pending.insert(auth_request("state-fresh"), now + 600));
         assert!(pending.take("state-fresh", now + 600).is_some());
+    }
+
+    #[test]
+    fn return_path_accepts_internal_ui_paths_only() {
+        assert_eq!(
+            validated_return_path("/ui/requests/req-1").as_deref(),
+            Some("/ui/requests/req-1")
+        );
+        assert_eq!(
+            validated_return_path("/ui/pending").as_deref(),
+            Some("/ui/pending")
+        );
+        for bad in [
+            "https://evil.example/ui/pending",
+            "//evil.example/ui/pending",
+            "/ui/../admin",
+            "/ui/pending?next=https://evil.example",
+            "/ui/pending#frag",
+            r"/ui\pending",
+            "/other",
+            "/ui/",
+            "",
+        ] {
+            assert_eq!(validated_return_path(bad), None, "{bad}");
+        }
     }
 }
