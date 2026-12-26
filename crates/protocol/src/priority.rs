@@ -20,6 +20,7 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
     match frame {
         ChannelFrame::Hello { .. }
         | ChannelFrame::Welcome { .. }
+        | ChannelFrame::Refused { .. }
         | ChannelFrame::Ack { .. }
         | ChannelFrame::StreamAck { .. }
         | ChannelFrame::TransferAck { .. }

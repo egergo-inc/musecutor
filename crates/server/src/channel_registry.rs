@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 struct Connection {
     generation: u64,
     elevation_available: bool,
+    protocol_version: u32,
+    package_version: String,
     connected_at: i64,
     last_seen_at: i64,
     sender: Sender<ChannelFrame>,
@@ -52,6 +54,10 @@ pub struct ConnectedExecutor {
     pub user: String,
     /// Whether the instance advertises a root helper.
     pub elevation_available: bool,
+    /// Wire protocol version the instance announced (#539).
+    pub protocol_version: u32,
+    /// Package version the instance announced (#539).
+    pub package_version: String,
     /// When this connection registered, Unix seconds.
     pub connected_at: i64,
     /// When a frame was last received on this connection,
@@ -77,11 +83,14 @@ impl ChannelRegistry {
     /// clone of `notify` and waits on it in its frame pump;
     /// [`Self::dispatch`] signals it after queueing a frame, so
     /// the pump needs no polling timeout.
+    #[allow(clippy::too_many_arguments)]
     pub fn register(
         &mut self,
         machine: &str,
         user: &str,
         elevation_available: bool,
+        protocol_version: u32,
+        package_version: &str,
         now: i64,
         sender: Sender<ChannelFrame>,
         notify: Arc<Notify>,
@@ -96,6 +105,8 @@ impl ChannelRegistry {
                 Connection {
                     generation,
                     elevation_available,
+                    protocol_version,
+                    package_version: package_version.to_owned(),
                     connected_at: now,
                     last_seen_at: now,
                     sender,
@@ -186,6 +197,8 @@ impl ChannelRegistry {
                 machine: machine.clone(),
                 user: user.clone(),
                 elevation_available: connection.elevation_available,
+                protocol_version: connection.protocol_version,
+                package_version: connection.package_version.clone(),
                 connected_at: connection.connected_at,
                 last_seen_at: connection.last_seen_at,
             })
@@ -224,8 +237,16 @@ mod tests {
     fn register_supersede_dispatch_unregister() {
         let mut registry = ChannelRegistry::default();
         let (tx1, rx1) = mpsc::channel();
-        let (gen1, _close1, previous) =
-            registry.register("host-a", "alice", true, 100, tx1, Arc::new(Notify::new()));
+        let (gen1, _close1, previous) = registry.register(
+            "host-a",
+            "alice",
+            true,
+            1,
+            "0.1.0",
+            100,
+            tx1,
+            Arc::new(Notify::new()),
+        );
         assert!(previous.is_none());
         assert!(registry.is_connected("host-a", "alice"));
         registry
@@ -234,8 +255,16 @@ mod tests {
         assert!(matches!(rx1.recv().unwrap(), ChannelFrame::Ping { .. }));
 
         let (tx2, _rx2) = mpsc::channel();
-        let (gen2, _close2, previous) =
-            registry.register("host-a", "alice", false, 100, tx2, Arc::new(Notify::new()));
+        let (gen2, _close2, previous) = registry.register(
+            "host-a",
+            "alice",
+            false,
+            1,
+            "0.1.0",
+            100,
+            tx2,
+            Arc::new(Notify::new()),
+        );
         assert!(previous.is_some());
         // Stale unregister must not remove the new connection.
         assert!(!registry.unregister("host-a", "alice", gen1));
@@ -258,13 +287,23 @@ mod tests {
             "host-a",
             "alice",
             true,
+            1,
+            "0.1.0",
             100,
             tx_alice,
             Arc::new(Notify::new()),
         );
         // Bob connecting does not supersede alice.
-        let (_, _close, previous) =
-            registry.register("host-a", "bob", false, 100, tx_bob, Arc::new(Notify::new()));
+        let (_, _close, previous) = registry.register(
+            "host-a",
+            "bob",
+            false,
+            1,
+            "0.1.0",
+            100,
+            tx_bob,
+            Arc::new(Notify::new()),
+        );
         assert!(previous.is_none());
         assert!(registry.is_connected("host-a", "alice"));
         assert!(registry.elevation_available("host-a", "alice"));
@@ -290,7 +329,16 @@ mod tests {
         let mut registry = ChannelRegistry::default();
         let (tx1, _rx1) = mpsc::channel();
         let notify1 = Arc::new(Notify::new());
-        registry.register("host-a", "alice", true, 100, tx1, Arc::clone(&notify1));
+        registry.register(
+            "host-a",
+            "alice",
+            true,
+            1,
+            "0.1.0",
+            100,
+            tx1,
+            Arc::clone(&notify1),
+        );
 
         // No dispatch yet: no permit, the pump would wait.
         let waiting = notify1.notified();
@@ -317,8 +365,16 @@ mod tests {
         // pump, not the superseded one.
         let (tx2, _rx2) = mpsc::channel();
         let notify2 = Arc::new(Notify::new());
-        let (gen2, _close2, previous) =
-            registry.register("host-a", "alice", true, 100, tx2, Arc::clone(&notify2));
+        let (gen2, _close2, previous) = registry.register(
+            "host-a",
+            "alice",
+            true,
+            1,
+            "0.1.0",
+            100,
+            tx2,
+            Arc::clone(&notify2),
+        );
         assert!(previous.is_some());
         registry
             .dispatch("host-a", "alice", ChannelFrame::Ping { sequence: 3 })
@@ -346,12 +402,23 @@ mod tests {
         let mut registry = ChannelRegistry::default();
         assert_eq!(registry.connected().len(), 0);
         let (tx_bob, _rx_bob) = mpsc::channel();
-        registry.register("host-b", "bob", false, 200, tx_bob, Arc::new(Notify::new()));
+        registry.register(
+            "host-b",
+            "bob",
+            false,
+            1,
+            "0.1.0",
+            200,
+            tx_bob,
+            Arc::new(Notify::new()),
+        );
         let (tx_alice, _rx_alice) = mpsc::channel();
         let (generation, _close, _) = registry.register(
             "host-a",
             "alice",
             true,
+            1,
+            "0.1.0",
             100,
             tx_alice,
             Arc::new(Notify::new()),
@@ -363,6 +430,8 @@ mod tests {
         assert_eq!(snapshot[0].connected_at, 100);
         assert_eq!(snapshot[0].last_seen_at, 100);
         assert!(snapshot[0].elevation_available);
+        assert_eq!(snapshot[0].protocol_version, 1);
+        assert_eq!(snapshot[0].package_version, "0.1.0");
         assert_eq!(snapshot[1].machine, "host-b");
         // Received frames advance last-seen only for the
         // current generation.
@@ -384,14 +453,30 @@ mod tests {
         // stops being current immediately.
         let mut registry = ChannelRegistry::default();
         let (tx1, _rx1) = mpsc::channel();
-        let (gen1, close1, previous) =
-            registry.register("host-a", "alice", true, 100, tx1, Arc::new(Notify::new()));
+        let (gen1, close1, previous) = registry.register(
+            "host-a",
+            "alice",
+            true,
+            1,
+            "0.1.0",
+            100,
+            tx1,
+            Arc::new(Notify::new()),
+        );
         assert!(previous.is_none());
         assert!(registry.is_current("host-a", "alice", gen1));
 
         let (tx2, _rx2) = mpsc::channel();
-        let (gen2, _close2, previous) =
-            registry.register("host-a", "alice", true, 100, tx2, Arc::new(Notify::new()));
+        let (gen2, _close2, previous) = registry.register(
+            "host-a",
+            "alice",
+            true,
+            1,
+            "0.1.0",
+            100,
+            tx2,
+            Arc::new(Notify::new()),
+        );
         let superseded_close = previous.expect("superseded close signal");
         assert!(!registry.is_current("host-a", "alice", gen1));
         assert!(registry.is_current("host-a", "alice", gen2));

@@ -46,7 +46,10 @@
   - Executor re-verifies JWT, proof of possession, nonce, and expiry on every command
   - One live connection per `(machine, user)` instance; reconnect supersedes only that instance, is audit-logged, and actively terminates the superseded connection (#542)
   - Inbound stream and transfer frames are bound to the authenticated `(machine, user)` instance and current connection generation: a relay admitted for another instance refuses the frame unacknowledged, and a superseded generation injects nothing (#542)
-  - Hello advertises machine, user, and elevation availability (root helper configured) for the instance
+  - Hello advertises machine, user, elevation availability (root helper configured), package version, and wire protocol version for the instance; Welcome advertises the coordinator package and protocol versions (#539)
+  - Upgrades are lockstep-only (#539): `PROTOCOL_VERSION` in the protocol crate is separate from the package version, and a peer announcing a different protocol version is refused by name — coordinator logs expected vs actual and answers a `refused` frame, executor logs the mismatch on every reconnect attempt instead of retrying silently
+  - A peer predating protocol versioning announces no version field, parses as protocol 0, and gets the same named refusal; allowlist refusal stays silent
+  - The UI executors page shows each connected instance's protocol and package version
   - Command dispatch routes by `(claims.machine, claims.user)` and fails fast when no matching instance is connected
   - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability
   - No early data and no stale queued commands on wake

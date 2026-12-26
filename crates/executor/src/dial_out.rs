@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use musecutor_protocol::channel::{AuditReport, ChannelFrame};
+use musecutor_protocol::channel::{AuditReport, ChannelFrame, PROTOCOL_VERSION};
 use musecutor_protocol::noise_channel as noise;
 use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use tokio_tungstenite::tungstenite::Message;
@@ -1058,11 +1058,36 @@ async fn connect_and_handshake_inner(
         user: user.to_owned(),
         elevation_available,
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
     };
     send_frame(&mut socket, &mut transport, &hello).await?;
-    let welcome = recv_frame(&mut socket, &mut transport).await?;
-    if !matches!(welcome, ChannelFrame::Welcome { .. }) {
-        return Err("expected welcome".to_owned());
+    // Lockstep upgrades (#539): a protocol mismatch is a named
+    // refusal in the log on every reconnect attempt, never a
+    // silent retry loop. A pre-#539 coordinator sends a Welcome
+    // without a protocol version, which parses as 0.
+    match recv_frame(&mut socket, &mut transport).await? {
+        ChannelFrame::Welcome {
+            protocol_version, ..
+        } if protocol_version == PROTOCOL_VERSION => {}
+        ChannelFrame::Welcome {
+            protocol_version,
+            version,
+            ..
+        } => {
+            return Err(format!(
+                "protocol_version_mismatch: coordinator protocol {protocol_version} (package {version}), executor requires protocol {PROTOCOL_VERSION}; upgrade both in lockstep"
+            ));
+        }
+        ChannelFrame::Refused {
+            reason,
+            expected_protocol_version,
+            actual_protocol_version,
+        } => {
+            return Err(format!(
+                "channel refused by coordinator: {reason} (coordinator requires protocol {expected_protocol_version}, executor announced {actual_protocol_version}); upgrade both in lockstep"
+            ));
+        }
+        _ => return Err("expected welcome".to_owned()),
     }
     Ok((socket, transport))
 }
@@ -1772,7 +1797,11 @@ mod tests {
             else {
                 continue;
             };
-            let welcome = musecutor_protocol::channel::ChannelFrame::Welcome { now: 0 };
+            let welcome = musecutor_protocol::channel::ChannelFrame::Welcome {
+                now: 0,
+                protocol_version: musecutor_protocol::channel::PROTOCOL_VERSION,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            };
             let Ok(json) = serde_json::to_vec(&welcome) else {
                 continue;
             };

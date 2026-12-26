@@ -12,6 +12,16 @@ use crate::transfer::{
     TransferAbortReason, TransferAck, TransferChunk, TransferRequest, TransferTrailer,
 };
 
+/// Wire protocol version of the executor channel, separate
+/// from the package version. Upgrades are lockstep-only
+/// (#539): a peer announcing a different protocol version is
+/// refused by name instead of failing as an opaque disconnect.
+/// Version 0 is reserved for peers predating this field, which
+/// parse through the serde default and are then refused with
+/// the same named reason. Bump on any wire-incompatible frame
+/// change.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// One command forwarded from the server to an executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,13 +79,37 @@ pub enum ChannelFrame {
         user: String,
         /// Whether a root helper is configured for elevation.
         elevation_available: bool,
-        /// Executor software version.
+        /// Executor software (package) version.
         version: String,
+        /// Executor wire protocol version; absent in peers
+        /// predating #539, which default to 0 and are refused.
+        #[serde(default)]
+        protocol_version: u32,
     },
     /// Coordinator greeting: its clock for expiry sanity.
     Welcome {
         /// Coordinator time, Unix seconds.
         now: i64,
+        /// Coordinator software (package) version; absent in
+        /// peers predating #539.
+        #[serde(default)]
+        version: String,
+        /// Coordinator wire protocol version; absent in peers
+        /// predating #539, which default to 0 and are refused.
+        #[serde(default)]
+        protocol_version: u32,
+    },
+    /// Coordinator refusal of the channel before registration,
+    /// naming the reason so the executor log states why instead
+    /// of a bare disconnect (#539). Sent only for protocol
+    /// version mismatch; allowlist refusal stays silent.
+    Refused {
+        /// Machine-readable refusal reason.
+        reason: String,
+        /// Protocol version the coordinator requires.
+        expected_protocol_version: u32,
+        /// Protocol version the executor announced.
+        actual_protocol_version: u32,
     },
     /// Coordinator dispatches one command.
     Dispatch {
@@ -195,6 +229,7 @@ mod frame_tests {
             user: "alice".to_owned(),
             elevation_available: true,
             version: "0.1.0".to_owned(),
+            protocol_version: super::PROTOCOL_VERSION,
         };
         let json = serde_json::to_string(&frame).unwrap();
         let back: ChannelFrame = serde_json::from_str(&json).unwrap();
@@ -254,5 +289,45 @@ mod frame_tests {
             "{final_json}"
         );
         assert!(serde_json::from_str::<ChannelFrame>(&final_json).is_ok());
+    }
+
+    #[test]
+    fn pre_versioning_peers_parse_as_protocol_zero() {
+        // A Hello/Welcome from before #539 has no protocol
+        // version field; it must parse as 0 so the receiver can
+        // refuse it by name instead of failing to parse.
+        let hello: ChannelFrame = serde_json::from_str(
+            r#"{"type":"hello","machine":"host-a","user":"alice","elevation_available":false,"version":"0.1.0"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            ChannelFrame::Hello {
+                protocol_version: 0,
+                ..
+            }
+        ));
+        let welcome: ChannelFrame = serde_json::from_str(r#"{"type":"welcome","now":42}"#).unwrap();
+        assert!(matches!(
+            welcome,
+            ChannelFrame::Welcome {
+                protocol_version: 0,
+                ..
+            }
+        ));
+        let refused = ChannelFrame::Refused {
+            reason: "protocol_version_mismatch".to_owned(),
+            expected_protocol_version: super::PROTOCOL_VERSION,
+            actual_protocol_version: 0,
+        };
+        let back: ChannelFrame =
+            serde_json::from_str(&serde_json::to_string(&refused).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ChannelFrame::Refused {
+                actual_protocol_version: 0,
+                ..
+            }
+        ));
     }
 }
