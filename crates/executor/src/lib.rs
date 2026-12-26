@@ -387,23 +387,40 @@ pub fn append_audit_transfer_outcome(
     append_audit_line(path, &entry.to_json_line()?)
 }
 
-fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorError> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+/// Open the audit log for append, reporting whether this call
+/// created it. Creation is `create_new`, so the created flag is
+/// exact even if another writer races the first append: the loser
+/// of that race opens the now-existing file as an append.
+fn open_audit_file(path: &std::path::Path) -> Result<(std::fs::File, bool), ExecutorError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     // The audit log records command text and purposes, so it is
     // owner-only regardless of umask or the mode an existing file
     // was created with. O_NOFOLLOW refuses a symlink at the audit
     // path instead of appending through it; O_NONBLOCK keeps a
     // FIFO at the path from blocking the open before the
-    // regular-file check below refuses it.
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
+    // regular-file check in `append_audit_line` refuses it.
+    let mut options = std::fs::OpenOptions::new();
+    options
         .append(true)
         .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    match options.create_new(true).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => options
+            .create_new(false)
+            .open(path)
+            .map(|file| (file, false))
+            .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str())),
+        Err(err) => Err(ExecutorError::Audit(err.to_string().into_boxed_str())),
+    }
+}
+
+fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorError> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (mut file, created) = open_audit_file(path)?;
     if !file
         .metadata()
         .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?
@@ -416,7 +433,22 @@ fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorE
     writeln!(file, "{line}")
         .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
     file.sync_all()
-        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
+    if created {
+        // Fsyncing the file does not make its directory entry
+        // durable: a crash after the first record could lose the
+        // newly created audit log itself. Fsync the parent
+        // directory on creation only; appends to an existing file
+        // change no directory entry, so they skip it.
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
+    }
+    Ok(())
 }
 
 /// A command that passed verification and local policy, with its
@@ -2413,6 +2445,25 @@ mod identity_and_audit_tests {
             validate_execution_identity(false, "musecutor-no-such-user", root),
             Err(ExecutorError::Policy)
         );
+    }
+
+    #[test]
+    fn audit_open_reports_creation_only_for_a_new_file() {
+        // The parent-directory fsync in `append_audit_line` runs
+        // only when this flag is set, so it must be true for the
+        // creating open and false for every later append open.
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-audit-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let (_file, created) = open_audit_file(&path).unwrap();
+        assert!(created);
+        let (_file, created) = open_audit_file(&path).unwrap();
+        assert!(!created);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
