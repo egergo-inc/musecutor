@@ -706,6 +706,34 @@ impl Store {
         })
     }
 
+    /// Verify the store answers and still carries its schema:
+    /// the `/healthz` readiness check (#554). A plain `SELECT 1`
+    /// would pass against a database whose tables were dropped
+    /// or never migrated, so the expected tables are counted in
+    /// `sqlite_master` instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] if the query fails or any
+    /// expected table is missing.
+    pub fn health_check(&self) -> Result<(), ServerError> {
+        let tables: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN ('session_requests', 'approved_sessions', \
+                 'seen_nonces', 'audit_entries')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ServerError::Store)?;
+        if tables == 4 {
+            Ok(())
+        } else {
+            Err(ServerError::Store)
+        }
+    }
+
     /// Delete nonce rows older than the proof freshness window,
     /// inside the caller's transaction so prune and insert
     /// commit (and fsync) once (#483). A proof carrying such a
@@ -2009,6 +2037,17 @@ pub(crate) mod tests {
         assert!(issuer_signing_key("kid", &[0_u8; 32], &[7_u8; 32]).is_err());
         assert!(issuer_signing_key("kid", &[7_u8; 32], &[0_u8; 32]).is_err());
         assert!(issuer_signing_key("kid", &[7_u8; 32], &[8_u8; 32]).is_ok());
+    }
+
+    #[test]
+    fn health_check_requires_schema_tables() {
+        let store = Store::in_memory().unwrap();
+        store.health_check().unwrap();
+        store
+            .conn
+            .execute_batch("DROP TABLE audit_entries")
+            .unwrap();
+        assert!(store.health_check().is_err());
     }
 
     #[test]
