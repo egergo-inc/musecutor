@@ -15,7 +15,7 @@ use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use serde::{Deserialize, Serialize};
 
 use crate::channel_registry::FrameSource;
-use crate::{Config, PollOutcome, ServerError, SessionRequest, Store};
+use crate::{Config, PollOutcome, ServerError, SessionRequest, Store, lock_unpoisoned};
 
 /// Shared HTTP state.
 #[derive(Clone)]
@@ -228,20 +228,22 @@ async fn create(
     );
     let client_ip = resolved.client_ip.to_string();
     let peer_ip = resolved.peer_ip.to_string();
-    let result = state
-        .store
-        .lock()
-        .map_err(|_| ServerError::Store)
-        .and_then(|mut store| {
-            store.create_request(
-                &state.config,
-                token,
-                &request,
-                Some(&client_ip),
-                Some(&peer_ip),
-                now(),
-            )
-        });
+    // Proof verification runs outside the store lock (#552):
+    // prepare under the lock, verify dual signatures
+    // lock-free, then record the nonce and insert under the
+    // lock again.
+    let prepared =
+        lock_unpoisoned(&state.store).prepare_create(&state.config, token, &request, now());
+    let result = prepared.and_then(|prepared| {
+        crate::verify_prepared_create(&prepared, &request, now())?;
+        lock_unpoisoned(&state.store).finish_create(
+            &prepared,
+            &request,
+            Some(&client_ip),
+            Some(&peer_ip),
+            now(),
+        )
+    });
     match result {
         Ok(stored) => {
             if let Some(notifier) = &state.notifier {
@@ -250,10 +252,9 @@ async fn create(
                 let message = crate::notify::session_request_message(&stored, &state.approval_base);
                 let request_id = stored.request_id.clone();
                 tokio::task::spawn_blocking(move || {
-                    if let Ok(Some(message_id)) = notifier.send_with_id(&message)
-                        && let Ok(mut store) = store.lock()
-                    {
-                        let _ = store.set_discord_message_id(&request_id, &message_id);
+                    if let Ok(Some(message_id)) = notifier.send_with_id(&message) {
+                        let _ = lock_unpoisoned(&store)
+                            .set_discord_message_id(&request_id, &message_id);
                     }
                 });
             }
@@ -272,13 +273,19 @@ async fn poll(
     let Some(token) = bearer(&headers) else {
         return error_response(ServerError::Unauthorized);
     };
-    let result: Result<PollOutcome, ServerError> = state
-        .store
-        .lock()
-        .map_err(|_| ServerError::Store)
-        .and_then(|mut store| {
-            store.poll_request(&state.config, token, &request_id, &poll.proof, now())
-        });
+    // Proof verification runs outside the store lock (#552),
+    // like session-request creation.
+    let prepared = lock_unpoisoned(&state.store).prepare_poll(
+        &state.config,
+        token,
+        &request_id,
+        &poll.proof,
+        now(),
+    );
+    let result: Result<PollOutcome, ServerError> = prepared.and_then(|prepared| {
+        crate::verify_prepared_poll(&prepared, &request_id, &poll.proof, now())?;
+        lock_unpoisoned(&state.store).finish_poll(&request_id, &poll.proof, now())
+    });
     match result {
         Ok(stored) => Json(stored).into_response(),
         Err(err) => error_response(err),
@@ -534,7 +541,8 @@ fn session_still_active(store: &Store, jti: &str, now: i64) -> bool {
 fn cancel_in_flight(state: &AppState, jti: &str) -> (usize, usize) {
     let commands = state.pending_streams.cancel_session(jti);
     for (command_id, session) in &commands {
-        if let Ok(registry) = state.channel_registry.lock() {
+        {
+            let registry = lock_unpoisoned(&state.channel_registry);
             let _ = registry.dispatch(
                 &session.machine,
                 &session.user,
@@ -546,7 +554,8 @@ fn cancel_in_flight(state: &AppState, jti: &str) -> (usize, usize) {
     }
     let transfers = state.pending_transfers.cancel_session(jti);
     for (transfer_id, session) in &transfers {
-        if let Ok(registry) = state.channel_registry.lock() {
+        {
+            let registry = lock_unpoisoned(&state.channel_registry);
             let _ = registry.dispatch(
                 &session.machine,
                 &session.user,
@@ -565,10 +574,7 @@ fn cancel_in_flight(state: &AppState, jti: &str) -> (usize, usize) {
     // stays held; its next batch re-checks the registry and
     // is refused, and the expiry sweep unregisters it.
     let held: Vec<Arc<tokio::sync::Mutex<UploadSession>>> = {
-        let mut sessions = state
-            .upload_sessions
-            .lock()
-            .expect("upload sessions poisoned");
+        let mut sessions = lock_unpoisoned(&state.upload_sessions);
         let ids: Vec<String> = sessions
             .iter()
             .filter(|(_, session)| session.try_lock().is_ok_and(|session| session.jti == jti))
@@ -631,21 +637,21 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         )
             .into_response();
     }
-    let (result, timing) = {
-        let mut store = state.store.lock().expect("store mutex poisoned");
-        crate::proxy::verify_command_timed(
-            &mut store,
-            issuer,
-            &crate::proxy::CommandRequest {
-                token: &parsed.token,
-                proof: &parsed.proof,
-                method: "POST",
-                path: "/v1/commands",
-                body: &command_json,
-            },
-            now,
-        )
-    };
+    // Signature verification runs outside the store lock;
+    // the proxy locks only for registry lookup, the
+    // still-active re-check, and nonce recording (#552).
+    let (result, timing) = crate::proxy::verify_command_timed(
+        &state.store,
+        issuer,
+        &crate::proxy::CommandRequest {
+            token: &parsed.token,
+            proof: &parsed.proof,
+            method: "POST",
+            path: "/v1/commands",
+            body: &command_json,
+        },
+        now,
+    );
     let claims = match result {
         Ok(claims) => claims,
         Err(err) => {
@@ -653,10 +659,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
             return error_response(err);
         }
     };
-    let record = {
-        let store = state.store.lock().expect("store mutex poisoned");
-        store.registry_record(&claims.jti)
-    };
+    let record = lock_unpoisoned(&state.store).registry_record(&claims.jti);
     let Ok(Some(record)) = record else {
         log_command_timing("registry_missing", timing, Duration::ZERO, started);
         return error_response(ServerError::Store);
@@ -681,7 +684,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // revocation and is cancelled by it, or observes the
     // revoked record and never dispatches. Dispatch is a
     // non-blocking queue send, so the lock is brief.
-    let store_guard = state.store.lock().expect("store mutex poisoned");
+    let store_guard = lock_unpoisoned(&state.store);
     if !session_still_active(&store_guard, &claims.jti, now) {
         return error_response(ServerError::Unauthorized);
     }
@@ -735,32 +738,27 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // command to a connected instance with no root helper is
     // elevation_unavailable, not executor_offline; only a
     // missing/closed channel is executor_offline.
-    let dispatch_error: Option<(&'static str, &'static str)> = match state.channel_registry.lock() {
-        Ok(registry) => {
-            if parsed.proof.payload.elevate
-                && registry.is_connected(&claims.scope.machine, &claims.scope.user)
-                && !registry.elevation_available(&claims.scope.machine, &claims.scope.user)
-            {
-                Some((
-                    "elevation_unavailable",
-                    "elevation_unavailable: executor instance has no root helper configured; run without --elevate or configure the helper",
-                ))
-            } else if registry
-                .dispatch(&claims.scope.machine, &claims.scope.user, frame)
-                .is_ok()
-            {
-                None
-            } else {
-                Some((
-                    "executor_offline",
-                    "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
-                ))
-            }
+    let dispatch_error: Option<(&'static str, &'static str)> = {
+        let registry = lock_unpoisoned(&state.channel_registry);
+        if parsed.proof.payload.elevate
+            && registry.is_connected(&claims.scope.machine, &claims.scope.user)
+            && !registry.elevation_available(&claims.scope.machine, &claims.scope.user)
+        {
+            Some((
+                "elevation_unavailable",
+                "elevation_unavailable: executor instance has no root helper configured; run without --elevate or configure the helper",
+            ))
+        } else if registry
+            .dispatch(&claims.scope.machine, &claims.scope.user, frame)
+            .is_ok()
+        {
+            None
+        } else {
+            Some((
+                "executor_offline",
+                "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
+            ))
         }
-        Err(_) => Some((
-            "executor_offline",
-            "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
-        )),
     };
     drop(store_guard);
     if dispatch_error.is_none() {
@@ -908,9 +906,9 @@ struct TransferRelay {
 
 impl TransferRelay {
     fn dispatch(&self, frame: ChannelFrame) -> bool {
-        self.channel_registry
-            .lock()
-            .is_ok_and(|registry| registry.dispatch(&self.machine, &self.user, frame).is_ok())
+        lock_unpoisoned(&self.channel_registry)
+            .dispatch(&self.machine, &self.user, frame)
+            .is_ok()
     }
 
     fn dispatch_abort(&self, reason: musecutor_protocol::transfer::TransferAbortReason) {
@@ -952,10 +950,7 @@ pub type UploadSessions =
 /// session; there is no background sweeper.
 fn sweep_expired_uploads(state: &AppState) {
     let expired: Vec<Arc<tokio::sync::Mutex<UploadSession>>> = {
-        let mut sessions = state
-            .upload_sessions
-            .lock()
-            .expect("upload sessions poisoned");
+        let mut sessions = lock_unpoisoned(&state.upload_sessions);
         let ids: Vec<String> = sessions
             .iter()
             .filter(|(_, session)| {
@@ -1029,16 +1024,16 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
             if *resume_offset != 0 {
                 return error_response(ServerError::Malformed);
             }
-            let verified = {
-                let mut store = state.store.lock().expect("store mutex poisoned");
-                crate::proxy::verify_transfer(
-                    &mut store,
-                    issuer,
-                    &request.token,
-                    &request.signed_manifest,
-                    now(),
-                )
-            };
+            // Signature verification runs outside the store
+            // lock (#552); the still-active re-check below
+            // locks again across registration and dispatch.
+            let verified = crate::proxy::verify_transfer(
+                &state.store,
+                issuer,
+                &request.token,
+                &request.signed_manifest,
+                now(),
+            );
             (
                 request.signed_manifest.manifest.transfer_id.clone(),
                 0,
@@ -1048,10 +1043,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
             )
         }
         TransferStartBody::Download { request } => {
-            let verified = {
-                let mut store = state.store.lock().expect("store mutex poisoned");
-                crate::proxy::verify_download(&mut store, issuer, request, now())
-            };
+            let verified = crate::proxy::verify_download(&state.store, issuer, request, now());
             (
                 request.body.transfer_id.clone(),
                 request.body.offset,
@@ -1084,7 +1076,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         // either registers before revocation and is aborted by
         // it, or observes the revoked record and never
         // dispatches.
-        let store_guard = state.store.lock().expect("store mutex poisoned");
+        let store_guard = lock_unpoisoned(&state.store);
         if !session_still_active(&store_guard, &claims.jti, now()) {
             return error_response(ServerError::Unauthorized);
         }
@@ -1094,10 +1086,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         // received offset. Anything else holding the transfer
         // ID is a conflict.
         if let TransferStartBody::Upload { request, .. } = &start {
-            let held = state
-                .upload_sessions
-                .lock()
-                .expect("upload sessions poisoned")
+            let held = lock_unpoisoned(&state.upload_sessions)
                 .get(&transfer_id)
                 .cloned();
             if let Some(held) = held {
@@ -1107,11 +1096,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 if !same {
                     return error_response(ServerError::Duplicate);
                 }
-                state
-                    .upload_sessions
-                    .lock()
-                    .expect("upload sessions poisoned")
-                    .remove(&transfer_id);
+                lock_unpoisoned(&state.upload_sessions).remove(&transfer_id);
                 state.pending_transfers.cancel(&transfer_id);
             }
         }
@@ -1213,11 +1198,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         acked: 0,
         expires_at: claims.exp,
     }));
-    state
-        .upload_sessions
-        .lock()
-        .expect("upload sessions poisoned")
-        .insert(transfer_id.clone(), Arc::clone(&session));
+    lock_unpoisoned(&state.upload_sessions).insert(transfer_id.clone(), Arc::clone(&session));
     let mut session = session.lock().await;
     // Bounded start-acknowledgement wait (#547): a silent
     // executor must not hold the session lock and the HTTP
@@ -1251,11 +1232,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
 }
 
 fn remove_upload_session(state: &AppState, transfer_id: &str) {
-    state
-        .upload_sessions
-        .lock()
-        .expect("upload sessions poisoned")
-        .remove(transfer_id);
+    lock_unpoisoned(&state.upload_sessions).remove(transfer_id);
     state.pending_transfers.cancel(transfer_id);
 }
 
@@ -1373,10 +1350,7 @@ async fn transfer_chunks(
     use musecutor_protocol::transfer::TransferAbortReason;
 
     sweep_expired_uploads(&state);
-    let Some(session) = state
-        .upload_sessions
-        .lock()
-        .expect("upload sessions poisoned")
+    let Some(session) = lock_unpoisoned(&state.upload_sessions)
         .get(&transfer_id)
         .cloned()
     else {
@@ -1427,18 +1401,18 @@ async fn transfer_chunks(
     }
     let mut session = session.lock().await;
     let path = format!("/v1/transfers/{transfer_id}/chunks");
-    let verified = {
-        let mut store = state.store.lock().expect("store mutex poisoned");
-        crate::proxy::verify_transfer_batch(
-            &mut store,
-            &session.jti,
-            &proof,
-            &path,
-            &batch_bytes,
-            &session.purpose,
-            now(),
-        )
-    };
+    // Signature verification runs outside the store lock
+    // (#552); the proxy locks only for registry lookup, the
+    // still-active re-check, and nonce recording.
+    let verified = crate::proxy::verify_transfer_batch(
+        &state.store,
+        &session.jti,
+        &proof,
+        &path,
+        &batch_bytes,
+        &session.purpose,
+        now(),
+    );
     if let Err(err) = verified {
         return error_response(err);
     }
@@ -1663,10 +1637,10 @@ async fn ui_request_page(
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
-    let Ok(mut store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
-    match store.get_request(&request_id, now()) {
+    // Fetch under the lock, render after releasing it
+    // (#552): HTML rendering never holds the store mutex.
+    let request = lock_unpoisoned(&state.store).get_request(&request_id, now());
+    match request {
         Ok(Some(request)) => (
             csrf.clone(),
             axum::response::Html(crate::ui::render_pending(&request, &csrf_form_token(&csrf))),
@@ -1705,57 +1679,95 @@ async fn ui_approve(
     let Some(issuer) = &state.issuer_signing else {
         return error_response(ServerError::Store);
     };
-    let Ok(mut store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
-    // Sudo approval fails fast when the matching executor
-    // instance does not advertise elevation availability.
-    if form.sudo.is_some() {
-        let request = store.get_request(&request_id, now()).ok().flatten();
-        let available = request.as_ref().is_some_and(|request| {
+    // Intent validation and approval preparation under the
+    // lock; signing and notifications outside it (#552), so
+    // a slow webhook cannot stall revocation or polls
+    // behind this approval.
+    let prepared = {
+        let mut store = lock_unpoisoned(&state.store);
+        // Sudo approval fails fast when the matching executor
+        // instance does not advertise elevation availability.
+        if form.sudo.is_some() {
+            let request = store.get_request(&request_id, now()).ok().flatten();
+            let available = request.as_ref().is_some_and(|request| {
+                lock_unpoisoned(&state.channel_registry)
+                    .elevation_available(&request.machine, &request.user)
+            });
+            if !available {
+                return error_response(ServerError::Policy);
+            }
+        }
+        let intent = match crate::ui::approve(
+            &mut store,
+            &session,
+            &request_id,
+            form.ttl_secs,
+            form.sudo.is_some(),
             state
-                .channel_registry
-                .lock()
-                .is_ok_and(|registry| registry.elevation_available(&request.machine, &request.user))
-        });
-        if !available {
-            return error_response(ServerError::Policy);
+                .oidc
+                .as_ref()
+                .and_then(|config| config.two_factor_acr.as_deref()),
+            now(),
+        ) {
+            Ok(intent) => intent,
+            // Stale second factor on a sudo approval is the one
+            // Unauthorized `approve` returns: send the approver
+            // through a fresh provider login and back to this
+            // request instead of a dead-end 401 (#430). Non-sudo
+            // approval never reaches this branch.
+            Err(ServerError::Unauthorized) if form.sudo.is_some() => {
+                return stale_sudo_redirect(&request_id);
+            }
+            Err(err) => return error_response(err),
+        };
+        match store.prepare_approve(&state.config, &intent, &state.iss, now()) {
+            Ok(prepared) => (intent, prepared),
+            Err(err) => return error_response(err),
         }
-    }
-    let intent = match crate::ui::approve(
-        &mut store,
-        &session,
-        &request_id,
-        form.ttl_secs,
-        form.sudo.is_some(),
-        state
-            .oidc
-            .as_ref()
-            .and_then(|config| config.two_factor_acr.as_deref()),
-        now(),
-    ) {
-        Ok(intent) => intent,
-        // Stale second factor on a sudo approval is the one
-        // Unauthorized `approve` returns: send the approver
-        // through a fresh provider login and back to this
-        // request instead of a dead-end 401 (#430). Non-sudo
-        // approval never reaches this branch.
-        Err(ServerError::Unauthorized) if form.sudo.is_some() => {
-            return stale_sudo_redirect(&request_id);
-        }
+    };
+    let (intent, prepared) = prepared;
+    let token = match prepared.sign(issuer) {
+        Ok(token) => token,
         Err(err) => return error_response(err),
     };
-    match store.approve_and_mint(
-        &state.config,
-        &intent,
-        issuer,
-        &state.iss,
-        now(),
-        state.notifier.as_deref(),
-    ) {
-        Ok(_) => (StatusCode::OK, "approved").into_response(),
+    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token, now());
+    match minted {
+        Ok((jti, _token)) => {
+            notify_mint(&state, &jti, &prepared.request);
+            (StatusCode::OK, "approved").into_response()
+        }
         Err(err) => error_response(err),
     }
+}
+
+/// Fire the mint notifications on a blocking task (#552),
+/// mirroring the create and deny paths: the webhook calls
+/// carry 10-second timeouts and must never run under the
+/// store lock or on the approval request path. Failure is
+/// silent, as before: the approval already landed.
+fn notify_mint(state: &AppState, jti: &str, request: &crate::StoredRequest) {
+    let Some(notifier) = &state.notifier else {
+        return;
+    };
+    let notifier = Arc::clone(notifier);
+    let store = Arc::clone(&state.store);
+    let jti = jti.to_owned();
+    let request = request.clone();
+    tokio::task::spawn_blocking(move || {
+        // Fetch the record in its own scope: a guard bound
+        // by `if let` would live across the webhook call and
+        // re-create the lock stall this task removes (#552).
+        let record = lock_unpoisoned(&store).registry_record(&jti);
+        if let Ok(Some(record)) = record {
+            let _ = notifier.send(&crate::notify::mint_message(&record));
+        }
+        if let Some(message_id) = &request.discord_message_id {
+            let _ = notifier.edit(
+                message_id,
+                &crate::notify::status_message(&request, "approved"),
+            );
+        }
+    });
 }
 
 async fn ui_deny(
@@ -1771,9 +1783,7 @@ async fn ui_deny(
     if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
-    let Ok(mut store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
+    let mut store = lock_unpoisoned(&state.store);
     let request = store.get_request(&request_id, now()).ok().flatten();
     match crate::ui::deny(&mut store, &request_id, now()) {
         Ok(_) => {
@@ -1808,10 +1818,7 @@ async fn ui_login(State(state): State<AppState>, Query(query): Query<LoginQuery>
     // neither grow the pending-auth map without bound nor amplify
     // into a provider discovery fetch per hit. Existing in-flight
     // logins are untouched either way.
-    let has_capacity = match state.pending_auths.lock() {
-        Ok(mut pending) => pending.has_capacity(now()),
-        Err(_) => return error_response(ServerError::Store),
-    };
+    let has_capacity = lock_unpoisoned(&state.pending_auths).has_capacity(now());
     if !has_capacity {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1840,9 +1847,7 @@ async fn ui_login(State(state): State<AppState>, Query(query): Query<LoginQuery>
         return error_response(ServerError::Store);
     };
     let url = request.authorize_url.clone();
-    let Ok(mut pending) = state.pending_auths.lock() else {
-        return error_response(ServerError::Store);
-    };
+    let mut pending = lock_unpoisoned(&state.pending_auths);
     // The cap re-checks authoritatively here: concurrent logins
     // may have filled it during discovery, and redirecting with a
     // state value that was never stored would only fail at
@@ -1871,12 +1876,7 @@ async fn ui_callback(
     let (Some(config), Some(secret)) = (&state.oidc, &state.oidc_client_secret) else {
         return error_response(ServerError::Store);
     };
-    let pending = {
-        let Ok(mut pending) = state.pending_auths.lock() else {
-            return error_response(ServerError::Store);
-        };
-        pending.take(&query.state, now())
-    };
+    let pending = { lock_unpoisoned(&state.pending_auths).take(&query.state, now()) };
     let Some(pending) = pending else {
         return (StatusCode::UNAUTHORIZED, "unknown state").into_response();
     };
@@ -1933,10 +1933,8 @@ async fn ui_pending(
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
-    let Ok(mut store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
-    match store.list_pending(now()) {
+    let requests = lock_unpoisoned(&state.store).list_pending(now());
+    match requests {
         Ok(requests) => (
             csrf.clone(),
             axum::response::Html(crate::ui::render_pending_list(
@@ -1957,10 +1955,8 @@ async fn ui_sessions(
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
-    let Ok(store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
-    match store.list_sessions(200) {
+    let sessions = lock_unpoisoned(&state.store).list_sessions(200);
+    match sessions {
         Ok(sessions) => (
             csrf.clone(),
             axum::response::Html(crate::ui::render_sessions(
@@ -1992,9 +1988,7 @@ async fn ui_revoke(
     if !csrf_ok(&csrf, &form.csrf_token) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
-    let Ok(mut store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
+    let mut store = lock_unpoisoned(&state.store);
     match store.revoke(&jti) {
         Ok(_) => {
             // Cancel in-flight work while still holding the
@@ -2018,10 +2012,12 @@ async fn ui_audit(
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
-    let Ok(store) = state.store.lock() else {
-        return error_response(ServerError::Store);
-    };
-    match store.recent_audit(200) {
+    // Bounded page (#552): each entry can carry 128 KiB of
+    // recorded output, so 200 entries rendered a ~25 MB page
+    // under the store lock; 50 newest entries, fetched under
+    // the lock and rendered after releasing it.
+    let entries = lock_unpoisoned(&state.store).recent_audit(50);
+    match entries {
         Ok(entries) => (
             csrf.clone(),
             axum::response::Html(crate::ui::render_audit(&entries, &csrf_form_token(&csrf))),
@@ -2039,10 +2035,7 @@ async fn ui_executors(
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
-    let executors = match state.channel_registry.lock() {
-        Ok(registry) => registry.connected(),
-        Err(_) => return error_response(ServerError::Store),
-    };
+    let executors = lock_unpoisoned(&state.channel_registry).connected();
     (
         csrf.clone(),
         axum::response::Html(crate::ui::render_executors(
@@ -2141,9 +2134,7 @@ async fn handle_stream_frame(
             // Audit only an identity-verified final that
             // completed (or outlived) its relay; an unknown
             // command records nothing (#542).
-            if !matches!(outcome, FinalOutcome::UnknownCommand)
-                && let Ok(mut store) = state.store.lock()
-            {
+            if !matches!(outcome, FinalOutcome::UnknownCommand) {
                 // The final frame's completion metadata (exit
                 // state, byte counts, output hashes) plus the
                 // recorded output prefixes accumulated from
@@ -2158,7 +2149,7 @@ async fn handle_stream_frame(
                 {
                     completion.attach_recorded_output(recorded_stdout, recorded_stderr);
                 }
-                let _ = store.record_audit(
+                let _ = lock_unpoisoned(&state.store).record_audit(
                     &command_id,
                     &audit.jti,
                     &audit.machine,
@@ -2461,19 +2452,16 @@ async fn handle_channel_socket(
     };
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
     let notify = Arc::new(tokio::sync::Notify::new());
-    let (generation, close, superseded) = match state.channel_registry.lock() {
-        Ok(mut registry) => registry.register(
-            &machine,
-            &user,
-            elevation_available,
-            protocol_version,
-            &version,
-            now(),
-            sender,
-            Arc::clone(&notify),
-        ),
-        Err(_) => (0, Arc::new(tokio::sync::Notify::new()), None),
-    };
+    let (generation, close, superseded) = lock_unpoisoned(&state.channel_registry).register(
+        &machine,
+        &user,
+        elevation_available,
+        protocol_version,
+        &version,
+        now(),
+        sender,
+        Arc::clone(&notify),
+    );
     // Terminate the superseded connection actively (#542):
     // its pump exits on the close signal instead of lingering
     // able to inject frames. `notify_one` stores a permit if
@@ -2490,10 +2478,8 @@ async fn handle_channel_socket(
     // allowlist identity, so the handshake slot frees for the
     // next reconnect (#399).
     drop(permit);
-    if superseded.is_some()
-        && let Ok(mut store) = state.store.lock()
-    {
-        let _ = store.record_audit(
+    if superseded.is_some() {
+        let _ = lock_unpoisoned(&state.store).record_audit(
             "",
             "",
             &machine,
@@ -2583,9 +2569,7 @@ async fn handle_channel_socket(
         };
         match message {
             Some(Ok(Message::Binary(data))) => {
-                if let Ok(mut registry) = state.channel_registry.lock() {
-                    registry.touch(&machine, &user, generation, now());
-                }
+                lock_unpoisoned(&state.channel_registry).touch(&machine, &user, generation, now());
                 let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
                     break;
                 };
@@ -2642,9 +2626,7 @@ async fn handle_channel_socket(
             Some(Ok(_)) => {}
         }
     }
-    if let Ok(mut registry) = state.channel_registry.lock() {
-        registry.unregister(&machine, &user, generation);
-    }
+    lock_unpoisoned(&state.channel_registry).unregister(&machine, &user, generation);
 }
 
 /// Drain newly expired session requests after each HTTP
@@ -2658,10 +2640,7 @@ async fn drain_expired_notifications(
     next: axum::middleware::Next,
 ) -> Response {
     let response = next.run(request).await;
-    let expired = match state.store.lock() {
-        Ok(mut store) => store.take_expired_unnotified(),
-        Err(_) => Vec::new(),
-    };
+    let expired = lock_unpoisoned(&state.store).take_expired_unnotified();
     if let Some(notifier) = &state.notifier
         && !expired.is_empty()
     {
@@ -3992,6 +3971,86 @@ pub(crate) mod tests {
         assert_eq!(edits[0].0, "msg-1");
         assert!(edits[0].1.contains("expired"), "{}", edits[0].1);
         assert!(edits[0].1.contains("carol@host-b"), "{}", edits[0].1);
+    }
+
+    /// Notifier whose `send` blocks until released, standing
+    /// in for a slow webhook (#552).
+    struct BlockingNotifier {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Arc<std::sync::Barrier>,
+    }
+
+    impl crate::notify::Notifier for BlockingNotifier {
+        fn send(&self, _message: &str) -> Result<(), String> {
+            let _ = self.entered.send(());
+            self.release.wait();
+            Ok(())
+        }
+
+        fn edit(&self, _message_id: &str, _message: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_mint_notifier_does_not_block_revocation() {
+        // #552: mint notifications run on a blocking task
+        // outside the store lock, so revocation completes
+        // while the webhook call is still stuck.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let notifier = Arc::new(BlockingNotifier {
+            entered: entered_tx,
+            release: Arc::clone(&release),
+        });
+        let (mut state, _token, jti, _receiver) = approved_transfer_state(false);
+        state.notifier = Some(notifier as Arc<dyn crate::notify::Notifier>);
+        let request = lock_unpoisoned(&state.store)
+            .get_request("req-1", now())
+            .unwrap()
+            .unwrap();
+        notify_mint(&state, &jti, &request);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("notifier entered");
+
+        let store = Arc::clone(&state.store);
+        let revoke_jti = jti.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let revoked = lock_unpoisoned(&store).revoke(&revoke_jti);
+            let _ = done_tx.send(revoked);
+        });
+        let revoked = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("revocation completes while notifier is blocked");
+        assert!(revoked.unwrap());
+        release.wait();
+    }
+
+    #[test]
+    fn poisoned_store_and_registry_locks_recover() {
+        // #552: a panic while holding the store or registry
+        // lock must not wedge later requests.
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let store = Arc::clone(&state.store);
+        let _ = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            panic!("poison the store lock");
+        })
+        .join();
+        assert!(lock_unpoisoned(&state.store).list_pending(now()).is_ok());
+
+        let registry = Arc::clone(&state.channel_registry);
+        let _ = std::thread::spawn(move || {
+            let _guard = registry.lock().unwrap();
+            panic!("poison the registry lock");
+        })
+        .join();
+        assert_eq!(
+            lock_unpoisoned(&state.channel_registry).connected().len(),
+            0
+        );
     }
 
     fn transfer_issuer() -> musecutor_protocol::jws::IssuerSigningKey {

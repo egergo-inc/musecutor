@@ -236,6 +236,11 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
     let rows: Vec<minijinja::Value> = entries
         .iter()
         .map(|entry| {
+            // Decode each recorded output once (#552): the
+            // page previously base64-decoded every stream up
+            // to four times per entry.
+            let stdout_output = audit_output(entry, true);
+            let stderr_output = audit_output(entry, false);
             minijinja::Value::from_pairs([
                 ("at", minijinja::Value::from(format_unix_utc(entry.at))),
                 ("machine", minijinja::Value::from(entry.machine.clone())),
@@ -254,17 +259,15 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
                 ),
                 (
                     "has_output",
-                    minijinja::Value::from(
-                        audit_output(entry, true).is_some() || audit_output(entry, false).is_some(),
-                    ),
+                    minijinja::Value::from(stdout_output.is_some() || stderr_output.is_some()),
                 ),
                 (
                     "stdout_output",
-                    minijinja::Value::from(audit_output(entry, true).unwrap_or_default()),
+                    minijinja::Value::from(stdout_output.unwrap_or_default()),
                 ),
                 (
                     "stderr_output",
-                    minijinja::Value::from(audit_output(entry, false).unwrap_or_default()),
+                    minijinja::Value::from(stderr_output.unwrap_or_default()),
                 ),
                 (
                     "stdout_truncated",

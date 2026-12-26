@@ -437,12 +437,30 @@ pub struct AuditRecord {
 pub struct Store {
     conn: Connection,
     last_create_attempt: Option<i64>,
+    /// A token-clearing write landed but its WAL checkpoint
+    /// has not completed yet (#552): the cleared token's
+    /// pre-clear page images may still sit in WAL frames, so
+    /// the checkpoint is retried on the next expiry or
+    /// revocation touch instead of being forgotten.
+    checkpoint_pending: bool,
     /// Requests newly expired by lazy expiry whose Discord
     /// status edit has not been sent yet (#288). Drained by the
     /// HTTP layer after each request; expiry itself stays lazy,
     /// so a request nobody touches sends no edit, exactly as it
     /// flips no status.
     expired_unnotified: Vec<StoredRequest>,
+}
+
+/// Lock a coordinator mutex, recovering from poisoning
+/// (#552): a panic while holding the store or registry lock
+/// must not wedge every later request until restart. The
+/// guarded state is plain data whose invariants each
+/// operation re-checks, so the recovered guard is safe to
+/// use; the panic itself still propagates to its task.
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Versioned schema migrations, applied in order. The database
@@ -666,6 +684,7 @@ impl Store {
         Ok(Self {
             conn,
             last_create_attempt: None,
+            checkpoint_pending: false,
             expired_unnotified: Vec::new(),
         })
     }
@@ -812,7 +831,21 @@ impl Store {
             )
             .map_err(|_| ServerError::Store)?;
         if cleared > 0 {
-            self.checkpoint_truncate()?;
+            self.checkpoint_pending = true;
+        }
+        if self.checkpoint_pending {
+            // Retry until the WAL actually truncates (#552):
+            // a busy checkpoint leaves the cleared token's
+            // pre-clear page images in WAL frames. Failure is
+            // reported and remembered, not propagated: expiry
+            // itself already landed, and failing the touching
+            // request would not clear anything sooner.
+            match self.checkpoint_truncate() {
+                Ok(()) => self.checkpoint_pending = false,
+                Err(err) => {
+                    eprintln!("wal checkpoint after token clear failed: {err:?}; will retry");
+                }
+            }
         }
         self.expired_unnotified.extend(expiring);
         Ok(())
@@ -842,6 +875,30 @@ impl Store {
         peer_ip: Option<&str>,
         now: i64,
     ) -> Result<StoredRequest, ServerError> {
+        let prepared = self.prepare_create(config, master_token, request, now)?;
+        verify_prepared_create(&prepared, request, now)?;
+        self.finish_create(&prepared, request, requestor_ip, peer_ip, now)
+    }
+
+    /// First half of [`Store::create_request`], for callers
+    /// holding the store mutex (#552): master token, rate
+    /// limit, lazy expiry, and every field/policy check, so
+    /// the dual-signature proof verification can run after
+    /// the lock is released instead of stalling every other
+    /// request behind unauthenticated-input cryptography.
+    /// The rate-limit attempt is recorded here, before proof
+    /// verification, exactly as the unsplit path did.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for the first failed check.
+    pub(crate) fn prepare_create(
+        &mut self,
+        config: &Config,
+        master_token: &str,
+        request: &SessionRequest,
+        now: i64,
+    ) -> Result<PreparedCreate, ServerError> {
         if !config.master_token_ok(master_token) {
             return Err(ServerError::Unauthorized);
         }
@@ -876,21 +933,44 @@ impl Store {
         }
         validate_purpose(&body.purpose).map_err(|_| ServerError::Malformed)?;
 
-        let ed_bytes: [u8; 32] = decode_key(&body.ed25519_public_key)?;
-        let ml_bytes: [u8; 1952] = decode_key(&body.ml_dsa_65_public_key)?;
-        verify_request_proof(request, &ed_bytes, &ml_bytes, now)?;
+        Ok(PreparedCreate {
+            ed_bytes: decode_key(&body.ed25519_public_key)?,
+            ml_bytes: decode_key(&body.ml_dsa_65_public_key)?,
+            ttl_secs: ttl,
+        })
+    }
 
+    /// Second half of [`Store::create_request`]: record the
+    /// proof nonce and insert the pending row. Runs under
+    /// the store mutex after lock-free proof verification
+    /// (#552); the nonce records before the insert, so a
+    /// duplicate request identifier still burns the nonce,
+    /// as the unsplit path did.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] on nonce replay, duplicate
+    /// identifier, or storage failure.
+    pub(crate) fn finish_create(
+        &mut self,
+        prepared: &PreparedCreate,
+        request: &SessionRequest,
+        requestor_ip: Option<&str>,
+        peer_ip: Option<&str>,
+        now: i64,
+    ) -> Result<StoredRequest, ServerError> {
         self.record_nonce(&request.proof, now)?;
 
+        let body = &request.body;
         let stored = StoredRequest {
             request_id: body.request_id.clone(),
             machine: body.machine.clone(),
             user: body.user.clone(),
             sudo: body.sudo,
-            ttl_secs: ttl,
+            ttl_secs: prepared.ttl_secs,
             purpose: body.purpose.clone(),
-            ed25519_public_key: ed_bytes.to_vec(),
-            ml_dsa_65_public_key: ml_bytes.to_vec(),
+            ed25519_public_key: prepared.ed_bytes.to_vec(),
+            ml_dsa_65_public_key: prepared.ml_bytes.to_vec(),
             status: RequestStatus::Pending,
             created_at: now,
             expires_at: now + PENDING_EXPIRY_SECS,
@@ -1030,6 +1110,29 @@ impl Store {
         proof: &ProofOfPossession,
         now: i64,
     ) -> Result<PollOutcome, ServerError> {
+        let prepared = self.prepare_poll(config, master_token, request_id, proof, now)?;
+        verify_prepared_poll(&prepared, request_id, proof, now)?;
+        self.finish_poll(request_id, proof, now)
+    }
+
+    /// First half of [`Store::poll_request`], for callers
+    /// holding the store mutex (#552): master token, request
+    /// lookup, proof field binding, and session-key
+    /// construction, so the dual-signature verification can
+    /// run after the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for a wrong master token,
+    /// unknown request, or mismatched proof fields.
+    pub(crate) fn prepare_poll(
+        &mut self,
+        config: &Config,
+        master_token: &str,
+        request_id: &str,
+        proof: &ProofOfPossession,
+        now: i64,
+    ) -> Result<PreparedPoll, ServerError> {
         if !config.master_token_ok(master_token) {
             return Err(ServerError::Unauthorized);
         }
@@ -1046,7 +1149,6 @@ impl Store {
             .clone()
             .try_into()
             .map_err(|_| ServerError::Store)?;
-        let path = format!("/v1/session-requests/{request_id}/poll");
         // Poll is not an elevating operation and its purpose is
         // the stored request purpose, exactly as at create.
         if proof.payload.elevate || proof.payload.purpose != stored.purpose {
@@ -1057,22 +1159,30 @@ impl Store {
             ed25519: EdVerifyingKey::from_bytes(&ed_bytes).map_err(|_| ServerError::Malformed)?,
             ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
         };
-        let mut nonces = MemoryNonceStore::default();
-        verify_pop(
-            &key,
-            proof,
-            &ExpectedProof {
-                jti: request_id,
-                method: "POST",
-                path: &path,
-            },
-            request_id.as_bytes(),
-            now,
-            POP_MAX_AGE_SECS,
-            &mut nonces,
-        )
-        .map_err(|_| ServerError::Malformed)?;
+        Ok(PreparedPoll { key })
+    }
+
+    /// Second half of [`Store::poll_request`]: record the
+    /// proof nonce and read the current outcome. The request
+    /// row is re-read here (#552), so an approval or
+    /// revocation that landed during lock-free proof
+    /// verification is reflected instead of the stale
+    /// snapshot from preparation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] on nonce replay or storage
+    /// failure.
+    pub(crate) fn finish_poll(
+        &mut self,
+        request_id: &str,
+        proof: &ProofOfPossession,
+        now: i64,
+    ) -> Result<PollOutcome, ServerError> {
         self.record_nonce(proof, now)?;
+        let stored = self
+            .get_request(request_id, now)?
+            .ok_or(ServerError::Malformed)?;
         let token = if stored.status == RequestStatus::Approved {
             // Only a live session's token is returned: revoked
             // sessions have it cleared at revocation and expired
@@ -1139,6 +1249,40 @@ impl Store {
         now: i64,
         notifier: Option<&dyn crate::notify::Notifier>,
     ) -> Result<(String, String), ServerError> {
+        let prepared = self.prepare_approve(config, intent, iss, now)?;
+        let token = prepared.sign(issuer)?;
+        let (jti, token) = self.finish_approve(intent, &prepared, token, now)?;
+        if let Some(notifier) = notifier {
+            if let Ok(Some(record)) = self.registry_record(&jti) {
+                let _ = notifier.send(&crate::notify::mint_message(&record));
+            }
+            if let Some(message_id) = &prepared.request.discord_message_id {
+                let _ = notifier.edit(
+                    message_id,
+                    &crate::notify::status_message(&prepared.request, "approved"),
+                );
+            }
+        }
+        Ok((jti, token))
+    }
+
+    /// First half of [`Store::approve_and_mint`], for
+    /// callers holding the store mutex (#552): request
+    /// lookup, policy revalidation, `jti` generation, and
+    /// claims construction, so the dual-signature signing
+    /// can run after the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if the request is unknown or
+    /// the intent widens it.
+    pub(crate) fn prepare_approve(
+        &mut self,
+        config: &Config,
+        intent: &crate::ui::ApprovalIntent,
+        iss: &str,
+        now: i64,
+    ) -> Result<PreparedApprove, ServerError> {
         let request = self
             .get_request(&intent.request_id, now)?
             .ok_or(ServerError::Malformed)?;
@@ -1176,9 +1320,36 @@ impl Store {
             jti: jti.clone(),
             cnf: cnf.clone(),
         };
-        let token = sign_claims(issuer, &claims).map_err(|_| ServerError::Store)?;
+        Ok(PreparedApprove {
+            request,
+            claims,
+            cnf,
+            jti,
+        })
+    }
+
+    /// Second half of [`Store::approve_and_mint`]: registry
+    /// insertion and the pending-to-approved flip in one
+    /// transaction. The flip still requires the request to
+    /// be pending (#552), so a denial or expiry that landed
+    /// during lock-free signing rolls the insertion back and
+    /// no token is handed out; notifications are the
+    /// caller's job, outside the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if the request is no longer
+    /// pending or storage fails.
+    pub(crate) fn finish_approve(
+        &mut self,
+        intent: &crate::ui::ApprovalIntent,
+        prepared: &PreparedApprove,
+        token: String,
+        now: i64,
+    ) -> Result<(String, String), ServerError> {
+        let request = &prepared.request;
         let request_hash =
-            Sha384::digest(serde_json::to_vec(&request).map_err(|_| ServerError::Store)?).to_vec();
+            Sha384::digest(serde_json::to_vec(request).map_err(|_| ServerError::Store)?).to_vec();
         let tx = self.conn.transaction().map_err(|_| ServerError::Store)?;
         tx.execute(
             "INSERT INTO approved_sessions
@@ -1189,13 +1360,13 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active',
                      ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
-                jti,
+                prepared.jti,
                 request.request_id,
                 request_hash,
                 request.machine,
                 request.user,
                 intent.sudo,
-                cnf.hybrid_thumbprint,
+                prepared.cnf.hybrid_thumbprint,
                 request.ed25519_public_key,
                 request.ml_dsa_65_public_key,
                 token,
@@ -1219,18 +1390,7 @@ impl Store {
             return Err(ServerError::Policy);
         }
         tx.commit().map_err(|_| ServerError::Store)?;
-        if let Some(notifier) = notifier {
-            if let Ok(Some(record)) = self.registry_record(&jti) {
-                let _ = notifier.send(&crate::notify::mint_message(&record));
-            }
-            if let Some(message_id) = &request.discord_message_id {
-                let _ = notifier.edit(
-                    message_id,
-                    &crate::notify::status_message(&request, "approved"),
-                );
-            }
-        }
-        Ok((jti, token))
+        Ok((prepared.jti.clone(), token))
     }
 
     /// Fetch a registry record by `jti`.
@@ -1343,9 +1503,20 @@ impl Store {
     ///
     /// Returns [`ServerError::Store`] on storage failure.
     fn checkpoint_truncate(&self) -> Result<(), ServerError> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-            .map_err(|_| ServerError::Store)
+        // The pragma reports `(busy, log_frames,
+        // checkpointed_frames)`; `execute_batch` discarded it,
+        // so a checkpoint blocked by a concurrent reader
+        // looked like success while the WAL kept the cleared
+        // token's page images (#552). Busy is a failure the
+        // caller records and retries.
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(|_| ServerError::Store)?;
+        if busy != 0 {
+            return Err(ServerError::Store);
+        }
+        Ok(())
     }
 
     /// Revoke an approved session by `jti`, effective immediately.
@@ -1368,7 +1539,22 @@ impl Store {
             )
             .map_err(|_| ServerError::Store)?;
         if changed > 0 {
-            self.checkpoint_truncate()?;
+            self.checkpoint_pending = true;
+        }
+        if self.checkpoint_pending {
+            // The status flip already landed, so revocation
+            // has taken effect whatever the checkpoint does
+            // (#552): reporting failure here made the HTTP
+            // layer skip cancelling in-flight work under a
+            // session that was in fact revoked. A busy or
+            // failed checkpoint is logged and retried on the
+            // next expiry or revocation touch.
+            match self.checkpoint_truncate() {
+                Ok(()) => self.checkpoint_pending = false,
+                Err(err) => {
+                    eprintln!("wal checkpoint after revocation failed: {err:?}; will retry");
+                }
+            }
         }
         Ok(changed > 0)
     }
@@ -1639,6 +1825,87 @@ fn decode_key<const N: usize>(text: &str) -> Result<[u8; N], ServerError> {
         .map_err(|_| ServerError::Malformed)
 }
 
+/// A session-request create that passed every store-side
+/// check (#552); only proof verification and insertion
+/// remain, and verification needs no store access.
+pub(crate) struct PreparedCreate {
+    ed_bytes: [u8; 32],
+    ml_bytes: [u8; 1952],
+    ttl_secs: i64,
+}
+
+/// Verify a prepared create's dual-signed proof, lock-free
+/// (#552).
+///
+/// # Errors
+///
+/// Returns [`ServerError::Malformed`] on any proof failure.
+pub(crate) fn verify_prepared_create(
+    prepared: &PreparedCreate,
+    request: &SessionRequest,
+    now: i64,
+) -> Result<(), ServerError> {
+    verify_request_proof(request, &prepared.ed_bytes, &prepared.ml_bytes, now)
+}
+
+/// A poll that passed every store-side check (#552); only
+/// proof verification and the outcome read remain.
+pub(crate) struct PreparedPoll {
+    key: SessionVerifyingKey,
+}
+
+/// Verify a prepared poll's dual-signed proof, lock-free
+/// (#552).
+///
+/// # Errors
+///
+/// Returns [`ServerError::Malformed`] on any proof failure.
+pub(crate) fn verify_prepared_poll(
+    prepared: &PreparedPoll,
+    request_id: &str,
+    proof: &ProofOfPossession,
+    now: i64,
+) -> Result<(), ServerError> {
+    let path = format!("/v1/session-requests/{request_id}/poll");
+    let mut nonces = MemoryNonceStore::default();
+    verify_pop(
+        &prepared.key,
+        proof,
+        &ExpectedProof {
+            jti: request_id,
+            method: "POST",
+            path: &path,
+        },
+        request_id.as_bytes(),
+        now,
+        POP_MAX_AGE_SECS,
+        &mut nonces,
+    )
+    .map_err(|_| ServerError::Malformed)
+}
+
+/// An approval that passed policy revalidation (#552);
+/// only signing and the registry transaction remain, and
+/// signing needs no store access.
+pub(crate) struct PreparedApprove {
+    /// The pending request being approved.
+    pub request: StoredRequest,
+    claims: Claims,
+    cnf: Cnf,
+    jti: String,
+}
+
+impl PreparedApprove {
+    /// Dual-sign the prepared claims, lock-free (#552).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] if signing fails.
+    pub(crate) fn sign(&self, issuer: &IssuerSigningKey) -> Result<String, ServerError> {
+        sign_claims(issuer, &self.claims).map_err(|_| ServerError::Store)
+    }
+}
+
 fn verify_request_proof(
     request: &SessionRequest,
     ed_bytes: &[u8; 32],
@@ -1771,6 +2038,78 @@ pub(crate) mod tests {
             .query_row("SELECT COUNT(*) FROM seen_nonces", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn revoke_succeeds_when_wal_checkpoint_is_busy_and_retries_later() {
+        // #552: a concurrent reader blocks wal_checkpoint(TRUNCATE);
+        // revocation must still take effect and report success
+        // (so the HTTP layer cancels in-flight work), with the
+        // checkpoint remembered and retried on the next touch.
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-server-checkpoint-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        let intent = crate::ui::ApprovalIntent {
+            request_id: "req-1".to_owned(),
+            ttl_secs: 900,
+            sudo: false,
+            approver_subject: "approver-1".to_owned(),
+            approver_auth_time: NOW,
+            approver_amr: vec!["pwd".to_owned()],
+            approver_acr: None,
+        };
+        let issuer = IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[7; 32]),
+            ml_dsa_65: MlSigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(&Seed::from(
+                [9; 32],
+            )),
+        };
+        let (jti, _token) = store
+            .approve_and_mint(&config(), &intent, &issuer, "musecutor", NOW, None)
+            .unwrap();
+
+        // Hold a read transaction on a second connection so the
+        // checkpoint cannot truncate the WAL.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM approved_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        assert!(store.revoke(&jti).unwrap(), "revocation takes effect");
+        assert_eq!(
+            store.registry_record(&jti).unwrap().unwrap().status,
+            "revoked"
+        );
+        assert!(
+            store.checkpoint_pending,
+            "busy checkpoint is remembered, not discarded"
+        );
+
+        // Reader gone: the next expiry touch retries and the
+        // WAL truncates.
+        reader.execute_batch("ROLLBACK").unwrap();
+        drop(reader);
+        store.list_pending(NOW).unwrap();
+        assert!(!store.checkpoint_pending, "checkpoint retried to success");
+        let wal = path.with_extension("sqlite3-wal");
+        assert!(
+            !wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0,
+            "WAL truncated after retry"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2406,20 +2745,6 @@ mod registry_tests;
 /// Messages carry no token and no approval capability; approval only
 /// ever happens in the authenticated UI.
 pub mod notify;
-
-/// Nonce store backed by the server SQLite store.
-pub(crate) struct StoreNonceStore<'a> {
-    /// Server store.
-    pub store: &'a mut Store,
-}
-
-impl musecutor_protocol::pop::NonceStore for StoreNonceStore<'_> {
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8], _now: i64, _max_age_secs: i64) -> bool {
-        // The SQLite store prunes inside its own transaction
-        // against its own clock (#397/#483).
-        self.store.check_and_record_nonce(jti, nonce)
-    }
-}
 
 pub(crate) fn session_verifying_key(ed: &[u8], ml: &[u8]) -> Option<SessionVerifyingKey> {
     let ed_bytes: [u8; 32] = ed.try_into().ok()?;

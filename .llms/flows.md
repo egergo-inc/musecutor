@@ -120,6 +120,7 @@
   - Command and transfer starts re-check the registry still active and unexpired while holding the store lock across relay registration and dispatch, and revocation flips and cancels under the same lock, so a start either registers before revocation and is cancelled by it or observes the revoked record and never dispatches (#428)
   - Session expiry bounds an in-flight download (#428): the download relay aborts on the executor and ends the body with a `session_expired` error record when the session's remaining lifetime runs out; command runtime is already clamped to the remaining lifetime at the executor, and upload batches re-check registry status and expiry at each batch
   - A batch already dispatching when revocation lands keeps its held-upload lock and is not aborted mid-batch; its next batch re-checks the registry and is refused, and the expiry sweep unregisters it (#428)
+  - A WAL checkpoint blocked after the revocation token clear does not delay or fail revocation (#552): the flip and in-flight cancellation proceed, and the checkpoint retries on the next expiry or revocation touch until the WAL truncates
   - Proxy refuses later commands for that `jti`
   - Short expiry bounds sessions that are not revoked
   - Planned issuer-key rotation overlaps old and new kids: verifiers trust the previous kid while the server mints only under the new kid, and removing the previous configuration after sessions expire ends the overlap (#438)

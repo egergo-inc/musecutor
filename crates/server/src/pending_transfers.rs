@@ -253,9 +253,6 @@ impl PendingTransfers {
     /// registered for the transfer, [`RegisterError::Full`]
     /// at the live-relay cap.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     pub fn register(
         &self,
         transfer_id: &str,
@@ -304,9 +301,6 @@ impl PendingTransfers {
     /// A capacity of zero is treated as one, matching the
     /// bounded-channel minimum.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     /// # Errors
     ///
     /// Same refusals as [`PendingTransfers::register`].
@@ -344,7 +338,7 @@ impl PendingTransfers {
                 sender,
             })),
         };
-        let mut entries = self.entries.lock().expect("pending transfers poisoned");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         if entries.contains_key(transfer_id) {
             return Err(RegisterError::Duplicate);
         }
@@ -359,13 +353,8 @@ impl PendingTransfers {
     /// queue. Returns whether one existed. The consumer
     /// sees the queue end without a terminal event.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     pub fn cancel(&self, transfer_id: &str) -> bool {
-        self.entries
-            .lock()
-            .expect("pending transfers poisoned")
+        crate::lock_unpoisoned(&self.entries)
             .remove(transfer_id)
             .is_some()
     }
@@ -377,11 +366,8 @@ impl PendingTransfers {
     /// Relays of other sessions and relays registered
     /// without a session are untouched.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     pub fn cancel_session(&self, jti: &str) -> Vec<(String, RelaySession)> {
-        let mut entries = self.entries.lock().expect("pending transfers poisoned");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         let ids: Vec<String> = entries
             .iter()
             .filter(|(_, entry)| {
@@ -420,22 +406,12 @@ impl PendingTransfers {
 
     /// Whether `transfer_id`'s relay was cancelled as
     /// stalled, clearing the mark (#547).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stalled lock is poisoned.
     pub fn take_stalled(&self, transfer_id: &str) -> bool {
-        self.stalled
-            .lock()
-            .expect("pending transfers poisoned")
-            .remove(transfer_id)
+        crate::lock_unpoisoned(&self.stalled).remove(transfer_id)
     }
 
     fn mark_stalled(&self, transfer_id: &str) {
-        self.stalled
-            .lock()
-            .expect("pending transfers poisoned")
-            .insert(transfer_id.to_owned());
+        crate::lock_unpoisoned(&self.stalled).insert(transfer_id.to_owned());
     }
 
     fn entry(
@@ -445,9 +421,7 @@ impl PendingTransfers {
         Option<RelaySession>,
         Arc<tokio::sync::Mutex<PendingTransfer>>,
     )> {
-        self.entries
-            .lock()
-            .expect("pending transfers poisoned")
+        crate::lock_unpoisoned(&self.entries)
             .get(transfer_id)
             .map(|entry| (entry.session.clone(), Arc::clone(&entry.pending)))
     }
@@ -462,7 +436,7 @@ impl PendingTransfers {
     }
 
     fn remove_if_same(&self, transfer_id: &str, entry: &Arc<tokio::sync::Mutex<PendingTransfer>>) {
-        let mut entries = self.entries.lock().expect("pending transfers poisoned");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         if entries
             .get(transfer_id)
             .is_some_and(|current| Arc::ptr_eq(&current.pending, entry))
