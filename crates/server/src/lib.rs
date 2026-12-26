@@ -40,6 +40,23 @@ pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
 /// rate limit (#468); a week keeps recent approval history
 /// inspectable while bounding the table.
 pub const TERMINAL_REQUEST_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+/// Retention for approved-session registry rows and their
+/// session-request rows, counted past the session's expiry
+/// (#556). A registry row must outlive its token: revocation
+/// is only meaningful while the token could still verify, so
+/// nothing is pruned before expiry, and the month after keeps
+/// recent session history inspectable in the UI. Past that,
+/// each row's ~2 KiB of session keys is dead weight that
+/// otherwise accumulates forever, one row per approved
+/// session.
+pub const APPROVED_SESSION_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+/// Maximum pending requests `list_pending` returns, newest
+/// first (#556). Legitimate pending rows are already bounded
+/// by the 10-second create rate limit inside the 5-minute
+/// pending window (about 30); the cap keeps a planted or
+/// spammed table from turning the approval page into an
+/// unbounded read.
+pub const MAX_PENDING_LISTED: i64 = 100;
 /// Maximum session-request identifier length in characters. The
 /// client generates 22 characters (16 random bytes, unpadded
 /// base64url); the cap leaves headroom without letting a
@@ -819,15 +836,41 @@ impl Store {
         // Bound terminal-row retention on the same lazy touch
         // (#468): expired and denied requests older than the
         // retention window are deleted, so approval spam cannot
-        // grow the table without bound. Approved rows stay: they
-        // back the sessions UI join. secure_delete zeroes the
-        // freed pages.
+        // grow the table without bound. secure_delete zeroes
+        // the freed pages.
         self.conn
             .execute(
                 "DELETE FROM session_requests
                  WHERE status IN ('expired', 'denied')
                    AND created_at <= ?1",
                 params![now - TERMINAL_REQUEST_RETENTION_SECS],
+            )
+            .map_err(|_| ServerError::Store)?;
+        // Approved rows are bounded too (#556): registry rows
+        // are deleted once the session has been expired for
+        // the retention window — never before expiry, so a
+        // revoked session's record outlives its token — and
+        // the approved request row follows once no registry
+        // row references it. Audit rows are deliberately not
+        // pruned; their retention is document-and-monitor.
+        self.conn
+            .execute(
+                "DELETE FROM approved_sessions
+                 WHERE expires_at <= ?1",
+                params![now - APPROVED_SESSION_RETENTION_SECS],
+            )
+            .map_err(|_| ServerError::Store)?;
+        self.conn
+            .execute(
+                "DELETE FROM session_requests
+                 WHERE status = 'approved'
+                   AND created_at <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM approved_sessions
+                       WHERE approved_sessions.request_id
+                           = session_requests.request_id
+                   )",
+                params![now - APPROVED_SESSION_RETENTION_SECS],
             )
             .map_err(|_| ServerError::Store)?;
         if cleared > 0 {
@@ -1012,6 +1055,7 @@ impl Store {
     }
 
     /// List pending requests, newest first, applying expiry first.
+    /// At most [`MAX_PENDING_LISTED`] rows are returned (#556).
     ///
     /// # Errors
     ///
@@ -1025,11 +1069,11 @@ impl Store {
                         ed25519_public_key, ml_dsa_65_public_key, status,
                         created_at, expires_at, requestor_ip, peer_ip, discord_message_id
                  FROM session_requests WHERE status = 'pending'
-                 ORDER BY created_at DESC",
+                 ORDER BY created_at DESC LIMIT ?1",
             )
             .map_err(|_| ServerError::Store)?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![MAX_PENDING_LISTED], |row| {
                 let status: String = row.get(8)?;
                 Ok(StoredRequest {
                     request_id: row.get(0)?,
@@ -2327,6 +2371,104 @@ pub(crate) mod tests {
         // on the lazy-expiry touch (#468).
         let later = NOW + TERMINAL_REQUEST_RETENTION_SECS + 1;
         assert!(store.get_request("req-1", later).unwrap().is_none());
+    }
+
+    /// Plant an approved request + registry row directly, the
+    /// way a long-lived database accumulates them.
+    fn plant_approved(
+        store: &Store,
+        request_id: &str,
+        status: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO session_requests
+                 (request_id, machine, user, sudo, ttl_secs, purpose,
+                  ed25519_public_key, ml_dsa_65_public_key, status,
+                  created_at, expires_at)
+                 VALUES (?1, 'host-b', 'carol', 0, 1800, 'planted',
+                         zeroblob(32), zeroblob(1952), 'approved',
+                         ?2, ?3)",
+                params![request_id, created_at, created_at + PENDING_EXPIRY_SECS],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO approved_sessions
+                 (jti, request_id, request_hash, machine, user, sudo,
+                  cnf_thumbprint, ed25519_public_key,
+                  ml_dsa_65_public_key, token, status, issued_at,
+                  expires_at)
+                 VALUES (?1, ?2, zeroblob(48), 'host-b', 'carol', 0,
+                         'thumb', zeroblob(32), zeroblob(1952), '',
+                         ?3, ?4, ?5)",
+                params![
+                    format!("jti-{request_id}"),
+                    request_id,
+                    status,
+                    created_at,
+                    expires_at
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn approved_rows_are_pruned_only_past_retention() {
+        let mut store = Store::in_memory().unwrap();
+        let old = NOW - APPROVED_SESSION_RETENTION_SECS - 86_400;
+        // Expired past retention: pruned, request row included.
+        plant_approved(&store, "req-old", "active", old, old + 1800);
+        // Expired inside retention: kept for session history.
+        plant_approved(&store, "req-recent", "active", NOW - 86_400, NOW - 3600);
+        // Revoked but token unexpired, however old the request:
+        // the registry record must outlive the token.
+        plant_approved(&store, "req-revoked", "revoked", old, NOW + 3600);
+        // Live session: untouched.
+        plant_approved(&store, "req-live", "active", NOW - 60, NOW + 1740);
+
+        store.list_pending(NOW).unwrap();
+
+        assert!(store.registry_record("jti-req-old").unwrap().is_none());
+        assert!(store.get_request("req-old", NOW).unwrap().is_none());
+        for kept in ["req-recent", "req-revoked", "req-live"] {
+            assert!(
+                store
+                    .registry_record(&format!("jti-{kept}"))
+                    .unwrap()
+                    .is_some(),
+                "{kept} registry row must survive pruning"
+            );
+            assert!(store.get_request(kept, NOW).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn list_pending_is_capped_newest_first() {
+        let mut store = Store::in_memory().unwrap();
+        let planted = MAX_PENDING_LISTED + 5;
+        for i in 0..planted {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO session_requests
+                     (request_id, machine, user, sudo, ttl_secs, purpose,
+                      ed25519_public_key, ml_dsa_65_public_key, status,
+                      created_at, expires_at)
+                     VALUES (?1, 'host-b', 'carol', 0, 1800, 'planted',
+                             zeroblob(32), zeroblob(1952), 'pending',
+                             ?2, ?3)",
+                    params![format!("req-{i}"), NOW - planted + i, NOW + 300],
+                )
+                .unwrap();
+        }
+        let listed = store.list_pending(NOW).unwrap();
+        assert_eq!(listed.len(), usize::try_from(MAX_PENDING_LISTED).unwrap());
+        assert_eq!(listed[0].request_id, format!("req-{}", planted - 1));
     }
 
     #[test]
