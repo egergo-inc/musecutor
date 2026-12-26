@@ -466,7 +466,7 @@
   - Release binaries are stored by a separate release job in the same workflow, not a separate workflow
   - Release job needs the check job, so release binaries are built and stored only after format, Clippy, and tests pass
   - Check and release jobs share one Rust cache through the toolchain action's `cache-shared-key: check-release`; the release job restores the cache the check job saved
-  - Release job runs only on pushes to `main`; pull requests and merge groups run no release job and store no artifacts, because the optimized build on every pull-request push made pull-request CI too slow
+  - Release job runs only on pushes to `main`; pull requests and merge groups run no release job and store no release artifacts, because the optimized build on every pull-request push made pull-request CI too slow
   - Release build runs `cargo build --release --locked --workspace`
   - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>`; concurrency grouping main runs by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
   - The newest main commit is also published as a rolling GitHub Release tagged `latest-main` (#374): exactly one such release exists, at the stable URL `https://github.com/egergo/musecutor/releases/tag/latest-main`, with each binary downloadable from `https://github.com/egergo/musecutor/releases/download/latest-main/<binary name>`; an artifact named `musecutor-binaries-latest-main` is no longer uploaded, because every run's copy was a separate artifact and the newest copy went stale whenever merges landed during a build
@@ -479,7 +479,9 @@
   - Workflow uploads release artifacts with `actions/upload-artifact@v7` and fails when no files are found
   - Before any release artifact upload, the release job reads every packaged binary's highest required `GLIBC_x.y` symbol version with `objdump -T` and fails, naming the binary and required version, when it exceeds the 2.35 floor (#258)
   - Workflow has a separate end-to-end job (#252)
-  - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug`
+  - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug --log-dir e2e-logs`
+  - End-to-end job uploads `e2e-logs/` as an `e2e-logs-<commit sha>` artifact with `actions/upload-artifact@v7` only on failure (`if: failure()`), retained 7 days, ignoring a missing directory; success uploads nothing (#498)
+  - `scripts/e2e.py --log-dir DIR` writes spawned server/executor/helper logs into `DIR` and copies the executor/helper audit logs there best-effort (the root-owned helper audit log is skipped when unreadable); only those whitelisted log files leave the harness temp directory, throwaway key material and session files never do (#498)
   - `scripts/e2e.py` is a stdlib-only Python harness spawning the real binaries on localhost in a temp directory: `musecutor-keygen`, `musecutor-channel-keygen` for coordinator and executor, `musecutor-server`, `musecutor-executor` as the current user, `musecutor-root-helper`, and `musecutor-client`
   - End-to-end keys are throwaway keygen output in the temp directory; the only hardcoded test values are the OIDC client id/secret, machine name, issuer kid, and a throwaway harness CA certificate, localhost leaf certificate signed by it, and leaf key for the harness proxy
   - End-to-end approval uses the real OIDC flow against a stub provider in the harness: discovery document, authorize redirect, PKCE-verifying token endpoint, and an HS256 ID token signed with the test client secret carrying `groups=[admins]`, fresh `auth_time`, and `amr` with `totp`

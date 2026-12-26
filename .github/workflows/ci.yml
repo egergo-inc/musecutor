@@ -136,7 +136,20 @@ jobs:
       - name: Build workspace binaries
         run: cargo build --workspace --locked
       - name: End-to-end test
-        run: python3 scripts/e2e.py --bin-dir target/debug
+        run: python3 scripts/e2e.py --bin-dir target/debug --log-dir e2e-logs
+      # Failure only: success uploads nothing. The harness writes
+      # only whitelisted log files to e2e-logs (spawned-process
+      # logs plus best-effort audit logs); throwaway key material
+      # and session files stay in its temp directory and are
+      # never uploaded.
+      - name: Upload e2e logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs-${{ github.sha }}
+          path: e2e-logs/
+          if-no-files-found: ignore
+          retention-days: 7
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
