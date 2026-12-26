@@ -1,4 +1,45 @@
+use std::time::Duration;
+
 use crate::{RegistryRecord, StoredRequest};
+
+/// Total budget for one webhook call, including connect,
+/// request, response headers, and response body. A ping is
+/// best-effort notification, never approval: a slow webhook
+/// endpoint must not hold the blocking notification task
+/// beyond a short, fixed window (#470).
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cap on the webhook send response body. The coordinator
+/// reads exactly one message object to extract its id; the
+/// legitimate body is a few kilobytes, so 64 KiB leaves
+/// generous headroom while refusing the multi-megabyte
+/// bodies ureq's default 10 MiB limit would buffer (#470).
+const WEBHOOK_RESPONSE_LIMIT_BYTES: u64 = 64 * 1024;
+
+/// Agent for webhook calls: bounded total timeout and no
+/// redirects. The webhook URL is itself a bearer secret in
+/// the path; a redirect is never a legitimate answer from
+/// the configured endpoint and following one would re-send
+/// the ping to a host configuration never named.
+fn webhook_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(WEBHOOK_TIMEOUT))
+        .max_redirects(0)
+        .build()
+        .new_agent()
+}
+
+/// A Discord message id is a numeric snowflake. Anything
+/// else in the send response is not stored, and anything
+/// else reaching the edit path is refused before it is
+/// interpolated into the webhook URL, so a hostile or
+/// broken endpoint cannot steer the edit request to a
+/// different path under the webhook secret.
+fn valid_message_id(message_id: &str) -> bool {
+    !message_id.is_empty()
+        && message_id.len() <= 32
+        && message_id.bytes().all(|byte| byte.is_ascii_digit())
+}
 
 /// Notification sink.
 pub trait Notifier: Send + Sync {
@@ -78,25 +119,33 @@ impl Notifier for DiscordNotifier {
             '?'
         };
         let url = format!("{}{separator}wait=true", self.webhook_url);
-        let mut response = ureq::post(&url)
+        let mut response = webhook_agent()
+            .post(&url)
             .send_json(webhook_payload(message))
             .map_err(|err| err.to_string())?;
         let body: serde_json::Value = response
             .body_mut()
+            .with_config()
+            .limit(WEBHOOK_RESPONSE_LIMIT_BYTES)
             .read_json()
             .map_err(|err| err.to_string())?;
         Ok(body
             .get("id")
             .and_then(serde_json::Value::as_str)
+            .filter(|message_id| valid_message_id(message_id))
             .map(str::to_owned))
     }
 
     fn edit(&self, message_id: &str, message: &str) -> Result<(), String> {
+        if !valid_message_id(message_id) {
+            return Err("invalid Discord message id".to_owned());
+        }
         let url = format!(
             "{}/messages/{message_id}",
             self.webhook_url.trim_end_matches('/')
         );
-        ureq::patch(&url)
+        webhook_agent()
+            .patch(&url)
             .send_json(webhook_payload(message))
             .map_err(|err| err.to_string())?;
         Ok(())
@@ -187,6 +236,33 @@ mod tests {
         assert!(message.contains("https://musecutor.example/ui/requests/req-1"));
         // Resolved client IP leads; the differing peer stays visible.
         assert!(message.contains("from 192.0.2.1 via peer 10.0.0.1"));
+    }
+
+    #[test]
+    fn webhook_agent_is_bounded_and_follows_no_redirects() {
+        let agent = webhook_agent();
+        assert_eq!(agent.config().timeouts().global, Some(WEBHOOK_TIMEOUT));
+        assert_eq!(agent.config().max_redirects(), 0);
+        assert_eq!(WEBHOOK_RESPONSE_LIMIT_BYTES, 64 * 1024);
+    }
+
+    #[test]
+    fn message_id_must_be_a_numeric_snowflake() {
+        assert!(valid_message_id("1234567890123456789"));
+        assert!(!valid_message_id(""));
+        assert!(!valid_message_id("../messages/123"));
+        assert!(!valid_message_id("123?wait=true"));
+        assert!(!valid_message_id("123/456"));
+        assert!(!valid_message_id(&"1".repeat(33)));
+        // The edit path refuses before any request is made,
+        // so even an unreachable webhook URL is never used.
+        let notifier = DiscordNotifier {
+            webhook_url: "https://127.0.0.1:1/webhook".to_owned(),
+        };
+        assert_eq!(
+            notifier.edit("../../etc", "status").unwrap_err(),
+            "invalid Discord message id"
+        );
     }
 
     #[test]
