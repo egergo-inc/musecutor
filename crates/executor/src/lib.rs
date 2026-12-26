@@ -2023,9 +2023,15 @@ mod tests {
     #[test]
     fn command_timeout_is_clamped_to_remaining_session_lifetime() {
         // The fixture session expires at NOW + 900.
-        assert_eq!(clamp_timeout_to_session(3600, NOW, NOW + 900), Ok(900));
+        assert_eq!(
+            clamp_timeout_to_session(MAX_TIMEOUT_SECS, NOW, NOW + 900),
+            Ok(MAX_TIMEOUT_SECS)
+        );
         assert_eq!(clamp_timeout_to_session(10, NOW, NOW + 900), Ok(10));
-        assert_eq!(clamp_timeout_to_session(3600, NOW + 899, NOW + 900), Ok(1));
+        assert_eq!(
+            clamp_timeout_to_session(MAX_TIMEOUT_SECS, NOW + 899, NOW + 900),
+            Ok(1)
+        );
         // Above the hard cap is refused, never clamped into
         // acceptance, even when the session outlives the cap.
         assert_eq!(
@@ -2035,10 +2041,11 @@ mod tests {
 
         // End to end through prepare_command, which both the
         // executor and root-helper handlers share: a request
-        // asking for the full hour in a 900-second session is
-        // prepared with a 900-second timeout.
+        // asking for the 120-second cap in a 900-second
+        // session is prepared with a 120-second timeout, and
+        // one second over the cap is refused (#545).
         let (me, mut request) = streaming_request();
-        request.command["timeout_secs"] = serde_json::json!(3600);
+        request.command["timeout_secs"] = serde_json::json!(MAX_TIMEOUT_SECS);
         let body = serde_json::to_vec(&request.command).unwrap();
         request.proof = sign_pop(
             &session(),
@@ -2061,7 +2068,7 @@ mod tests {
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
-        assert_eq!(prepared.spec.timeout_secs, 900);
+        assert_eq!(prepared.spec.timeout_secs, MAX_TIMEOUT_SECS);
     }
 
     #[tokio::test]
@@ -2598,9 +2605,11 @@ pub struct CommandSpec {
 }
 
 /// Default command timeout when the caller does not specify one.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
-/// Hard cap on command timeout.
-pub const MAX_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_TIMEOUT_SECS: u64 = musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS;
+/// Hard cap on command timeout, shared with client and
+/// coordinator intake so no layer advertises a timeout
+/// another layer cannot honour (#545).
+pub const MAX_TIMEOUT_SECS: u64 = musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS;
 
 /// Current process uid/gid via `getuid`/`getgid`.
 #[must_use]

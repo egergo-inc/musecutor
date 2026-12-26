@@ -12,7 +12,6 @@
   - Filing the PR releases the claim; the open PR then holds the task
   - #539 protocol: reject protocol-version mismatch explicitly, lockstep upgrades
   - #541 protocol: pin proof method/path/jti at every verifier
-  - #545 protocol: enforce honest 120s command cap and fail-fast size limits at intake
   - #550 protocol: upload start as command-shaped proof, delete the manifest type
   - #552 server: move crypto, notify, and rendering out of the store mutex
   - #553 server: stop unauthenticated floods from locking out approval and reconnect

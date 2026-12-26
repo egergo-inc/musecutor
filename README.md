@@ -13,6 +13,11 @@ proof of possession with a one-sentence purpose. Per-host
 executors verify independently, enforce local policy, and audit
 locally before executing.
 
+One command runs at most 120 seconds; that cap is enforced by
+the client, the coordinator, and the executor alike. Longer
+work is started as a background process on the executor
+(`nohup ... >log 2>&1 &`) and polled with later commands.
+
 ## Status
 
 Built primarily for the author's own use and heading for v1.0.

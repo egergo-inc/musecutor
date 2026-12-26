@@ -6,3 +6,22 @@
 /// Raw bytes per chunk: 18 KiB encodes to 24 KiB base64url,
 /// leaving room for frame JSON overhead.
 pub const CHUNK_RAW_BYTES: usize = 18 * 1024;
+
+/// Longest unpadded-base64url `data` string a transfer chunk
+/// may carry: the encoding of [`CHUNK_RAW_BYTES`] raw bytes.
+/// Checked at upload-batch intake before the batch proof
+/// nonce is recorded, so an oversized chunk is refused
+/// without decoding it and without burning the proof (#545).
+pub const MAX_CHUNK_DATA_CHARS: usize = CHUNK_RAW_BYTES.div_ceil(3) * 4;
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_CHUNK_DATA_CHARS;
+
+    #[test]
+    fn chunk_data_char_cap_matches_raw_cap_encoding() {
+        // 18 KiB raw encodes to exactly 24 KiB unpadded
+        // base64url; one raw byte more needs more chars.
+        assert_eq!(MAX_CHUNK_DATA_CHARS, 24 * 1024);
+    }
+}
