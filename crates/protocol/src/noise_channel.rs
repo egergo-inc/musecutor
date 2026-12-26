@@ -51,9 +51,9 @@ pub fn generate_static_keypair() -> Result<([u8; 32], [u8; 32]), ChannelError> {
     Ok((private, public))
 }
 
-/// Executor side: begin XK as initiator, pinning the coordinator
-/// static key. `backup_pin` is accepted as an alternative pin
-/// during coordinator key rotation.
+/// Executor side: begin XK as initiator, pinning one
+/// coordinator static key. Backup-pin failover is the
+/// caller's job: a fresh handshake per pin, in order.
 ///
 /// # Errors
 ///

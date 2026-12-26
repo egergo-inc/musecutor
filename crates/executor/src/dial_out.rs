@@ -802,10 +802,16 @@ fn apply_outcome(
 }
 
 /// Connect and complete the pre-registration phase (WebSocket
-/// connect, Noise XK, Hello, Welcome) within `deadline`
-/// (#365). A coordinator or route that stalls inside the
-/// phase fails the attempt so the caller backs off and
-/// retries, instead of wedging the reconnect loop forever.
+/// connect, Noise XK, Hello, Welcome) within `deadline` per
+/// pin attempt (#365). Pins are tried in order, primary
+/// first, each with a fresh WebSocket and handshake, so a
+/// coordinator presenting the backup key after rotation is
+/// reached without executor reconfiguration (#543). A failed
+/// attempt leaks nothing: the initiator static key only
+/// appears in XK message 3, after responder authentication.
+/// A coordinator or route that stalls inside the phase fails
+/// the attempt so the caller backs off and retries, instead
+/// of wedging the reconnect loop forever.
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_handshake(
     url: &str,
@@ -816,26 +822,46 @@ async fn connect_and_handshake(
     elevation_available: bool,
     deadline: std::time::Duration,
 ) -> Result<(Socket, noise::TransportState), String> {
-    tokio::time::timeout(
-        deadline,
-        connect_and_handshake_inner(
-            url,
-            private_key,
-            coordinator_keys,
-            machine,
-            user,
-            elevation_available,
-        ),
-    )
-    .await
-    .map_err(|_| "channel handshake deadline exceeded".to_owned())?
+    if coordinator_keys.is_empty() {
+        return Err("no coordinator key pinned".to_owned());
+    }
+    let mut last_error = String::new();
+    for (index, coordinator) in coordinator_keys.iter().enumerate() {
+        let attempt = tokio::time::timeout(
+            deadline,
+            connect_and_handshake_inner(
+                url,
+                private_key,
+                coordinator,
+                machine,
+                user,
+                elevation_available,
+            ),
+        )
+        .await
+        .map_err(|_| "channel handshake deadline exceeded".to_owned())
+        .and_then(|result| result);
+        match attempt {
+            Ok(connected) => return Ok(connected),
+            Err(error) => {
+                if index + 1 < coordinator_keys.len() {
+                    eprintln!(
+                        "channel handshake with coordinator pin {} failed ({error}); trying next pin",
+                        index + 1
+                    );
+                }
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_handshake_inner(
     url: &str,
     private_key: &[u8; 32],
-    coordinator_keys: &[[u8; 32]],
+    coordinator: &[u8; 32],
     machine: &str,
     user: &str,
     elevation_available: bool,
@@ -856,9 +882,6 @@ async fn connect_and_handshake_inner(
     )
     .await
     .map_err(|err| err.to_string())?;
-    let coordinator = coordinator_keys
-        .first()
-        .ok_or("no coordinator key pinned")?;
     let mut handshake =
         noise::executor_handshake(private_key, coordinator).map_err(|_| "handshake init failed")?;
     let mut buf = vec![0_u8; 4096];
@@ -1476,6 +1499,157 @@ mod tests {
             Some("channel handshake deadline exceeded")
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Fake coordinator presenting `coordinator_private`:
+    /// completes XK + Hello/Welcome per accepted connection,
+    /// counting attempts. A connection whose handshake fails
+    /// (wrong pin) is dropped and the next is accepted.
+    async fn fake_coordinator(
+        listener: tokio::net::TcpListener,
+        coordinator_private: [u8; 32],
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use musecutor_protocol::noise_channel as noise;
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let Ok(mut handshake) = noise::coordinator_handshake(&coordinator_private) else {
+                continue;
+            };
+            let mut buf = vec![0_u8; 4096];
+            let mut ok = true;
+            for step in 0..3 {
+                if step % 2 == 0 {
+                    let Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(data))) =
+                        socket.next().await
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if handshake.read_message(&data, &mut []).is_err() {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    let Ok(written) = handshake.write_message(&[], &mut buf) else {
+                        ok = false;
+                        break;
+                    };
+                    if socket
+                        .send(tokio_tungstenite::tungstenite::Message::Binary(
+                            buf[..written].to_vec().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || !handshake.is_handshake_finished() {
+                continue;
+            }
+            let Ok(mut transport) = noise::into_transport(handshake) else {
+                continue;
+            };
+            let Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(data))) =
+                socket.next().await
+            else {
+                continue;
+            };
+            let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
+                continue;
+            };
+            let Ok(musecutor_protocol::channel::ChannelFrame::Hello { .. }) =
+                serde_json::from_slice(&plain)
+            else {
+                continue;
+            };
+            let welcome = musecutor_protocol::channel::ChannelFrame::Welcome { now: 0 };
+            let Ok(json) = serde_json::to_vec(&welcome) else {
+                continue;
+            };
+            let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+                continue;
+            };
+            let _ = socket
+                .send(tokio_tungstenite::tungstenite::Message::Binary(
+                    ciphertext.into(),
+                ))
+                .await;
+            // Hold the connection open until the test ends.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_pin_connects_when_coordinator_rotated() {
+        // Coordinator presents the backup key: the primary-pin
+        // attempt fails, then a fresh attempt with the backup
+        // pin connects (#543). Primary stays preferred: with
+        // the coordinator on the primary key, one attempt
+        // suffices.
+        let (private_key, _) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        let (_, primary_key) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        let (backup_private, backup_key) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _server = tokio::spawn(fake_coordinator(listener, backup_private, attempts.clone()));
+        let connected = connect_and_handshake(
+            &format!("ws://{addr}/v1/channel"),
+            &private_key,
+            &[primary_key, backup_key],
+            "host-a",
+            "alice",
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            connected.is_ok(),
+            "backup pin connects: {:?}",
+            connected.err()
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let (primary_private, primary_key) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _server = tokio::spawn(fake_coordinator(
+            listener,
+            primary_private,
+            attempts.clone(),
+        ));
+        let connected = connect_and_handshake(
+            &format!("ws://{addr}/v1/channel"),
+            &private_key,
+            &[primary_key, backup_key],
+            "host-a",
+            "alice",
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            connected.is_ok(),
+            "primary pin connects: {:?}",
+            connected.err()
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
