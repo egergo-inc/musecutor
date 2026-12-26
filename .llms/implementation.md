@@ -460,11 +460,11 @@
   - Workflow runs on pushes to `main`
   - Workflow runs on pull requests
   - Workflow runs on merge groups (`merge_group`), so the check, end-to-end, and audit jobs report results on the merge group for the merge queue to gate on (#382)
-  - Workflow permissions are contents read only, except the release job, which alone gets contents write to create the rolling latest-main release, move its tag, and replace its assets
+  - Workflow permissions are contents read only, except the release job, which alone gets contents write to create the rolling latest-main release, move its tag, and replace its assets, plus `id-token: write` and `attestations: write` for build-provenance attestation of the packaged binaries (#561)
   - Main workflow runs group by commit and are never cancelled, so no intermediate main commit is skipped; merge-group runs group by ref and commit and are never cancelled, so a required check is not cancelled out from under the merge queue; pull-request runs group by ref and superseded runs are cancelled
   - Check, end-to-end, and audit jobs run on `ubuntu-latest`; the release job runs on `ubuntu-22.04`, pinned to the glibc 2.35 floor release so release binaries built in it do not require newer GLIBC symbol versions
-  - Workflow uses `actions/checkout@v6`
-  - Workflow uses `actions-rust-lang/setup-rust-toolchain@v2`
+  - Every workflow action is pinned by full commit SHA with the release version in a trailing comment, so a moved tag cannot change what runs with the release job's write permissions; Dependabot bumps the pins (#561)
+  - Workflow uses `actions-rust-lang/setup-rust-toolchain` (SHA-pinned)
   - Toolchain action reads `rust-toolchain.toml`
   - Workflow runs `cargo fmt --all --check`
   - Workflow runs Clippy on the workspace with all targets and all features
@@ -474,13 +474,13 @@
   - Workflow runs tests with `--locked`
   - Workflow has a separate `cargo audit` job
   - Workflow audit job pins `cargo-audit` at version 0.23.0
-  - Workflow audit job restores the `cargo-audit` binary with `actions/cache/restore@v6`
+  - Workflow audit job restores the `cargo-audit` binary with `actions/cache/restore` (SHA-pinned)
   - `cargo-audit` cache key includes runner OS, runner architecture, and the pinned version
   - Workflow installs `cargo-audit` from source with `--locked` only on a cache miss
-  - Workflow saves the installed `cargo-audit` binary with `actions/cache/save@v6` before auditing, so a failing audit does not discard the cache
+  - Workflow saves the installed `cargo-audit` binary with `actions/cache/save` (SHA-pinned) before auditing, so a failing audit does not discard the cache
   - Workflow runs `cargo audit` unchanged after restoring or installing `cargo-audit`
   - Release binaries are stored by a separate release job in the same workflow, not a separate workflow
-  - Release job needs the check job, so release binaries are built and stored only after format, Clippy, and tests pass
+  - Release job needs the check, end-to-end, and audit jobs (`needs: [check, e2e, audit]`), so release binaries are built, stored, and published only after format, Clippy, tests, end-to-end, and `cargo audit` all pass; a failing or still-running e2e or audit job cannot race a publish (#561)
   - Check and release jobs share one Rust cache through the toolchain action's `cache-shared-key: check-release`; the release job restores the cache the check job saved
   - Release job runs only on pushes to `main`; pull requests and merge groups run no release job and store no release artifacts, because the optimized build on every pull-request push made pull-request CI too slow
   - Release build runs `cargo build --release --locked --workspace`
@@ -488,16 +488,16 @@
   - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>`; concurrency grouping main runs by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
   - The newest main commit is also published as a rolling GitHub Release tagged `latest-main` (#374): exactly one such release exists, at the stable URL `https://github.com/egergo-inc/musecutor/releases/tag/latest-main`, with each binary downloadable from `https://github.com/egergo-inc/musecutor/releases/download/latest-main/<binary name>`; an artifact named `musecutor-binaries-latest-main` is no longer uploaded, because every run's copy was a separate artifact and the newest copy went stale whenever merges landed during a build
   - The release job itself publishes the rolling release from the `dist/` package it just built and uploaded as the per-commit artifact; there is no separate publish job and no artifact download
-  - Immediately before publishing, the release job re-reads the `main` head and skips publishing when a newer commit has landed, so a slow older run cannot overwrite a newer commit's assets; a newer commit's run still has to pass the check job and rebuild before it can publish, so it cannot overtake a publish already past the re-check
+  - Immediately before publishing, the release job re-reads the `main` head and skips publishing when a newer commit has landed, so a slow older run cannot overwrite a newer commit's assets; a newer commit's run still has to pass the check, end-to-end, and audit jobs and rebuild before it can publish, so it cannot overtake a publish already past the re-check
   - Publishing replaces the release assets in place (`gh release upload --clobber`) before moving the `latest-main` tag to the published commit and updating the release title and notes to name that commit, so the release never names a commit whose binaries are not uploaded yet; the first publish creates the release as a prerelease targeted at that commit
   - Each release artifact and the rolling latest-main release contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, and `musecutor-root-helper`
   - Each release artifact and the rolling latest-main release contains `SHA256SUMS` with the SHA-256 of every binary in it
   - Per-commit release artifacts from a `main` push are verified present with all six binaries and matching `SHA256SUMS` entries (#254); the rolling latest-main release carries the same six binaries and `SHA256SUMS` as its assets
-  - Workflow uploads release artifacts with `actions/upload-artifact@v7` and fails when no files are found
+  - Workflow uploads release artifacts with `actions/upload-artifact` (SHA-pinned) and fails when no files are found
   - Before any release artifact upload, the release job reads every packaged binary's highest required `GLIBC_x.y` symbol version with `objdump -T` and fails, naming the binary and required version, when it exceeds the 2.35 floor (#258)
   - Workflow has a separate end-to-end job (#252)
   - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug --log-dir e2e-logs`. Timeout and cancellation are covered end to end: a 2-second `--timeout-secs` sleep yields a timed-out final with the process group dead, and revoking a session mid-command yields a prompt `session_revoked` client error and a cancelled executor audit completion (#527).
-  - End-to-end job uploads `e2e-logs/` as an `e2e-logs-<commit sha>` artifact with `actions/upload-artifact@v7` only on failure (`if: failure()`), retained 7 days, ignoring a missing directory; success uploads nothing (#498)
+  - End-to-end job uploads `e2e-logs/` as an `e2e-logs-<commit sha>` artifact with `actions/upload-artifact` (SHA-pinned) only on failure (`if: failure()`), retained 7 days, ignoring a missing directory; success uploads nothing (#498)
   - `scripts/e2e.py --log-dir DIR` writes spawned server/executor/helper logs into `DIR` and copies the executor/helper audit logs there best-effort (the root-owned helper audit log is skipped when unreadable); only those whitelisted log files leave the harness temp directory, throwaway key material and session files never do (#498)
   - `scripts/e2e.py` is a stdlib-only Python harness spawning the real binaries on localhost in a temp directory: `musecutor-keygen`, `musecutor-channel-keygen` for coordinator and executor, `musecutor-server`, `musecutor-executor` as the current user, `musecutor-root-helper`, and `musecutor-client`
   - End-to-end keys are throwaway keygen output in the temp directory; the only hardcoded test values are the OIDC client id/secret, machine name, issuer kid, and a throwaway harness CA certificate, localhost leaf certificate signed by it, and leaf key for the harness proxy
@@ -510,6 +510,12 @@
   - End-to-end test verifies large streamed output through the real binaries (#328): a command emitting 200,000 stdout bytes and 50,000 stderr bytes, both well over the 32 KiB channel frame cap, returns byte-exact stdout and stderr in the client result, and the executor audit completion record carries matching per-stream byte counts with only the over-cap stdout marked truncated
   - Root helper in the end-to-end test runs as root, via passwordless sudo when the harness is not root; the harness requests a sudo session, approves it with sudo granted (stub provider issues fresh second-factor claims), runs `run-command --elevate whoami` through the helper, and asserts the helper audit log records the elevated command purpose, reading the root-owned owner-only log back through sudo when the harness is not root
   - End-to-end harness prints server, executor, and helper log tails on failure and terminates spawned processes either way
+  - Before any upload or publish, the release job runs `--version` on all six packaged binaries and the full end-to-end harness against the packaged release-profile binaries (`scripts/e2e.py --bin-dir dist`), uploading `e2e-logs-release/` only on failure; the shipped optimized artifacts are executed, not only debug builds (#561)
+  - Release job attests build provenance for the six packaged binaries with `actions/attest-build-provenance` (SHA-pinned), so a downloaded binary can be verified against the workflow run that built it (#561)
+  - Workflow also runs on a weekly schedule (Mondays 05:17 UTC) where only the audit job runs and check/end-to-end skip, so a new RUSTSEC advisory against an unchanged `main` surfaces without a code change (#561)
+  - Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for Cargo dependencies and GitHub Actions; exact crypto pins therefore get a reviewable update signal instead of silent fixes (#561)
+  - Check job runs `scripts/check-llms-dupes.py --self-test` before the duplicate-lines check and `scripts/ceremony-rehearsal.sh` after tests, so the key-ceremony rehearsal and the dupes self-test cannot rot unrun (#561)
+  - `.gitignore` covers `/target`, `/dist/`, end-to-end log directories, sqlite/database files with their journal/WAL sidecars, audit logs, session files, and key material (`master-token`, `*.seed`, `channel-private.key`), so a stray `git add -A` after local runs cannot commit credential material (#561)
 - ML-DSA implementation
   - Chosen crate is RustCrypto `ml-dsa`
   - Chosen version is pinned exactly as `=0.1.3`
