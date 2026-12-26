@@ -14,7 +14,6 @@
   - #552 server: move crypto, notify, and rendering out of the store mutex
   - #553 server: stop unauthenticated floods from locking out approval and reconnect
   - #554 server: fail startup on partial configuration and make healthz honest
-  - #555 executor: enforce filesystem trust assumptions in code
   - #556 server: bound coordinator database growth
   - #557 client: make exit codes and completeness reporting exact
   - #561 ci: gate publishing on e2e and audit, pin actions, schedule supply-chain checks

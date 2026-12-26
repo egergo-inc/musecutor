@@ -24,11 +24,12 @@
 //!   file so a poisoned resume cannot land later. An explicit
 //!   abort deletes it too; dropping the receiver without
 //!   finishing retains it for resume.
-//! - A manifest mode is applied exactly at finish. With no
-//!   mode, the temp file is created `0o666` subject to the
-//!   executor umask, so the landed file carries the umask
-//!   result; with a mode, the temp file stays `0o600` until
-//!   the mode is applied.
+//! - A manifest mode is applied exactly at finish. The
+//!   temp file is always `0o600` while bytes land (#555),
+//!   so a retained partial is never world-readable; with
+//!   no mode, the landed file carries the creation mode
+//!   the executor umask would have produced, captured
+//!   before the temp file is tightened.
 //!
 //! Transfer IO is tokio (`tokio::fs`), per the #223 event-loop
 //! decision; the root helper never receives file chunks.
@@ -107,6 +108,9 @@ pub struct UploadReceiver {
     size: u64,
     sha384: Vec<u8>,
     mode: Option<u32>,
+    /// Landed mode when the manifest names none: the
+    /// umask result captured at temp creation.
+    landed_mode: u32,
     overwrite: bool,
     received: u64,
     hasher: Sha384,
@@ -164,47 +168,7 @@ impl UploadReceiver {
         check_destination(&destination, manifest.overwrite).await?;
         let temp_path = parent.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
 
-        let (mut file, received, hasher) = match tokio::fs::symlink_metadata(&temp_path).await {
-            Ok(meta) => {
-                if !meta.file_type().is_file() || meta.len() > size {
-                    return Err(UploadError::Malformed);
-                }
-                let mut file = io(tokio::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&temp_path)
-                    .await)?;
-                let mut hasher = Sha384::new();
-                let mut buffer = vec![0_u8; 64 * 1024];
-                loop {
-                    let read = io(file.read(&mut buffer).await)?;
-                    if read == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..read]);
-                }
-                (file, meta.len(), hasher)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // A signed mode is applied at finish, so the
-                // temp file stays private until then; without
-                // a mode the kernel umask decides at creation.
-                let create_mode = if manifest.mode.is_some() {
-                    0o600
-                } else {
-                    0o666
-                };
-                let file = io(tokio::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(create_mode)
-                    .open(&temp_path)
-                    .await)?;
-                (file, 0, Sha384::new())
-            }
-            Err(_) => return Err(UploadError::Io),
-        };
+        let (mut file, received, hasher, landed_mode) = open_upload_temp(&temp_path, size).await?;
         io(file.seek(std::io::SeekFrom::End(0)).await)?;
         Ok(Self {
             destination,
@@ -213,6 +177,7 @@ impl UploadReceiver {
             size,
             sha384,
             mode: manifest.mode,
+            landed_mode,
             overwrite: manifest.overwrite,
             received,
             hasher,
@@ -312,12 +277,16 @@ impl UploadReceiver {
         }
         check_destination(&self.destination, self.overwrite).await?;
         io(self.file.sync_all().await)?;
-        if let Some(mode) = self.mode {
+        {
+            // Apply the signed mode exactly, or the captured
+            // umask mode when the manifest named none; the
+            // temp file was 0600 until this moment (#555).
             use std::os::unix::fs::PermissionsExt;
-            io(
-                tokio::fs::set_permissions(&self.temp_path, std::fs::Permissions::from_mode(mode))
-                    .await,
-            )?;
+            let mode = self.mode.unwrap_or(self.landed_mode);
+            io(self
+                .file
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .await)?;
         }
         if self.overwrite {
             io(tokio::fs::rename(&self.temp_path, &self.destination).await)?;
@@ -354,6 +323,81 @@ impl UploadReceiver {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(UploadError::Io),
         }
+    }
+}
+
+/// Open the upload temp file, resuming a retained one or
+/// creating it fresh. Returns the file, bytes already
+/// received, the hasher over those bytes, and the landed
+/// mode to apply at finish when the manifest names none.
+///
+/// A retained temp is opened `O_NOFOLLOW | O_NONBLOCK`
+/// with device/inode/owner/single-link identity checked on
+/// the handle (#555), so the file checked is the file
+/// opened and a symlink swapped in after the path check is
+/// refused. A fresh temp is created `0o666` so the kernel
+/// umask decides the landed mode, captured from the empty
+/// file before tightening. Either way the temp is `0600`
+/// before any new byte lands, so a retained partial is
+/// never readable by anyone else.
+async fn open_upload_temp(
+    temp_path: &Path,
+    size: u64,
+) -> Result<(tokio::fs::File, u64, Sha384, u32), UploadError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    match tokio::fs::symlink_metadata(temp_path).await {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.len() > size {
+                return Err(UploadError::Malformed);
+            }
+            let mut file = io(tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(temp_path)
+                .await)?;
+            let opened = io(file.metadata().await)?;
+            if !opened.is_file()
+                || opened.dev() != meta.dev()
+                || opened.ino() != meta.ino()
+                || opened.uid() != nix::unistd::geteuid().as_raw()
+                || opened.nlink() != 1
+            {
+                return Err(UploadError::Malformed);
+            }
+            // A retained temp from before the 0600 rule
+            // carries its umask mode; remember it as the
+            // landed mode, then tighten.
+            let landed_mode = opened.permissions().mode() & 0o777;
+            io(file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await)?;
+            let mut hasher = Sha384::new();
+            let mut buffer = vec![0_u8; 64 * 1024];
+            loop {
+                let read = io(file.read(&mut buffer).await)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            Ok((file, meta.len(), hasher, landed_mode))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let file = io(tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .open(temp_path)
+                .await)?;
+            let landed_mode = io(file.metadata().await)?.permissions().mode() & 0o777;
+            io(file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await)?;
+            Ok((file, 0, Sha384::new(), landed_mode))
+        }
+        Err(_) => Err(UploadError::Io),
     }
 }
 
@@ -567,5 +611,43 @@ mod tests {
         receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), b"");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_mode_temp_is_0600_until_landing_and_symlink_temp_refused() {
+        // #555: without a signed mode the partial is still
+        // owner-only while bytes land; the landed file
+        // carries the captured umask mode.
+        let dir = temp_dir("no-mode-temp");
+        let contents = b"partial secret";
+        let mut manifest = upload_manifest(&dir, contents);
+        manifest.mode = None;
+        let mut receiver = UploadReceiver::open(&manifest).await.unwrap();
+        let temp = dir.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
+        assert_eq!(
+            std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        receiver.write_chunk(0, contents).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let landed = receiver.finish().await.unwrap();
+        let landed_mode = std::fs::metadata(&landed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(landed_mode & 0o600, 0o600);
+        assert_eq!(std::fs::read(&landed).unwrap(), contents);
+
+        // A symlink planted at the retained temp path is
+        // refused, never followed.
+        let mut manifest = upload_manifest(&dir, contents);
+        manifest.path = dir.join("other.txt").to_str().unwrap().to_owned();
+        let temp = dir.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
+        std::os::unix::fs::symlink(&landed, &temp).unwrap();
+        assert!(matches!(
+            UploadReceiver::open(&manifest).await,
+            Err(UploadError::Malformed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,7 +40,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding as _};
@@ -56,6 +56,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
 
 use crate::{ClientError, Session, bounded_lines};
+
+/// Linux `O_NOFOLLOW`: refuse a symlink at open time
+/// instead of following it (#555). This client is
+/// Unix-only by design and has no libc dependency.
+const O_NOFOLLOW: i32 = 0o400_000;
+/// Linux `O_NONBLOCK`: a FIFO at the path cannot block
+/// the open before the regular-file check refuses it.
+const O_NONBLOCK: i32 = 0o4_000;
 
 /// Hash read block size; hashing streams, so this bounds
 /// memory regardless of file size.
@@ -543,6 +551,9 @@ pub struct PreparedDownload {
     temp_path: PathBuf,
     file: File,
     mode: Option<u32>,
+    /// Landed mode when no local mode is named: the umask
+    /// result captured at temp creation.
+    landed_mode: u32,
     overwrite: bool,
     max_bytes: Option<u64>,
     received: u64,
@@ -716,11 +727,15 @@ impl PreparedDownload {
         }
         check_download_destination(&self.destination, self.overwrite)?;
         download_io(self.file.sync_all())?;
-        if let Some(mode) = self.mode {
-            download_io(std::fs::set_permissions(
-                &self.temp_path,
-                std::fs::Permissions::from_mode(mode),
-            ))?;
+        {
+            // Apply the local mode exactly, or the captured
+            // umask mode when none was named; the temp file
+            // was 0600 until this moment (#555).
+            let mode = self.mode.unwrap_or(self.landed_mode);
+            download_io(
+                self.file
+                    .set_permissions(std::fs::Permissions::from_mode(mode)),
+            )?;
         }
         if self.overwrite {
             download_io(std::fs::rename(&self.temp_path, &self.destination))?;
@@ -792,7 +807,7 @@ fn check_download_destination(
 fn open_retained_download_temp(
     temp_path: &Path,
     max_bytes: Option<u64>,
-) -> Result<Option<(File, u64, Sha384)>, DownloadReceiveError> {
+) -> Result<Option<(File, u64, Sha384, u32)>, DownloadReceiveError> {
     let meta = match std::fs::symlink_metadata(temp_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -804,7 +819,32 @@ fn open_retained_download_temp(
     if max_bytes.is_some_and(|max| meta.len() > max) {
         return Err(DownloadReceiveError::TooLarge);
     }
-    let mut file = download_io(OpenOptions::new().read(true).write(true).open(temp_path))?;
+    // O_NOFOLLOW | O_NONBLOCK plus fstat identity (#555):
+    // the retained temp checked is the file opened, with
+    // one link, never a symlink swapped in after the check.
+    // Linux flag values; this client is Unix-only by design.
+    let mut file = download_io(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(temp_path),
+    )?;
+    {
+        let opened = download_io(file.metadata())?;
+        if !opened.is_file()
+            || opened.dev() != meta.dev()
+            || opened.ino() != meta.ino()
+            || opened.nlink() != 1
+        {
+            return Err(DownloadReceiveError::Malformed);
+        }
+    }
+    // A retained temp from before the 0600 rule carries
+    // its umask mode; remember it as the landed mode, then
+    // tighten before any new byte lands.
+    let landed_mode = download_io(file.metadata())?.permissions().mode() & 0o777;
+    download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
     let mut hasher = Sha384::new();
     let mut received: u64 = 0;
     let mut block = vec![0_u8; HASH_BLOCK_BYTES];
@@ -821,7 +861,7 @@ fn open_retained_download_temp(
     if received != meta.len() {
         return Err(DownloadReceiveError::Malformed);
     }
-    Ok(Some((file, received, hasher)))
+    Ok(Some((file, received, hasher, landed_mode)))
 }
 
 /// Prepare one download: dual-sign the proof of possession
@@ -893,7 +933,7 @@ pub fn prepare_download(
     let body = DownloadStart {
         transfer_id,
         path: params.path.to_owned(),
-        offset: retained.as_ref().map_or(0, |(_, received, _)| *received),
+        offset: retained.as_ref().map_or(0, |(_, received, _, _)| *received),
     };
     validate_download_start(&body).map_err(|_| DownloadReceiveError::Malformed)?;
     let mut nonce = [0_u8; 16];
@@ -920,22 +960,25 @@ pub fn prepare_download(
         session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
     };
 
-    let (mut file, received, hasher) = if let Some(retained) = retained {
+    let (mut file, received, hasher, landed_mode) = if let Some(retained) = retained {
         retained
     } else {
-        // A local mode is applied at finish, so the temp
-        // file stays private until then; without a mode
-        // the kernel umask decides at creation.
-        let create_mode = if params.mode.is_some() { 0o600 } else { 0o666 };
+        // Create with 0o666 so the kernel umask decides
+        // the landed mode, capture that mode from the empty
+        // file, then tighten to 0600 before any byte lands
+        // (#555): the partial is never readable by anyone
+        // else, retained or not.
         let file = download_io(
             OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .mode(create_mode)
+                .mode(0o666)
                 .open(&temp_path),
         )?;
-        (file, 0, Sha384::new())
+        let landed_mode = download_io(file.metadata())?.permissions().mode() & 0o777;
+        download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
+        (file, 0, Sha384::new(), landed_mode)
     };
     download_io(file.seek(SeekFrom::End(0)))?;
     Ok(PreparedDownload {
@@ -944,6 +987,7 @@ pub fn prepare_download(
         temp_path,
         file,
         mode: params.mode,
+        landed_mode,
         overwrite: params.overwrite,
         max_bytes: params.max_bytes,
         received,
@@ -2290,6 +2334,59 @@ mod tests {
         );
         assert!(!temp_path.exists());
         assert!(!destination.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_mode_download_temp_is_0600_until_landing_and_symlink_temp_refused() {
+        // #555: without a local mode the partial is still
+        // owner-only while bytes land.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir();
+        let destination = dir.join("report.bin");
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let mut params = download_params(&destination, "carol", None);
+        params.mode = None;
+        let mut prepared = prepare_download(&session, "token", &params).unwrap();
+        let bytes = b"partial secret";
+        assert_eq!(
+            std::fs::metadata(prepared.temp_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        prepared.write_chunk(&chunk(&prepared, 0, bytes)).unwrap();
+        assert_eq!(
+            std::fs::metadata(prepared.temp_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let landed = prepared.finish(&trailer(&prepared, bytes)).unwrap();
+        assert_eq!(std::fs::read(&landed).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&landed).unwrap().permissions().mode() & 0o600,
+            0o600
+        );
+
+        // A symlink planted at the retained temp path is
+        // refused, never followed.
+        let destination = dir.join("other.bin");
+        let transfer_id = Base64UrlUnpadded::encode_string(&[11; 16]);
+        let temp = dir.join(format!(".musecutor-download-{transfer_id}.part"));
+        std::os::unix::fs::symlink(&landed, &temp).unwrap();
+        assert!(matches!(
+            prepare_download(
+                &session,
+                "token",
+                &download_params(&destination, "carol", Some(&transfer_id)),
+            ),
+            Err(DownloadReceiveError::Malformed)
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

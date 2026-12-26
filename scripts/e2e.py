@@ -494,7 +494,37 @@ def main():
             # root (execution-identity check); use passwordless
             # sudo where the harness itself is not root, as on
             # CI runners.
-            helper_socket = os.path.join(work, "helper.sock")
+            helper_dir = os.path.join(work, "helper")
+            os.mkdir(helper_dir)
+            helper_socket = os.path.join(helper_dir, "helper.sock")
+            if os.geteuid() != 0:
+                # Model the deployment trust shape the helper
+                # enforces (#555): issuer public keys root-owned
+                # and not group/other-writable, socket parent
+                # root-owned 0750 with the socket group. The
+                # keygen ran as the harness user, so hand the
+                # public keys and socket directory to root; the
+                # executor still reads the keys and traverses
+                # the directory through group access.
+                group = grp.getgrgid(os.getgid()).gr_name
+                for argv in (
+                    ["sudo", "-n", "chown", "root:root",
+                     os.path.join(issuer_dir, "issuer-ed25519.pub"),
+                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub")],
+                    ["sudo", "-n", "chmod", "0644",
+                     os.path.join(issuer_dir, "issuer-ed25519.pub"),
+                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub")],
+                    ["sudo", "-n", "chown", f"root:{group}", helper_dir],
+                    ["sudo", "-n", "chmod", "0750", helper_dir],
+                ):
+                    result = subprocess.run(
+                        argv, capture_output=True, text=True,
+                    )
+                    check(
+                        result.returncode == 0,
+                        f"helper trust setup {' '.join(argv[2:4])}: "
+                        f"{result.stderr}",
+                    )
             helper_env = clean_env({
                 "MUSECUTOR_MACHINE": MACHINE,
                 "MUSECUTOR_SUDO_ALLOWED_USERS": user,
@@ -1180,6 +1210,14 @@ def main():
                     )
                 except OSError:
                     pass
+        if os.geteuid() != 0:
+            # The helper socket directory is root-owned 0750;
+            # the harness cannot unlink the socket inside it.
+            subprocess.run(
+                ["sudo", "-n", "rm", "-rf",
+                 os.path.join(work, "helper")],
+                capture_output=True,
+            )
         shutil.rmtree(work, ignore_errors=True)
 
 

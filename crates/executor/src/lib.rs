@@ -70,8 +70,8 @@ pub fn load_issuer_verifying_key(
     previous_ml_dsa_65_public_key_file: Option<&Path>,
 ) -> Result<IssuerVerifyingKey, &'static str> {
     let (Ok(ed_key), Ok(ml_key)) = (
-        std::fs::read(ed25519_public_key_file),
-        std::fs::read(ml_dsa_65_public_key_file),
+        read_public_key_file(ed25519_public_key_file, 32),
+        read_public_key_file(ml_dsa_65_public_key_file, 1952),
     ) else {
         return Err("cannot read issuer public key files");
     };
@@ -84,7 +84,10 @@ pub fn load_issuer_verifying_key(
     ) {
         (None, None, None) => Ok(issuer),
         (Some(kid), Some(ed_path), Some(ml_path)) => {
-            let (Ok(ed_key), Ok(ml_key)) = (std::fs::read(ed_path), std::fs::read(ml_path)) else {
+            let (Ok(ed_key), Ok(ml_key)) = (
+                read_public_key_file(ed_path, 32),
+                read_public_key_file(ml_path, 1952),
+            ) else {
                 return Err("cannot read previous issuer public key files");
             };
             issuer = issuer_verifying_key(kid, &ed_key, &ml_key)
@@ -95,6 +98,40 @@ pub fn load_issuer_verifying_key(
         }
         _ => Err("previous issuer kid and both previous public key files must be set together"),
     }
+}
+
+/// Read one issuer public-key file with the trust checks its
+/// role demands (#555): the file decides whose tokens this
+/// process trusts, so a user-writable key file shared with
+/// the root helper would let the local user mint sudo
+/// tokens. The open is `O_NOFOLLOW | O_NONBLOCK`, so a
+/// symlink is refused and a FIFO cannot hang startup; the
+/// opened handle must be a regular file of exactly the
+/// expected size, owned by root or this process's euid, and
+/// not group- or other-writable.
+fn read_public_key_file(path: &Path, expected_len: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let euid = nix::unistd::geteuid().as_raw();
+    if !metadata.is_file()
+        || metadata.len() != u64::try_from(expected_len).unwrap_or(u64::MAX)
+        || (metadata.uid() != 0 && metadata.uid() != euid)
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "issuer public key file fails ownership, mode, type, or size check",
+        ));
+    }
+    let mut bytes = vec![0_u8; expected_len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Local policy for one executor instance or the root helper.
@@ -409,12 +446,25 @@ fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorE
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
         .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
-    if !file
+    let metadata = file
         .metadata()
-        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?
-        .is_file()
-    {
+        .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
+    if !metadata.is_file() {
         return Err(ExecutorError::Audit("audit log is a symlink".into()));
+    }
+    // The audit log is authoritative evidence (#555): a
+    // pre-planted file owned by another user (the helper
+    // audit path is the dangerous case) would let that user
+    // read, truncate, or forge the record, and a hard link
+    // would alias it into a directory they control. Refuse
+    // unless this process's euid owns the single link.
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.nlink() != 1 {
+            return Err(ExecutorError::Audit(
+                "audit log is not owned by this process user or has multiple links".into(),
+            ));
+        }
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|err| ExecutorError::Audit(err.to_string().into_boxed_str()))?;
@@ -814,6 +864,17 @@ pub fn handle_command_streaming_sync(
 > {
     let started = std::time::Instant::now();
     let mut timing = CommandTiming::default();
+    // Helper only (#555): bind the connection to the sudo
+    // allowlist before any signature verification or nonce
+    // recording, so a socket-group member outside the
+    // allowlist cannot burn a legitimate dispatch's nonce or
+    // force sequential ML-DSA verifications. The exact
+    // peer-uid-to-claims.user binding is re-checked after
+    // verification below.
+    if policy.require_elevate && !peer_uid_in_sudo_allowlist(peer, policy) {
+        log_command_timing("rejected", timing, started);
+        return Err(ExecutorError::Policy);
+    }
     let stage = std::time::Instant::now();
     let prepared = prepare_command(policy, issuer, request, now, nonces);
     timing.verify = stage.elapsed();
@@ -889,6 +950,22 @@ pub fn handle_command_streaming_sync(
 /// Whether the Unix-socket peer's uid (`SO_PEERCRED`)
 /// resolves to `user`. False when peer credentials are
 /// unavailable or the user does not resolve: fail closed.
+/// Whether the Unix-socket peer's uid (`SO_PEERCRED`)
+/// resolves to a user in the helper's sudo allowlist.
+/// False when peer credentials are unavailable or no
+/// allowlisted user resolves to the peer uid: fail closed.
+fn peer_uid_in_sudo_allowlist(peer: &std::os::unix::net::UnixStream, policy: &Policy) -> bool {
+    let Ok(credentials) =
+        nix::sys::socket::getsockopt(peer, nix::sys::socket::sockopt::PeerCredentials)
+    else {
+        return false;
+    };
+    policy
+        .sudo_allowed_users
+        .iter()
+        .any(|user| user_lookup::lookup(user).is_some_and(|ids| ids.uid == credentials.uid()))
+}
+
 fn peer_uid_matches_user(peer: &std::os::unix::net::UnixStream, user: &str) -> bool {
     let Ok(credentials) =
         nix::sys::socket::getsockopt(peer, nix::sys::socket::sockopt::PeerCredentials)
@@ -2368,6 +2445,68 @@ mod tests {
     }
 
     #[test]
+    fn helper_peer_outside_allowlist_burns_no_nonce() {
+        // #555: the allowlist peer check runs before
+        // signature verification and nonce recording, so a
+        // refused peer leaves the proof usable by the
+        // legitimate executor connection.
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let (me, request) = streaming_request();
+        let audit_path =
+            std::env::temp_dir().join(format!("musecutor-peer-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_file(&audit_path);
+        let mut nonces = MemoryNonceStore::default();
+
+        // Helper policy whose allowlist does not contain
+        // this process user: refused as policy, no nonce
+        // recorded, nothing audited.
+        let helper = helper_policy(&["root"]);
+        let (helper_end, _executor_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let refused = handle_command_streaming_sync(
+            &helper,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut nonces,
+            &helper_end,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(refused.unwrap_err(), ExecutorError::Policy);
+        assert!(!audit_path.exists());
+
+        // The same proof still verifies and executes under
+        // an instance policy: the nonce was not burned.
+        let mut instance = policy(false);
+        instance.user = Some(me);
+        let (helper_end, executor_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut sink = Vec::new();
+            let mut stream = executor_end;
+            let _ = stream.read_to_end(&mut sink);
+            sink
+        });
+        let (outcome, _audit) = handle_command_streaming_sync(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &mut nonces,
+            &helper_end,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(outcome.stream_final.exit_code, Some(0));
+        drop(helper_end);
+        let _ = reader.join();
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[test]
     fn recorded_output_is_binary_safe_and_capped() {
         use base64ct::{Base64UrlUnpadded, Encoding};
         let (encoded, truncated) = recorded_output(&[0xff, 0xfe, 0x00, b'a']);
@@ -2855,6 +2994,50 @@ mod identity_and_audit_tests {
             append_audit(&dir, &entry).unwrap_err(),
             ExecutorError::Audit(_)
         ));
+
+        // A hard-linked audit log is refused (#555): the
+        // second link aliases the record into a name this
+        // process does not control.
+        let linked = dir.join("linked.jsonl");
+        std::fs::write(&linked, "linked\n").unwrap();
+        std::fs::hard_link(&linked, dir.join("alias.jsonl")).unwrap();
+        assert!(matches!(
+            append_audit(&linked, &entry).unwrap_err(),
+            ExecutorError::Audit(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), "linked\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issuer_public_key_files_are_trust_checked() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = std::env::temp_dir().join(format!("musecutor-pubkey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("issuer.pub");
+        std::fs::write(&key, [7_u8; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_public_key_file(&key, 32).unwrap(), [7_u8; 32]);
+
+        // Group-writable: a local user who can rewrite the
+        // key the helper trusts can mint sudo tokens.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(read_public_key_file(&key, 32).is_err());
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Wrong size and symlink are refused.
+        assert!(read_public_key_file(&key, 1952).is_err());
+        let link = dir.join("link.pub");
+        symlink(&key, &link).unwrap();
+        assert!(read_public_key_file(&link, 32).is_err());
+
+        // A FIFO is refused without hanging startup.
+        let fifo = dir.join("fifo.pub");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+        assert!(read_public_key_file(&fifo, 32).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

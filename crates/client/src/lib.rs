@@ -12,10 +12,18 @@ use musecutor_protocol::pop::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead as _, Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 pub mod transfer;
+
+/// Linux `O_NOFOLLOW`: refuse a symlink at open time
+/// instead of following it (#555). This client is
+/// Unix-only by design and has no libc dependency.
+const O_NOFOLLOW: i32 = 0o400_000;
+/// Linux `O_NONBLOCK`: a FIFO at the path cannot block
+/// the open before the regular-file check refuses it.
+const O_NONBLOCK: i32 = 0o4_000;
 
 /// Why client construction failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -433,11 +441,25 @@ pub fn read_session_file(path: &Path) -> Result<SessionFile, ClientError> {
     if !metadata.is_file() {
         return Err(ClientError::Io);
     }
-    let file = std::fs::File::open(path).map_err(|_| ClientError::Io)?;
-    // Check the mode on the opened handle, not the path, so the
-    // file checked is the file read.
-    let metadata = file.metadata().map_err(|_| ClientError::Io)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+    // O_NOFOLLOW | O_NONBLOCK (#555): a symlink swapped in
+    // after the check above is refused by the open itself,
+    // and a FIFO cannot block it. Linux flag values; this
+    // client is Unix-only by design.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(|_| ClientError::Io)?;
+    // Check identity and mode on the opened handle, not the
+    // path, so the file checked is the file read: same
+    // device/inode as the pre-check, one link, owner-only.
+    let opened = file.metadata().map_err(|_| ClientError::Io)?;
+    if !opened.is_file()
+        || opened.dev() != metadata.dev()
+        || opened.ino() != metadata.ino()
+        || opened.nlink() != 1
+        || opened.permissions().mode() & 0o077 != 0
+    {
         return Err(ClientError::Io);
     }
     let mut text = String::new();
