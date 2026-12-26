@@ -99,7 +99,7 @@
   - Executor restart loses its memory-only nonce store and buffered unacknowledged stream chunks; a command interrupted that way reports an unknown outcome
   - Helper restart loses its memory-only nonce store; the accepted replay risk and its bounds are stated in `security.md`
   - Upgrading replaces the binaries and restarts the processes; the database is backed up before an upgrade because migrations run on open and shipped migrations are never edited
-  - `GET /healthz` answers `ok` without authentication and is the coordinator readiness probe; executor readiness is visible as a connected instance on the UI executors page
+  - Implemented: `GET /healthz` answers `ok` without authentication and without checking the database or configuration completeness, so it proves only that the process serves HTTP; honest readiness checks are #554, and executor readiness is visible as a connected instance on the UI executors page
 - Command execution environment
   - Commands run argv-form with a cleared environment plus `PATH=/usr/local/bin:/usr/bin:/bin` plus spec additions, null stdin, and the executor's working directory unless the spec names one; tools a command needs are installed on the executor host under that PATH or named absolutely
   - Unflagged commands run as the executor user and elevate-flagged commands as root through the helper; host file permissions and group memberships are therefore the execution boundary the deployment maintains
