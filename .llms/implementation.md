@@ -340,6 +340,7 @@
   - Login cycles the session id against fixation; logout flushes the session record from the store
   - Hand-rolled session map and cookie parsing are deleted
   - CSRF uses `axum_csrf` 0.12 double-submit protection: `__Host-musecutor_csrf` cookie, Secure, HttpOnly, SameSite=Lax, path `/`; forms carry the authenticity token, POST handlers verify it
+  - Approve, deny, and revoke each have one shared core in `http.rs` used by both the form handler and the `/ui/next/api/` JSON handler, so elevation availability, narrowing-only validation, minting, notifications, and in-flight cancellation cannot drift between surfaces; router tests verify JSON approve (plain, narrowed, sudo with and without fresh second factor), widening refusal, deny, revoke, logout, and CSRF/auth JSON 401s (#611)
   - Public API routes cannot mint tokens or assert approval
   - Minting happens in `Store::approve_and_mint`, called from the authenticated approve handler
   - `Store::approve_and_mint` takes the server `Config` and re-validates the stored pending row at mint time (#420): machine and user allowlists, stored TTL within the cap for its sudo flag, purpose rules, creation not in the future, and pending window within `PENDING_EXPIRY_SECS`; a planted or widened row outside policy mints nothing, and registry tests plant such rows directly in SQLite and verify refusal
