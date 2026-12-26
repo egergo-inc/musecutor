@@ -183,7 +183,9 @@ fn error_response(err: ServerError) -> Response {
         ServerError::Ttl => (StatusCode::BAD_REQUEST, "ttl"),
         ServerError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         ServerError::Duplicate => (StatusCode::CONFLICT, "duplicate"),
-        ServerError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "store"),
+        ServerError::Store | ServerError::DatabaseTooNew { .. } => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "store")
+        }
         ServerError::Coded(code) => (
             if code == "root_refused" {
                 StatusCode::FORBIDDEN

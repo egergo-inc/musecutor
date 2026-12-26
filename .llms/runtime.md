@@ -93,6 +93,15 @@
   - Process stdout and stderr are the operational log; capture and retention are external, and secret configuration values never appear in it
 - Clocks
   - Coordinator, executor, helper, client, and OIDC provider clocks are synchronized; proof freshness allows 60 seconds of age plus 60 seconds of future skew, and token expiry and sudo `auth_time` checks assume the same clock
+- Versioning and compatibility
+  - All packages share one workspace version, currently 1.0.0; every binary reports it with `--version` alongside its build commit, so a deployment can prove which release each process runs
+  - Upgrades are lockstep: coordinator, every executor, the root helper, and the client move to the same release together, and mixed-version operation carries no compatibility promise at any bump level
+  - A major bump may break the wire protocol, rename or remove configuration variables or change their meaning, raise the database schema past what older binaries open, and change the client session-file format; it requires the backup-first upgrade procedure below
+  - A minor bump is additive for the operator: it may add optional configuration with behaviour-preserving defaults and append database migrations, and it opens the previous minor release's database and reads its session files without operator action; configuration from the previous minor release keeps working unchanged
+  - A patch bump changes no wire protocol, configuration, database schema, or session-file format; it is bug fixes only and needs no backup beyond the routine one
+  - Database schema version is the SQLite `user_version` pragma and only ever rises: migrations are additive, applied automatically in order when the store opens, and a shipped migration is never edited, only appended to
+  - A binary refuses a database whose schema version is newer than it supports, naming both versions and the restore remedy at startup, instead of opening it as a silent downgrade; there is no in-place downgrade path
+  - Configuration variables are never renamed, removed, or given a new meaning outside a major bump, so an environment that configured the previous release configures the next minor or patch release identically
 - Restart and upgrade behaviour
   - Coordinator restart drops executor channels (executors reconnect with backoff), UI sessions, in-flight logins, and in-flight command and transfer relays; pending requests, the registry, and seen nonces survive in the database
   - SIGTERM/SIGINT shut every process down gracefully (#546): the coordinator stops accepting and drains in-flight requests, the executor cancels every live command and waits a bounded grace for completion audit records before exiting, and the root helper cancels a running elevated command the same way through its signal flag, so a supervisor restart orphans no running command and every cancelled command leaves a completion audit record
@@ -100,6 +109,10 @@
   - Helper restart loses its memory-only nonce store; the accepted replay risk and its bounds are stated in `security.md`
   - Upgrading replaces the binaries and restarts the processes; the database is backed up before an upgrade because migrations run on open and shipped migrations are never edited
   - Lockstep upgrade order (#539): stop executors, upgrade and restart the coordinator, upgrade and restart every executor and root helper, then confirm each instance reconnected on the UI executors page with the expected protocol and package version; a component left on the old release is refused by name until upgraded
+  - Backup before upgrade: stop the coordinator, copy the database file together with its `-wal` and `-shm` sidecars as one set (or checkpoint first and copy the database alone), keep the copy owner-only like the original, and only then start the new binaries; a copy taken while the coordinator runs without its sidecars can silently lose the newest committed rows
+  - Rollback is restore, never downgrade in place: stop the coordinator, move the migrated database set aside, restore the pre-upgrade backup set in its place, put the previous release's binaries back everywhere, and restart; the older binary then opens the restored schema it understands
+  - State approved or recorded after the backup is lost on rollback: sessions minted since the backup fail registry checks and clients request fresh approval, and coordinator audit rows since the backup are gone, while executor and helper audit logs on their hosts are untouched
+  - After an upgrade or a rollback, confirm every executor instance reconnected on the UI executors page before new sessions are approved
   - Implemented: `GET /healthz` answers `ok` without authentication and without checking the database or configuration completeness, so it proves only that the process serves HTTP; honest readiness checks are #554, and executor readiness is visible as a connected instance on the UI executors page
 - Command execution environment
   - Commands run argv-form with a cleared environment plus `PATH=/usr/local/bin:/usr/bin:/bin` plus spec additions, null stdin, and the executor's working directory unless the spec names one; tools a command needs are installed on the executor host under that PATH or named absolutely

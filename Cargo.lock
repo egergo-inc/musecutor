@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "musecutor-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64ct",
  "clap",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "musecutor-executor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64ct",
  "clap",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "musecutor-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64ct",
  "curve25519-dalek",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "musecutor-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "axum_csrf",
