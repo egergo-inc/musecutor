@@ -563,6 +563,30 @@ impl Store {
         // migration or write runs under it.
         conn.pragma_update(None, "secure_delete", true)
             .map_err(|_| ServerError::Store)?;
+        // WAL with `synchronous = FULL` (#483): nonce recording
+        // was two autocommit rollback-journal transactions per
+        // command (prune, then insert), each fsync-bound, and
+        // measured as most of coordinator-side command latency.
+        // WAL turns the single prune+insert transaction into one
+        // sequential WAL append plus one commit fsync, and FULL
+        // keeps every commit durable across process and OS
+        // crash, so a recorded nonce survives a coordinator
+        // restart inside the proof freshness window exactly as
+        // before. `synchronous = NORMAL` would drop the commit
+        // fsync and is rejected for that reason. The resulting
+        // mode is checked, not assumed: a file database that
+        // does not enter WAL fails startup instead of silently
+        // keeping the slow path. The in-memory test store
+        // reports `memory` and is the only accepted non-WAL
+        // mode.
+        let journal_mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(|_| ServerError::Store)?;
+        if journal_mode != "wal" && journal_mode != "memory" {
+            return Err(ServerError::Store);
+        }
+        conn.pragma_update(None, "synchronous", 2)
+            .map_err(|_| ServerError::Store)?;
         migrate(&mut conn)?;
         Ok(Self {
             conn,
@@ -571,16 +595,17 @@ impl Store {
         })
     }
 
-    /// Delete nonce rows older than the proof freshness window.
-    /// A proof carrying such a nonce is stale and refused before
-    /// the nonce check, so the row no longer guards anything.
-    fn prune_nonces(&self, now: i64) -> Result<(), ServerError> {
-        self.conn
-            .execute(
-                "DELETE FROM seen_nonces WHERE seen_at < ?1",
-                params![now - POP_MAX_AGE_SECS - musecutor_protocol::pop::MAX_CLOCK_SKEW_SECS],
-            )
-            .map_err(|_| ServerError::Store)?;
+    /// Delete nonce rows older than the proof freshness window,
+    /// inside the caller's transaction so prune and insert
+    /// commit (and fsync) once (#483). A proof carrying such a
+    /// nonce is stale and refused before the nonce check, so
+    /// the row no longer guards anything.
+    fn prune_nonces(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<(), ServerError> {
+        tx.execute(
+            "DELETE FROM seen_nonces WHERE seen_at < ?1",
+            params![now - POP_MAX_AGE_SECS - musecutor_protocol::pop::MAX_CLOCK_SKEW_SECS],
+        )
+        .map_err(|_| ServerError::Store)?;
         Ok(())
     }
 
@@ -592,31 +617,40 @@ impl Store {
     }
 
     fn check_and_record_nonce_at(&mut self, jti: &str, nonce: &[u8], now: i64) -> bool {
-        // Prune first, like the session-request path: without it
-        // every executed command left a permanent row and the
-        // table grew without bound (#397). A prune failure fails
-        // closed: the nonce is not recorded and the proof is
-        // refused rather than executed unrecorded.
-        if self.prune_nonces(now).is_err() {
+        // Prune and insert in one transaction (#483): without
+        // the prune every executed command left a permanent row
+        // and the table grew without bound (#397), and as two
+        // autocommit transactions the pair paid two fsyncs per
+        // command. Any failure fails closed: the transaction
+        // rolls back, the nonce is not recorded, and the proof
+        // is refused rather than executed unrecorded.
+        let Ok(tx) = self.conn.transaction() else {
+            return false;
+        };
+        if Self::prune_nonces(&tx, now).is_err() {
             return false;
         }
-        let inserted = self.conn.execute(
+        let inserted = tx.execute(
             "INSERT INTO seen_nonces (jti, nonce, seen_at) VALUES (?1, ?2, ?3)",
             params![jti, nonce, now],
         );
-        matches!(inserted, Ok(1))
+        matches!(inserted, Ok(1)) && tx.commit().is_ok()
     }
 
     fn record_nonce(&mut self, proof: &ProofOfPossession, now: i64) -> Result<(), ServerError> {
         let nonce = Base64UrlUnpadded::decode_vec(&proof.payload.nonce)
             .map_err(|_| ServerError::Malformed)?;
-        self.prune_nonces(now)?;
-        let inserted = self.conn.execute(
+        // One transaction, like the proxy path (#483): prune
+        // and insert commit and fsync once, and a failure
+        // rolls both back.
+        let tx = self.conn.transaction().map_err(|_| ServerError::Store)?;
+        Self::prune_nonces(&tx, now)?;
+        let inserted = tx.execute(
             "INSERT INTO seen_nonces (jti, nonce, seen_at) VALUES (?1, ?2, ?3)",
             params![proof.payload.jti, nonce, now],
         );
         match inserted {
-            Ok(_) => Ok(()),
+            Ok(_) => tx.commit().map_err(|_| ServerError::Store),
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -680,7 +714,8 @@ impl Store {
         // pending requests, so no background sweeper is needed:
         // every create, list, get, poll, and approval passes
         // through here first.
-        self.conn
+        let cleared = self
+            .conn
             .execute(
                 "UPDATE approved_sessions SET token = ''
                  WHERE token <> '' AND expires_at <= ?1",
@@ -701,6 +736,9 @@ impl Store {
                 params![now - TERMINAL_REQUEST_RETENTION_SECS],
             )
             .map_err(|_| ServerError::Store)?;
+        if cleared > 0 {
+            self.checkpoint_truncate()?;
+        }
         self.expired_unnotified.extend(expiring);
         Ok(())
     }
@@ -1211,6 +1249,26 @@ impl Store {
             .map_err(|_| ServerError::Store)
     }
 
+    /// Checkpoint and truncate the WAL after a token-clearing
+    /// write (#483). `secure_delete` zeroes the cleared token
+    /// in the new page images, but under WAL the pre-clear
+    /// page images still sit in earlier WAL frames until a
+    /// checkpoint folds them into the database file and the
+    /// WAL is truncated; without this, a raw read of the
+    /// database plus its `-wal` sidecar would recover a
+    /// revoked or expired session's token, undoing #419.
+    /// Runs only when a clear actually changed a row, never
+    /// on the per-command path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on storage failure.
+    fn checkpoint_truncate(&self) -> Result<(), ServerError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .map_err(|_| ServerError::Store)
+    }
+
     /// Revoke an approved session by `jti`, effective immediately.
     ///
     /// # Errors
@@ -1230,6 +1288,9 @@ impl Store {
                 params![jti],
             )
             .map_err(|_| ServerError::Store)?;
+        if changed > 0 {
+            self.checkpoint_truncate()?;
+        }
         Ok(changed > 0)
     }
 
@@ -1605,6 +1666,44 @@ pub(crate) mod tests {
             .query_row("SELECT COUNT(*) FROM seen_nonces", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn recorded_nonce_survives_store_reopen_in_wal_mode() {
+        // #483: WAL + synchronous=FULL must keep a recorded
+        // nonce durable across a coordinator restart inside
+        // the proof freshness window, so replay after reopen
+        // is still refused.
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-server-nonce-wal-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite3");
+        let nonce = [9_u8; 16];
+        {
+            let mut store = Store::open(&path).unwrap();
+            let journal_mode: String = store
+                .conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal_mode, "wal");
+            let synchronous: i64 = store
+                .conn
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2, "synchronous must stay FULL");
+            assert!(store.check_and_record_nonce_at("jti-1", &nonce, NOW));
+        }
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert!(
+                !store.check_and_record_nonce_at("jti-1", &nonce, NOW + 1),
+                "replay after reopen must be refused"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

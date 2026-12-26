@@ -153,6 +153,7 @@
   - Tampering with any request field invalidates the proof
   - Create and poll proof nonces are replay-checked against SQLite
   - Seen-nonce rows are pruned past the proof freshness window on every recording path, so nonce storage cannot grow without bound under approved-session use (#397)
+  - Coordinator nonce recording is durable by design (#483): prune and insert commit as one transaction in WAL mode with `synchronous = FULL`, so a recorded nonce survives coordinator process restart and OS crash inside the proof freshness window and replay stays refused; `synchronous = NORMAL` is rejected because dropping the commit fsync could lose recorded nonces (and revocations) in an OS crash, reopening replay for a captured proof in its window; WAL does not weaken the cleared-token property (#419) because token-clearing writes checkpoint and truncate the WAL, so pre-clear page images do not linger in WAL frames for a raw database-plus-sidecar read
   - Registry insertion and request approval flip are one transaction
   - Revoked sessions return no token on poll
   - Registry tests verify narrowed sudo and TTL land in both the record and the claims
