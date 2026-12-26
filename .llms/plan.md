@@ -25,15 +25,9 @@
   - #432 decision: accepted second-factor `amr` vocabulary for sudo approval
   - #433 decision: approver subject allowlist in addition to the admins group
   - #483 server: record command nonces in one transaction (WAL)
-  - #485 protocol: measure and reduce large-output streaming cost
   - #487 client: poll for approval faster at first instead of fixed five seconds
   - #493 server: cap session-request identity string lengths
-  - #498 ci: upload e2e logs as artifacts on failure
-  - #501 channel: deadline for executor keepalive pong
-  - #503 helper: refuse or clean stale helper socket file at startup
+  - #527 e2e: command timeout and mid-command cancellation scenarios
   - #427 security review: final re-review gate before production and after #58
 - Parents
-  - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
-  - #100 reverse-connect parent, covered by #147 #148 #149 #209
   - #14 execution and sudo parent, covered by #151 #152
-  - #23 roadmap points at this plan
