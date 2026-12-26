@@ -748,6 +748,7 @@ async fn main() {
                 .expect("parse MUSECUTOR_TRUSTED_PROXIES"),
         ),
         channel_handshakes: Arc::new(musecutor_server::http::ChannelHandshakeGate::default()),
+        ui_events: Arc::new(musecutor_server::ui_events::UiEvents::new()),
     });
     log_startup(&args.bind, subsystems, machine_count, user_count);
     serve(&args.bind, app).await;

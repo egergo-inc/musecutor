@@ -1816,6 +1816,7 @@ dependencies = [
  "subtle",
  "time",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tower",
  "tower-sessions",
  "ureq 3.6.0",

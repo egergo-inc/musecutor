@@ -94,7 +94,7 @@ pub struct Session {
 }
 
 /// Session-data key for the application session.
-const SESSION_KEY: &str = "ui_session";
+pub(crate) const SESSION_KEY: &str = "ui_session";
 
 /// tower-sessions layer for the approval UI: in-memory store,
 /// `musecutor_session` cookie scoped to `/ui`, `Secure`, `HttpOnly`,
