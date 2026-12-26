@@ -13,8 +13,8 @@
 //! secret: issuer keys are public and only paths are configured.
 
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -130,6 +130,43 @@ fn handle_request(
     }
 }
 
+/// Bind the helper socket without hijacking an existing path.
+///
+/// A missing path binds directly. An existing socket is probed
+/// with a connect: a successful connect proves a live helper
+/// owns it and startup refuses, while `ConnectionRefused`
+/// proves the socket is stale (its listener is gone), so it is
+/// unlinked and rebound. Any other existing file -- regular
+/// file, directory, symlink, or a socket whose liveness cannot
+/// be proven -- is refused and left untouched, never unlinked.
+fn bind_helper_socket(socket_path: &std::path::Path) -> std::io::Result<UnixListener> {
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            match UnixStream::connect(socket_path) {
+                Ok(_live) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "helper socket is already served by a live helper; refusing to replace it",
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(socket_path)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "helper socket path exists and is not a socket; refusing to remove it",
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    UnixListener::bind(socket_path)
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let sudo_allowed_users: HashSet<String> = args
@@ -166,10 +203,12 @@ fn main() -> ExitCode {
     };
     let audit_log = args.audit_log;
     let socket_path = args.helper_socket;
-    let _ = std::fs::remove_file(&socket_path);
-    let Ok(listener) = UnixListener::bind(&socket_path) else {
-        eprintln!("cannot bind helper socket");
-        return ExitCode::FAILURE;
+    let listener = match bind_helper_socket(&socket_path) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("cannot bind helper socket: {err}");
+            return ExitCode::FAILURE;
+        }
     };
     // A root-owned socket at the default mode is not
     // connectable by the unprivileged executor (connect
@@ -219,5 +258,79 @@ fn main() -> ExitCode {
             eprintln!("helper poll loop failed");
             return ExitCode::FAILURE;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_helper_socket;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_socket_path(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "musecutor-helper-socket-{}-{unique}-{name}.sock",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn binds_when_socket_path_is_missing() {
+        let path = temp_socket_path("missing");
+        let listener = bind_helper_socket(&path).expect("missing path binds");
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rebinds_stale_socket_left_by_dead_listener() {
+        let path = temp_socket_path("stale");
+        let first = UnixListener::bind(&path).expect("first bind");
+        drop(first);
+        assert!(path.exists(), "stale socket file remains after drop");
+        let listener = bind_helper_socket(&path).expect("stale socket is rebound");
+        UnixStream::connect(&path).expect("rebound socket accepts connects");
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refuses_live_socket_without_replacing_it() {
+        let path = temp_socket_path("live");
+        let live = UnixListener::bind(&path).expect("live bind");
+        let err = bind_helper_socket(&path).expect_err("live socket must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        UnixStream::connect(&path).expect("live socket still served after refusal");
+        drop(live);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refuses_regular_file_without_removing_it() {
+        let path = temp_socket_path("regular");
+        std::fs::write(&path, b"not a socket").expect("write regular file");
+        let err = bind_helper_socket(&path).expect_err("regular file must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&path).expect("regular file survives"),
+            b"not a socket"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refuses_symlink_without_following_it() {
+        let target = temp_socket_path("symlink-target");
+        let path = temp_socket_path("symlink");
+        std::fs::write(&target, b"target").expect("write target");
+        std::os::unix::fs::symlink(&target, &path).expect("create symlink");
+        let err = bind_helper_socket(&path).expect_err("symlink must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).expect("target survives"), b"target");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&target);
     }
 }
