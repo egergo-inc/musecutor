@@ -11,7 +11,6 @@
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
 - Remaining, in order
-  - #405 decide whether coordinator/UI audit should also carry output content
   - #406 decide whether the 64 KiB per-stream audit cap should change
   - #407 verify an executor channel connection through TLS-intercepting egress where the intercept is transparent to TCP
   - #408 verify provider second-factor enrollment and record the enrolled factor and enforcement

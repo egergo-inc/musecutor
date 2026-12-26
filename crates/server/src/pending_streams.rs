@@ -40,6 +40,10 @@ pub const STREAM_RELAY_QUEUE_CAPACITY: usize = 8;
 /// is refused instead of growing coordinator memory.
 pub const MAX_PENDING_STREAMS: usize = 64;
 
+/// Recorded output cap per stream for coordinator audit
+/// (#405), matching the executor-local audit cap.
+pub const AUDIT_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
 /// Why relay registration was refused (#396).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegisterError {
@@ -109,12 +113,17 @@ pub enum RelayOutcome {
 }
 
 /// Outcome of offering the final frame to the relay.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FinalOutcome {
     /// Final event queued and the entry removed.
     Queued {
         /// Whether received bytes match the final totals.
         complete: bool,
+        /// Recorded stdout prefix from accepted chunks,
+        /// capped at [`AUDIT_OUTPUT_CAP_BYTES`].
+        recorded_stdout: Vec<u8>,
+        /// Recorded stderr prefix, as stdout.
+        recorded_stderr: Vec<u8>,
     },
     /// No relay is registered for this command.
     UnknownCommand,
@@ -137,6 +146,8 @@ pub struct RelaySession {
 struct PendingStream {
     receiver: StreamReceiver,
     sender: mpsc::Sender<StreamEvent>,
+    recorded_stdout: Vec<u8>,
+    recorded_stderr: Vec<u8>,
 }
 
 /// One registry entry: the relay queue plus the session it
@@ -213,6 +224,8 @@ impl PendingStreams {
             pending: Arc::new(tokio::sync::Mutex::new(PendingStream {
                 receiver: StreamReceiver::default(),
                 sender,
+                recorded_stdout: Vec::new(),
+                recorded_stderr: Vec::new(),
             })),
         };
         let mut entries = self.entries.lock().expect("pending streams poisoned");
@@ -317,6 +330,17 @@ impl PendingStreams {
                 };
                 let outcome = pending.receiver.accept(&chunk);
                 debug_assert_eq!(outcome, ChunkOutcome::Accepted);
+                // Record the capped prefix for coordinator
+                // audit (#405) from accepted chunks only, so
+                // duplicates and gaps never double-record.
+                if let Ok(bytes) = chunk.data_bytes() {
+                    let recorded = match chunk.stream {
+                        OutputStream::Stdout => &mut pending.recorded_stdout,
+                        OutputStream::Stderr => &mut pending.recorded_stderr,
+                    };
+                    let room = AUDIT_OUTPUT_CAP_BYTES.saturating_sub(recorded.len());
+                    recorded.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                }
                 let ack = pending.receiver.ack(chunk.stream);
                 permit.send(StreamEvent::Chunk(chunk));
                 RelayOutcome::Queued { ack }
@@ -336,7 +360,7 @@ impl PendingStreams {
         let Some(entry) = self.entry(command_id) else {
             return FinalOutcome::UnknownCommand;
         };
-        let pending = entry.lock().await;
+        let mut pending = entry.lock().await;
         let complete = pending.receiver.next_offset(OutputStream::Stdout)
             == stream_final.stdout_bytes
             && pending.receiver.next_offset(OutputStream::Stderr) == stream_final.stderr_bytes;
@@ -350,9 +374,15 @@ impl PendingStreams {
             audit: Box::new(audit),
             complete,
         });
+        let recorded_stdout = std::mem::take(&mut pending.recorded_stdout);
+        let recorded_stderr = std::mem::take(&mut pending.recorded_stderr);
         drop(pending);
         self.remove_if_same(command_id, &entry);
-        FinalOutcome::Queued { complete }
+        FinalOutcome::Queued {
+            complete,
+            recorded_stdout,
+            recorded_stderr,
+        }
     }
 }
 
@@ -444,7 +474,11 @@ mod tests {
             .await;
         assert_eq!(
             pending.offer_final("c1", final_frame(5, 0), audit()).await,
-            FinalOutcome::Queued { complete: true }
+            FinalOutcome::Queued {
+                complete: true,
+                recorded_stdout: b"hello".to_vec(),
+                recorded_stderr: Vec::new(),
+            }
         );
         assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
         let Some(StreamEvent::Final { complete, .. }) = events.recv().await else {
@@ -466,7 +500,11 @@ mod tests {
             .await;
         assert_eq!(
             pending.offer_final("c2", final_frame(9, 0), audit()).await,
-            FinalOutcome::Queued { complete: false }
+            FinalOutcome::Queued {
+                complete: false,
+                recorded_stdout: b"hi".to_vec(),
+                recorded_stderr: Vec::new(),
+            }
         );
         events.recv().await;
         let Some(StreamEvent::Final { complete, .. }) = events.recv().await else {
