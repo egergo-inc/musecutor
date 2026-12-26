@@ -179,6 +179,10 @@
   - Reusing a nonce under the same `jti` is rejected even for a different validly signed proof
   - The same nonce under a different `jti` is not a replay
   - Executor rejects a validly signed proof whose `jti` differs from the token `jti`
+  - `verify_pop` requires the expected `jti`, method, and path from every verifier (#541): coordinator command and upload-batch routes pin the route they serve, create pins `POST /v1/session-requests`, poll pins `POST /v1/session-requests/{request_id}/poll`, and the executor and root helper pin the token `jti` with `POST /v1/commands`, so a proof minted for one operation is refused for another even when the body parses alike
+  - Create and poll proofs with `elevate` set are rejected; elevation exists only on command proofs inside an approved sudo session (#541)
+  - Poll proof purpose must equal the stored session-request purpose, exactly as the create proof purpose must equal the request body purpose (#541)
+  - Negative tests cover session-create and upload-batch proofs presented as command dispatch at the executor, elevate-flagged create and poll proofs, and a wrong-purpose poll proof, none of them burning the nonce (#541)
   - Executor rejects presented session keys whose thumbprint differs from token `cnf`, including either half swapped
   - Refused proofs (wrong `jti`, elevate without sudo, wrong body, empty purpose, stale, future, wrong key) do not record the nonce
   - Proof signing input is domain `musecutor/pop/v1` plus zero byte plus payload JSON
@@ -186,7 +190,7 @@
   - Nonce is at least 16 bytes and at most 32 bytes (`MAX_NONCE_LEN`); signing refuses an oversized nonce and verification refuses a proof carrying one before signature or store work, and the client sends 16 bytes (#551)
   - Proof freshness window is 60 seconds maximum age at every verifier (coordinator, executor, root helper), `MAX_PROOF_AGE_SECS` in the protocol crate
   - Proof future clock-skew allowance is 60 seconds
-  - Nonce is recorded only after purpose, freshness, body, and both signatures pass
+  - Nonce is recorded only after purpose, expected context, freshness, body, and both signatures pass
   - Forged proofs cannot burn a nonce
 - File-transfer start authentication (#58, #549)
   - Implemented behaviour: signed manifest types, signing, and verification in `musecutor_protocol::transfer`

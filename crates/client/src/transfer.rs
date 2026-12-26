@@ -1730,6 +1730,11 @@ mod tests {
         musecutor_protocol::pop::verify_pop(
             &session.signing_key.verifying_key(),
             &request.proof,
+            &musecutor_protocol::pop::ExpectedProof {
+                jti: "jti-1",
+                method: "POST",
+                path: TRANSFER_START_PATH,
+            },
             &request.body.canonical_bytes().unwrap(),
             1_800_000_000,
             60,
@@ -2018,7 +2023,9 @@ mod tests {
 
     #[test]
     fn drive_upload_streams_batches_with_verified_proofs() {
-        use musecutor_protocol::pop::{MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop};
+        use musecutor_protocol::pop::{
+            ExpectedProof, MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop,
+        };
 
         // Past one batch window, so batching, per-batch
         // proofs, and reassembly are all exercised.
@@ -2051,6 +2058,11 @@ mod tests {
                 verify_pop(
                     &session.signing_key.verifying_key(),
                     &proof,
+                    &ExpectedProof {
+                        jti: "test-jti",
+                        method: "POST",
+                        path: &format!("/v1/transfers/{id}/chunks"),
+                    },
                     &serde_json::to_vec(&envelope["batch"]).unwrap(),
                     TRANSPORT_NOW,
                     MAX_PROOF_AGE_SECS,

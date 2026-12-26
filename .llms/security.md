@@ -202,6 +202,7 @@
   - Negative tests cover missing, empty, whitespace-only, multi-line, and over-long purpose at verification
   - Negative tests cover both freshness-window edges and one second beyond each
   - Negative tests cover body-hash rebinding and tampering with method, path, `jti`, and `elevate`
+  - Cross-context proof replay is refused by the signed binding, not by body shape (#541): every verifier passes its expected `jti`, method, and path into proof verification, so session-create and upload-batch proofs presented as command dispatch at the executor or helper are rejected, as are elevate-flagged create/poll proofs and a poll proof whose purpose differs from the stored request purpose
   - Negative tests cover wrong `jti`, wrong session key, and either hybrid key half swapped
   - Negative tests cover elevate without sudo scope at a plain executor instance and at the helper
   - Negative tests cover nonce replay under the same `jti` and nonce reuse under a different `jti`

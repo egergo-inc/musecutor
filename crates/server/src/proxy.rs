@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
-use musecutor_protocol::pop::{NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop};
+use musecutor_protocol::pop::{
+    ExpectedProof, NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop,
+};
 use musecutor_protocol::transfer::{
     DownloadRequest, SignedTransferManifest, TRANSFER_START_PATH, TransferManifestError,
     validate_download_start, verify_transfer_manifest,
@@ -94,12 +96,6 @@ pub fn verify_command_timed(
             Ok(verified) => verified,
             Err(err) => return (Err(err), timing),
         };
-    if request.proof.payload.jti != claims.jti
-        || request.proof.payload.method != request.method
-        || request.proof.payload.path != request.path
-    {
-        return (Err(ServerError::Unauthorized), timing);
-    }
     let mut nonce_store = TimedNonceStore {
         inner: crate::StoreNonceStore { store },
         elapsed: Duration::ZERO,
@@ -108,6 +104,11 @@ pub fn verify_command_timed(
     let verified = verify_pop(
         &session_key,
         request.proof,
+        &ExpectedProof {
+            jti: &claims.jti,
+            method: request.method,
+            path: request.path,
+        },
         request.body,
         now,
         POP_MAX_AGE_SECS,
@@ -294,6 +295,11 @@ pub fn verify_download(
     verify_pop(
         &session_key,
         &request.proof,
+        &ExpectedProof {
+            jti: &claims.jti,
+            method: "POST",
+            path: TRANSFER_START_PATH,
+        },
         &canonical,
         now,
         POP_MAX_AGE_SECS,
@@ -338,12 +344,7 @@ pub fn verify_transfer_batch(
     if record.status != "active" || now >= record.expires_at {
         return Err(ServerError::Unauthorized);
     }
-    if proof.payload.jti != jti
-        || proof.payload.method != "POST"
-        || proof.payload.path != path
-        || proof.payload.purpose != purpose
-        || proof.payload.elevate
-    {
+    if proof.payload.purpose != purpose || proof.payload.elevate {
         return Err(ServerError::Unauthorized);
     }
     let Some(session_key) =
@@ -358,6 +359,11 @@ pub fn verify_transfer_batch(
     verify_pop(
         &session_key,
         proof,
+        &ExpectedProof {
+            jti,
+            method: "POST",
+            path,
+        },
         batch_bytes,
         now,
         POP_MAX_AGE_SECS,
