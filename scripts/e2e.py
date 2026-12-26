@@ -717,10 +717,15 @@ def main():
             stub.wait_message("session minted")
             print("ok: Discord mint ping")
 
-            def run_command(purpose, argv, session=None, elevate=False):
+            def run_command(
+                purpose, argv, session=None, elevate=False,
+                timeout_secs=None,
+            ):
                 command = ["run-command"]
                 if elevate:
                     command.append("--elevate")
+                if timeout_secs is not None:
+                    command += ["--timeout-secs", str(timeout_secs)]
                 command += [session or session_file, purpose, "--", *argv]
                 return run(
                     client_bin, command, env=client_env, timeout=60
@@ -878,6 +883,69 @@ def main():
             )
             print("ok: file upload and download byte-exact")
 
+            # --- command timeout kills the process group ---
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            pid_file = os.path.join(work, "timeout-child.pid")
+            started = time.time()
+            result = run_command(
+                "E2E command timeout check.",
+                [
+                    "sh", "-c",
+                    f"sleep 30 & echo $! > {pid_file}; wait",
+                ],
+                timeout_secs=2,
+            )
+            elapsed = time.time() - started
+            check(
+                elapsed < 20,
+                f"timeout returns promptly ({elapsed:.1f}s)",
+            )
+            payload = json.loads(result.stdout)
+            check(
+                payload["response"]["timed_out"] is True,
+                "timed-out final reported "
+                f"({result.stdout.strip()[:200]})",
+            )
+            with open(pid_file) as handle:
+                child_pid = int(handle.read().strip())
+            deadline = time.time() + 5
+            while True:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                check(
+                    time.time() < deadline,
+                    "timeout kills the whole process group "
+                    f"(child {child_pid} still alive)",
+                )
+                time.sleep(0.1)
+            print("ok: command timeout kills process group")
+
+            # --- revoke mid-command cancels it ---
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            long_client = subprocess.Popen(
+                [
+                    client_bin, "run-command", session_file,
+                    "E2E revoke mid-command check.", "--",
+                    "sleep", "30",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=client_env,
+            )
+            deadline = time.time() + 30
+            while True:
+                with open(audit_log) as handle:
+                    if "E2E revoke mid-command check." in handle.read():
+                        break
+                check(
+                    time.time() < deadline,
+                    "long command reached executor audit log",
+                )
+                time.sleep(0.1)
+
             # --- revoke, next command refused ---
             status, _, page = browser.request("GET", f"{base}/ui/sessions")
             check(status == 200 and "active" in page, "sessions page loads")
@@ -891,6 +959,40 @@ def main():
                 form={"csrf_token": html.unescape(match.group(1))},
             )
             check(status in (200, 302, 303), f"revoke succeeds ({status})")
+            started = time.time()
+            stdout, stderr = long_client.communicate(timeout=60)
+            check(
+                time.time() - started < 20,
+                "revoke ends the long command promptly",
+            )
+            check(
+                long_client.returncode != 0
+                and "session_revoked" in stderr,
+                "revoke mid-command yields session_revoked "
+                f"({stdout.strip()[:200]} {stderr.strip()[:200]})",
+            )
+            deadline = time.time() + 10
+            while True:
+                with open(audit_log) as handle:
+                    completions = [
+                        json.loads(line) for line in handle
+                        if line.strip()
+                    ]
+                cancelled = [
+                    entry for entry in completions
+                    if entry.get("event") == "completion"
+                    and entry.get("purpose")
+                    == "E2E revoke mid-command check."
+                    and entry.get("cancelled") is True
+                ]
+                if cancelled:
+                    break
+                check(
+                    time.time() < deadline,
+                    "executor audit records cancelled completion",
+                )
+                time.sleep(0.1)
+            print("ok: revoke mid-command cancels")
             time.sleep(1.1)
             result = run_command("E2E after revoke.", ["echo", "nope"])
             check(

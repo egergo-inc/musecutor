@@ -25,7 +25,6 @@
   - #433 decision: approver subject allowlist in addition to the admins group
   - #487 client: poll for approval faster at first instead of fixed five seconds
   - #493 server: cap session-request identity string lengths
-  - #527 e2e: command timeout and mid-command cancellation scenarios
   - #427 security review: final re-review gate before production and after #58
 - Parents
   - #14 execution and sudo parent, covered by #151 #152

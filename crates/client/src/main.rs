@@ -115,6 +115,16 @@ enum Command {
         /// response; exit with the command's exit code.
         #[arg(long)]
         plain: bool,
+        /// Command timeout in seconds, at most the executor
+        /// hard cap; the executor also clamps it to the
+        /// session's remaining lifetime.
+        #[arg(
+            long = "timeout-secs",
+            value_name = "SECS",
+            default_value_t = 120,
+            value_parser = clap::value_parser!(u64).range(1..=3600)
+        )]
+        timeout_secs: u64,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -137,6 +147,15 @@ enum Command {
         /// inside the signed proof.
         #[arg(long)]
         elevate: bool,
+        /// Command timeout in seconds, exactly as
+        /// `run-command --timeout-secs`.
+        #[arg(
+            long = "timeout-secs",
+            value_name = "SECS",
+            default_value_t = 120,
+            value_parser = clap::value_parser!(u64).range(1..=3600)
+        )]
+        timeout_secs: u64,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -346,12 +365,12 @@ fn load_session(
     Ok((session, token, metadata))
 }
 
-fn command_json(argv: &[String]) -> serde_json::Value {
+fn command_json(argv: &[String], timeout_secs: u64) -> serde_json::Value {
     serde_json::json!({
         "argv": argv,
         "cwd": null,
         "env": [],
-        "timeout_secs": 120,
+        "timeout_secs": timeout_secs,
     })
 }
 
@@ -362,6 +381,7 @@ fn run_command(
     argv: &[String],
     elevate: bool,
     plain: bool,
+    timeout_secs: u64,
 ) -> ExitCode {
     let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
@@ -377,7 +397,7 @@ fn run_command(
         bearer_token: String::new(),
     };
     let purpose = purpose.join(" ");
-    let command = command_json(argv);
+    let command = command_json(argv, timeout_secs);
     if plain {
         use std::io::Write as _;
         let stdout = std::io::stdout();
@@ -425,6 +445,7 @@ fn print_curl_command(
     purpose: &[String],
     argv: &[String],
     elevate: bool,
+    timeout_secs: u64,
 ) -> ExitCode {
     let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
@@ -435,7 +456,7 @@ fn print_curl_command(
         Err(code) => return code,
     };
     let purpose = purpose.join(" ");
-    let command = command_json(argv);
+    let command = command_json(argv, timeout_secs);
     match curl_command(
         &base_url,
         &session,
@@ -636,6 +657,7 @@ fn main() -> ExitCode {
         Command::Run {
             elevate,
             plain,
+            timeout_secs,
             session_file,
             purpose,
             argv,
@@ -646,13 +668,22 @@ fn main() -> ExitCode {
             &argv,
             elevate,
             plain,
+            timeout_secs,
         ),
         Command::PrintCurl {
             elevate,
+            timeout_secs,
             session_file,
             purpose,
             argv,
-        } => print_curl_command(args.base_url, &session_file, &purpose, &argv, elevate),
+        } => print_curl_command(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &argv,
+            elevate,
+            timeout_secs,
+        ),
         Command::Upload {
             overwrite,
             mode,
@@ -937,6 +968,8 @@ mod tests {
             "run-command",
             "--elevate",
             "--plain",
+            "--timeout-secs",
+            "2",
             "session.json",
             "check",
             "disk",
@@ -949,6 +982,7 @@ mod tests {
         let Command::Run {
             elevate,
             plain,
+            timeout_secs,
             session_file,
             purpose,
             argv,
@@ -958,9 +992,30 @@ mod tests {
         };
         assert!(elevate);
         assert!(plain);
+        assert_eq!(timeout_secs, 2);
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["check", "disk"]);
         assert_eq!(argv, ["df", "-h", "/"]);
+    }
+
+    #[test]
+    fn timeout_secs_is_bounded_by_executor_cap() {
+        for bad in ["0", "3601"] {
+            assert!(
+                parse_args_from([
+                    "musecutor-client",
+                    "run-command",
+                    "--timeout-secs",
+                    bad,
+                    "session.json",
+                    "purpose",
+                    "--",
+                    "true",
+                ])
+                .is_err(),
+                "timeout {bad} refused"
+            );
+        }
     }
 
     #[test]
@@ -1027,6 +1082,7 @@ mod tests {
         assert_eq!(args.base_url.as_deref(), Some("https://example.invalid"));
         let Command::PrintCurl {
             elevate,
+            timeout_secs,
             session_file,
             purpose,
             argv,
@@ -1035,6 +1091,7 @@ mod tests {
             panic!("expected curl-command");
         };
         assert!(!elevate);
+        assert_eq!(timeout_secs, 120);
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["count", "to", "five"]);
         assert_eq!(argv[0], "sh");
