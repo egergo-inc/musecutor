@@ -329,14 +329,17 @@ fn stream_event_line(event: &crate::pending_streams::StreamEvent) -> axum::body:
 /// mode: rejections arrive as a stderr marker chunk and a
 /// final with no exit code, like any other command end. One
 /// 130-second deadline covers the wait; expiry ends the body
-/// with an explicit error line and cancels the relay
-/// registration so further chunks answer cancel. A client
-/// disconnect drops the line receiver, the relay task ends,
-/// and dropping the stream-event receiver makes the next
-/// offered chunk answer cancel to the executor.
+/// with an explicit error line. A client disconnect is
+/// noticed through the line channel closing, even while the
+/// command is silent. Disconnect and deadline both dispatch
+/// an explicit `Cancel` frame to the executor (#546) and
+/// cancel the relay registration, instead of waiting for a
+/// next chunk that may never come; revocation dispatches its
+/// own cancel and ends the body through the closed relay.
 fn command_relay_response(
     state: &AppState,
     command_id: String,
+    session: crate::pending_streams::RelaySession,
     stream_events: tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
     timing: crate::proxy::CommandTiming,
     dispatch_started: Instant,
@@ -344,6 +347,7 @@ fn command_relay_response(
 ) -> Response {
     let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
     let pending_streams = Arc::clone(&state.pending_streams);
+    let channel_registry = Arc::clone(&state.channel_registry);
     tokio::spawn(async move {
         let mut stream_events = Some(stream_events);
         let deadline = tokio::time::sleep(Duration::from_secs(130));
@@ -384,6 +388,9 @@ fn command_relay_response(
                         break "session_revoked";
                     }
                 },
+                () = line_tx.closed() => {
+                    break "client_disconnected";
+                }
                 () = &mut deadline => {
                     let mut line = serde_json::to_vec(&serde_json::json!({
                         "type": "error",
@@ -399,6 +406,21 @@ fn command_relay_response(
         };
         if outcome != "completed" {
             pending_streams.cancel(&command_id);
+            // Revocation already dispatched its cancel; every
+            // other early end (disconnect, deadline) must tell
+            // the executor explicitly, or a silent command
+            // runs on to its timeout (#546).
+            if outcome != "session_revoked"
+                && let Ok(registry) = channel_registry.lock()
+            {
+                let _ = registry.dispatch(
+                    &session.machine,
+                    &session.user,
+                    ChannelFrame::Cancel {
+                        command_id: command_id.clone(),
+                    },
+                );
+            }
         }
         log_command_timing(outcome, timing, dispatch_started.elapsed(), started);
     });
@@ -592,14 +614,15 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // executor's chunks and final frame complete this route,
     // and chunk acknowledgements flow from the channel
     // handler.
-    let stream_events = match state.pending_streams.register_for_session(
-        &command_id,
-        crate::pending_streams::RelaySession {
-            jti: claims.jti.clone(),
-            machine: claims.scope.machine.clone(),
-            user: claims.scope.user.clone(),
-        },
-    ) {
+    let relay_session = crate::pending_streams::RelaySession {
+        jti: claims.jti.clone(),
+        machine: claims.scope.machine.clone(),
+        user: claims.scope.user.clone(),
+    };
+    let stream_events = match state
+        .pending_streams
+        .register_for_session(&command_id, relay_session.clone())
+    {
         Ok(events) => events,
         // No relay, no dispatch (#396): a full registry is a
         // rate refusal, a duplicate ID a conflict. Dispatching
@@ -635,6 +658,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         return command_relay_response(
             &state,
             command_id,
+            relay_session,
             stream_events,
             timing,
             Instant::now(),
@@ -2683,6 +2707,7 @@ pub(crate) mod tests {
         let response = command_relay_response(
             &state,
             "c1".to_owned(),
+            session("jti-1"),
             command_events,
             crate::proxy::CommandTiming::default(),
             Instant::now(),
@@ -2720,6 +2745,65 @@ pub(crate) mod tests {
         assert_eq!(line["type"], "error");
         assert_eq!(line["error"], "session_revoked");
         assert_eq!(line["command_id"], "c1");
+    }
+
+    #[tokio::test]
+    async fn command_disconnect_dispatches_cancel_for_silent_command() {
+        // #546: no chunk ever arrives; dropping the response
+        // (client disconnect) must still dispatch Cancel to
+        // the executor promptly and unregister the relay.
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.channel_registry.lock().unwrap().register(
+            "host-a",
+            "carol",
+            false,
+            0,
+            sender,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let events = state
+            .pending_streams
+            .register_for_session(
+                "c1",
+                crate::pending_streams::RelaySession {
+                    jti: "jti-1".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+            )
+            .unwrap();
+        let response = command_relay_response(
+            &state,
+            "c1".to_owned(),
+            crate::pending_streams::RelaySession {
+                jti: "jti-1".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "carol".to_owned(),
+            },
+            events,
+            crate::proxy::CommandTiming::default(),
+            Instant::now(),
+            Instant::now(),
+        );
+        drop(response);
+        // The relay task runs on the runtime; poll briefly
+        // for the dispatched cancel instead of sleeping.
+        let mut cancel = None;
+        for _ in 0..200 {
+            match receiver.try_recv() {
+                Ok(frame) => {
+                    cancel = Some(frame);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        assert!(matches!(
+            cancel,
+            Some(ChannelFrame::Cancel { command_id }) if command_id == "c1"
+        ));
+        assert!(!state.pending_streams.cancel("c1"), "relay unregistered");
     }
 
     #[tokio::test]

@@ -182,10 +182,11 @@ fn rejection_outcome(
 /// streamed rejection: the marker chunk appends to stderr
 /// after any chunks already forwarded, and the final frame
 /// reports no exit code. The command never runs
-/// unprivileged. A cancel signal is honoured when the next
-/// chunk arrives: the consumer then refuses it, dropping
-/// the helper connection, which is the helper's cancellation
-/// signal, and the rejection final reports cancelled.
+/// unprivileged. A cancel signal shuts the helper socket
+/// down immediately (#546), even while the elevated command
+/// is silent: the helper sees the connection close, kills
+/// the process group, and the rejection final reports
+/// cancelled. A chunk arriving after cancel is also refused.
 fn forward_elevated_streaming_or_reject(
     policy: &crate::Policy,
     helper_socket: Option<&std::path::Path>,
@@ -213,26 +214,31 @@ fn forward_elevated_streaming_or_reject(
         return outcome;
     };
     let mut forwarded = ForwardedOutput::default();
-    let result = crate::helper_client::forward_elevated_streaming(socket, request, &mut |chunk| {
-        if *cancel.borrow() {
-            return false;
-        }
-        // Blocking send is the backpressure: this runs on a
-        // blocking task, and a full stream queue parks it
-        // (and with it the helper read) until the channel
-        // loop drains, never dropping a chunk. Only chunks
-        // the queue accepted count as forwarded.
-        let accepted = stream_tx
-            .blocking_send(ChannelFrame::Stream {
-                command_id: command_id.to_owned(),
-                chunk: chunk.clone(),
-            })
-            .is_ok();
-        if accepted {
-            forwarded.record(&chunk);
-        }
-        accepted
-    });
+    let result = crate::helper_client::forward_elevated_streaming(
+        socket,
+        request,
+        cancel.clone(),
+        &mut |chunk| {
+            if *cancel.borrow() {
+                return false;
+            }
+            // Blocking send is the backpressure: this runs on a
+            // blocking task, and a full stream queue parks it
+            // (and with it the helper read) until the channel
+            // loop drains, never dropping a chunk. Only chunks
+            // the queue accepted count as forwarded.
+            let accepted = stream_tx
+                .blocking_send(ChannelFrame::Stream {
+                    command_id: command_id.to_owned(),
+                    chunk: chunk.clone(),
+                })
+                .is_ok();
+            if accepted {
+                forwarded.record(&chunk);
+            }
+            accepted
+        },
+    );
     match result {
         Ok((stream_final, audit)) => Outcome {
             stream_final,
@@ -519,8 +525,75 @@ enum Inbound {
     WsPong,
 }
 
-/// Run the dial-out loop forever.
+/// Grace for cancelled commands to write their completion
+/// audit during shutdown before the executor exits anyway.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cancel every live command and wait, bounded, for their
+/// outcomes so completion audit records land before exit
+/// (#546). Unprivileged commands die through their cancel
+/// watch; elevated ones through the helper socket shutdown.
+async fn shutdown_commands(
+    cancels: &CancelRegistry,
+    outcome_rx: &mut tokio::sync::mpsc::Receiver<CommandOutcome>,
+) {
+    let live = {
+        let registry = cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for sender in registry.values() {
+            let _ = sender.send(true);
+        }
+        registry.len()
+    };
+    if live == 0 {
+        return;
+    }
+    eprintln!("shutdown: cancelling {live} live command(s)");
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    loop {
+        let remaining = cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        if remaining == 0 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        // Drain outcomes so finished tasks never park on the
+        // bounded queue instead of cleaning up.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), outcome_rx.recv()).await;
+    }
+}
+
+/// Run the dial-out loop until SIGTERM/SIGINT (#546): on
+/// shutdown every live command is cancelled and given a
+/// bounded grace to write its completion audit, instead of
+/// a supervisor restart orphaning running work.
 pub async fn run(config: DialOutConfig) {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    eprintln!("cannot listen for SIGTERM: {err}");
+                    return;
+                }
+            };
+        let mut interrupt =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    eprintln!("cannot listen for SIGINT: {err}");
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        let _ = shutdown_tx.send(true);
+    });
     let mut backoff = Backoff::default();
     let (changed_tx, mut changed_rx) = tokio::sync::mpsc::channel::<()>(1);
     tokio::spawn(crate::network_watch::watch(move || {
@@ -549,25 +622,31 @@ pub async fn run(config: DialOutConfig) {
     let (outcome_tx, mut outcome_rx) =
         tokio::sync::mpsc::channel::<CommandOutcome>(OUTCOME_QUEUE_CAPACITY);
     loop {
-        match connect_once(
-            &config,
-            &mut buffer,
-            &nonces,
-            &cancels,
-            &command_slots,
-            &stream_tx,
-            &mut stream_rx,
-            &outcome_tx,
-            &mut outcome_rx,
-            &mut transfers,
-        )
-        .await
-        {
-            Ok(()) => {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let connected = tokio::select! {
+            result = connect_once(
+                &config,
+                &mut buffer,
+                &nonces,
+                &cancels,
+                &command_slots,
+                &stream_tx,
+                &mut stream_rx,
+                &outcome_tx,
+                &mut outcome_rx,
+                &mut transfers,
+            ) => Some(result),
+            _ = shutdown_rx.changed() => None,
+        };
+        match connected {
+            None => break,
+            Some(Ok(())) => {
                 eprintln!("channel disconnected");
                 backoff.reset();
             }
-            Err(err) => eprintln!("channel connection failed: {err}"),
+            Some(Err(err)) => eprintln!("channel connection failed: {err}"),
         }
         // Wait out backoff, unless the network changes first.
         tokio::select! {
@@ -575,8 +654,11 @@ pub async fn run(config: DialOutConfig) {
             _ = changed_rx.recv() => {
                 backoff.reset();
             }
+            _ = shutdown_rx.changed() => break,
         }
     }
+    eprintln!("shutdown requested; executor exiting");
+    shutdown_commands(&cancels, &mut outcome_rx).await;
 }
 
 /// TLS connector for the channel dial-out: webpki (Mozilla)
@@ -1463,7 +1545,7 @@ mod tests {
         POLICY_STDERR, PONG_DEADLINE, PongTracker, UNAUTHORIZED_STDERR, apply_outcome,
         connect_and_handshake, drain_outbound, forward_elevated_streaming_or_reject,
         handle_streaming_or_reject, needs_helper, rejection_outcome, root_cert_store,
-        spawn_command,
+        shutdown_commands, spawn_command,
     };
 
     #[tokio::test]
@@ -2096,6 +2178,98 @@ mod tests {
         // cancellation marker is queued.
         assert_eq!(
             marker_chunk(&mut stream_rx, "c9", 0),
+            b"[musecutor: elevated command cancelled; output consumer went away]"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_live_commands_and_waits_for_cleanup() {
+        // #546: shutdown signals every registered cancel and
+        // returns once the command task has cleaned up (its
+        // registry entry removed), not after the full grace.
+        let cancels: super::CancelRegistry = std::sync::Arc::new(std::sync::Mutex::default());
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        cancels.lock().unwrap().insert("c1".to_owned(), cancel_tx);
+        let task_cancels = std::sync::Arc::clone(&cancels);
+        let command = tokio::spawn(async move {
+            // Silent command: only the cancel watch ends it.
+            let _ = cancel_rx.changed().await;
+            assert!(*cancel_rx.borrow());
+            task_cancels.lock().unwrap().remove("c1");
+        });
+        let (_outcome_tx, mut outcome_rx) = tokio::sync::mpsc::channel(4);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shutdown_commands(&cancels, &mut outcome_rx),
+        )
+        .await
+        .expect("shutdown returns after cleanup, not the grace");
+        command.await.unwrap();
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn elevated_cancel_stops_silent_command() {
+        // #546: the helper never sends a chunk (silent sudo
+        // sleep). Cancel must shut the helper socket down so
+        // the consumer completes promptly with the cancelled
+        // rejection and the helper sees the connection close,
+        // instead of waiting for a chunk that never comes.
+        use std::io::{BufRead, BufReader, Read};
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-helper-silent-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            // Stay silent until the executor closes: EOF is
+            // the cancellation signal the real helper acts on.
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+        });
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let policy = test_policy();
+        let request = elevated_request();
+        let consumer_path = path.clone();
+        let consumer = std::thread::spawn(move || {
+            forward_elevated_streaming_or_reject(
+                &policy,
+                Some(&consumer_path),
+                &request,
+                42,
+                "c10",
+                &stream_tx,
+                &cancel_rx,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel_tx.send(true).unwrap();
+        // Bounded wait: a regression hangs here, so poll with
+        // a deadline and fail instead of blocking the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !consumer.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "silent elevated command not cancelled promptly"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let outcome = consumer.join().unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert!(outcome.stream_final.cancelled);
+        assert_eq!(
+            marker_chunk(&mut stream_rx, "c10", 0),
             b"[musecutor: elevated command cancelled; output consumer went away]"
         );
     }

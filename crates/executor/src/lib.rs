@@ -13,6 +13,7 @@ pub mod helper_loop;
 pub mod helper_stream;
 pub mod network_watch;
 pub mod result_buffer;
+pub mod shutdown;
 pub mod stream_exec;
 pub mod transfer_dispatch;
 pub mod transfer_policy;

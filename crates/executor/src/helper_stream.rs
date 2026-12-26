@@ -22,6 +22,9 @@
 //! open consumer can hold the sequential helper; the chunk
 //! then shows as a gap against the final totals, and no
 //! final reply is sent on a connection reported gone.
+//! SIGTERM/SIGINT to the helper cancel the same way (#546):
+//! the process group is killed and the caller writes the
+//! completion audit before the helper exits.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -186,6 +189,19 @@ pub fn execute_streaming_sync(
     let mut peer_gone = false;
 
     loop {
+        // Supervisor shutdown (#546): kill the process group
+        // like a connection-close cancel, so the caller still
+        // writes the completion audit before the helper exits
+        // instead of orphaning a root command.
+        if crate::shutdown::shutdown_requested() {
+            peer_gone = true;
+            if status.is_none() {
+                cancelled = true;
+                kill_process_group(&mut child);
+                status = child.wait().ok();
+            }
+            break;
+        }
         if status.is_some() && stdout_pipe.is_none() && stderr_pipe.is_none() && pending.is_none() {
             break;
         }
