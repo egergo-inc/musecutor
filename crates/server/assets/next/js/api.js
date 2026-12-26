@@ -1,0 +1,453 @@
+// Snapshot/action client for /ui/next/api/ plus the invalidation
+// WebSocket. Snapshots are authoritative; socket events only say
+// "something changed, refetch". Field access tolerates snake_case and
+// camelCase so the client does not depend on serialization details.
+
+/**
+ * @typedef {Object} PendingRequest
+ * @property {string} id
+ * @property {number} createdAt  unix seconds
+ * @property {number} expiresAt  unix seconds
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} sudo
+ * @property {number} ttlSecs
+ * @property {string} purpose
+ * @property {string} fingerprint
+ * @property {string} requestorIp
+ * @property {string} peerIp
+ */
+
+/**
+ * @typedef {Object} SessionRow
+ * @property {string} jti
+ * @property {number} issuedAt
+ * @property {number} expiresAt
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} sudo
+ * @property {string} purpose
+ * @property {string} approver
+ * @property {string} status  active | expired | revoked
+ */
+
+/**
+ * @typedef {Object} AuditStream
+ * @property {number} bytes
+ * @property {string | null} sha384
+ * @property {string} text
+ * @property {boolean} truncated
+ */
+
+/**
+ * @typedef {Object} AuditRow
+ * @property {string} id
+ * @property {number} at
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} sudo
+ * @property {string} purpose
+ * @property {string} command
+ * @property {string} outcome
+ * @property {"ok" | "bad" | "warn"} kind
+ * @property {AuditStream | null} stdout
+ * @property {AuditStream | null} stderr
+ */
+
+/**
+ * @typedef {Object} ExecutorRow
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} elevation
+ * @property {number} protocol
+ * @property {string} pkg
+ * @property {number} connectedAt
+ * @property {number} lastSeenAt
+ */
+
+/**
+ * @typedef {Object} Snapshot
+ * @property {number} serverNow  unix seconds, for countdown skew
+ * @property {PendingRequest[]} pending
+ * @property {SessionRow[]} sessions
+ * @property {AuditRow[]} audit
+ * @property {ExecutorRow[]} executors
+ */
+
+export class ApiError extends Error {
+  /**
+   * @param {number} status
+   * @param {string} code
+   * @param {string} [redirect]
+   */
+  constructor(status, code, redirect) {
+    super(code);
+    this.status = status;
+    this.code = code;
+    this.redirect = redirect;
+  }
+}
+
+/** @returns {string} */
+function csrfToken() {
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  return meta ? meta.getAttribute("content") || "" : "";
+}
+
+/**
+ * @param {unknown} value
+ * @returns {Record<string, unknown>}
+ */
+function obj(value) {
+  return value && typeof value === "object"
+    ? /** @type {Record<string, unknown>} */ (value)
+    : {};
+}
+
+/**
+ * First present field among names.
+ * @param {Record<string, unknown>} row
+ * @param {...string} names
+ * @returns {unknown}
+ */
+function pick(row, ...names) {
+  for (const name of names) {
+    if (row[name] !== undefined && row[name] !== null) return row[name];
+  }
+  return undefined;
+}
+
+/** @param {unknown} v @returns {string} */
+const str = (v) => (v === undefined || v === null ? "" : String(v));
+/** @param {unknown} v @returns {number} */
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+/** @param {unknown} v @returns {boolean} */
+const bool = (v) => v === true || v === 1 || v === "true";
+
+/**
+ * Unix seconds from a seconds, milliseconds or RFC3339 value.
+ * @param {unknown} v
+ * @returns {number}
+ */
+function secs(v) {
+  if (typeof v === "string" && /[Tt]/.test(v)) {
+    const parsed = Date.parse(v);
+    return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+  }
+  const n = num(v);
+  return n > 1e12 ? Math.floor(n / 1000) : n;
+}
+
+/**
+ * Rows from a bare array or a wrapped {key: [...]} payload.
+ * @param {unknown} payload
+ * @param {...string} keys
+ * @returns {Record<string, unknown>[]}
+ */
+function rows(payload, ...keys) {
+  const list = Array.isArray(payload)
+    ? payload
+    : keys.map((key) => obj(payload)[key]).find(Array.isArray);
+  return (Array.isArray(list) ? list : []).map(obj);
+}
+
+/**
+ * @param {unknown} payload
+ * @returns {number} server unix seconds, 0 when absent
+ */
+function serverNow(payload) {
+  return secs(pick(obj(payload), "server_time", "serverTime", "now"));
+}
+
+/** @param {Record<string, unknown>} r @returns {PendingRequest} */
+function pendingRow(r) {
+  return {
+    id: str(pick(r, "id", "request_id", "requestId")),
+    createdAt: secs(pick(r, "created_at", "createdAt", "created")),
+    expiresAt: secs(pick(r, "expires_at", "expiresAt", "expires", "expiry")),
+    machine: str(r.machine),
+    user: str(r.user),
+    sudo: bool(r.sudo),
+    ttlSecs: num(pick(r, "ttl_secs", "ttlSecs", "ttl")),
+    purpose: str(r.purpose),
+    fingerprint: str(pick(r, "fingerprint", "key_fingerprint")),
+    requestorIp: str(pick(r, "requestor_ip", "requestorIp")),
+    peerIp: str(pick(r, "peer_ip", "peerIp")),
+  };
+}
+
+/** @param {Record<string, unknown>} r @returns {SessionRow} */
+function sessionRow(r) {
+  return {
+    jti: str(pick(r, "jti", "id")),
+    issuedAt: secs(pick(r, "issued_at", "issuedAt", "issued", "created_at")),
+    expiresAt: secs(pick(r, "expires_at", "expiresAt", "expires", "expiry")),
+    machine: str(r.machine),
+    user: str(r.user),
+    sudo: bool(r.sudo),
+    purpose: str(r.purpose),
+    approver: str(pick(r, "approver", "approver_subject", "approved_by")),
+    status: str(r.status) || "active",
+  };
+}
+
+/**
+ * @param {unknown} v
+ * @returns {AuditStream | null}
+ */
+function stream(v) {
+  if (!v || typeof v !== "object") return null;
+  const r = obj(v);
+  const sha = pick(r, "sha384", "sha_384", "sha", "hash");
+  return {
+    bytes: num(pick(r, "bytes", "byte_count", "len")),
+    sha384: sha ? str(sha) : null,
+    text: str(pick(r, "text", "output", "content", "recorded")),
+    truncated: bool(r.truncated),
+  };
+}
+
+/**
+ * Recorded output prefix: base64url bytes decoded lossy, so binary
+ * renders with replacement characters like the current UI.
+ * @param {unknown} v
+ * @returns {string}
+ */
+function recordedText(v) {
+  if (!v) return "";
+  const text = str(v);
+  try {
+    const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} completion
+ * @param {string} prefix  "stdout" | "stderr"
+ * @returns {AuditStream}
+ */
+function completionStream(completion, prefix) {
+  return {
+    bytes: num(completion[`${prefix}_bytes`]),
+    sha384: completion[`${prefix}_sha384_hex`]
+      ? str(completion[`${prefix}_sha384_hex`])
+      : null,
+    text: recordedText(completion[`${prefix}_base64url`]),
+    truncated: bool(completion[`${prefix}_truncated`]),
+  };
+}
+
+/** @param {Record<string, unknown>} r @returns {AuditRow} */
+function auditRow(r) {
+  const completion = obj(r.completion);
+  const hasCompletion = Boolean(r.completion);
+  const outcome = str(pick(r, "outcome", "result", "status"));
+  const rejection = pick(r, "rejection_reason", "rejectionReason");
+  const exitCode = hasCompletion
+    ? completion.exit_code
+    : pick(r, "exit_code", "exitCode");
+  const timedOut = bool(hasCompletion ? completion.timed_out : pick(r, "timed_out", "timedOut"));
+  const cancelled = bool(hasCompletion ? completion.cancelled : r.cancelled);
+  let label = outcome;
+  if (!label) {
+    if (rejection) label = `rejected: ${str(rejection)}`;
+    else if (!hasCompletion) label = "—";
+    else if (timedOut) label = "no exit code, timed out";
+    else if (cancelled) label = "no exit code, cancelled";
+    else if (exitCode !== undefined && exitCode !== null) label = `exit ${num(exitCode)}`;
+    else label = "no exit code";
+  }
+  const kind = rejection || (exitCode !== undefined && exitCode !== null && num(exitCode) !== 0)
+    ? "bad"
+    : timedOut || cancelled
+      ? "warn"
+      : label.startsWith("rejected") || /^exit [^0]/.test(label)
+        ? "bad"
+        : /timed out|cancelled|no exit code/.test(label)
+          ? "warn"
+          : "ok";
+  return {
+    id: str(pick(r, "id", "command_id", "commandId", "jti")) +
+      `@${secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp"))}`,
+    at: secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp")),
+    machine: str(r.machine),
+    user: str(r.user),
+    sudo: bool(pick(r, "sudo", "elevated", "elevate")),
+    purpose: str(r.purpose),
+    command: str(pick(r, "command", "argv_text", "argv")),
+    outcome: label,
+    kind,
+    stdout: hasCompletion ? completionStream(completion, "stdout") : stream(r.stdout),
+    stderr: hasCompletion ? completionStream(completion, "stderr") : stream(r.stderr),
+  };
+}
+
+/** @param {Record<string, unknown>} r @returns {ExecutorRow} */
+function executorRow(r) {
+  return {
+    machine: str(r.machine),
+    user: str(r.user),
+    elevation: bool(pick(r, "elevation", "elevation_available", "elevated")),
+    protocol: num(pick(r, "protocol", "protocol_version")),
+    pkg: str(pick(r, "package", "package_version", "pkg", "version")),
+    connectedAt: secs(pick(r, "connected_at", "connectedAt", "connected_since", "connected")),
+    lastSeenAt: secs(pick(r, "last_seen_at", "lastSeenAt", "last_seen", "lastSeen")),
+  };
+}
+
+/**
+ * @param {string} path
+ * @returns {Promise<unknown>}
+ */
+async function getJson(path) {
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    headers: { accept: "application/json" },
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const body = obj(payload);
+    throw new ApiError(
+      response.status,
+      str(pick(body, "error", "code")) || `http_${response.status}`,
+      body.redirect ? str(body.redirect) : undefined,
+    );
+  }
+  return payload;
+}
+
+/**
+ * Fetch every snapshot the screens need.
+ * @returns {Promise<Snapshot>}
+ */
+export async function fetchSnapshot() {
+  const [pending, sessions, audit, executors] = await Promise.all([
+    getJson("/ui/next/api/pending"),
+    getJson("/ui/next/api/sessions"),
+    getJson("/ui/next/api/audit"),
+    getJson("/ui/next/api/executors"),
+  ]);
+  return {
+    serverNow:
+      serverNow(pending) || serverNow(sessions) || serverNow(audit) || serverNow(executors),
+    pending: rows(pending, "pending", "requests", "items").map(pendingRow),
+    sessions: rows(sessions, "sessions", "items").map(sessionRow),
+    audit: rows(audit, "audit", "entries", "items").map(auditRow),
+    executors: rows(executors, "executors", "items").map(executorRow),
+  };
+}
+
+/**
+ * @param {string} path
+ * @param {Record<string, unknown>} body
+ * @returns {Promise<unknown>}
+ */
+async function postJson(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+      "x-csrf-token": csrfToken(),
+    },
+    body: JSON.stringify({ csrf: csrfToken(), ...body }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const parsed = obj(payload);
+    throw new ApiError(
+      response.status,
+      str(pick(parsed, "error", "code", "message")) || `http_${response.status}`,
+      parsed.redirect ? str(parsed.redirect) : undefined,
+    );
+  }
+  return payload;
+}
+
+/**
+ * @param {string} id
+ * @param {number} ttlSecs
+ * @param {boolean} sudo
+ * @returns {Promise<unknown>}
+ */
+export function approve(id, ttlSecs, sudo) {
+  return postJson(`/ui/next/api/requests/${encodeURIComponent(id)}/approve`, {
+    ttl_secs: ttlSecs,
+    sudo,
+  });
+}
+
+/** @param {string} id @returns {Promise<unknown>} */
+export function deny(id) {
+  return postJson(`/ui/next/api/requests/${encodeURIComponent(id)}/deny`, {});
+}
+
+/** @param {string} jti @returns {Promise<unknown>} */
+export function revoke(jti) {
+  return postJson(`/ui/next/api/sessions/${encodeURIComponent(jti)}/revoke`, {});
+}
+
+/** @returns {Promise<unknown>} */
+export function logout() {
+  return postJson("/ui/next/api/logout", {});
+}
+
+/**
+ * Invalidation socket with reconnect backoff. The client sends only
+ * ping frames; every server message means "refetch the snapshot".
+ * @param {{onEvent: () => void, onState: (connected: boolean) => void}} hooks
+ * @returns {() => void} stop function
+ */
+export function connectEvents(hooks) {
+  let stopped = false;
+  let attempt = 0;
+  /** @type {WebSocket | null} */
+  let socket = null;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let ping = null;
+
+  const open = () => {
+    if (stopped) return;
+    const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+    socket = new WebSocket(`${scheme}//${location.host}/ui/next/events`);
+    socket.addEventListener("open", () => {
+      attempt = 0;
+      hooks.onState(true);
+      hooks.onEvent();
+      ping = setInterval(() => {
+        if (socket && socket.readyState === WebSocket.OPEN) socket.send("ping");
+      }, 25000);
+    });
+    socket.addEventListener("message", () => hooks.onEvent());
+    socket.addEventListener("close", () => {
+      if (ping) clearInterval(ping);
+      ping = null;
+      hooks.onState(false);
+      if (!stopped) {
+        attempt += 1;
+        const delay = Math.min(15000, 500 * 2 ** Math.min(attempt, 5));
+        timer = setTimeout(open, delay);
+      }
+    });
+    socket.addEventListener("error", () => {
+      if (socket) socket.close();
+    });
+  };
+  open();
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    if (ping) clearInterval(ping);
+    if (socket) socket.close();
+  };
+}

@@ -276,6 +276,11 @@ struct ErrorBody {
     error: &'static str,
 }
 
+/// Current Unix seconds, shared with the next-UI shell handler.
+pub(crate) fn now_unix() -> i64 {
+    now()
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3277,6 +3282,7 @@ async fn security_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let next_ui = crate::next_ui::is_next_ui_path(request.uri().path());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -3293,7 +3299,11 @@ async fn security_headers(
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_static("frame-ancestors 'none'"),
+        header::HeaderValue::from_static(if next_ui {
+            crate::next_ui::NEXT_UI_CSP
+        } else {
+            "frame-ancestors 'none'"
+        }),
     );
     headers.insert(
         header::CACHE_CONTROL,
@@ -3434,6 +3444,10 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/next/api/sessions", get(next_sessions))
         .route("/ui/next/api/audit", get(next_audit))
         .route("/ui/next/api/executors", get(next_executors))
+        .route("/ui/next", get(crate::next_ui::next_ui_root))
+        .route("/ui/next/", get(crate::next_ui::next_ui_index))
+        .route("/ui/next/app.css", get(crate::next_ui::next_ui_css))
+        .route("/ui/next/js/{name}", get(crate::next_ui::next_ui_js))
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
         .layer(axum_csrf::CsrfLayer::new(

@@ -48,6 +48,8 @@ jobs:
         run: |
           python3 scripts/check-llms-dupes.py --self-test
           python3 scripts/check-llms-dupes.py
+      - name: Next-UI innerHTML ban and tsc check
+        run: sh scripts/check-next-ui.sh
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy

@@ -1,0 +1,350 @@
+// Next-UI entry point: hash routing, snapshot state, live refetch on
+// WebSocket invalidation, one-second countdown ticking. Re-renders
+// preserve scroll, focus, audit search/caret, expanded output and
+// in-progress approval edits.
+
+import { $, $$, h } from "./dom.js";
+import { mascot } from "./mascot.js";
+import {
+  ApiError,
+  approve,
+  connectEvents,
+  deny,
+  fetchSnapshot,
+  logout,
+  revoke,
+} from "./api.js";
+import {
+  fmtDur,
+  fmtTTL,
+  screenAudit,
+  screenExecutors,
+  screenPending,
+  screenRequest,
+  screenSessions,
+} from "./screens.js";
+
+/** @typedef {import("./screens.js").Ctx} Ctx */
+/** @typedef {import("./api.js").Snapshot} Snapshot */
+/** @typedef {import("./api.js").PendingRequest} PendingRequest */
+
+/** @type {Snapshot} */
+let data = { serverNow: 0, pending: [], sessions: [], audit: [], executors: [] };
+let connected = false;
+let loaded = false;
+let loadError = "";
+let skewSecs = 0;
+let refetchQueued = false;
+
+/** @type {import("./screens.js").UiState} */
+const ui = {
+  auditSearch: "",
+  auditFilter: "",
+  expanded: new Set(),
+  sessionsFilter: "all",
+  confirmRevoke: null,
+  approval: {},
+  busy: false,
+};
+
+/**
+ * @param {string} msg
+ * @param {string} [kind]
+ */
+function toast(msg, kind = "") {
+  const box = $("#toasts");
+  if (!box) return;
+  const el = h("div", { class: `toast ${kind}` }, msg);
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 5200);
+}
+
+/** @returns {{name: string, id: string | null}} */
+function parseRoute() {
+  const hash = location.hash.replace(/^#\/?/, "");
+  const [name = "", id] = hash.split("/");
+  if (["pending", "sessions", "audit", "executors"].includes(name)) {
+    return { name, id: null };
+  }
+  if (name === "request") return { name, id: id ? decodeURIComponent(id) : null };
+  return { name: "pending", id: null };
+}
+
+/** @type {Ctx} */
+const ctx = {
+  get data() {
+    return data;
+  },
+  ui,
+  get connected() {
+    return connected;
+  },
+  get skewSecs() {
+    return skewSecs;
+  },
+  rerender: () => render(true),
+  toast,
+  onApprove: (req, ttl, sudo) => void doApprove(req, ttl, sudo),
+  onDeny: (req) => void doDeny(req),
+  onRevoke: (jti) => void doRevoke(jti),
+};
+
+let lastSig = "";
+
+/**
+ * @param {boolean} [force]
+ */
+function render(force = false) {
+  const route = parseRoute();
+  $$("[data-nav]").forEach((a) => {
+    const on =
+      a.dataset.nav === route.name ||
+      (route.name === "request" && a.dataset.nav === "pending");
+    a.classList.toggle("active", on);
+    if (on) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  const badge = $("#pendingBadge");
+  if (badge) {
+    badge.textContent = String(data.pending.length);
+    badge.style.display = data.pending.length ? "" : "none";
+  }
+  const brand = $("#brandMascot");
+  if (brand) {
+    brand.replaceChildren(
+      mascot(!connected ? "droopy" : data.pending.length ? "wave" : "idle"),
+    );
+  }
+  const dot = $("#liveDot");
+  if (dot) dot.className = `dot${connected ? " on" : ""}`;
+  const liveLabel = $("#liveLabel");
+  if (liveLabel) liveLabel.textContent = connected ? "Live" : "Reconnecting…";
+
+  const sig = JSON.stringify([
+    route,
+    loaded,
+    loadError,
+    connected,
+    data.pending.map((r) => r.id),
+    data.sessions.map((s) => s.jti + s.status),
+    data.audit.map((a) => a.id),
+    data.executors.map((e) => e.machine + e.lastSeenAt),
+    ui.auditSearch,
+    ui.auditFilter,
+    [...ui.expanded],
+    ui.sessionsFilter,
+    ui.confirmRevoke,
+    ui.busy,
+  ]);
+  if (!force && sig === lastSig) {
+    tickCountdowns();
+    return;
+  }
+  lastSig = sig;
+
+  const scrollY = window.scrollY;
+  const active = document.activeElement;
+  const activeId = active instanceof HTMLElement ? active.id : "";
+  const caret =
+    activeId === "auditSearch" && active instanceof HTMLInputElement
+      ? active.selectionStart
+      : null;
+
+  const app = $("#app");
+  if (!app) return;
+  if (!loaded) {
+    app.replaceChildren(
+      h(
+        "div",
+        { class: "card empty" },
+        mascot("idle"),
+        h("h2", {}, "Waking the dragon…"),
+        h("p", {}, "Loading the coordinator snapshot."),
+      ),
+    );
+  } else if (loadError) {
+    app.replaceChildren(
+      h(
+        "div",
+        { class: "card empty error-card" },
+        mascot("droopy", "Droopy Pip"),
+        h("h2", {}, "Could not load the snapshot"),
+        h("p", {}, loadError),
+        h(
+          "p",
+          {},
+          h(
+            "button",
+            { class: "btn", type: "button", onclick: () => void refetch() },
+            "Try again",
+          ),
+        ),
+      ),
+    );
+  } else {
+    const nodes =
+      route.name === "pending"
+        ? screenPending(ctx)
+        : route.name === "request"
+          ? screenRequest(ctx, route.id)
+          : route.name === "sessions"
+            ? screenSessions(ctx)
+            : route.name === "audit"
+              ? screenAudit(ctx)
+              : screenExecutors(ctx);
+    app.replaceChildren(...nodes);
+  }
+  tickCountdowns();
+  window.scrollTo(0, scrollY);
+  if (activeId) {
+    const el = document.getElementById(activeId);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (caret !== null && el instanceof HTMLInputElement) {
+        el.setSelectionRange(caret, caret);
+      }
+    }
+  }
+}
+
+function tickCountdowns() {
+  const now = Date.now() / 1000 + skewSecs;
+  $$("[data-countdown]").forEach((el) => {
+    const left = Number(el.dataset.countdown) - now;
+    el.textContent = left <= 0 ? "expired" : fmtDur(left);
+    el.classList.toggle("urgent", left > 0 && left < 180);
+  });
+}
+
+async function refetch() {
+  if (refetchQueued) return;
+  refetchQueued = true;
+  try {
+    const snapshot = await fetchSnapshot();
+    data = snapshot;
+    if (snapshot.serverNow) {
+      skewSecs = snapshot.serverNow - Date.now() / 1000;
+    }
+    loaded = true;
+    loadError = "";
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401 && !err.redirect) {
+      location.href = "/ui/login?return_to=/ui/next/";
+      return;
+    }
+    if (!loaded) {
+      loadError =
+        err instanceof Error
+          ? `The snapshot request failed (${err.message}).`
+          : "The snapshot request failed.";
+    }
+  } finally {
+    refetchQueued = false;
+    render();
+  }
+}
+
+/**
+ * Shared action wrapper: busy state, fresh-auth redirect, error toast,
+ * snapshot refetch afterwards either way.
+ * @param {() => Promise<unknown>} action
+ * @param {string} doneMsg
+ * @param {string} [doneKind]
+ * @param {string} [nextHash]
+ */
+async function runAction(action, doneMsg, doneKind = "", nextHash = "") {
+  if (ui.busy) return;
+  ui.busy = true;
+  render(true);
+  try {
+    await action();
+    toast(doneMsg, doneKind);
+    if (nextHash) location.hash = nextHash;
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "fresh_auth_required" && err.redirect) {
+      location.href = err.redirect;
+      return;
+    }
+    toast(
+      err instanceof Error ? `That did not go through: ${err.message}` : "That did not go through.",
+      "bad",
+    );
+  } finally {
+    ui.busy = false;
+    await refetch();
+    render(true);
+  }
+}
+
+/**
+ * @param {PendingRequest} req
+ * @param {number} ttl
+ * @param {boolean} sudo
+ */
+function doApprove(req, ttl, sudo) {
+  return runAction(
+    () => approve(req.id, ttl, sudo),
+    `Approved: ${req.machine} / ${req.user}${sudo ? " with sudo" : ""} for ${fmtTTL(ttl)}.`,
+    "",
+    "#/sessions",
+  ).then(() => delete ui.approval[req.id]);
+}
+
+/** @param {PendingRequest} req */
+function doDeny(req) {
+  return runAction(
+    () => deny(req.id),
+    `Denied the ${req.machine} / ${req.user} request. Nothing was granted.`,
+    "bad",
+    "#/pending",
+  ).then(() => delete ui.approval[req.id]);
+}
+
+/** @param {string} jti */
+function doRevoke(jti) {
+  const session = data.sessions.find((s) => s.jti === jti);
+  ui.confirmRevoke = null;
+  return runAction(
+    () => revoke(jti),
+    session
+      ? `Revoked the ${session.machine} / ${session.user} session.`
+      : "Session revoked.",
+    "warn",
+  );
+}
+
+const logoutBtn = $("#logoutBtn");
+if (logoutBtn) {
+  logoutBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        await logout();
+      } catch {
+        // Session may already be gone; landing on login is correct.
+      }
+      location.href = "/ui/login";
+    })();
+  });
+}
+
+window.addEventListener("hashchange", () => {
+  window.scrollTo(0, 0);
+  render(true);
+});
+setInterval(tickCountdowns, 1000);
+// Safety net if an invalidation is ever missed.
+setInterval(() => void refetch(), 30000);
+
+connectEvents({
+  onEvent: () => void refetch(),
+  onState: (state) => {
+    const was = connected;
+    connected = state;
+    if (was && !state) toast("Connection lost — reconnecting…", "bad");
+    if (!was && state && loaded) toast("Reconnected. Everything is up to date.");
+    render(true);
+  },
+});
+
+render(true);
+void refetch();

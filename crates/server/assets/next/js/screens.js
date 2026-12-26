@@ -1,0 +1,789 @@
+// Screen builders. Every server-supplied string is inserted as a text
+// node through h(); nothing here builds HTML strings.
+
+import { h } from "./dom.js";
+import { mascot } from "./mascot.js";
+
+/**
+ * @typedef {import("./api.js").Snapshot} Snapshot
+ * @typedef {import("./api.js").PendingRequest} PendingRequest
+ * @typedef {import("./api.js").AuditStream} AuditStream
+ */
+
+/**
+ * @typedef {Object} UiState
+ * @property {string} auditSearch
+ * @property {string} auditFilter
+ * @property {Set<string>} expanded
+ * @property {string} sessionsFilter
+ * @property {string | null} confirmRevoke
+ * @property {Record<string, {ttl: number, sudo: boolean}>} approval
+ * @property {boolean} busy
+ */
+
+/**
+ * @typedef {Object} Ctx
+ * @property {Snapshot} data
+ * @property {UiState} ui
+ * @property {boolean} connected
+ * @property {number} skewSecs  serverNow - clientNow at last snapshot
+ * @property {() => void} rerender
+ * @property {(msg: string, kind?: string) => void} toast
+ * @property {(req: PendingRequest, ttl: number, sudo: boolean) => void} onApprove
+ * @property {(req: PendingRequest) => void} onDeny
+ * @property {(jti: string) => void} onRevoke
+ */
+
+/** @param {number} s @returns {string} */
+export function fmtDur(s) {
+  s = Math.max(0, Math.round(s));
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  if (s >= 60) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+/** @param {number} s @returns {string} */
+export function fmtTTL(s) {
+  if (s >= 3600 && s % 3600 === 0) return `${s / 3600} hour${s > 3600 ? "s" : ""}`;
+  if (s >= 60 && s % 60 === 0) return `${s / 60} min`;
+  return `${s} sec`;
+}
+
+/** @param {number} secs @returns {string} */
+export function fmtTime(secs) {
+  if (!secs) return "—";
+  return `${new Date(secs * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+}
+
+/**
+ * @param {Ctx} ctx
+ * @param {number} secs
+ * @returns {string}
+ */
+function rel(ctx, secs) {
+  if (!secs) return "—";
+  const s = Math.round(Date.now() / 1000 + ctx.skewSecs - secs);
+  if (s < 5) return "just now";
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ago`;
+}
+
+/** @param {boolean} sudo @returns {HTMLElement} */
+function sudoPill(sudo) {
+  return h("span", { class: sudo ? "pill sudo" : "pill nosudo" }, sudo ? "sudo" : "no sudo");
+}
+
+/**
+ * Countdown span; main.js ticks [data-countdown] once a second.
+ * @param {number} expiresAt unix seconds
+ * @returns {HTMLElement}
+ */
+function countdown(expiresAt) {
+  return h("span", { class: "countdown", "data-countdown": String(expiresAt) }, "…");
+}
+
+/**
+ * @param {string} eyebrow
+ * @param {string} title
+ * @param {string} lede
+ * @param {(string | Node)[]} bubble
+ * @param {import("./mascot.js").MascotState} state
+ * @returns {HTMLElement}
+ */
+function hero(eyebrow, title, lede, bubble, state) {
+  return h(
+    "section",
+    { class: "hero" },
+    h("div", { class: "hero-mascot", "aria-hidden": "true" }, mascot(state)),
+    h(
+      "div",
+      { class: "hero-copy" },
+      h("p", { class: "eyebrow" }, eyebrow),
+      h("h1", {}, title),
+      h("p", { class: "lede" }, lede),
+      h("span", { class: "bubble" }, bubble),
+    ),
+  );
+}
+
+/**
+ * @param {string} heading
+ * @param {string} text
+ * @returns {HTMLElement}
+ */
+function emptyCard(heading, text) {
+  return h(
+    "div",
+    { class: "card empty" },
+    mascot("sleepy", "Sleepy Pip"),
+    h("h2", {}, heading),
+    h("p", {}, text),
+  );
+}
+
+/**
+ * @param {Ctx} ctx
+ * @param {string} text
+ * @param {string} what
+ */
+async function copyText(ctx, text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    ctx.toast(`${what} copied.`);
+  } catch {
+    ctx.toast(`Could not copy ${what.toLowerCase()} in this browser.`, "warn");
+  }
+}
+
+/** @param {Ctx} ctx @returns {Node[]} */
+export function screenPending(ctx) {
+  const list = ctx.data.pending;
+  const n = list.length;
+  const state = !ctx.connected ? "droopy" : n ? "wave" : "sleepy";
+  const bubble = !ctx.connected
+    ? ["I lost the coordinator for a moment — reconnecting…"]
+    : n
+      ? [h("strong", {}, `${n} request${n > 1 ? "s" : ""}`), " waiting for your decision."]
+      : ["All quiet. Nothing needs your approval right now."];
+  const cards = list.map((r) =>
+    h(
+      "article",
+      { class: "card req-card" },
+      h(
+        "div",
+        {},
+        h(
+          "div",
+          { class: "row" },
+          sudoPill(r.sudo),
+          h("span", { class: "pill muted" }, "expires in ", countdown(r.expiresAt)),
+        ),
+        h("p", { class: "purpose" }, r.purpose),
+        h(
+          "div",
+          { class: "meta" },
+          h("span", {}, "Machine ", h("b", {}, r.machine)),
+          h("span", {}, "User ", h("b", {}, r.user)),
+          h("span", {}, "TTL ", h("b", {}, fmtTTL(r.ttlSecs))),
+          h("span", {}, "From ", h("b", { class: "mono" }, r.requestorIp)),
+          h("span", {}, "Created ", h("b", {}, rel(ctx, r.createdAt))),
+        ),
+      ),
+      h(
+        "a",
+        { class: "btn btn-primary", href: `#/request/${encodeURIComponent(r.id)}` },
+        "Review",
+      ),
+    ),
+  );
+  return [
+    hero(
+      "Approval queue",
+      "Pending requests",
+      "Every session starts here. Nothing runs until you approve the exact scope: one machine, one user, sudo or not, for a stated purpose.",
+      bubble,
+      state,
+    ),
+    h(
+      "div",
+      { class: "stack" },
+      n
+        ? cards
+        : emptyCard(
+            "No pending requests",
+            "When an agent asks for a session, it will appear here with its machine, user, sudo flag and purpose — and I will wave at you.",
+          ),
+    ),
+  ];
+}
+
+/**
+ * @param {Ctx} ctx
+ * @param {string | null} id
+ * @returns {Node[]}
+ */
+export function screenRequest(ctx, id) {
+  const r = ctx.data.pending.find((x) => x.id === id);
+  if (!r) {
+    return [
+      hero(
+        "Approval",
+        "Nothing to review",
+        "That request is no longer pending.",
+        ["It may have expired, or someone already decided."],
+        "sleepy",
+      ),
+      h("p", {}, h("a", { class: "btn", href: "#/pending" }, "Back to pending")),
+    ];
+  }
+  const a = ctx.ui.approval[r.id] ?? { ttl: r.ttlSecs, sudo: r.sudo };
+  ctx.ui.approval[r.id] = a;
+  a.ttl = Math.min(Math.max(a.ttl, 1), r.ttlSecs);
+  if (!r.sudo) a.sudo = false;
+
+  const ttlHuman = h("b", {}, fmtTTL(a.ttl));
+  const ttlInput = /** @type {HTMLInputElement} */ (
+    h("input", {
+      type: "number",
+      id: "ttlInput",
+      min: "1",
+      max: String(r.ttlSecs),
+      step: "60",
+      value: String(a.ttl),
+      "aria-describedby": "ttlHelp",
+    })
+  );
+  const chips = [300, 900, 1800, 3600, 7200]
+    .filter((v) => v <= r.ttlSecs)
+    .map((v) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: `chip${a.ttl === v ? " sel" : ""}`,
+          "data-ttl": String(v),
+          onclick: () => {
+            a.ttl = v;
+            ctx.rerender();
+          },
+        },
+        fmtTTL(v),
+      ),
+    );
+  ttlInput.addEventListener("input", () => {
+    const v = Math.min(Math.max(Math.round(Number(ttlInput.value) || 0), 1), r.ttlSecs);
+    a.ttl = v;
+    ttlHuman.textContent = fmtTTL(v);
+    chips.forEach((chip) =>
+      chip.classList.toggle("sel", Number(chip.dataset.ttl) === v),
+    );
+  });
+  ttlInput.addEventListener("change", () => {
+    ttlInput.value = String(a.ttl);
+  });
+
+  const sudoBanner = r.sudo
+    ? h(
+        "div",
+        { class: "sudo-banner" },
+        mascot("sudo", "Pip with a sudo shield"),
+        h(
+          "div",
+          {},
+          h("strong", {}, "This request asks for sudo."),
+          h("br"),
+          h(
+            "span",
+            { class: "muted" },
+            "Approving with sudo needs a fresh second factor. ",
+            h(
+              "a",
+              {
+                href: `/ui/login?fresh=1&return_to=${encodeURIComponent(`/ui/next/#/request/${r.id}`)}`,
+              },
+              "Re-authenticate for sudo approval",
+            ),
+            " if yours has gone stale. You can also narrow sudo off below — you can never widen it on.",
+          ),
+        ),
+      )
+    : null;
+
+  const sudoToggle = /** @type {HTMLInputElement} */ (
+    h("input", {
+      type: "checkbox",
+      id: "sudoToggle",
+      "aria-label": "Grant sudo (requested; can be narrowed off)",
+    })
+  );
+  sudoToggle.checked = a.sudo;
+  sudoToggle.addEventListener("change", () => {
+    a.sudo = sudoToggle.checked;
+    ctx.rerender();
+  });
+  const switchRow = r.sudo
+    ? h(
+        "div",
+        { class: "switch-row" },
+        h("span", { class: "switch" }, sudoToggle, h("span", { class: "track" })),
+        h("label", { for: "sudoToggle" }, h("b", {}, "Grant sudo")),
+        h(
+          "span",
+          { class: "muted small" },
+          a.sudo
+            ? "As requested. Fresh second factor required."
+            : "Narrowed off — session will have no sudo.",
+        ),
+      )
+    : h(
+        "p",
+        { class: "muted note-top" },
+        "Sudo was not requested, so it cannot be granted here.",
+      );
+
+  const cell = (/** @type {string} */ k, /** @type {string} */ v, mono = false) =>
+    h(
+      "div",
+      { class: "cell" },
+      h("div", { class: "k" }, k),
+      h("div", { class: mono ? "v mono" : "v" }, v),
+    );
+
+  return [
+    h("p", {}, h("a", { class: "back", href: "#/pending" }, "← Pending requests")),
+    hero(
+      "Approve session",
+      "Review this request",
+      "Check the purpose first, then the scope. You may narrow the TTL or drop sudo; widening is not possible.",
+      r.sudo
+        ? ["Careful with this one — ", h("strong", {}, "sudo"), " is on the table."]
+        : ["No sudo here. Still worth reading the purpose twice."],
+      !ctx.connected ? "droopy" : r.sudo ? "sudo" : "wave",
+    ),
+    h(
+      "article",
+      { class: "card" },
+      h("p", { class: "eyebrow" }, "Purpose"),
+      h("p", { class: "hero-purpose" }, r.purpose),
+      h(
+        "p",
+        { class: "muted small" },
+        "Request expires in ",
+        countdown(r.expiresAt),
+        ` · created ${rel(ctx, r.createdAt)}`,
+      ),
+      sudoBanner,
+      h(
+        "div",
+        { class: "scope" },
+        cell("Machine", r.machine),
+        cell("User", r.user),
+        cell("Sudo", r.sudo ? "Requested" : "Not requested"),
+        cell("Requested TTL", fmtTTL(r.ttlSecs)),
+        cell("Requestor IP", r.requestorIp, true),
+        cell("Peer IP", r.peerIp, true),
+      ),
+      h("label", { class: "f", for: "fingerprint" }, "Session key fingerprint"),
+      h(
+        "div",
+        { class: "row" },
+        h("code", { class: "cmd grow", id: "fingerprint" }, r.fingerprint),
+        h(
+          "button",
+          {
+            class: "btn btn-small",
+            type: "button",
+            onclick: () => copyText(ctx, r.fingerprint, "Fingerprint"),
+          },
+          "Copy",
+        ),
+      ),
+      h(
+        "label",
+        { class: "f", for: "ttlInput" },
+        `Granted TTL (seconds, at most ${r.ttlSecs})`,
+      ),
+      ttlInput,
+      h("span", { class: "muted small", id: "ttlHelp" }, " Currently ", ttlHuman, ". Narrowing only."),
+      h("div", { class: "chips", role: "group", "aria-label": "TTL presets" }, chips),
+      switchRow,
+      h(
+        "div",
+        { class: "actions" },
+        h(
+          "button",
+          {
+            class: "btn btn-deny",
+            id: "denyBtn",
+            type: "button",
+            disabled: ctx.ui.busy,
+            onclick: () => ctx.onDeny(r),
+          },
+          "Deny",
+        ),
+        h(
+          "button",
+          {
+            class: "btn btn-approve",
+            id: "approveBtn",
+            type: "button",
+            disabled: ctx.ui.busy,
+            onclick: () => ctx.onApprove(r, a.ttl, a.sudo),
+          },
+          "Approve session",
+        ),
+      ),
+    ),
+  ];
+}
+
+/** @param {Ctx} ctx @returns {Node[]} */
+export function screenSessions(ctx) {
+  const active = ctx.data.sessions.filter((s) => s.status === "active").length;
+  const rows = ctx.data.sessions
+    .filter((s) => ctx.ui.sessionsFilter === "all" || s.status === "active")
+    .map((s) => {
+      const pill =
+        s.status === "active"
+          ? h("span", { class: "pill ok" }, h("span", { class: "cdot" }), "active")
+          : s.status === "expired"
+            ? h("span", { class: "pill muted" }, "expired")
+            : h("span", { class: "pill bad" }, "revoked");
+      const action =
+        s.status !== "active"
+          ? h("span", { class: "muted" }, "—")
+          : ctx.ui.confirmRevoke === s.jti
+            ? h(
+                "span",
+                { class: "confirm" },
+                h("span", { class: "small" }, h("b", {}, "Revoke now?")),
+                h(
+                  "button",
+                  {
+                    class: "btn btn-small btn-deny",
+                    disabled: ctx.ui.busy,
+                    onclick: () => ctx.onRevoke(s.jti),
+                  },
+                  "Revoke",
+                ),
+                h(
+                  "button",
+                  {
+                    class: "btn btn-small",
+                    onclick: () => {
+                      ctx.ui.confirmRevoke = null;
+                      ctx.rerender();
+                    },
+                  },
+                  "Keep",
+                ),
+              )
+            : h(
+                "button",
+                {
+                  class: "btn btn-small",
+                  onclick: () => {
+                    ctx.ui.confirmRevoke = s.jti;
+                    ctx.rerender();
+                  },
+                },
+                "Revoke",
+              );
+      const expiry =
+        s.status === "active"
+          ? [countdown(s.expiresAt), h("br"), h("span", { class: "muted small" }, fmtTime(s.expiresAt))]
+          : [h("span", { class: "muted" }, fmtTime(s.expiresAt))];
+      return h(
+        "tr",
+        {},
+        h(
+          "td",
+          { "data-k": "Purpose" },
+          h("b", {}, s.purpose),
+          h("br"),
+          h(
+            "span",
+            { class: "muted small" },
+            `issued ${rel(ctx, s.issuedAt)} · ${fmtTime(s.issuedAt)}`,
+          ),
+        ),
+        h("td", { "data-k": "Scope" }, h("b", {}, s.machine), ` / ${s.user}`, h("br"), sudoPill(s.sudo)),
+        h("td", { "data-k": "Approver" }, s.approver),
+        h("td", { "data-k": "Status" }, pill),
+        h("td", { "data-k": "Expires" }, expiry),
+        h("td", { "data-k": "Action" }, action),
+      );
+    });
+  const segButton = (/** @type {string} */ value, /** @type {string} */ label) =>
+    h(
+      "button",
+      {
+        class: ctx.ui.sessionsFilter === value ? "sel" : "",
+        onclick: () => {
+          ctx.ui.sessionsFilter = value;
+          ctx.rerender();
+        },
+      },
+      label,
+    );
+  return [
+    hero(
+      "Approved sessions",
+      "Sessions",
+      "Sessions you have approved, newest first. Revoking takes effect immediately; expired and revoked sessions stay listed for the record.",
+      active
+        ? [
+            h("strong", {}, `${active} active`),
+            ` session${active > 1 ? "s" : ""} right now. I am keeping an eye on the clock.`,
+          ]
+        : ["No active sessions. Everyone is locked out, as it should be."],
+      !ctx.connected ? "droopy" : "idle",
+    ),
+    h(
+      "div",
+      { class: "toolbar" },
+      h(
+        "div",
+        { class: "seg", role: "group", "aria-label": "Session filter" },
+        segButton("all", "All"),
+        segButton("active", "Active only"),
+      ),
+      h("span", { class: "muted small" }, "Countdowns update live."),
+    ),
+    h(
+      "div",
+      { class: "card table-card" },
+      h(
+        "table",
+        {},
+        h(
+          "thead",
+          {},
+          h(
+            "tr",
+            {},
+            h("th", {}, "Purpose"),
+            h("th", {}, "Scope"),
+            h("th", {}, "Approver"),
+            h("th", {}, "Status"),
+            h("th", {}, "Expires"),
+            h("th", {}, ""),
+          ),
+        ),
+        h(
+          "tbody",
+          {},
+          rows.length
+            ? rows
+            : h(
+                "tr",
+                {},
+                h("td", { colspan: "6", class: "muted" }, "No sessions match this filter."),
+              ),
+        ),
+      ),
+    ),
+  ];
+}
+
+/**
+ * @param {string} name
+ * @param {AuditStream | null} st
+ * @returns {Node[]}
+ */
+function streamBlock(name, st) {
+  if (!st) return [];
+  return [
+    h(
+      "div",
+      { class: "stream-head" },
+      name,
+      h(
+        "span",
+        { class: "muted small" },
+        `${st.bytes.toLocaleString()} bytes${st.truncated ? " · truncated at 64 KiB" : ""}`,
+      ),
+    ),
+    st.sha384 ? h("div", { class: "hash" }, `sha384 ${st.sha384}`) : null,
+    st.text
+      ? h("pre", { class: "out" }, st.text)
+      : h("p", { class: "muted small" }, "(no recorded output)"),
+  ].filter((node) => node !== null);
+}
+
+/** @param {Ctx} ctx @returns {Node[]} */
+export function screenAudit(ctx) {
+  const q = ctx.ui.auditSearch.trim().toLowerCase();
+  const list = ctx.data.audit.filter(
+    (e) =>
+      (!ctx.ui.auditFilter || e.kind === ctx.ui.auditFilter) &&
+      (!q ||
+        [e.command, e.purpose, e.machine, e.user, e.outcome]
+          .join(" ")
+          .toLowerCase()
+          .includes(q)),
+  );
+  const summary = (/** @type {AuditStream | null} */ st) =>
+    !st
+      ? "—"
+      : `${st.bytes.toLocaleString()} B${st.sha384 ? ` · sha384 ${st.sha384.slice(0, 12)}…` : ""}`;
+  const cards = list.map((e) => {
+    const open = ctx.ui.expanded.has(e.id);
+    const hasOut = Boolean(e.stdout || e.stderr);
+    return h(
+      "article",
+      { class: "card card-pad" },
+      h(
+        "div",
+        { class: "row" },
+        h("span", { class: `pill ${e.kind}` }, h("span", { class: "cdot" }), e.outcome),
+        sudoPill(e.sudo),
+        h("span", { class: "muted small" }, `${rel(ctx, e.at)} · ${fmtTime(e.at)}`),
+        h(
+          "span",
+          { class: "muted small spacer" },
+          h("b", {}, e.machine),
+          ` / ${e.user}`,
+        ),
+      ),
+      h("p", { class: "purpose purpose-sm" }, e.purpose),
+      h(
+        "div",
+        { class: "row" },
+        h("code", { class: "cmd grow" }, e.command),
+        h(
+          "button",
+          {
+            class: "btn btn-small",
+            onclick: () => copyText(ctx, e.command, "Command"),
+          },
+          "Copy command",
+        ),
+        hasOut
+          ? h(
+              "button",
+              {
+                class: "btn btn-small",
+                "aria-expanded": String(open),
+                onclick: () => {
+                  if (open) ctx.ui.expanded.delete(e.id);
+                  else ctx.ui.expanded.add(e.id);
+                  ctx.rerender();
+                },
+              },
+              open ? "Hide output" : "Show output",
+            )
+          : null,
+      ),
+      h(
+        "div",
+        { class: "meta meta-top" },
+        h("span", {}, "stdout ", h("b", {}, summary(e.stdout))),
+        h("span", {}, "stderr ", h("b", {}, summary(e.stderr))),
+      ),
+      open && hasOut
+        ? [...streamBlock("stdout", e.stdout), ...streamBlock("stderr", e.stderr)]
+        : null,
+    );
+  });
+
+  const search = /** @type {HTMLInputElement} */ (
+    h("input", {
+      type: "search",
+      id: "auditSearch",
+      placeholder: "Search command, purpose, machine, user…",
+      "aria-label": "Search audit log",
+    })
+  );
+  search.value = ctx.ui.auditSearch;
+  search.addEventListener("input", () => {
+    ctx.ui.auditSearch = search.value;
+    ctx.rerender();
+  });
+  const filter = /** @type {HTMLSelectElement} */ (
+    h(
+      "select",
+      { id: "auditFilter", "aria-label": "Filter by outcome" },
+      h("option", { value: "" }, "All outcomes"),
+      h("option", { value: "ok" }, "Succeeded"),
+      h("option", { value: "bad" }, "Failed / rejected"),
+      h("option", { value: "warn" }, "Timed out / cancelled"),
+    )
+  );
+  filter.value = ctx.ui.auditFilter;
+  filter.addEventListener("change", () => {
+    ctx.ui.auditFilter = filter.value;
+    ctx.rerender();
+  });
+
+  return [
+    hero(
+      "Audit log",
+      "Audit",
+      "The 50 newest commands, newest first — each tied to the purpose its session was approved for, with recorded output and stream hashes.",
+      ["Everything that ran is written down here. ", h("strong", {}, "Search"), " it like you mean it."],
+      !ctx.connected ? "droopy" : "idle",
+    ),
+    h(
+      "div",
+      { class: "toolbar" },
+      search,
+      filter,
+      h(
+        "span",
+        { class: "muted small" },
+        `${list.length} of ${ctx.data.audit.length} shown · updates live`,
+      ),
+    ),
+    h(
+      "div",
+      { class: "stack" },
+      cards.length
+        ? cards
+        : emptyCard(
+            "Nothing matches",
+            "No audit entries match that search. Try fewer words, or clear the outcome filter.",
+          ),
+    ),
+  ];
+}
+
+/** @param {Ctx} ctx @returns {Node[]} */
+export function screenExecutors(ctx) {
+  const list = ctx.data.executors;
+  const cards = list.map((e) =>
+    h(
+      "article",
+      { class: "card" },
+      h(
+        "div",
+        { class: "exec-head" },
+        h("span", { class: "exec-dot", "aria-hidden": "true" }),
+        h("span", { class: "exec-name" }, e.machine),
+        e.elevation
+          ? h("span", { class: "pill sudo" }, "elevation available")
+          : h("span", { class: "pill nosudo" }, "no elevation"),
+      ),
+      h(
+        "dl",
+        { class: "kv" },
+        h("dt", {}, "User"),
+        h("dd", {}, e.user),
+        h("dt", {}, "Protocol"),
+        h("dd", { class: "mono" }, `v${e.protocol}`),
+        h("dt", {}, "Package"),
+        h("dd", { class: "mono" }, e.pkg),
+        h("dt", {}, "Connected"),
+        h(
+          "dd",
+          {},
+          `${rel(ctx, e.connectedAt)} `,
+          h("span", { class: "muted small" }, `(${fmtTime(e.connectedAt)})`),
+        ),
+        h("dt", {}, "Last seen"),
+        h("dd", {}, rel(ctx, e.lastSeenAt)),
+      ),
+    ),
+  );
+  return [
+    hero(
+      "Fleet",
+      "Executors",
+      "Executors currently connected to the coordinator. A machine only appears here while its executor holds the channel open.",
+      list.length
+        ? [
+            h("strong", {}, `${list.length} executor${list.length > 1 ? "s" : ""}`),
+            " connected and accounted for.",
+          ]
+        : ["Nobody is connected. It is very quiet in here."],
+      !ctx.connected ? "droopy" : list.length ? "idle" : "sleepy",
+    ),
+    list.length
+      ? h("div", { class: "grid2" }, cards)
+      : emptyCard(
+          "No executors connected",
+          "When an executor dials in, it will show up here with its machine, user and whether elevation is available. Until then, I will just nap.",
+        ),
+  ];
+}

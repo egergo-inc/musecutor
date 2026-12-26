@@ -1,0 +1,11 @@
+{
+  "name": "musecutor-next-ui",
+  "private": true,
+  "description": "Check-only TypeScript for the hand-rolled next UI; no build step, no Node in production.",
+  "scripts": {
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}
