@@ -1,123 +1,241 @@
 # musecutor
 
-Approval-gated remote command execution for Muse.
+Let an AI agent run commands on your machines — but only after
+you approve each session, only on the machine and user you
+approved, and with every command's purpose written to an audit
+log before it runs.
 
-A static master token can only *request* a session. Every session
-needs human approval in an OIDC-authenticated UI (fresh second
-factor for sudo), is scoped to exactly `{machine, user, sudo}`,
-and expires within 30 minutes (2 hours max, sudo capped at 30).
-Approved sessions are dual-signed hybrid Ed25519 + ML-DSA-65 JWTs
-(JWS General JSON, both signatures required), checked against a
-server-side registry, and every command carries a dual-signed
-proof of possession with a one-sentence purpose. Per-host
-executors verify independently, enforce local policy, and audit
-locally before executing.
+The agent holds a static master token. That token is nearly
+worthless on its own: it can only *request* a session. A human
+approves or denies the request in a web UI; approval mints a
+short-lived session scoped to exactly `{machine, user, sudo}`.
+Commands inside the session are relayed to an executor on the
+target host, which re-verifies everything itself before
+executing. Revoking the session kills its in-flight work.
 
-One command runs at most 120 seconds; that cap is enforced by
-the client, the coordinator, and the executor alike. Longer
-work is started as a background process on the executor
-(`nohup ... >log 2>&1 &`) and polled with later commands.
+Built for the author's own use. No support, no guarantees, no
+compatibility promise beyond the lockstep rule below. Provided
+as-is under Apache-2.0; see [License](#license).
 
-## Status
+## How it fits together
 
-Built primarily for the author's own use and heading for v1.0.
-It is provided as-is, with no guarantees: no support, no
-compatibility promise beyond the lockstep upgrade rule below,
-and no warranty of any kind (see the license). Read
-[`.llms/security.md`](.llms/security.md) before trusting it with
-anything.
+```text
+ agent host                 public origin                target host
+┌────────────┐   HTTPS   ┌──────────────────┐  WSS    ┌──────────────┐
+│   client   ├──────────►│   coordinator    │◄────────┤   executor   │
+└────────────┘           │  approval UI     │ dial-out│ (per machine │
+      ▲                  │  session issuer  │         │  + user)     │
+      │ request          │  registry, audit │         └──────┬───────┘
+      │                  └────────▲─────────┘                │ Unix socket
+┌─────┴──────┐                    │ OIDC              ┌──────▼───────┐
+│   human    ├────────────────────┘                   │ root helper  │
+│  approver  │   approve / deny / revoke              │ (optional)   │
+└────────────┘                                        └──────────────┘
+```
 
-## Components and binaries
+- **Coordinator** (`musecutor-server`) — the only public
+  component. Serves the session API and approval UI, issues
+  session tokens, keeps the registry of approved sessions,
+  relays commands, stores audit metadata. Plain HTTP listener;
+  TLS termination is external.
+- **Executor** (`musecutor-executor`) — one instance per
+  `(machine, user)`, running as that Unix user. Dials out to
+  the coordinator and holds the connection; opens no listening
+  port, so target hosts need no inbound access. Verifies,
+  enforces local policy, executes, audits locally.
+- **Root helper** (`musecutor-root-helper`) — optional, per
+  host, only where sudo sessions must elevate. Runs as root,
+  serves a local Unix socket, re-verifies every elevated
+  command itself. Without it, sudo sessions are refused.
+- **Client** (`musecutor-client`) — runs wherever the agent
+  runs. Requests sessions, runs commands, transfers files.
+- **Keygens** (`musecutor-keygen`,
+  `musecutor-channel-keygen`) — one-time key ceremonies, below.
 
-Six binaries ship from four crates:
+## Security model
 
-| Binary | Crate | Role |
-| --- | --- | --- |
-| `musecutor-server` | `crates/server` | Coordinator: public session API, approval UI, issuer, registry, command proxy, audit store |
-| `musecutor-executor` | `crates/executor` | Per-host executor: verification, policy, execution, append-only audit log; dials out to the coordinator, no listening port |
-| `musecutor-root-helper` | `crates/executor` | Optional root helper: re-verifies everything itself and runs elevate-flagged commands as root |
-| `musecutor-client` | `crates/client` | Agent-side client (subcommands below) |
-| `musecutor-keygen` | `crates/server` | Issuer key ceremony: signing seeds, master token, fingerprints |
-| `musecutor-channel-keygen` | `crates/executor` | Noise channel keypair for a coordinator or executor instance, public key printed for pinning |
+- **Approval is the gate.** The master token can only create a
+  pending request. A human in the `admins` OIDC group approves
+  it in the UI; sudo sessions additionally require a fresh
+  second factor at approval time. Sessions default to
+  30 minutes, max 2 hours, sudo capped at 30 minutes.
+- **Scope is exact.** A session names one machine, one Unix
+  user, and whether sudo elevation is allowed. Nothing else
+  can be widened from inside the session.
+- **Tokens are dual-signed.** Approved sessions are JWTs signed
+  with both Ed25519 and ML-DSA-65 (hybrid post-quantum); both
+  signatures must verify. The coordinator also checks the
+  session against its server-side registry on every request,
+  so revocation takes effect immediately, mid-command.
+- **Every request proves possession.** Each command and
+  transfer carries a fresh dual-signed proof bound to the
+  session keys, the route, the purpose, and the exact request
+  body, with a single-use nonce. A leaked token without the
+  session keys is unusable; a captured request cannot be
+  replayed or retargeted.
+- **Executors don't trust the coordinator.** The executor (and
+  root helper) independently verify token, scope, expiry, and
+  proof, enforce local policy (concurrency, transfer limits,
+  sudo allowlist), and append to their local audit log —
+  fsync'd — before executing. A compromised coordinator
+  cannot mint sessions or forge commands; it can only relay,
+  withhold, or observe. One exception, stated plainly:
+  download integrity relies on the coordinator relaying
+  faithfully (see `protocol.md`).
+- **Channels are pinned.** Executor↔coordinator traffic runs
+  over a Noise XK channel with pinned static keys and an
+  explicit allowlist of executor identities. Unknown or
+  mismatched instances are refused, not negotiated.
+- **Lockstep only.** Coordinator, executors, helper, and
+  client upgrade together to the same release. A
+  protocol-version mismatch is an explicit refusal, never a
+  silent fallback.
 
-`crates/protocol` is the shared library: types, hybrid JWS,
-proof of possession, channel messages.
+The full threat model is in
+[`.llms/security.md`](.llms/security.md); the wire format,
+every data structure, command, and transaction, is specified
+in [`protocol.md`](protocol.md).
+
+## Limits worth knowing
+
+| Limit | Value |
+| --- | --- |
+| Command runtime | 120 s max, enforced by client, coordinator, and executor |
+| Concurrent commands | 4 per executor; excess refused immediately |
+| Concurrent transfers | Configured per executor, no default (transfers refuse until set) |
+| JSON-mode output retained | First 256 KiB per stream, then counted and discarded |
+| Audit output prefix | 64 KiB per stream, per command |
+| Session lifetime | 30 min default, 2 h max, sudo 30 min max |
+| Command stdin | Null. There is no interactive stdin |
+| File transfer as root | Refused |
+
+Longer work is started as a background process on the target
+(`nohup ... >log 2>&1 &`) and polled with later commands, so
+approval, audit, and revocation stay meaningful for the whole
+job. The complete limits table is in `protocol.md` §13.
 
 ## Build
 
-The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.1,
-edition 2024); `rustup` picks it up automatically.
+Rust is pinned in `rust-toolchain.toml` (1.100.1, edition
+2024); rustup picks it up automatically.
 
 ```sh
 cargo build --release --locked --workspace
-# binaries land in target/release/
+# six binaries land in target/release/
 ```
 
-Published release binaries target x86_64 Linux with glibc 2.35
-or newer. There is no container image and no deployment
-automation in this repo: deployment is external, and
-[`.llms/runtime.md`](.llms/runtime.md) states the runtime
-requirements a deployment must satisfy (configuration, network,
-storage, restart and upgrade behaviour). Coordinator, executors,
-and client upgrade in lockstep; a protocol-version mismatch is
-refused explicitly rather than negotiated.
+Published binaries target x86_64 Linux, glibc 2.35+. Every
+binary answers `--version` with its version label, build
+commit, and commit date. Untagged builds say
+`v1.0.0 pre-release (<hash> <date>)`; only the real tagged
+release prints the bare `v1.0.0`.
 
-## Client quickstart
+There is no container image and no deployment automation in
+this repo. Deployment — supervision, TLS, backups, log
+rotation — is external; [`.llms/runtime.md`](.llms/runtime.md)
+states what a deployment must provide.
 
-The client reads the coordinator URL from `--base-url` or
-`MUSECUTOR_BASE_URL` and the master token only from the
-environment (`MUSECUTOR_BEARER_TOKEN`), never from argv.
+## Setup outline
+
+Configuration is `MUSECUTOR_*` environment variables (flags
+override where they exist); secrets are environment-only and
+rejected on argv. Partial configuration refuses startup and
+names what's missing.
+
+1. **Issuer keys + master token** (once, offline):
+   `musecutor-keygen <output-dir> <kid>` writes the Ed25519
+   and ML-DSA-65 signing seeds and the master token as `0600`
+   files, refuses to overwrite, prints public-key fingerprints
+   and the token's SHA-384 hash. Seeds go to the coordinator
+   only; public keys go to every executor and helper; the
+   token goes to the client's secret store, its hash to the
+   coordinator. Delete the plaintext token file after vaulting.
+2. **Channel keys** (once per component):
+   `musecutor-channel-keygen <output-dir>` for the coordinator
+   and for each executor instance. Executor public keys form
+   the coordinator's allowlist; the coordinator's public key
+   hex is pinned in every executor.
+3. **Coordinator**: `musecutor-server` with the master-token
+   hash, allowed machines/users, issuer seeds + kid, OIDC
+   settings for the approval UI, channel key + executor
+   allowlist. Needs a writable directory for its SQLite
+   database. Put external TLS in front; the UI only works
+   over the public HTTPS origin.
+4. **Executor** (per machine+user): `musecutor-executor` as
+   that user, with machine/user identity, issuer public keys,
+   channel URL/key, pinned coordinator key, audit-log path,
+   and transfer limits if transfers are wanted.
+5. **Root helper** (optional): `musecutor-root-helper` as
+   root with the sudo user allowlist and issuer public keys;
+   point the executor at its socket to enable elevation.
+6. **Client**: coordinator URL plus master token in the
+   environment, below.
+
+Exact variable names and requirements:
+[`.llms/runtime.md`](.llms/runtime.md).
+
+## Client usage
 
 ```sh
 export MUSECUTOR_BASE_URL=https://coordinator.example.com
-export MUSECUTOR_BEARER_TOKEN=...   # from your secret store
+export MUSECUTOR_BEARER_TOKEN=...   # from your secret store; env only, never argv
 
-# Request a session; prints an approval URL and polls until a
-# human approves or denies it in the UI.
+# Request a session. Polls until a human approves or denies
+# it in the UI. On approval, prints session metadata as JSON
+# (machine, user, expiry, remaining lifetime, sudo, jti);
+# the token and session seeds go only into the session file.
 musecutor-client start-session myhost alice \
   --session-file session.json "inspect the failing service"
 
-# Run one command in the approved session. Every command carries
-# its own one-sentence purpose, recorded in the audit log.
+# Run one command. Every command carries its own one-sentence
+# purpose, recorded in the audit log.
 musecutor-client run-command session.json \
   "check service status" -- systemctl status myservice
 ```
 
-Client subcommands:
+`--base-url` is a global option (or `MUSECUTOR_BASE_URL`).
+Subcommands:
 
-- `start-session <machine> <user> [--sudo] [--ttl SECS]
-  --session-file <path> <purpose...>` — request a session and
-  poll until approved or denied; writes the session file (mode
-  `0600`, never overwritten).
+- `start-session [--sudo] [--ttl SECS] --session-file <path>
+  <machine> <user> <purpose...>` — request and poll. Session
+  file is created `0600`, never overwritten, no default path.
 - `run-command [--elevate] [--plain] [--timeout-secs SECS]
-  <session.json> <purpose...> -- <argv...>` — run one command;
-  JSON response by default, `--plain` streams stdout/stderr like
-  a local command. `--elevate` runs as root through the helper
-  and needs a session approved with sudo.
-- `curl-command [--elevate] <session.json> <purpose...> --
+  [--cwd PATH] [--env KEY=VALUE]... <session.json>
+  <purpose...> -- <argv...>` — run one command. Default output
+  is one JSON line (exit code/signal, capped stdout/stderr,
+  truncation and binary flags, byte counts, SHA-384s);
+  `--plain` streams exact bytes like a local command.
+  `--elevate` runs as root via the helper and needs a
+  sudo-approved session. `--cwd`/`--env` are recorded exactly
+  in the audit log — never pass secrets via `--env`.
+  Exit codes: the command's own on normal exit; 120 transport
+  failure, 121 refused before execution, 122 incomplete
+  output, 124 timeout, 125 cancelled/revoked, 126 executor
+  refusal, 128+signal, 1 local failure.
+- `curl-command [--elevate] [--timeout-secs SECS] [--cwd PATH]
+  [--env KEY=VALUE]... <session.json> <purpose...> --
   <argv...>` — print the equivalent single-use curl command
-  instead of sending it (contains a fresh proof, never the
-  session seeds; treat it as a credential until used).
+  instead of sending it. Contains the capability token and a
+  fresh proof, never the session seeds; treat as a credential
+  until used, run promptly.
 - `upload [--overwrite] [--mode OCTAL] [--transfer-id ID]
   <session.json> <purpose...> -- <local-source>
-  <absolute-destination>` — upload one file; re-running with
-  the same `--transfer-id` resumes from the executor's retained
-  offset.
+  <absolute-destination>` — destination parent must exist;
+  existing destination refused without `--overwrite`. A
+  failure names the transfer ID; re-running with that
+  `--transfer-id` and identical parameters resumes from the
+  executor's retained offset.
 - `download [--overwrite] [--mode OCTAL] [--max-bytes BYTES]
-  <session.json> <purpose...> -- <absolute-source>
-  <local-destination>` — download one file; bytes land only
-  after the trailer size and SHA-384 verify.
-
-Commands are capped at 120 seconds. Longer work runs as a
-background process on the target host and is polled with
-further short commands, so approval, audit, and revocation stay
-meaningful for the whole job. Command stdin is null; there is
-no interactive stdin. File transfer as root is refused.
+  [--transfer-id ID] <session.json> <purpose...> --
+  <absolute-source> <local-destination>` — bytes land only
+  after size and SHA-384 verify. Without `--max-bytes` any
+  size is accepted. Resume works like upload, from the
+  retained temp file.
 
 ## Approval UI
 
-Pending requests wait for a human decision; sudo sessions need
-a fresh second factor at approval time.
+Pending requests, live sessions with revocation, connected
+executors, and the audit log:
 
 ![Pending session requests](docs/screenshots/pending.png)
 
@@ -127,19 +245,16 @@ a fresh second factor at approval time.
 
 ![Audit log](docs/screenshots/audit.png)
 
-## Design truth
+## Documentation
 
-The wire protocol between client, coordinator, executors, and
-the root helper — all data structures, commands, and
-transactions — is specified in [`protocol.md`](protocol.md).
+- [`protocol.md`](protocol.md) — wire protocol: all data
+  structures, commands, transactions, limits, error taxonomy.
+- [`.llms/`](.llms/) — design and implementation notes kept
+  current with every change: architecture, security model,
+  flows, runtime requirements, plan.
 
-Design and implementation truth lives in [`.llms/`](.llms/)
-(unordered dashed lists, updated with every change):
-`architecture.md`, `protocol.md`, `flows.md`, `security.md`,
-`implementation.md`, `runtime.md`, and the ordered `plan.md`.
-This repo is deployment-agnostic: it contains no deployment
-files or processes and assumes no reverse proxy, container
-runtime, or process supervisor.
+This repo is deployment-agnostic: no deployment files, no
+assumed reverse proxy, container runtime, or supervisor.
 
 ## License
 
