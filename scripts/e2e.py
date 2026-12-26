@@ -587,6 +587,10 @@ def main():
                 ),
                 "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX":
                     channel_hex["coordinator"],
+                # Transfer is refused without both explicit
+                # limits; size for the payload below.
+                "MUSECUTOR_TRANSFER_MAX_FILE_BYTES": "1048576",
+                "MUSECUTOR_TRANSFER_MAX_CONCURRENT": "2",
             }))
             deadline = time.time() + 30
             while not os.path.exists(helper_socket):
@@ -793,6 +797,66 @@ def main():
                 "over the cap",
             )
             print("ok: large streamed output byte-exact")
+
+            # --- file upload and download, byte-exact ---
+            # 700,001 deterministic bytes span multiple
+            # 18 KiB transfer chunks and multiple 32-chunk
+            # upload batches (#58, #353).
+            payload = bytes(
+                (index * 31 + 7) % 256 for index in range(700_001)
+            )
+            payload_hash = hashlib.sha384(payload).hexdigest()
+            upload_src = os.path.join(work, "upload-src.bin")
+            upload_dst = os.path.join(work, "upload-dst.bin")
+            download_dst = os.path.join(work, "download-dst.bin")
+            with open(upload_src, "wb") as handle:
+                handle.write(payload)
+            result = run(client_bin, [
+                "upload", session_file,
+                "E2E file upload check.", "--",
+                upload_src, upload_dst,
+            ], env=client_env, timeout=120)
+            check(
+                result.returncode == 0,
+                "upload exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            with open(upload_dst, "rb") as handle:
+                uploaded = handle.read()
+            check(
+                uploaded == payload
+                and hashlib.sha384(uploaded).hexdigest()
+                == payload_hash,
+                "uploaded bytes are byte-exact "
+                f"({len(uploaded)} of {len(payload)} bytes)",
+            )
+            result = run(client_bin, [
+                "download", session_file,
+                "E2E file download check.", "--",
+                upload_dst, download_dst,
+            ], env=client_env, timeout=120)
+            check(
+                result.returncode == 0,
+                "download exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            with open(download_dst, "rb") as handle:
+                downloaded = handle.read()
+            check(
+                downloaded == payload
+                and hashlib.sha384(downloaded).hexdigest()
+                == payload_hash,
+                "downloaded bytes are byte-exact "
+                f"({len(downloaded)} of {len(payload)} bytes)",
+            )
+            with open(audit_log) as handle:
+                audit = handle.read()
+            check(
+                "E2E file upload check." in audit
+                and "E2E file download check." in audit,
+                "executor audit log records transfer purposes",
+            )
+            print("ok: file upload and download byte-exact")
 
             # --- revoke, next command refused ---
             status, _, page = browser.request("GET", f"{base}/ui/sessions")

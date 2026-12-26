@@ -2,12 +2,13 @@
 //!
 //! Control frames (hello, welcome, ack, stream ack, transfer
 //! ack, transfer abort, cancel, ping, pong) go first, then stream
-//! chunks, then stream finals and transfer trailers,
-//! then dispatch and transfer starts, then file chunks.
-//! Cancellation
-//! is highest priority (#68); a stream final ranks below its
-//! chunks so queued chunks are written before it. Prevents bulk
-//! data from delaying acks, cancellation, and keepalives.
+//! chunks, then stream finals, then dispatch and transfer
+//! starts, then file and transfer chunks, then transfer
+//! trailers. Cancellation is highest priority (#68); a stream
+//! final and a transfer trailer rank below the chunks they
+//! terminate so queued chunks are written before them (#353).
+//! Prevents bulk data from delaying acks, cancellation, and
+//! keepalives.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -27,9 +28,13 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Ping { .. }
         | ChannelFrame::Pong { .. } => 0,
         ChannelFrame::Stream { .. } => 1,
-        ChannelFrame::StreamFinal { .. } | ChannelFrame::TransferComplete { .. } => 2,
+        ChannelFrame::StreamFinal { .. } => 2,
         ChannelFrame::Dispatch { .. } | ChannelFrame::TransferStart { .. } => 3,
         ChannelFrame::File { .. } | ChannelFrame::TransferChunk { .. } => 4,
+        // Below the chunks it terminates: a trailer queued
+        // behind a download backlog must never overtake them
+        // (#353).
+        ChannelFrame::TransferComplete { .. } => 5,
     }
 }
 
@@ -116,6 +121,20 @@ mod tests {
             chunk: crate::stream::StreamChunk::new(crate::stream::OutputStream::Stdout, 0, b"x"),
         });
         assert!(cancel < chunk);
+        // A transfer trailer ranks below the transfer chunks
+        // it terminates, so a queued download backlog drains
+        // before the trailer (#353).
+        let transfer_chunk = frame_priority(&ChannelFrame::TransferChunk {
+            chunk: crate::transfer::TransferChunk::new("t".to_owned(), 0, b"x"),
+        });
+        let trailer = frame_priority(&ChannelFrame::TransferComplete {
+            trailer: crate::transfer::TransferTrailer {
+                transfer_id: "t".to_owned(),
+                size: 1,
+                sha384: "A".repeat(64),
+            },
+        });
+        assert!(transfer_chunk < trailer);
     }
 
     #[test]
