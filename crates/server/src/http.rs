@@ -3009,6 +3009,7 @@ pub(crate) mod tests {
                     exit_code: Some(0),
                     timed_out: false,
                     cancelled: false,
+                    signal: None,
                     stdout_bytes: 5,
                     stderr_bytes: 0,
                     stdout_sha384_hex: "ab".repeat(48),
@@ -3061,6 +3062,7 @@ pub(crate) mod tests {
             command_id: command_id.to_owned(),
             stream_final: StreamFinal {
                 exit_code: Some(0),
+                signal: None,
                 timed_out: false,
                 cancelled: false,
                 stdout_bytes: 0,
@@ -3484,6 +3486,7 @@ pub(crate) mod tests {
                 exit_code: Some(3),
                 timed_out: false,
                 cancelled: false,
+                signal: None,
                 stdout_bytes: 5,
                 stderr_bytes: 0,
                 stdout_sha384_hex: "ab".to_owned(),
