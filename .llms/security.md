@@ -108,7 +108,7 @@
     - Detection is the Discord ping on every mint (scope, `jti`, expiry), and approval attribution is recorded atomically with the registry record: approver subject, `auth_time`, sorted `amr`, and `acr` when asserted, shown as the approver on the sessions page; rows approved before #431 render approver `unknown`
     - Recovery requires provider credential and session revocation, client-secret rotation, and coordinator restart to clear in-memory application sessions; approved sessions are revoked in the UI once the provider is trusted again
     - Provider compromise alone does not reach issuer keys, executor pins, or session private keys; master-token rotation is required only when combined compromise is suspected
-    - Accepted: the provider is the root of approval trust and no second independent approver factor exists in this repo; subject pinning beyond the `admins` group is undecided (#433)
+    - Accepted: the provider is the root of approval trust and no second independent approver factor exists in this repo; subject pinning beyond the `admins` group was decided against 2026-12-26: `admins` group membership in the operator's own provider is the approval boundary (#433)
   - Approved-session misuse
     - Approval does not prevent misuse inside the approved scope
     - Mitigation is narrow machine scope
@@ -285,7 +285,8 @@
     - Mitigated: webhook calls carry a 10-second global timeout, follow no redirects, cap the send response body at 64 KiB, and accept only numeric snowflake message identifiers, so a slow or hostile endpoint cannot hold the notification task, inflate coordinator memory, or redirect the ping or its edit away from the configured webhook path (#470)
   - Registry and audit metadata at rest
     - Accepted: the coordinator SQLite registry and audit store and the executor and helper audit logs are not encrypted by this repo, post-quantum or otherwise; protection is owner-only file permissions, host access control, and deployment-owned backup handling
-    - Accepted contents are the metadata disclosure already recorded for database read (#419), plus executor-local capped output content that can contain secrets a command printed; the minted token is stored only for the live session and cleared on revocation and expiry, and coordinator audit never stores output content
+    - Accepted contents are the metadata disclosure already recorded for database read (#419), plus capped output content (64 KiB per stream, #405/#406) in both coordinator audit and executor-local logs, which can contain secrets a command printed; the minted token is stored only for the live session and cleared on revocation and expiry
     - Mitigated: the SHA-384 hashes used for the master token, session-key thumbprint, proof body, manifest, and output identity are symmetric with Grover margin at 384 bits, and disclosing a hash yields neither the 32-byte master token nor any seed
     - Accepted: audit records carry no post-quantum or classical signature, so audit integrity rests on host and file permissions and the audit log is an accountability record, not non-repudiation proof against the host or coordinator operator
+  - Accepted: coordinator audit rows including recorded output content have no retention pruning; growth is bounded per command by the 64 KiB per-stream cap and in volume by approved session TTL and scope, and retention is revisited if audit storage growth becomes material
   - Expired and denied session-request rows are deleted past a 7-day retention on the lazy-expiry touch, bounding database growth from a leaked master token spamming session requests; pending spam is already bounded by the 10-second create rate limit and 5-minute pending expiry (#468)
