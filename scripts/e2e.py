@@ -15,7 +15,13 @@ browser use plain http on localhost.
 Noise still runs end to end inside the TLS.
 
 Usage: cargo build --workspace --locked && python3 scripts/e2e.py
-       [--bin-dir target/debug]
+       [--bin-dir target/debug] [--log-dir DIR]
+
+With --log-dir, spawned-process logs (server/executor/helper) are
+written there and the executor/helper audit logs are copied there
+best-effort, so CI can upload them as a failure artifact. Only
+those whitelisted log files leave the temp directory; throwaway
+key material and session files never do.
 """
 
 import argparse
@@ -29,6 +35,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import socketserver
 import ssl
@@ -407,8 +414,17 @@ def run(binary, args, env=None, timeout=60):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", default="target/debug")
+    parser.add_argument(
+        "--log-dir",
+        default=None,
+        help="write spawned-process logs here and copy audit logs "
+        "here, for CI failure artifacts",
+    )
     args = parser.parse_args()
     bin_dir = os.path.abspath(args.bin_dir)
+    log_dir = os.path.abspath(args.log_dir) if args.log_dir else None
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
     user = getpass.getuser()
 
     def binary(name):
@@ -426,8 +442,10 @@ def main():
     stub = Stub()
     processes = []
     proxies = []
+    # Not a TemporaryDirectory context manager: the finally
+    # block copies audit logs out before removing the directory.
+    work = tempfile.mkdtemp(prefix="musecutor-e2e-")
     try:
-        with tempfile.TemporaryDirectory(prefix="musecutor-e2e-") as work:
             # --- key ceremony with the real keygens ---
             issuer_dir = os.path.join(work, "issuer")
             result = run(keygen, [issuer_dir, KID])
@@ -462,7 +480,9 @@ def main():
             stub_base = f"http://127.0.0.1:{stub.port}"
 
             def spawn(name, argv, env):
-                log = open(os.path.join(work, f"{name}.log"), "wb")
+                log = open(
+                    os.path.join(log_dir or work, f"{name}.log"), "wb"
+                )
                 proc = subprocess.Popen(
                     argv, stdout=log, stderr=subprocess.STDOUT, env=env
                 )
@@ -1003,6 +1023,21 @@ def main():
         for proxy in proxies:
             proxy.shutdown()
         stub.server.shutdown()
+        if log_dir:
+            # Whitelist only: audit logs may leave the temp
+            # directory, key material and session files may not.
+            # The helper audit log is root-owned and owner-only
+            # when the helper ran via sudo, so its copy is
+            # best-effort and skipped when unreadable.
+            for name in ("executor-audit.jsonl", "helper-audit.jsonl"):
+                try:
+                    shutil.copyfile(
+                        os.path.join(work, name),
+                        os.path.join(log_dir, name),
+                    )
+                except OSError:
+                    pass
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
