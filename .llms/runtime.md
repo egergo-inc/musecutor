@@ -78,6 +78,9 @@
   - Executors need outbound TCP to the coordinator channel endpoint and DNS resolution for its hostname; clients need outbound HTTPS to the coordinator origin
   - The coordinator needs outbound HTTPS to the OIDC provider (discovery, token exchange, JWKS) and to the Discord webhook host when notifications are configured
   - UI session and CSRF cookies are `Secure`, so the approval UI is usable only over the public HTTPS origin, never over the plain listener
+  - Live-verified 2026-12-26 (#409): a reverse proxy with unlimited request body size, 240-second connect/read/send timeouts, and no request rate limiting satisfies the channel requirements with margin, because the executor keepalive ping every 30 seconds keeps upgraded connections active well inside the proxy timeout
+  - The same 240-second proxy read timeout bounds a command relay that produces no output: a command silent longer than the fronting proxy timeout can lose its relay response even though execution continues, so deployments needing longer silent commands raise the proxy timeout accordingly (#409)
+  - Live-verified 2026-12-26 (#410): the TLS terminator (OpenSSL 3.5.9) negotiates TLS 1.3 with the X25519MLKEM768 hybrid key-exchange group when that is the only group offered, and the client and executor rustls/aws-lc-rs stack offers X25519MLKEM768 by default, so channel and API connections negotiate post-quantum hybrid key exchange where the terminator supports it
   - Failed-authentication rate limiting at the fronting layer is a deployment choice; the coordinator bounds approval spam with its post-authentication create rate limit and has no failed-authentication limit
 - OIDC provider requirements
   - The provider supports a confidential client with the authorization code flow and PKCE, `state`, and `nonce`
