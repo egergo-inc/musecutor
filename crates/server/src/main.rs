@@ -107,6 +107,29 @@ struct Args {
     )]
     issuer_ml_dsa_65_seed_file: Option<PathBuf>,
 
+    /// Previous issuer key identifier, trusted only during
+    /// planned rotation overlap; set with both previous
+    /// public key files, or not at all. Minting always uses
+    /// the current issuer seeds.
+    #[arg(long, env = "MUSECUTOR_PREVIOUS_ISSUER_KID", hide_env_values = true)]
+    previous_issuer_kid: Option<String>,
+
+    /// Path of the previous issuer Ed25519 public key file.
+    #[arg(
+        long,
+        env = "MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE",
+        hide_env_values = true
+    )]
+    previous_issuer_ed25519_public_key_file: Option<PathBuf>,
+
+    /// Path of the previous issuer ML-DSA-65 public key file.
+    #[arg(
+        long,
+        env = "MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE",
+        hide_env_values = true
+    )]
+    previous_issuer_ml_dsa_65_public_key_file: Option<PathBuf>,
+
     /// Base URL approval links are built from.
     #[arg(long, env = "MUSECUTOR_APPROVAL_BASE", hide_env_values = true, value_parser = parse_https_url)]
     approval_base: Option<String>,
@@ -350,6 +373,31 @@ where
     Args::from_arg_matches(&matches).map_err(sanitize_error)
 }
 
+/// Load the previous issuer verifying key for planned rotation
+/// overlap: all three previous-key settings together, or none.
+fn previous_issuer(
+    kid: Option<&str>,
+    ed25519_public_key_file: Option<&std::path::Path>,
+    ml_dsa_65_public_key_file: Option<&std::path::Path>,
+) -> Option<musecutor_protocol::jws::IssuerVerifyingKey> {
+    match (kid, ed25519_public_key_file, ml_dsa_65_public_key_file) {
+        (None, None, None) => None,
+        (Some(kid), Some(ed_path), Some(ml_path)) => {
+            let ed_key =
+                std::fs::read(ed_path).expect("read previous issuer Ed25519 public key file");
+            let ml_key =
+                std::fs::read(ml_path).expect("read previous issuer ML-DSA-65 public key file");
+            Some(
+                musecutor_protocol::jws::IssuerVerifyingKey::from_public_bytes(
+                    kid, &ed_key, &ml_key,
+                )
+                .expect("previous issuer public keys are valid"),
+            )
+        }
+        _ => panic!("previous issuer kid and both previous public key files must be set together"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // Both aws-lc-rs and ring rustls providers are enabled through
@@ -386,14 +434,29 @@ async fn main() {
         }
         _ => None,
     };
+    let previous_issuer = previous_issuer(
+        args.previous_issuer_kid.as_deref(),
+        args.previous_issuer_ed25519_public_key_file.as_deref(),
+        args.previous_issuer_ml_dsa_65_public_key_file.as_deref(),
+    );
+    assert!(
+        previous_issuer.is_none() || issuer_signing.is_some(),
+        "previous issuer overlap requires current issuer signing"
+    );
     let app = router(AppState {
         config: Arc::new(config),
         store: Arc::new(Mutex::new(store)),
         notifier,
         approval_base: args.approval_base.unwrap_or_default(),
-        issuer: issuer_signing
-            .as_ref()
-            .map(|key| Arc::new(key.verifying_key())),
+        issuer: issuer_signing.as_ref().map(|key| {
+            let verifying = key.verifying_key();
+            Arc::new(match previous_issuer {
+                Some(previous) => verifying
+                    .with_previous(previous)
+                    .expect("previous issuer kid differs from current kid"),
+                None => verifying,
+            })
+        }),
         session_store: tower_sessions::MemoryStore::default(),
         issuer_signing,
         iss: args.iss,

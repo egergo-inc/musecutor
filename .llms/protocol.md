@@ -102,8 +102,9 @@
   - Verifiers must not improvise the construction
 - Verifier policy
   - Exactly two signature entries are required
-  - EdDSA entry must use the expected issuer `kid`
-  - ML-DSA-65 entry must use the expected issuer `kid`
+  - EdDSA entry must use the current issuer `kid`, or the previous `kid` during planned rotation overlap
+  - ML-DSA-65 entry must use the same `kid` as the EdDSA entry; mixed-kid entries are refused
+  - Overlap trusts exactly two kids, current plus previous; minting always uses the current kid, and removing the previous key ends overlap
   - Both signatures must verify over the same payload
   - Single-signature tokens are rejected
   - Unprotected headers are rejected

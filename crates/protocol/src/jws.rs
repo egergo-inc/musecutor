@@ -37,6 +37,7 @@ impl IssuerSigningKey {
             kid: self.kid.clone(),
             ed25519: self.ed25519.verifying_key(),
             ml_dsa_65: self.ml_dsa_65.verifying_key(),
+            previous: None,
         }
     }
 }
@@ -49,6 +50,55 @@ pub struct IssuerVerifyingKey {
     pub ed25519: EdVerifyingKey,
     /// ML-DSA-65 verifying key.
     pub ml_dsa_65: MlVerifyingKey<MlDsa65>,
+    /// Previous issuer key trusted only during a planned
+    /// rotation overlap; minting never uses it, and removing
+    /// it (or never configuring it) is the hard cutover.
+    pub previous: Option<Box<IssuerVerifyingKey>>,
+}
+
+impl IssuerVerifyingKey {
+    /// Build from raw public-key bytes (Ed25519 32 bytes,
+    /// ML-DSA-65 1952 bytes); `None` on wrong lengths or an
+    /// invalid Ed25519 point.
+    #[must_use]
+    pub fn from_public_bytes(
+        kid: &str,
+        ed25519_public_key: &[u8],
+        ml_dsa_65_public_key: &[u8],
+    ) -> Option<Self> {
+        let ed_bytes: [u8; 32] = ed25519_public_key.try_into().ok()?;
+        let ml_bytes: [u8; 1952] = ml_dsa_65_public_key.try_into().ok()?;
+        let encoded_ml: ml_dsa::EncodedVerifyingKey<MlDsa65> = ml_bytes.into();
+        Some(Self {
+            kid: kid.to_owned(),
+            ed25519: EdVerifyingKey::from_bytes(&ed_bytes).ok()?,
+            ml_dsa_65: MlVerifyingKey::<MlDsa65>::decode(&encoded_ml),
+            previous: None,
+        })
+    }
+
+    /// Trust `previous` alongside this key for planned
+    /// rotation overlap. `None` when the kids collide or
+    /// `previous` itself carries a previous key: overlap is
+    /// exactly two kids, never a chain.
+    #[must_use]
+    pub fn with_previous(mut self, previous: Self) -> Option<Self> {
+        if previous.kid == self.kid || previous.previous.is_some() {
+            return None;
+        }
+        self.previous = Some(Box::new(previous));
+        Some(self)
+    }
+
+    fn key_for_kid(&self, kid: &str) -> Option<&Self> {
+        if kid == self.kid {
+            Some(self)
+        } else {
+            self.previous
+                .as_deref()
+                .filter(|previous| kid == previous.kid)
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,7 +248,9 @@ pub fn sign_claims(key: &IssuerSigningKey, claims: &Claims) -> Result<String, Jw
 /// Verify a dual-signature token and only then decode its claims.
 ///
 /// Policy: exactly two signature entries, one `EdDSA` and one
-/// `ML-DSA-65`, both with the expected `kid`, no unprotected headers or
+/// `ML-DSA-65`, both with the same `kid` naming the current key
+/// or, during planned rotation overlap, the previous key, no
+/// unprotected headers or
 /// extra fields anywhere, and both signatures valid over the same payload.
 ///
 /// # Errors
@@ -212,6 +264,7 @@ pub fn verify_claims(key: &IssuerVerifyingKey, token: &str) -> Result<Claims, Jw
 
     let mut ed_entry: Option<&SignatureEntry> = None;
     let mut ml_entry: Option<&SignatureEntry> = None;
+    let mut selected: Option<&IssuerVerifyingKey> = None;
     for entry in &jws.signatures {
         let header_bytes = unb64(&entry.protected)?;
         let header: ProtectedHeader =
@@ -219,8 +272,13 @@ pub fn verify_claims(key: &IssuerVerifyingKey, token: &str) -> Result<Claims, Jw
         if header.typ != "JWT" {
             return Err(JwsError::Malformed);
         }
-        if header.kid != key.kid {
+        let Some(entry_key) = key.key_for_kid(&header.kid) else {
             return Err(JwsError::KeyId);
+        };
+        match selected {
+            None => selected = Some(entry_key),
+            Some(chosen) if chosen.kid == entry_key.kid => {}
+            Some(_) => return Err(JwsError::KeyId),
         }
         match header.alg.as_str() {
             ALG_EDDSA if ed_entry.is_none() => ed_entry = Some(entry),
@@ -230,6 +288,7 @@ pub fn verify_claims(key: &IssuerVerifyingKey, token: &str) -> Result<Claims, Jw
     }
     let ed_entry = ed_entry.ok_or(JwsError::Algorithm)?;
     let ml_entry = ml_entry.ok_or(JwsError::Algorithm)?;
+    let key = selected.ok_or(JwsError::KeyId)?;
 
     // Both halves are always evaluated, even when the first fails, so
     // response timing does not reveal which signature was wrong.
@@ -401,6 +460,35 @@ mod tests {
         assert_eq!(
             verify_claims(&key.verifying_key(), &token).unwrap(),
             claims()
+        );
+    }
+
+    #[test]
+    fn previous_kid_verifies_only_during_overlap() {
+        let old = issuer();
+        let new = IssuerSigningKey {
+            kid: "issuer-2".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[11; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([12; 32])),
+        };
+        let old_token = sign_claims(&old, &claims()).unwrap();
+        let new_token = sign_claims(&new, &claims()).unwrap();
+        let overlap = new
+            .verifying_key()
+            .with_previous(old.verifying_key())
+            .unwrap();
+        assert_eq!(verify_claims(&overlap, &old_token).unwrap(), claims());
+        assert_eq!(verify_claims(&overlap, &new_token).unwrap(), claims());
+        // Post-overlap / emergency cutover: previous removed.
+        assert_eq!(
+            verify_claims(&new.verifying_key(), &old_token),
+            Err(JwsError::KeyId)
+        );
+        // Same kid is not an overlap.
+        assert!(
+            new.verifying_key()
+                .with_previous(new.verifying_key())
+                .is_none()
         );
     }
 

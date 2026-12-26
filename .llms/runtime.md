@@ -24,6 +24,7 @@
   - `MUSECUTOR_MASTER_TOKEN_SHA384_HEX` is required, environment-only, and exactly 96 hex digits; startup fails without it
   - `MUSECUTOR_ALLOWED_MACHINES` and `MUSECUTOR_ALLOWED_USERS` name every machine and user a session request may name; an unnamed machine or user is rejected before storage, so an empty list rejects everything
   - Issuer signing requires all of `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_SEED_FILE`, and `MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE`; a partial set silently disables minting, so a deployment sets all three
+  - Planned issuer rotation optionally sets `MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, and `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE` together on the coordinator, every executor, and every root helper; a partial previous set refuses startup, and emergency rotation sets none of them
   - The approval UI requires all of `MUSECUTOR_OIDC_ISSUER`, `MUSECUTOR_OIDC_CLIENT_ID`, `MUSECUTOR_OIDC_REDIRECT_URI`, and the environment-only `MUSECUTOR_OIDC_CLIENT_SECRET`; a partial set disables login
   - The executor channel requires `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE` and `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form; without the key file no executor can connect, and an instance absent from the allowlist is refused
   - `MUSECUTOR_BIND` defaults to `127.0.0.1:8125`, `MUSECUTOR_DB` defaults to `musecutor.sqlite3`, and `MUSECUTOR_ISS` defaults to `musecutor`

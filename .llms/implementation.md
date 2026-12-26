@@ -327,7 +327,7 @@
   - Executor binaries are `musecutor-executor`, `musecutor-channel-keygen`, and `musecutor-root-helper`
   - Executor binary configuration is one clap derive struct in `crates/executor/src/main.rs`; CLI flag overrides environment variable overrides default (#230)
   - Executor dependency `clap` is pinned exactly at 4.6.7 with `derive` and `env` features
-  - Executor environment names are: `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`, `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX`
+  - Executor environment names are: `MUSECUTOR_MACHINE`, `MUSECUTOR_USER`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_CHANNEL_URL`, `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE`, `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX`, `MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`
   - Executor audit log defaults to `musecutor-audit.jsonl`; the helper socket is optional and its presence enables sudo sessions
   - Coordinator public key is a typed 32-byte field whose `value_parser` requires exactly 64 hex digits; malformed hex fails at parse time
   - Executor configuration carries no secret values: the channel private key stays in its file and only the path is configured, and the coordinator key is public, so no executor field is env-only or `hide_env_values`
@@ -342,7 +342,7 @@
   - Client `upload --transfer-id ID` is the cross-process resume surface (#181/#358): the supplied ID passes to `prepare_upload` as `UploadParams.transfer_id`, a malformed ID is refused by preparation before any transport start, and re-running with the same session, purpose, source, destination, mode, and overwrite re-signs the same manifest under that ID so the executor start acknowledgement retained offset is honoured and only the unacknowledged tail is sent; omitting the flag generates a fresh transfer ID
   - Client config tests verify upload/download parse shapes including a supplied `--transfer-id` carried through exactly and omitted, exactly-two-paths refusal, and octal mode parsing (`644` is `0o644`; `888`/`1000`/non-octal refuse)
   - Root helper configuration is one clap derive struct in `crates/executor/src/bin/musecutor-root-helper.rs`; CLI flag overrides environment variable overrides default (#230)
-  - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_HELPER_SOCKET_GROUP`
+  - Root helper environment names are unchanged: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS`, `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`, `MUSECUTOR_AUDIT_LOG`, `MUSECUTOR_HELPER_SOCKET`, `MUSECUTOR_HELPER_SOCKET_GROUP`, `MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`
   - Root helper audit log defaults to `musecutor-audit.jsonl` and socket to `/run/musecutor/helper.sock`; empty sudo allowlist still refuses startup
   - The helper binds each connection to the executor identity: the peer uid from `SO_PEERCRED` must resolve to `claims.user`, failing closed when peer credentials or the user lookup are unavailable, so socket-group membership alone cannot present a sudo token for another user (#436)
   - Helper socket mode is set explicitly after bind: `0660` chgrp'd to `MUSECUTOR_HELPER_SOCKET_GROUP` when configured (the unprivileged executor needs group write to connect to a root-owned socket), else owner-only `0600`; unknown group refuses startup
@@ -580,8 +580,8 @@
   - Issuer seeds are raw 32-byte files, mode 0600
   - No deliberate seed backup; recovery from loss is rotation
   - Seed files live outside the repo, mode 0600, readable only by the server user; incidental inclusion in encrypted backups is acceptable
-  - Intended rotation trusts old and new kid during overlap; current server and executor configuration each name a single kid
-  - Intended emergency epoch-bump skips overlap and revokes all sessions; no epoch mechanism is implemented
+  - Planned rotation trusts old and new kid during overlap: server, executor, and root helper accept optional previous-issuer kid and public key files (`MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`), all three together or none, previous kid distinct from current, and tests verify old-kid, new-kid, post-overlap refusal, and same-kid refusal
+  - Emergency rotation configures no previous key and revokes all sessions by hard cutover; no epoch mechanism is implemented
   - Ceremony rehearsal script generates a second kid on throwaway keys and checks fingerprints differ
   - Intended ceremony commits issuer public keys to the repo with SHA-384 fingerprints; no issuer public keys are committed yet
   - Intended ceremony pre-generates a coordinator Noise backup keypair pinned on every executor from day one

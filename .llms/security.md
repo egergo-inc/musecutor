@@ -39,8 +39,9 @@
     - Every verifier (proxy, executor, root helper, transfer) enforces the token lifetime caps in `Claims::validate` (`MAX_SESSION_LIFETIME_SECS` 2 hours, `MAX_SUDO_SESSION_LIFETIME_SECS` 30 minutes for sudo), so a token signed with leaked keys cannot outlive the longest session approval could grant; a validly signed over-long token is refused in tests (`rejects_overlong_lifetime_even_when_correctly_signed`, `lifetime_caps_bound_claims`)
     - `iss` is not an authority check: verifiers trust the configured `kid` and key pair plus the registry record, so a forged token naming any `iss` gains nothing and a correct `iss` is public knowledge in every issued token
     - The root helper additionally binds each connection to the connecting peer uid (#436), so an issuer-signed token alone is not authority there either
-    - Rotation and emergency response (#418): replace the `kid` and both key halves on the server and the configured public keys on every executor and root helper; the single-`kid` configuration makes this a hard cutover that invalidates every outstanding session at once, which is the leak response
-    - No dual-`kid` overlap window or epoch mechanism exists yet; planned-rotation overlap is filed as #438
+    - Planned rotation (#438): configure the old kid and public keys as previous on the server, every executor, and every root helper while minting under the new kid, then remove the previous configuration after live sessions expire
+    - Emergency response (#418): replace the `kid` and both key halves everywhere and configure no previous key; that hard cutover invalidates every outstanding session at once, which is the leak response
+    - No epoch mechanism exists; hard cutover without a previous key is the epoch-bump equivalent
   - Database write alone
     - Attacker can insert an approved registry record
     - Attacker cannot forge issuer signatures
@@ -77,7 +78,7 @@
     - Accepted: detection of offline-minted sessions is after-the-fact executor audit review; there is no executor-side alerting in v1
     - Recovery requires stopping the server and rebuilding it from a clean state before it mints again; deployment mechanics are external (#415)
     - Recovery requires issuer-key rotation: new seeds and `kid` on the server, new public keys on every executor and root helper, after which old-issuer tokens fail everywhere they were updated
-    - Current configuration names a single `kid` per side, so rotation is a hard cutover per executor, not an overlap; an executor missed by rotation keeps trusting the compromised issuer and the attacker can keep minting bounded tokens for it until it is updated
+    - Emergency rotation configures no previous key, so it is a hard cutover per executor; an executor missed by rotation keeps trusting the compromised issuer and the attacker can keep minting bounded tokens for it until it is updated
     - Recovery requires rotating the channel keypair and the executor coordinator pin, wiping or revoking registry and pending-request state, and rotating the master token, Discord webhook, and OIDC client secret
     - Recovery requires reviewing executor audit logs for the compromise window, because coordinator-side records cannot show offline-minted sessions
     - This is the accepted cost of merging coordinator and session manager
