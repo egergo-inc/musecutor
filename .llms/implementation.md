@@ -605,6 +605,7 @@
   - File upload semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the upload path is not
   - File download semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the download path is not
   - Command environment is cleared plus minimal PATH plus spec additions
+  - Spec environment keys are validated before spawn on both the streaming executor path and the shared helper spawn path: empty, `=`-containing, NUL-containing, and duplicate keys are refused as policy errors (#490); a single explicit `PATH` entry overrides the minimal base `PATH` and is audit-logged with the spec; tests cover each refused shape, a normal pair, and the `PATH` override
   - Command working directory comes from the spec or executor default
   - Command stdin is null; interactive stdin is `undecided` (#14)
   - Client `run-command` sends a 120-second command timeout

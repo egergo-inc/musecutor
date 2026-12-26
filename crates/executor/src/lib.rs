@@ -2354,6 +2354,26 @@ pub(crate) fn kill_process_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+/// Validate caller-supplied environment keys before spawn (#490):
+/// an empty key, a key containing `=` or NUL, or a duplicate key
+/// is a policy error, never silently passed to `Command::env`
+/// where the behaviour is undefined or last-wins. A single
+/// explicit `PATH` entry is allowed and overrides the minimal
+/// base `PATH`; that override is the caller's stated intent and
+/// is audit-logged with the rest of the spec.
+///
+/// # Errors
+/// Returns [`ExecutorError::Policy`] on any invalid or duplicate key.
+pub(crate) fn validate_env_keys(env: &[(String, String)]) -> Result<(), ExecutorError> {
+    let mut seen = std::collections::HashSet::with_capacity(env.len());
+    for (key, _) in env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || !seen.insert(key) {
+            return Err(ExecutorError::Policy);
+        }
+    }
+    Ok(())
+}
+
 /// Validate `spec` and spawn it as a process-group leader with
 /// piped stdout/stderr, cleared environment, and null stdin.
 pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, ExecutorError> {
@@ -2364,6 +2384,7 @@ pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, E
     if spec.timeout_secs > MAX_TIMEOUT_SECS {
         return Err(ExecutorError::Policy);
     }
+    validate_env_keys(&spec.env)?;
     let mut command = Command::new(program);
     command
         .args(args)
@@ -2413,6 +2434,37 @@ mod identity_and_audit_tests {
             validate_execution_identity(false, "musecutor-no-such-user", root),
             Err(ExecutorError::Policy)
         );
+    }
+
+    #[test]
+    fn env_keys_are_validated_before_spawn() {
+        let spec = |env: Vec<(String, String)>| CommandSpec {
+            argv: vec!["/bin/true".to_owned()],
+            cwd: None,
+            env,
+            timeout_secs: 10,
+        };
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        // Each refused shape: empty, =-containing, NUL-containing,
+        // and duplicate keys are policy errors before spawn.
+        for env in [
+            vec![pair("", "x")],
+            vec![pair("A=B", "x")],
+            vec![pair("A\0B", "x")],
+            vec![pair("MODE", "x"), pair("MODE", "y")],
+        ] {
+            assert_eq!(validate_env_keys(&env), Err(ExecutorError::Policy));
+            assert_eq!(
+                spawn_command(&spec(env)).map(|_| ()),
+                Err(ExecutorError::Policy)
+            );
+        }
+        // A normal pair, and a single explicit PATH override, spawn.
+        for env in [vec![pair("MODE", "x")], vec![pair("PATH", "/bin")]] {
+            assert!(validate_env_keys(&env).is_ok());
+            let mut child = spawn_command(&spec(env)).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
     }
 
     #[test]

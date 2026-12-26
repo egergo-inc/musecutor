@@ -28,7 +28,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::{CommandSpec, ExecutorError, MAX_TIMEOUT_SECS};
+use crate::{CommandSpec, ExecutorError, MAX_TIMEOUT_SECS, validate_env_keys};
 
 /// Recommended bounded-queue capacity, in chunks, for one
 /// command's stream. At [`CHUNK_RAW_BYTES`] per chunk this bounds
@@ -154,6 +154,7 @@ pub async fn execute_streaming(
     if spec.timeout_secs > MAX_TIMEOUT_SECS {
         return Err(ExecutorError::Policy);
     }
+    validate_env_keys(&spec.env)?;
     let stdout_stats = StreamStats::new();
     let stderr_stats = StreamStats::new();
     if *cancel.borrow() {
