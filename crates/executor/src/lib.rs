@@ -23,6 +23,7 @@ pub mod user_lookup;
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
+use musecutor_protocol::key_file::read_public_key;
 use musecutor_protocol::pop::{
     MAX_PROOF_AGE_SECS, NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop,
 };
@@ -68,8 +69,8 @@ pub fn load_issuer_verifying_key(
     previous_ml_dsa_65_public_key_file: Option<&Path>,
 ) -> Result<IssuerVerifyingKey, &'static str> {
     let (Ok(ed_key), Ok(ml_key)) = (
-        std::fs::read(ed25519_public_key_file),
-        std::fs::read(ml_dsa_65_public_key_file),
+        read_public_key(ed25519_public_key_file),
+        read_public_key(ml_dsa_65_public_key_file),
     ) else {
         return Err("cannot read issuer public key files");
     };
@@ -82,7 +83,8 @@ pub fn load_issuer_verifying_key(
     ) {
         (None, None, None) => Ok(issuer),
         (Some(kid), Some(ed_path), Some(ml_path)) => {
-            let (Ok(ed_key), Ok(ml_key)) = (std::fs::read(ed_path), std::fs::read(ml_path)) else {
+            let (Ok(ed_key), Ok(ml_key)) = (read_public_key(ed_path), read_public_key(ml_path))
+            else {
                 return Err("cannot read previous issuer public key files");
             };
             issuer = issuer_verifying_key(kid, &ed_key, &ml_key)
@@ -1136,6 +1138,35 @@ mod tests {
             ed25519: EdSigningKey::from_bytes(&[7; 32]),
             ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([9; 32])),
         }
+    }
+
+    #[test]
+    fn issuer_public_key_files_load_and_oversize_is_refused() {
+        let verifying = issuer().verifying_key();
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-executor-pubkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ed_path = dir.join("issuer-ed25519.pub");
+        let ml_path = dir.join("issuer-ml-dsa-65.pub");
+        std::fs::write(&ed_path, verifying.ed25519.as_bytes()).unwrap();
+        std::fs::write(&ml_path, verifying.ml_dsa_65.encode()).unwrap();
+        let loaded = load_issuer_verifying_key("issuer-test", &ed_path, &ml_path, None, None, None);
+        assert!(loaded.is_ok());
+        // One byte past the public key cap refuses startup instead
+        // of being read whole or truncated into a wrong key.
+        std::fs::write(
+            &ml_path,
+            vec![
+                7_u8;
+                usize::try_from(musecutor_protocol::key_file::MAX_PUBLIC_KEY_FILE_BYTES).unwrap()
+                    + 1
+            ],
+        )
+        .unwrap();
+        let refused =
+            load_issuer_verifying_key("issuer-test", &ed_path, &ml_path, None, None, None);
+        assert_eq!(refused.err(), Some("cannot read issuer public key files"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn session() -> SessionSigningKey {

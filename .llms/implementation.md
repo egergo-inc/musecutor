@@ -270,6 +270,7 @@
   - Audit log page lists recent entries behind session auth
   - Channel messages are typed in the protocol crate
   - Executor loads policy and issuer public keys from configuration
+  - Issuer public key files (current and previous, executor and root helper startup) are read through `musecutor_protocol::key_file::read_public_key`, which refuses non-regular files and any file over 4096 bytes before reading it whole; no permission check, public material is not secret; tests verify at-cap reads, over-cap refusal, and executor startup loading real keys while refusing an over-cap file (#488)
   - Server stores reported audit entries for the UI
   - Coordinator audit entries from a streamed command also store the stream final's completion metadata (#367): exit code, timed-out and cancelled flags, per-stream byte counts, and per-stream SHA-384 hex, in nullable columns added by schema migration v6; output content is never stored coordinator-side, so the #297 decision on coordinator/UI output content and the executor-local 64 KiB cap stays open and unprejudged
   - Entries without a stream final (channel-reconnect notices, pre-migration rows) store null completion metadata and render em-dash outcome and stream cells in the audit UI
