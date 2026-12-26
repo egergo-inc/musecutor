@@ -91,6 +91,8 @@
   - Approval page renders through `minijinja` 3.1.0 with HTML auto-escaping
   - Schema migrations are versioned, ordered, and recorded in `user_version`
   - Shipped migrations are never edited; new schema appends a migration
+  - A database whose `user_version` exceeds the binary's migration count refuses to open with `ServerError::DatabaseTooNew` naming the found and supported schema versions and the restore remedy, and the coordinator prints that message and exits instead of panicking (#562)
+  - Migration tests verify fresh apply and idempotence, a populated schema-v3 database (request, registry, nonce, and audit rows) upgrading to current with rows intact and later columns null, and newer-schema refusal leaving the recorded version untouched (#562)
   - Discord message identifier is stored with the session request
   - Discord webhook send and edit payloads carry `allowed_mentions` with an empty parse list (#347), so caller-chosen purpose or scope text cannot ping `@everyone`, `@here`, a role, or a user through the approver notification; interpolated message fields are control-character flattened so they cannot forge extra message lines
   - Discord webhook calls are bounded (#470): one agent with a 10-second global timeout and no redirects, the send response body read under a 64 KiB cap, and only a numeric snowflake message identifier is stored or accepted on the edit path, so a slow or hostile webhook endpoint cannot hold the notification task, make the coordinator buffer a multi-megabyte response, or steer the edit request to another path under the webhook secret; tests pin the agent bounds and the message-identifier shape
@@ -364,7 +366,7 @@
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a library crate plus a binary for the agent-VM client
-  - All packages share workspace version 0.1.0
+  - All packages share workspace version 1.0.0
   - All packages use Rust edition 2024
   - All packages declare rust-version 1.100
   - No package is publishable to crates.io

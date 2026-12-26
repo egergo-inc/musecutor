@@ -225,6 +225,36 @@ pub enum ServerError {
     /// (`purpose_invalid`, `path_invalid`, `mode_invalid`,
     /// `root_refused`); the HTTP status is derived from it.
     Coded(&'static str),
+    /// The database schema is newer than this binary supports:
+    /// it was migrated by a newer release, and opening it here
+    /// would be a silent downgrade (#562).
+    DatabaseTooNew {
+        /// Schema version recorded in the database.
+        found: usize,
+        /// Highest schema version this binary can open.
+        supported: usize,
+    },
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized => write!(f, "unauthorized"),
+            Self::Malformed => write!(f, "malformed"),
+            Self::Policy => write!(f, "policy"),
+            Self::Ttl => write!(f, "ttl"),
+            Self::RateLimited => write!(f, "rate_limited"),
+            Self::Duplicate => write!(f, "duplicate"),
+            Self::Store => write!(f, "store"),
+            Self::Coded(code) => write!(f, "{code}"),
+            Self::DatabaseTooNew { found, supported } => write!(
+                f,
+                "database schema version {found} is newer than this binary supports \
+                 (maximum {supported}); restore the pre-upgrade database backup to \
+                 roll back, or run a binary at least as new as the one that migrated it"
+            ),
+        }
+    }
 }
 
 /// Poll result: the request, plus the minted token once approved.
@@ -522,7 +552,10 @@ fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
         .map_err(|_| ServerError::Store)?;
     let current = usize::try_from(current).map_err(|_| ServerError::Store)?;
     if current > MIGRATIONS.len() {
-        return Err(ServerError::Store);
+        return Err(ServerError::DatabaseTooNew {
+            found: current,
+            supported: MIGRATIONS.len(),
+        });
     }
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction().map_err(|_| ServerError::Store)?;
@@ -577,8 +610,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError::Store`] if the database cannot be opened
-    /// or migrated.
+    /// Returns [`ServerError::DatabaseTooNew`] if the database schema
+    /// is newer than this binary supports, and [`ServerError::Store`]
+    /// if the database cannot be opened or migrated.
     pub fn open(path: &Path) -> Result<Self, ServerError> {
         ensure_owner_only_db_file(path)?;
         let conn = Connection::open(path).map_err(|_| ServerError::Store)?;

@@ -20,5 +20,4 @@
   - #557 client: make exit codes and completeness reporting exact
   - #559 client: retry transient poll errors and version the session file
   - #561 ci: gate publishing on e2e and audit, pin actions, schedule supply-chain checks
-  - #562 docs: versioning, compatibility, and rollback policy with migration tests
   - #564 docs: tag v1.0.0, publish release, deploy and verify live

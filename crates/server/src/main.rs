@@ -423,6 +423,17 @@ fn load_channel_key(path: Option<&std::path::Path>) -> Option<Arc<[u8; 32]>> {
     Some(Arc::new(key))
 }
 
+/// Open the session-request store, printing the refusal and
+/// exiting non-zero instead of panicking: a database migrated
+/// by a newer release must tell the operator both schema
+/// versions and the restore remedy (#562).
+fn open_store(path: &std::path::Path) -> Store {
+    Store::open(path).unwrap_or_else(|error| {
+        eprintln!("open session-request store: {error}");
+        std::process::exit(1);
+    })
+}
+
 #[tokio::main]
 async fn main() {
     // Both aws-lc-rs and ring rustls providers are enabled through
@@ -439,7 +450,7 @@ async fn main() {
         allowed_machines: list_set(&args.allowed_machines),
         allowed_users: list_set(&args.allowed_users),
     };
-    let store = Store::open(&args.db).expect("open session-request store");
+    let store = open_store(&args.db);
     let notifier = args.discord_webhook_url.map(|webhook_url| {
         Arc::new(DiscordNotifier { webhook_url }) as Arc<dyn musecutor_server::notify::Notifier>
     });
