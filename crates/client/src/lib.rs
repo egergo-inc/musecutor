@@ -295,13 +295,18 @@ pub fn write_new_session_file(
 /// permissions are too open, and [`ClientError::Invalid`] if its
 /// contents are not a well-formed session file.
 pub fn read_session_file(path: &Path) -> Result<SessionFile, ClientError> {
+    // A well-formed session file is a few kilobytes; cap the
+    // read so a huge file at this path cannot make the client
+    // buffer unboundedly before JSON validation. Reading one
+    // byte past the cap distinguishes over-cap from at-cap.
+    const MAX_SESSION_FILE_BYTES: usize = 64 * 1024;
     // `symlink_metadata` does not follow links, so a symlink (whose
     // file type is not a regular file) is refused outright.
     let metadata = std::fs::symlink_metadata(path).map_err(|_| ClientError::Io)?;
     if !metadata.is_file() {
         return Err(ClientError::Io);
     }
-    let mut file = std::fs::File::open(path).map_err(|_| ClientError::Io)?;
+    let file = std::fs::File::open(path).map_err(|_| ClientError::Io)?;
     // Check the mode on the opened handle, not the path, so the
     // file checked is the file read.
     let metadata = file.metadata().map_err(|_| ClientError::Io)?;
@@ -309,8 +314,12 @@ pub fn read_session_file(path: &Path) -> Result<SessionFile, ClientError> {
         return Err(ClientError::Io);
     }
     let mut text = String::new();
-    file.read_to_string(&mut text)
+    file.take(u64::try_from(MAX_SESSION_FILE_BYTES + 1).unwrap_or(u64::MAX))
+        .read_to_string(&mut text)
         .map_err(|_| ClientError::Io)?;
+    if text.len() > MAX_SESSION_FILE_BYTES {
+        return Err(ClientError::Invalid);
+    }
     let contents: SessionFile = serde_json::from_str(&text).map_err(|_| ClientError::Invalid)?;
     if contents.request_id.is_empty() || contents.token.is_empty() {
         return Err(ClientError::Invalid);
@@ -994,6 +1003,15 @@ mod tests {
         assert_eq!(read_session_file(&link).err(), Some(ClientError::Io));
         std::fs::remove_file(&link).unwrap();
 
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn session_file_refuses_oversized_contents() {
+        let path = temp_session_path("oversized");
+        std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_session_file(&path).err(), Some(ClientError::Invalid));
         std::fs::remove_file(&path).unwrap();
     }
 
