@@ -33,6 +33,13 @@ pub const SUDO_MAX_TTL_SECS: i64 = MAX_SUDO_SESSION_LIFETIME_SECS;
 pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
 /// Minimum interval between accepted create attempts.
 pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
+/// Retention for terminal (expired or denied) session-request
+/// rows. Pending rows expire in minutes and approved rows back
+/// the sessions UI, but expired/denied rows otherwise accumulate
+/// forever under a leaked master token creating requests at the
+/// rate limit (#468); a week keeps recent approval history
+/// inspectable while bounding the table.
+pub const TERMINAL_REQUEST_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 /// Maximum session-request identifier length in characters. The
 /// client generates 22 characters (16 random bytes, unpadded
 /// base64url); the cap leaves headroom without letting a
@@ -666,6 +673,20 @@ impl Store {
                 "UPDATE approved_sessions SET token = ''
                  WHERE token <> '' AND expires_at <= ?1",
                 params![now],
+            )
+            .map_err(|_| ServerError::Store)?;
+        // Bound terminal-row retention on the same lazy touch
+        // (#468): expired and denied requests older than the
+        // retention window are deleted, so approval spam cannot
+        // grow the table without bound. Approved rows stay: they
+        // back the sessions UI join. secure_delete zeroes the
+        // freed pages.
+        self.conn
+            .execute(
+                "DELETE FROM session_requests
+                 WHERE status IN ('expired', 'denied')
+                   AND created_at <= ?1",
+                params![now - TERMINAL_REQUEST_RETENTION_SECS],
             )
             .map_err(|_| ServerError::Store)?;
         self.expired_unnotified.extend(expiring);
@@ -1692,6 +1713,24 @@ pub(crate) mod tests {
         // No Discord message was recorded, so expiry queues no
         // status edit (#288).
         assert_eq!(store.take_expired_unnotified().len(), 0);
+    }
+
+    #[test]
+    fn terminal_requests_are_pruned_past_retention() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        // Recently expired: still inspectable.
+        let recent = NOW + PENDING_EXPIRY_SECS + 1;
+        assert_eq!(
+            store.get_request("req-1", recent).unwrap().unwrap().status,
+            RequestStatus::Expired
+        );
+        // Past the retention window the terminal row is pruned
+        // on the lazy-expiry touch (#468).
+        let later = NOW + TERMINAL_REQUEST_RETENTION_SECS + 1;
+        assert!(store.get_request("req-1", later).unwrap().is_none());
     }
 
     #[test]
