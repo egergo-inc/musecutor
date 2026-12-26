@@ -14,7 +14,6 @@
   - #540 protocol: delete dead legacy file-transfer surface before v1.0 freeze
   - #541 protocol: pin proof method/path/jti at every verifier
   - #542 server: bind channel frames to the authenticated executor instance
-  - #543 executor: make the backup coordinator pin actually fail over
   - #544 security: reject low-order X25519 pins and all-zero seeds at startup
   - #545 protocol: enforce honest 120s command cap and fail-fast size limits at intake
   - #546 executor: make cancel/revoke/shutdown actually stop silent and elevated work

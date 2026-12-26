@@ -595,7 +595,7 @@
   - Ceremony rehearsal script generates a second kid on throwaway keys and checks fingerprints differ
   - Intended ceremony commits issuer public keys to the repo with SHA-384 fingerprints; no issuer public keys are committed yet
   - Intended ceremony pre-generates a coordinator Noise backup keypair pinned on every executor from day one
-  - Executor binary configures the primary coordinator pin from `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX` and an optional backup pin from `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (#414); both pins reach dial-out, a backup pin equal to the primary refuses startup, and tests verify primary-only, primary-plus-backup, and duplicate-pin refusal
+  - Executor binary configures the primary coordinator pin from `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX` and an optional backup pin from `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (#414); dial-out tries pins in order, primary first, each with a fresh WebSocket and handshake, so a coordinator presenting the backup key connects without executor reconfiguration; a backup pin equal to the primary refuses startup, and tests verify primary-only, primary-plus-backup, duplicate-pin refusal, backup-key failover after a failed primary attempt, and primary preference in one attempt
   - Intended ceremony pastes the keygen master token into the vault, then deletes the 0600 file
   - Master-token rotation is a single-hash swap with a brief create/poll failure window
   - Public hostname is a deployment choice outside this repo
