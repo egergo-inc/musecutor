@@ -706,6 +706,33 @@ mod tests {
     }
 
     #[test]
+    fn capped_response_reads_refuse_over_cap_bodies() {
+        // Exactly at the cap passes; one byte past it is a
+        // transport error naming the cap, for both caps.
+        for cap in [MAX_JSON_RESPONSE_BYTES, MAX_ERROR_BODY_BYTES] {
+            let at_cap = vec![b'x'; cap];
+            assert_eq!(
+                read_capped(std::io::Cursor::new(at_cap), cap)
+                    .unwrap()
+                    .len(),
+                cap
+            );
+            let over_cap = vec![b'x'; cap + 1];
+            let err = read_capped(std::io::Cursor::new(over_cap), cap).unwrap_err();
+            assert!(
+                err.to_string().contains(&cap.to_string()),
+                "error names the cap: {err}"
+            );
+        }
+        // Error-body text trims and survives lossy UTF-8, and an
+        // over-cap error body degrades to empty so the HTTP
+        // status remains the primary error.
+        assert_eq!(error_body_text(std::io::Cursor::new(b"  nope\n")), "nope");
+        let over_cap = vec![b'x'; MAX_ERROR_BODY_BYTES + 1];
+        assert_eq!(error_body_text(std::io::Cursor::new(over_cap)), "");
+    }
+
+    #[test]
     fn plain_relay_writes_chunks_incrementally_and_maps_exit() {
         use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
         use std::cell::RefCell;
@@ -1200,6 +1227,48 @@ pub struct PollOutcome {
 /// single line before any parsing or offset check runs.
 pub(crate) const MAX_RELAY_LINE_BYTES: usize = 128 * 1024;
 
+/// Maximum bytes in one coordinator JSON response body the
+/// client will buffer (#478). The largest legitimate body is
+/// a poll response carrying the minted dual-signed token
+/// (about 5 KiB) plus metadata, so 128 KiB leaves ample
+/// headroom; ureq's own default would allow 10 MB.
+pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 128 * 1024;
+
+/// Maximum bytes of a non-success coordinator response body
+/// the client will buffer for its error message (#478).
+/// Server error objects are a few hundred bytes.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+/// Read at most `cap + 1` bytes from `reader`; a body longer
+/// than `cap` is a transport error naming the cap, and
+/// allocation stays bounded by the cap however much the peer
+/// sends.
+fn read_capped(reader: impl std::io::Read, cap: usize) -> Result<Vec<u8>, ClientError> {
+    let limit = u64::try_from(cap + 1).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ClientError::Transport(e.to_string()))?;
+    if bytes.len() > cap {
+        return Err(ClientError::Transport(format!(
+            "coordinator response body exceeds {cap} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Read a non-success response body for the error message,
+/// capped at [`MAX_ERROR_BODY_BYTES`]; an over-cap or
+/// unreadable body degrades to empty rather than masking the
+/// HTTP status, which is the primary error.
+fn error_body_text(reader: impl std::io::Read) -> String {
+    match read_capped(reader, MAX_ERROR_BODY_BYTES) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(_) => String::new(),
+    }
+}
+
 /// Iterator over NDJSON relay lines, each at most
 /// [`MAX_RELAY_LINE_BYTES`] bytes excluding the newline. An
 /// over-cap line yields one transport error and ends the
@@ -1663,18 +1732,15 @@ impl Transport {
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.body_mut().read_to_string().unwrap_or_default();
-            let text = text.trim();
+            let text = error_body_text(response.body_mut().as_reader());
             return Err(ClientError::Transport(if text.is_empty() {
                 format!("http status {status}")
             } else {
                 format!("http status {status}: {text}")
             }));
         }
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|e| ClientError::Transport(e.to_string()))
+        let bytes = read_capped(response.body_mut().as_reader(), MAX_JSON_RESPONSE_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|e| ClientError::Transport(e.to_string()))
     }
 
     /// Create a session request.
@@ -1819,8 +1885,7 @@ impl Transport {
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.body_mut().read_to_string().unwrap_or_default();
-            let text = text.trim();
+            let text = error_body_text(response.body_mut().as_reader());
             return Err(ClientError::Transport(if text.is_empty() {
                 format!("http status {status}")
             } else {

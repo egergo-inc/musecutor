@@ -185,6 +185,7 @@
   - Concurrent pre-registration channel handshakes are capped at 32 (`MAX_CONCURRENT_CHANNEL_HANDSHAKES`, #399): the slot is taken before the WebSocket upgrade, an over-cap attempt is refused with 503 instead of spawning a handshake task, and the slot is released once the executor registers or the handshake fails, so registered connections (bounded by allowlist identity) never consume handshake capacity
 - Client relay intake
   - Every coordinator NDJSON relay line the client reads (command assembly, plain relay, transfer records) is capped at 128 KiB (`MAX_RELAY_LINE_BYTES`, #366); an over-cap line is a transport error with allocation bounded by the cap, so a compromised or malfunctioning coordinator cannot make the client buffer an unbounded single line before parsing or offset checks run
+  - Every coordinator JSON or error response body the client buffers is capped (128 KiB JSON, 16 KiB error text, #478); allocation stays bounded by the cap however much a compromised or malfunctioning coordinator sends on a non-streaming route
   - Tests verify over-cap refusal at the command and transfer consumers and that a line exactly at the cap still parses
 - Proof-of-possession strictness
   - Purpose is inside both signatures, not beside them
