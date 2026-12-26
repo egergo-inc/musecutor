@@ -219,7 +219,7 @@
   - Download manifest contains no size, SHA-384, or mode, and overwrite is false; size and hash are executor-side facts reported in the download trailer
   - Direction serializes as `upload` or `download`
   - Transfer ID is unpadded base64url for at least 16 random bytes, client-generated; resume is by transfer ID plus offset
-  - Path is one absolute path to a single regular file; relative paths, the root directory, trailing slash, and NUL are rejected
+  - Path is one absolute path to a single regular file, at most 4095 bytes (`MAX_TRANSFER_PATH_BYTES`, Linux `PATH_MAX` minus the terminating NUL, counted in UTF-8 bytes not characters); relative paths, the root directory, trailing slash, NUL, and over-cap paths are rejected in shared manifest validation, so signing and verification both refuse them before any filesystem access (#494)
   - Mode is permission bits only, at most `0o777`; setuid, setgid, and sticky bits are rejected
   - SHA-384 is unpadded base64url for exactly 48 bytes
   - Purpose follows the proof-of-possession rules: non-empty, single-line, at most 280 characters, inside both signatures
@@ -230,7 +230,7 @@
   - File transfer as root is refused in v1, including a validly signed root manifest
   - Implemented behaviour: executor verifies JWT, session-key binding, and manifest before opening an upload; chunks then travel inside the Noise channel with transfer ID and offset, and the whole-file hash is verified before rename
   - Implemented behaviour: coordinator registry and manifest verification on the transfer routes, before relay registration and dispatch
-  - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, and mandatory purpose
+  - Tests cover upload and download round-trips, exact JSON shape, tampering with every signed field, either hybrid key half swapped, scope mismatch, root refusal, malformed manifests, mandatory purpose, and the manifest path length cap at its exact boundary, one byte over, and over in bytes while under in characters (#494)
   - Negative tests cover empty, padded, invalid-base64url, truncated, and extended manifest signature encodings on either half, swapped signature halves, and either half transplanted from another session key over the same manifest, all collapsing to the same signature error (#345)
   - Transfer start frame carries the capability token, the dual-signed manifest, and the session public keys, exactly as a command dispatch does; the coordinator is a courier, never an authority on scope
   - Transfer chunk frames carry only transfer ID, byte offset, and unpadded base64url data; authentication is the signed manifest, and the offset is the dedup and resume key

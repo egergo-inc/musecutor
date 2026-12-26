@@ -48,6 +48,12 @@ pub const SHA384_LEN: usize = 48;
 /// setgid, and sticky bits are refused; ownership is the executor
 /// user, so a transferred file never needs them.
 pub const MAX_TRANSFER_MODE: u32 = 0o777;
+/// Largest accepted manifest path length in bytes. The executor is
+/// Linux, whose `PATH_MAX` is 4096 bytes including the terminating
+/// NUL, so a longer path can never name a file there; refusing it
+/// in shared manifest validation rejects absurd paths at signing
+/// and at verification, before either side touches a filesystem.
+pub const MAX_TRANSFER_PATH_BYTES: usize = 4095;
 
 /// Which way the file moves, relative to the executor.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -289,7 +295,8 @@ fn validate_manifest(manifest: &TransferManifest) -> Result<(), TransferManifest
     // the signed agreement; the destination directory itself is
     // not a file. Parent existence and regular-file checks need
     // the executor filesystem and belong to the transfer slice.
-    if !manifest.path.starts_with('/')
+    if manifest.path.len() > MAX_TRANSFER_PATH_BYTES
+        || !manifest.path.starts_with('/')
         || manifest.path == "/"
         || manifest.path.ends_with('/')
         || manifest.path.contains('\0')
@@ -781,6 +788,41 @@ mod tests {
                 "{manifest:?}"
             );
         }
+    }
+
+    #[test]
+    fn manifest_path_length_is_capped() {
+        // Exactly at the cap: a deep but legitimate path signs and
+        // verifies.
+        let mut manifest = upload();
+        manifest.path = format!("/{}", "a".repeat(MAX_TRANSFER_PATH_BYTES - 1));
+        assert_eq!(manifest.path.len(), MAX_TRANSFER_PATH_BYTES);
+        assert_eq!(verify(&signed(&manifest)), Ok(()));
+        // One byte over: refused at signing, and at verification
+        // even when validly signed.
+        manifest.path.push('a');
+        assert_eq!(
+            sign_transfer_manifest(&session(), &manifest),
+            Err(TransferManifestError::Malformed)
+        );
+        assert_eq!(
+            verify(&signed_raw(&manifest)),
+            Err(TransferManifestError::Malformed)
+        );
+        // The cap counts bytes, not characters: a path under the
+        // cap in characters but over it in UTF-8 bytes is refused.
+        let mut manifest = upload();
+        manifest.path = format!("/{}", "é".repeat(MAX_TRANSFER_PATH_BYTES / 2 + 1));
+        assert!(manifest.path.chars().count() < MAX_TRANSFER_PATH_BYTES);
+        assert!(manifest.path.len() > MAX_TRANSFER_PATH_BYTES);
+        assert_eq!(
+            sign_transfer_manifest(&session(), &manifest),
+            Err(TransferManifestError::Malformed)
+        );
+        assert_eq!(
+            verify(&signed_raw(&manifest)),
+            Err(TransferManifestError::Malformed)
+        );
     }
 
     #[test]
