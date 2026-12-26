@@ -324,6 +324,10 @@
   - Approval UI page, approve, deny, pending, sessions, audit, executors, revoke, and logout routes require the session cookie
   - Unauthenticated requests to those UI routes redirect with 303 See Other to `/ui/login`, which starts the OIDC flow, instead of returning a plain 401 body; a test verifies the redirect on every UI page and POST route (#262)
   - Login and callback routes do not require an existing session cookie
+  - Next-UI snapshot API (#610) serves read-only JSON under `/ui/next/api/` (`pending`, `requests/{request_id}`, `sessions`, `audit`, `executors`) behind the same UI session cookie, in parallel with the HTML pages, which stay canonical until a separate cutover decision
+  - Unauthenticated snapshot requests get a JSON 401 `{"error":"unauthorized"}`, never the HTML pages' login redirect; an unknown request id gets a JSON 404 `{"error":"not_found"}`
+  - Every snapshot carries `server_time` (Unix seconds) so the client renders countdowns without trusting its own clock; pending and request snapshots carry the session-key fingerprint, sessions carry the status derived at snapshot time, audit carries the newest 50 entries with recorded output as the stored capped base64url prefixes
+  - Snapshot payloads contain no token material: no minted token, master token, session public keys, request hash, or notifier identifiers; a seeded router test asserts the minted token and those fields appear in no payload
   - Executor execution is argv-form with a timeout cap; unflagged and elevate-flagged wired commands stream output through dial-out, and the helper streams elevated execution for `execute_streaming` requests
   - Privilege elevation is implemented by the optional root helper; the executor itself never switches uid/gid
   - Streaming output semantics are decided (#68): Streaming-only, offset-tagged chunks, backpressure without dropping, final frame with totals, audit counts/hash plus capped output content (#297), disconnect cancels, channel drop resumes from acknowledged offset
