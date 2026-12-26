@@ -72,7 +72,7 @@
   - Whatever fronts the coordinator passes WebSocket upgrades to `/v1/channel` and holds those connections open indefinitely; the executor sends a keepalive ping every 30 seconds, so idle timeouts must exceed that or not cut upgraded connections
   - The fronting layer does not buffer streamed responses: command and transfer answers are chunked NDJSON relayed incrementally and carry `x-accel-buffering: no`
   - The fronting layer allows request bodies of at least 1 MiB, the largest legitimate upload batch, and response durations past the 130-second command relay wait; transfer downloads run as long as the file takes
-  - The fronting layer does not throttle executor reconnect bursts; executor backoff doubles from 1 second to a 60-second cap after a coordinator outage
+  - The fronting layer does not throttle executor reconnect bursts; executor backoff doubles from 1 second to a 60-second cap after a coordinator outage, each delay jittered into the upper half of its nominal value
   - Executors need outbound TCP to the coordinator channel endpoint and DNS resolution for its hostname; clients need outbound HTTPS to the coordinator origin
   - The coordinator needs outbound HTTPS to the OIDC provider (discovery, token exchange, JWKS) and to the Discord webhook host when notifications are configured
   - UI session and CSRF cookies are `Secure`, so the approval UI is usable only over the public HTTPS origin, never over the plain listener
