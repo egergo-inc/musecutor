@@ -1258,6 +1258,12 @@ async fn channel_loop(
             _ = keepalive.tick() => {
                 pong.on_ping(tokio::time::Instant::now());
                 queue_outbound(outbound_tx, Outbound::WsPing).await?;
+                // Transfer deadline sweep (#548): abandoned or
+                // expired transfers abort and release their
+                // permit without waiting for another frame.
+                for frame in transfers.expire(&config.audit_log, now_unix()).await {
+                    queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+                }
             }
             () = tokio::time::sleep_until(pong_deadline), if pong.deadline().is_some() => {
                 return Err(
@@ -1402,7 +1408,7 @@ async fn channel_loop(
                         }
                     }
                     ChannelFrame::TransferAck { ack } => {
-                        transfers.handle_ack(&ack);
+                        transfers.handle_ack(&ack, now_unix());
                     }
                     ChannelFrame::TransferChunk { chunk } => {
                         let frame = transfers
