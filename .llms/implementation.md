@@ -668,3 +668,4 @@
   - Production keys are not generated without explicit go-ahead
   - Public endpoints are not exposed without explicit go-ahead
   - Vault credentials are not registered without explicit go-ahead
+  - Terminal (expired or denied) session-request rows are pruned on the lazy-expiry touch once older than `TERMINAL_REQUEST_RETENTION_SECS` (7 days), so approval spam at the create rate limit cannot grow `session_requests` without bound; approved rows stay for the sessions UI join and pending rows expire in 5 minutes, bounding live pending requests by the 10-second create rate limit (#468)
