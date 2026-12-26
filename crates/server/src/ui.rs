@@ -455,8 +455,8 @@ pub fn render_pending_list(requests: &[StoredRequest], csrf_token: &str) -> Stri
 }
 
 const EXECUTORS_TEMPLATE: &str = "<!doctype html><title>musecutor executors</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Connected since<th>Last seen</tr>\
-{% for e in executors %}<tr><td>{{ e.machine }}<td>{{ e.user }}<td>{{ e.elevation_available }}<td>{{ e.connected_at }}<td>{{ e.last_seen_at }}</tr>{% endfor %}</table>{% else %}<p>No executors connected.</p>{% endif %}";
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Protocol<th>Version<th>Connected since<th>Last seen</tr>\
+{% for e in executors %}<tr><td>{{ e.machine }}<td>{{ e.user }}<td>{{ e.elevation_available }}<td>{{ e.protocol_version }}<td>{{ e.package_version }}<td>{{ e.connected_at }}<td>{{ e.last_seen_at }}</tr>{% endfor %}</table>{% else %}<p>No executors connected.</p>{% endif %}";
 
 /// Render the connected-executors page. Timestamps render
 /// human-readable in UTC, matching the other UI pages. All
@@ -474,6 +474,14 @@ pub fn render_executors(executors: &[ConnectedExecutor], csrf_token: &str) -> St
                 (
                     "elevation_available",
                     minijinja::Value::from(executor.elevation_available),
+                ),
+                (
+                    "protocol_version",
+                    minijinja::Value::from(executor.protocol_version),
+                ),
+                (
+                    "package_version",
+                    minijinja::Value::from(executor.package_version.clone()),
                 ),
                 (
                     "connected_at",
@@ -932,12 +940,15 @@ mod tests {
             machine: "host-a".to_owned(),
             user: "alice".to_owned(),
             elevation_available: true,
+            protocol_version: 1,
+            package_version: "0.1.0".to_owned(),
             connected_at: 100,
             last_seen_at: 300,
         }];
         let page = render_executors(&executors, "tok123");
         assert!(page.contains("host-a"), "{page}");
         assert!(page.contains("alice"), "{page}");
+        assert!(page.contains("<td>1<td>0.1.0"), "{page}");
         assert!(page.contains("<td>1970-01-01 00:01:40 UTC"), "{page}");
         assert!(page.contains("<td>1970-01-01 00:05:00 UTC"), "{page}");
         assert!(!page.contains("No executors connected."), "{page}");

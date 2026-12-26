@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_csrf::CsrfToken;
 use base64ct::{Base64UrlUnpadded, Encoding};
-use musecutor_protocol::channel::ChannelFrame;
+use musecutor_protocol::channel::{ChannelFrame, PROTOCOL_VERSION};
 use musecutor_protocol::pop::ProofOfPossession;
 use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use serde::{Deserialize, Serialize};
@@ -2264,6 +2264,17 @@ async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respons
         .on_upgrade(move |socket| handle_channel_socket(socket, state, permit))
 }
 
+/// The Refused frame for a Hello announcing `actual` protocol
+/// version, or `None` when it matches and the channel may
+/// register (#539).
+fn protocol_refusal(actual: u32) -> Option<ChannelFrame> {
+    (actual != PROTOCOL_VERSION).then(|| ChannelFrame::Refused {
+        reason: "protocol_version_mismatch".to_owned(),
+        expected_protocol_version: PROTOCOL_VERSION,
+        actual_protocol_version: actual,
+    })
+}
+
 /// Pre-registration channel phase: Noise XK, the encrypted
 /// Hello, the allowlist check, and the Welcome send. Runs
 /// under `HANDSHAKE_DEADLINE` (#365) so an unauthenticated
@@ -2277,6 +2288,8 @@ async fn channel_handshake(
     String,
     String,
     bool,
+    u32,
+    String,
 )> {
     use musecutor_protocol::noise_channel as noise;
 
@@ -2326,7 +2339,8 @@ async fn channel_handshake(
         machine,
         user,
         elevation_available,
-        ..
+        version,
+        protocol_version,
     }) = serde_json::from_slice(&plain)
     else {
         return None;
@@ -2334,7 +2348,27 @@ async fn channel_handshake(
     if !state.executor_allowlist.allows(&machine, &user, &remote) {
         return None;
     }
-    let welcome = ChannelFrame::Welcome { now: now() };
+    // Lockstep upgrades (#539): a protocol mismatch is refused
+    // by name, logged here and reported to the executor in a
+    // Refused frame, instead of registering a peer whose frames
+    // may not parse. A pre-#539 executor announces no protocol
+    // version, which parses as 0.
+    if let Some(refused) = protocol_refusal(protocol_version) {
+        eprintln!(
+            "channel refused for ({machine}, {user}): protocol_version_mismatch, executor protocol {protocol_version} (package {version}), coordinator requires protocol {PROTOCOL_VERSION}; upgrade both in lockstep"
+        );
+        if let Ok(json) = serde_json::to_vec(&refused)
+            && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
+        {
+            let _ = socket.send(Message::Binary(ciphertext.into())).await;
+        }
+        return None;
+    }
+    let welcome = ChannelFrame::Welcome {
+        now: now(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+    };
     let Ok(json) = serde_json::to_vec(&welcome) else {
         return None;
     };
@@ -2348,7 +2382,14 @@ async fn channel_handshake(
     {
         return None;
     }
-    Some((transport, machine, user, elevation_available))
+    Some((
+        transport,
+        machine,
+        user,
+        elevation_available,
+        protocol_version,
+        version,
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2364,7 +2405,9 @@ async fn handle_channel_socket(
         channel_handshake(&mut socket, &state),
     )
     .await;
-    let Ok(Some((mut transport, machine, user, elevation_available))) = handshake else {
+    let Ok(Some((mut transport, machine, user, elevation_available, protocol_version, version))) =
+        handshake
+    else {
         return;
     };
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
@@ -2374,6 +2417,8 @@ async fn handle_channel_socket(
             &machine,
             &user,
             elevation_available,
+            protocol_version,
+            &version,
             now(),
             sender,
             Arc::clone(&notify),
@@ -3113,6 +3158,8 @@ pub(crate) mod tests {
             "host-a",
             "carol",
             false,
+            1,
+            "0.1.0",
             0,
             sender,
             Arc::new(tokio::sync::Notify::new()),
@@ -3197,6 +3244,8 @@ pub(crate) mod tests {
             "host-a",
             "carol",
             false,
+            musecutor_protocol::channel::PROTOCOL_VERSION,
+            env!("CARGO_PKG_VERSION"),
             0,
             sender,
             Arc::new(tokio::sync::Notify::new()),
@@ -3257,6 +3306,8 @@ pub(crate) mod tests {
             "host-a",
             "carol",
             false,
+            1,
+            "0.1.0",
             0,
             sender,
             Arc::new(tokio::sync::Notify::new()),
@@ -3356,6 +3407,21 @@ pub(crate) mod tests {
         assert_eq!(value["stream_final"]["exit_code"], 3);
         assert_eq!(value["audit"]["jti"], "j");
         assert_eq!(value["complete"], false);
+    }
+
+    #[test]
+    fn protocol_mismatch_refused_by_name_match_admitted() {
+        assert!(protocol_refusal(PROTOCOL_VERSION).is_none());
+        for actual in [0, PROTOCOL_VERSION + 1] {
+            assert!(matches!(
+                protocol_refusal(actual),
+                Some(ChannelFrame::Refused {
+                    expected_protocol_version: PROTOCOL_VERSION,
+                    actual_protocol_version,
+                    ..
+                }) if actual_protocol_version == actual
+            ));
+        }
     }
 
     #[test]
@@ -3942,6 +4008,8 @@ pub(crate) mod tests {
                 "host-b",
                 "carol",
                 false,
+                1,
+                "0.1.0",
                 wall,
                 sender,
                 Arc::new(tokio::sync::Notify::new()),

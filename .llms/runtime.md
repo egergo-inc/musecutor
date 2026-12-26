@@ -8,7 +8,7 @@
   - Release binaries require no GLIBC symbol version newer than 2.35
   - Building from source uses the pinned Rust toolchain in `rust-toolchain.toml` and the committed `Cargo.lock`
   - The binaries require a Unix-like host: Unix users and groups, Unix sockets, file modes, and process groups
-  - All deployed components come from the same release or commit; mixed-version operation is untested
+  - All deployed components come from the same release or commit; upgrades are lockstep-only and a protocol-version mismatch between coordinator and executor is refused by name in both logs, never silently retried (#539)
   - Every executable reports its build identity with `--version`: package version, the git hash it was built from, and that commit's date, with `unknown` for hash/date when the build did not supply them (#462)
   - Configuration precedence is command-line flag over `MUSECUTOR_*` environment variable over default, for every binary that takes configuration
   - Secret configuration values are environment-only and are rejected as command-line arguments, because argv is world-readable
@@ -99,6 +99,7 @@
   - Executor restart loses its memory-only nonce store and buffered unacknowledged stream chunks; a command interrupted that way reports an unknown outcome
   - Helper restart loses its memory-only nonce store; the accepted replay risk and its bounds are stated in `security.md`
   - Upgrading replaces the binaries and restarts the processes; the database is backed up before an upgrade because migrations run on open and shipped migrations are never edited
+  - Lockstep upgrade order (#539): stop executors, upgrade and restart the coordinator, upgrade and restart every executor and root helper, then confirm each instance reconnected on the UI executors page with the expected protocol and package version; a component left on the old release is refused by name until upgraded
   - Implemented: `GET /healthz` answers `ok` without authentication and without checking the database or configuration completeness, so it proves only that the process serves HTTP; honest readiness checks are #554, and executor readiness is visible as a connected instance on the UI executors page
 - Command execution environment
   - Commands run argv-form with a cleared environment plus `PATH=/usr/local/bin:/usr/bin:/bin` plus spec additions, null stdin, and the executor's working directory unless the spec names one; tools a command needs are installed on the executor host under that PATH or named absolutely
