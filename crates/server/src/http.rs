@@ -1799,6 +1799,90 @@ struct DenyForm {
     csrf: String,
 }
 
+/// Why an approval did not land. `FreshAuthRequired` is the
+/// stale-second-factor sudo case, which each UI surface
+/// answers its own way: the form UI redirects through a
+/// fresh provider login (#430), the JSON API returns a 401
+/// carrying that redirect for the client to follow (#611).
+enum ApproveFailure {
+    FreshAuthRequired,
+    Error(ServerError),
+}
+
+/// Shared approval core for the form and JSON action
+/// endpoints (#611): elevation availability, narrowing-only
+/// intent validation, minting and notifications are identical
+/// on both surfaces; only request decoding and the response
+/// shape differ.
+fn approve_core(
+    state: &AppState,
+    session: &crate::ui::Session,
+    request_id: &str,
+    ttl_secs: i64,
+    sudo: bool,
+) -> Result<(), ApproveFailure> {
+    let Some(issuer) = &state.issuer_signing else {
+        return Err(ApproveFailure::Error(ServerError::Store));
+    };
+    // Intent validation and approval preparation under the
+    // lock; signing and notifications outside it (#552), so
+    // a slow webhook cannot stall revocation or polls
+    // behind this approval.
+    let prepared = {
+        let mut store = lock_unpoisoned(&state.store);
+        // Sudo approval fails fast when the matching executor
+        // instance does not advertise elevation availability.
+        if sudo {
+            let request = store.get_request(request_id, now()).ok().flatten();
+            let available = request.as_ref().is_some_and(|request| {
+                lock_unpoisoned(&state.channel_registry)
+                    .elevation_available(&request.machine, &request.user)
+            });
+            if !available {
+                return Err(ApproveFailure::Error(ServerError::Policy));
+            }
+        }
+        let intent = match crate::ui::approve(
+            &mut store,
+            session,
+            request_id,
+            ttl_secs,
+            sudo,
+            state
+                .oidc
+                .as_ref()
+                .and_then(|config| config.two_factor_acr.as_deref()),
+            now(),
+        ) {
+            Ok(intent) => intent,
+            // Stale second factor on a sudo approval is the one
+            // Unauthorized `approve` returns (#430). Non-sudo
+            // approval never reaches this branch.
+            Err(ServerError::Unauthorized) if sudo => {
+                return Err(ApproveFailure::FreshAuthRequired);
+            }
+            Err(err) => return Err(ApproveFailure::Error(err)),
+        };
+        match store.prepare_approve(&state.config, &intent, &state.iss, now()) {
+            Ok(prepared) => (intent, prepared),
+            Err(err) => return Err(ApproveFailure::Error(err)),
+        }
+    };
+    let (intent, prepared) = prepared;
+    let token = match prepared.sign(issuer) {
+        Ok(token) => token,
+        Err(err) => return Err(ApproveFailure::Error(err)),
+    };
+    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token, now());
+    match minted {
+        Ok((jti, _token)) => {
+            notify_mint(state, &jti, &prepared.request);
+            Ok(())
+        }
+        Err(err) => Err(ApproveFailure::Error(err)),
+    }
+}
+
 async fn ui_approve(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
@@ -1812,67 +1896,18 @@ async fn ui_approve(
     if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
-    let Some(issuer) = &state.issuer_signing else {
-        return error_response(ServerError::Store);
-    };
-    // Intent validation and approval preparation under the
-    // lock; signing and notifications outside it (#552), so
-    // a slow webhook cannot stall revocation or polls
-    // behind this approval.
-    let prepared = {
-        let mut store = lock_unpoisoned(&state.store);
-        // Sudo approval fails fast when the matching executor
-        // instance does not advertise elevation availability.
-        if form.sudo.is_some() {
-            let request = store.get_request(&request_id, now()).ok().flatten();
-            let available = request.as_ref().is_some_and(|request| {
-                lock_unpoisoned(&state.channel_registry)
-                    .elevation_available(&request.machine, &request.user)
-            });
-            if !available {
-                return error_response(ServerError::Policy);
-            }
-        }
-        let intent = match crate::ui::approve(
-            &mut store,
-            &session,
-            &request_id,
-            form.ttl_secs,
-            form.sudo.is_some(),
-            state
-                .oidc
-                .as_ref()
-                .and_then(|config| config.two_factor_acr.as_deref()),
-            now(),
-        ) {
-            Ok(intent) => intent,
-            // Stale second factor on a sudo approval is the one
-            // Unauthorized `approve` returns: send the approver
-            // through a fresh provider login and back to this
-            // request instead of a dead-end 401 (#430). Non-sudo
-            // approval never reaches this branch.
-            Err(ServerError::Unauthorized) if form.sudo.is_some() => {
-                return stale_sudo_redirect(&request_id);
-            }
-            Err(err) => return error_response(err),
-        };
-        match store.prepare_approve(&state.config, &intent, &state.iss, now()) {
-            Ok(prepared) => (intent, prepared),
-            Err(err) => return error_response(err),
-        }
-    };
-    let (intent, prepared) = prepared;
-    let token = match prepared.sign(issuer) {
-        Ok(token) => token,
-        Err(err) => return error_response(err),
-    };
-    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token, now());
-    match minted {
-        Ok((jti, _token)) => {
-            notify_mint(&state, &jti, &prepared.request);
-            (StatusCode::OK, "approved").into_response()
-        }
-        Err(err) => error_response(err),
+    match approve_core(
+        &state,
+        &session,
+        &request_id,
+        form.ttl_secs,
+        form.sudo.is_some(),
+    ) {
+        Ok(()) => (StatusCode::OK, "approved").into_response(),
+        // Send the approver through a fresh provider login and
+        // back to this request instead of a dead-end 401 (#430).
+        Err(ApproveFailure::FreshAuthRequired) => stale_sudo_redirect(&request_id),
+        Err(ApproveFailure::Error(err)) => error_response(err),
     }
 }
 
@@ -1906,6 +1941,25 @@ fn notify_mint(state: &AppState, jti: &str, request: &crate::StoredRequest) {
     });
 }
 
+/// Shared deny core for the form and JSON action endpoints
+/// (#611), including the Discord status edit.
+fn deny_core(state: &AppState, request_id: &str) -> Result<(), ServerError> {
+    let mut store = lock_unpoisoned(&state.store);
+    let request = store.get_request(request_id, now()).ok().flatten();
+    crate::ui::deny(&mut store, request_id, now())?;
+    if let (Some(notifier), Some(request)) = (&state.notifier, request)
+        && let Some(message_id) = &request.discord_message_id
+    {
+        let notifier = Arc::clone(notifier);
+        let message_id = message_id.clone();
+        let message = crate::notify::status_message(&request, "denied");
+        tokio::task::spawn_blocking(move || {
+            let _ = notifier.edit(&message_id, &message);
+        });
+    }
+    Ok(())
+}
+
 async fn ui_deny(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
@@ -1919,22 +1973,8 @@ async fn ui_deny(
     if !csrf_ok(&csrf, &form.csrf) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
-    let mut store = lock_unpoisoned(&state.store);
-    let request = store.get_request(&request_id, now()).ok().flatten();
-    match crate::ui::deny(&mut store, &request_id, now()) {
-        Ok(_) => {
-            if let (Some(notifier), Some(request)) = (&state.notifier, request)
-                && let Some(message_id) = &request.discord_message_id
-            {
-                let notifier = Arc::clone(notifier);
-                let message_id = message_id.clone();
-                let message = crate::notify::status_message(&request, "denied");
-                tokio::task::spawn_blocking(move || {
-                    let _ = notifier.edit(&message_id, &message);
-                });
-            }
-            (StatusCode::OK, "denied").into_response()
-        }
+    match deny_core(&state, &request_id) {
+        Ok(()) => (StatusCode::OK, "denied").into_response(),
         Err(err) => error_response(err),
     }
 }
@@ -2108,6 +2148,20 @@ struct RevokeForm {
     csrf_token: String,
 }
 
+/// Shared revoke core for the form and JSON action endpoints
+/// (#611).
+fn revoke_core(state: &AppState, jti: &str) -> Result<(), ServerError> {
+    let mut store = lock_unpoisoned(&state.store);
+    store.revoke(jti)?;
+    // Cancel in-flight work while still holding the store
+    // lock (#428): command and transfer starts register and
+    // dispatch under the same lock, so nothing admitted under
+    // this session can slip past the flip unregistered.
+    // Cancelling is non-blocking queue sends only.
+    let _ = cancel_in_flight(state, jti);
+    Ok(())
+}
+
 async fn ui_revoke(
     State(state): State<AppState>,
     Path(jti): Path<String>,
@@ -2121,20 +2175,140 @@ async fn ui_revoke(
     if !csrf_ok(&csrf, &form.csrf_token) {
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
-    let mut store = lock_unpoisoned(&state.store);
-    match store.revoke(&jti) {
-        Ok(_) => {
-            // Cancel in-flight work while still holding the
-            // store lock (#428): command and transfer starts
-            // register and dispatch under the same lock, so
-            // nothing admitted under this session can slip
-            // past the flip unregistered. Cancelling is
-            // non-blocking queue sends only.
-            let _ = cancel_in_flight(&state, &jti);
-            axum::response::Redirect::to("/ui/sessions").into_response()
-        }
+    match revoke_core(&state, &jti) {
+        Ok(()) => axum::response::Redirect::to("/ui/sessions").into_response(),
         Err(err) => error_response(err),
     }
+}
+
+/// JSON action API for the next UI (#611), mounted under
+/// `/ui/next/api/` beside the form endpoints, which stay
+/// untouched. Same UI session cookie and CSRF authenticity
+/// token discipline; the token travels in the JSON body
+/// because `fetch()` posts no form. Unlike the form surface,
+/// failures are JSON with a stable machine-readable `error`
+/// code and never a redirect the client cannot act on:
+/// unauthenticated is 401 `unauthorized`, a bad token is 401
+/// `csrf`, and stale second factor on a sudo approval is 401
+/// `fresh_auth_required` carrying the fresh-login `redirect`
+/// (returning to the next UI's request page) for the client
+/// to navigate to.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveJson {
+    csrf: String,
+    ttl_secs: i64,
+    #[serde(default)]
+    sudo: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CsrfJson {
+    csrf: String,
+}
+
+#[derive(Serialize)]
+struct StatusBody {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct FreshAuthBody {
+    error: &'static str,
+    redirect: String,
+}
+
+fn json_status(status: &'static str) -> Response {
+    (StatusCode::OK, Json(StatusBody { status })).into_response()
+}
+
+fn json_error(status: StatusCode, error: &'static str) -> Response {
+    (status, Json(ErrorBody { error })).into_response()
+}
+
+async fn ui_next_approve(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+    Json(body): Json<ApproveJson>,
+) -> Response {
+    let Some(session) = crate::ui::load_session(&ui_session, now()).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if !csrf_ok(&csrf, &body.csrf) {
+        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+    }
+    match approve_core(&state, &session, &request_id, body.ttl_secs, body.sudo) {
+        Ok(()) => json_status("approved"),
+        Err(ApproveFailure::FreshAuthRequired) => (
+            StatusCode::UNAUTHORIZED,
+            Json(FreshAuthBody {
+                error: "fresh_auth_required",
+                redirect: format!("/ui/login?fresh=1&return_to=/ui/next/requests/{request_id}"),
+            }),
+        )
+            .into_response(),
+        Err(ApproveFailure::Error(err)) => error_response(err),
+    }
+}
+
+async fn ui_next_deny(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+    Json(body): Json<CsrfJson>,
+) -> Response {
+    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if !csrf_ok(&csrf, &body.csrf) {
+        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+    }
+    match deny_core(&state, &request_id) {
+        Ok(()) => json_status("denied"),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn ui_next_revoke(
+    State(state): State<AppState>,
+    Path(jti): Path<String>,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+    Json(body): Json<CsrfJson>,
+) -> Response {
+    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if !csrf_ok(&csrf, &body.csrf) {
+        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+    }
+    match revoke_core(&state, &jti) {
+        Ok(()) => json_status("revoked"),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn ui_next_logout(
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+    Json(body): Json<CsrfJson>,
+) -> Response {
+    // Logout is state-changing: require the CSRF token like
+    // every other UI POST.
+    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if !csrf_ok(&csrf, &body.csrf) {
+        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+    }
+    // Flush deletes the record from the store; the layer then
+    // removes the cookie.
+    let _ = ui_session.flush().await;
+    json_status("logged_out")
 }
 
 async fn ui_audit(
@@ -2956,6 +3130,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/ui/sessions/{jti}/revoke",
             post(ui_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/requests/{request_id}/approve",
+            post(ui_next_approve).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/requests/{request_id}/deny",
+            post(ui_next_deny).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/sessions/{jti}/revoke",
+            post(ui_next_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/logout",
+            post(ui_next_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
         )
         .route("/ui/login", get(ui_login))
         .route("/ui/callback", get(ui_callback))
@@ -3969,6 +4159,314 @@ pub(crate) mod tests {
             .await,
             StatusCode::SEE_OTHER
         );
+    }
+
+    /// Next-UI JSON action harness (#611): an app with issuer
+    /// signing configured, one pending request seeded at wall
+    /// time (the handlers read `now()`), an executor registered
+    /// with the given elevation availability, and a logged-in
+    /// UI session whose CSRF cookie and authenticity token are
+    /// harvested from a page GET, as a browser would hold them.
+    async fn next_ui_app(
+        amr: &[&str],
+        sudo_request: bool,
+        elevation: bool,
+    ) -> (Router, String, String, Arc<Mutex<Store>>) {
+        let session_store = tower_sessions::MemoryStore::default();
+        let mut state = test_state(session_store.clone());
+        state.issuer_signing = Some(Arc::new(
+            crate::issuer_signing_key("kid", &[7_u8; 32], &[8_u8; 32]).unwrap(),
+        ));
+        let store = Arc::clone(&state.store);
+        {
+            let mut store = store.lock().unwrap();
+            store
+                .create_request(
+                    &config(),
+                    TOKEN,
+                    &request_at_wall_now(sudo_request),
+                    None,
+                    None,
+                    now(),
+                )
+                .unwrap();
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        state.channel_registry.lock().unwrap().register(
+            "host-b",
+            "carol",
+            elevation,
+            PROTOCOL_VERSION,
+            "0.1.0",
+            now(),
+            tx,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let seed = tower_sessions::Session::new(
+            None,
+            std::sync::Arc::new(session_store),
+            Some(tower_sessions::Expiry::OnInactivity(
+                time::Duration::seconds(crate::ui::SESSION_TTL_SECS),
+            )),
+        );
+        crate::ui::store_session(
+            &seed,
+            crate::ui::Principal {
+                subject: "admin".to_owned(),
+                groups: std::collections::HashSet::from(["admins".to_owned()]),
+                auth_time: now(),
+                amr: amr.iter().map(|a| (*a).to_owned()).collect(),
+                acr: None,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        seed.save().await.unwrap();
+        let session_header = format!("musecutor_session={}", seed.id().unwrap());
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/audit")
+                    .header("cookie", &session_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let csrf_cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with("__Host-musecutor_csrf="))
+            .expect("csrf cookie set")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        let form_token = html
+            .split("name=csrf value='")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("form token embedded")
+            .replace("&#x2f;", "/")
+            .replace("&#x2F;", "/")
+            .replace("&#x2b;", "+")
+            .replace("&#x2B;", "+");
+        (
+            app,
+            format!("{session_header}; {csrf_cookie}"),
+            form_token,
+            store,
+        )
+    }
+
+    /// The lib test request builder, re-signed at wall time so
+    /// the HTTP handlers' `now()` accepts it.
+    fn request_at_wall_now(sudo: bool) -> SessionRequest {
+        use musecutor_protocol::pop::{SessionSigningKey, sign_pop};
+        let key = SessionSigningKey {
+            ed25519: ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
+            ml_dsa_65: ml_dsa::SigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(
+                &ml_dsa::Seed::from([4; 32]),
+            ),
+        };
+        let verifying = key.verifying_key();
+        let body = crate::SessionRequestBody {
+            request_id: "req-1".to_owned(),
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            sudo,
+            ttl_secs: Some(if sudo { 1800 } else { 3600 }),
+            purpose: "Check host-b uptime before deciding on a reboot.".to_owned(),
+            ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+            ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+                verifying.ml_dsa_65.encode().as_slice(),
+            ),
+        };
+        let body_json = serde_json::to_vec(&body).unwrap();
+        let proof = sign_pop(
+            &key,
+            &body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            now(),
+            &[5; 16],
+            &body.purpose,
+        )
+        .unwrap();
+        SessionRequest { body, proof }
+    }
+
+    async fn post_json(
+        app: &Router,
+        path: &str,
+        cookie: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("cookie", cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn next_ui_approve_plain_narrowed_and_revoke() {
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
+        // Narrowed TTL approves and mints.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/approve",
+            &cookie,
+            serde_json::json!({"csrf": csrf, "ttl_secs": 1800, "sudo": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "approved"}));
+        let sessions = store.lock().unwrap().list_sessions(10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].sudo);
+        assert_eq!(sessions[0].status, "active");
+        // Revoke flips it through the JSON endpoint.
+        let (status, body) = post_json(
+            &app,
+            &format!("/ui/next/api/sessions/{}/revoke", sessions[0].jti),
+            &cookie,
+            serde_json::json!({"csrf": csrf}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "revoked"}));
+        let sessions = store.lock().unwrap().list_sessions(10).unwrap();
+        assert_eq!(sessions[0].status, "revoked");
+    }
+
+    #[tokio::test]
+    async fn next_ui_approve_refuses_widening() {
+        // TTL above the requested hour is refused as policy.
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], false, true).await;
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/approve",
+            &cookie,
+            serde_json::json!({"csrf": csrf, "ttl_secs": 7200, "sudo": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, serde_json::json!({"error": "policy"}));
+        // Sudo the request never asked for is refused the same way.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/approve",
+            &cookie,
+            serde_json::json!({"csrf": csrf, "ttl_secs": 1800, "sudo": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, serde_json::json!({"error": "policy"}));
+        assert_eq!(store.lock().unwrap().list_sessions(10).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn next_ui_sudo_approve_fresh_auth_gate() {
+        // Password-only session: 401 with the fresh-login redirect.
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], true, true).await;
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/approve",
+            &cookie,
+            serde_json::json!({"csrf": csrf, "ttl_secs": 900, "sudo": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "fresh_auth_required",
+                "redirect": "/ui/login?fresh=1&return_to=/ui/next/requests/req-1",
+            })
+        );
+        assert_eq!(store.lock().unwrap().list_sessions(10).unwrap().len(), 0);
+        // Fresh second factor: the same approval mints with sudo.
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], true, true).await;
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/approve",
+            &cookie,
+            serde_json::json!({"csrf": csrf, "ttl_secs": 900, "sudo": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "approved"}));
+        let sessions = store.lock().unwrap().list_sessions(10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].sudo);
+    }
+
+    #[tokio::test]
+    async fn next_ui_deny_csrf_and_auth() {
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
+        // Bad CSRF token: JSON 401, request untouched.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/deny",
+            &cookie,
+            serde_json::json!({"csrf": "wrong"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, serde_json::json!({"error": "csrf"}));
+        // No session cookie: JSON 401, never a login redirect.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/deny",
+            "",
+            serde_json::json!({"csrf": csrf}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, serde_json::json!({"error": "unauthorized"}));
+        // The real deny lands.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/deny",
+            &cookie,
+            serde_json::json!({"csrf": csrf}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "denied"}));
+        assert_eq!(store.lock().unwrap().list_pending(now()).unwrap().len(), 0);
+        // Logout answers JSON too.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/logout",
+            &cookie,
+            serde_json::json!({"csrf": csrf}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "logged_out"}));
     }
 
     #[tokio::test]
