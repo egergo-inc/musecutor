@@ -676,6 +676,28 @@ mod tests {
     }
 
     #[test]
+    fn forged_transfer_without_registry_record_is_rejected() {
+        use musecutor_protocol::jws::{sign_claims, verify_claims};
+        use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
+
+        // Leaked issuer keys alone: a validly signed token bound
+        // to the attacker's session keys, with a validly signed
+        // manifest, still cannot transfer without an approved
+        // registry record for its `jti`.
+        let (mut store, _jti, token) = approved();
+        let mut forged_claims = verify_claims(&issuer().verifying_key(), &token).unwrap();
+        forged_claims.jti = "unapproved-jti".to_owned();
+        let forged = sign_claims(&issuer(), &forged_claims).unwrap();
+        let signed =
+            sign_transfer_manifest(&session(), &manifest(TransferDirection::Download)).unwrap();
+        assert_eq!(
+            verify_transfer(&mut store, &issuer().verifying_key(), &forged, &signed, NOW)
+                .map(|_| ()),
+            Err(crate::ServerError::Unauthorized)
+        );
+    }
+
+    #[test]
     fn verified_transfer_batch_and_replay_rejection() {
         let (mut store, jti, _token) = approved();
         let path = "/v1/transfers/abc/chunks";
