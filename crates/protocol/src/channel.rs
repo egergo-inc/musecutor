@@ -214,7 +214,10 @@ pub enum ChannelFrame {
 #[cfg(test)]
 mod frame_tests {
     use super::ChannelFrame;
+    use crate::chunking::CHUNK_RAW_BYTES;
+    use crate::noise_channel::MAX_FRAME_BYTES;
     use crate::stream::{OutputStream, StreamAck, StreamChunk, StreamFinal};
+    use crate::transfer::TransferChunk;
 
     #[test]
     fn frames_round_trip_and_reject_unknown() {
@@ -282,5 +285,31 @@ mod frame_tests {
             "{final_json}"
         );
         assert!(serde_json::from_str::<ChannelFrame>(&final_json).is_ok());
+    }
+
+    #[test]
+    fn maximum_chunk_frames_fit_the_frame_cap() {
+        // Worst-case widths: a 45-character command identifier
+        // (22-character jti, dash, 22-character random suffix),
+        // a 22-character transfer identifier, and a maximum
+        // u64 offset, each carrying a full raw chunk (#500).
+        let data = vec![7_u8; CHUNK_RAW_BYTES];
+        let frames = [
+            ChannelFrame::Stream {
+                command_id: "c".repeat(45),
+                chunk: StreamChunk::new(OutputStream::Stdout, u64::MAX, &data),
+            },
+            ChannelFrame::TransferChunk {
+                chunk: TransferChunk::new("t".repeat(22), u64::MAX, &data),
+            },
+        ];
+        for frame in frames {
+            let json = serde_json::to_string(&frame).unwrap();
+            assert!(
+                json.len() <= MAX_FRAME_BYTES,
+                "frame of {} bytes exceeds the {MAX_FRAME_BYTES}-byte cap",
+                json.len()
+            );
+        }
     }
 }

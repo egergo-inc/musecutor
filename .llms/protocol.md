@@ -234,7 +234,7 @@
   - Negative tests cover empty, padded, invalid-base64url, truncated, and extended manifest signature encodings on either half, swapped signature halves, and either half transplanted from another session key over the same manifest, all collapsing to the same signature error (#345)
   - Transfer start frame carries the capability token, the dual-signed manifest, and the session public keys, exactly as a command dispatch does; the coordinator is a courier, never an authority on scope
   - Transfer chunk frames carry only transfer ID, byte offset, and unpadded base64url data; authentication is the signed manifest, and the offset is the dedup and resume key
-  - Chunk data decodes to at most 18 KiB raw bytes so the enclosing frame fits the frame cap; oversized or undecodable chunk data is refused by the payload type
+  - Chunk data decodes to at most 23 KiB raw bytes so the enclosing frame fits the frame cap with over 1 KiB to spare for JSON overhead (#500); oversized or undecodable chunk data is refused by the payload type
   - Transfer acknowledgement names the next expected offset; a gap is answered with the expected offset, never past it, and resume after a channel drop starts from the acknowledged offset
   - Transfer trailer reports the actual size and whole-file SHA-384: the download executor reports both after streaming and the client verifies before renaming, and an upload executor confirms the landed file matches the manifest
   - Transfer abort carries a reason (cancelled, policy, hash mismatch, changed while reading, I/O); the receiver deletes its retained temp file on abort, and resume is only for channel drops

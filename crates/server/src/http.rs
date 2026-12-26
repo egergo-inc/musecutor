@@ -659,7 +659,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
 
 /// Upload chunks per chunk-batch request, mirroring the
 /// client transport (#337): at the protocol chunk size of
-/// 18 KiB raw this bounds one batch near 576 KiB raw, so
+/// 23 KiB raw this bounds one batch near 736 KiB raw, so
 /// neither side buffers a whole file and no full-duplex
 /// HTTP is required through a buffering proxy.
 const TRANSFER_BATCH_CHUNKS: usize = 32;
@@ -2298,8 +2298,8 @@ const SIGNED_ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 
 /// Body cap for one windowed upload chunk batch (#384):
 /// `TRANSFER_BATCH_CHUNKS` chunks at the protocol chunk
-/// size of 18 KiB raw (24 KiB base64url each) plus the
-/// per-batch dual-signed proof, near 800 KiB legitimate;
+/// size of 23 KiB raw (about 30.7 KiB base64url each) plus
+/// the per-batch dual-signed proof, near 1010 KiB legitimate;
 /// 1 MiB bounds the buffered body without refusing a
 /// full batch.
 const TRANSFER_BATCH_BODY_LIMIT: usize = 1024 * 1024;

@@ -3,9 +3,14 @@
 //! Base64url expands data by 4/3; chunk raw bytes so the encoded
 //! frame stays under the 32 KiB plaintext cap.
 
-/// Raw bytes per chunk: 18 KiB encodes to 24 KiB base64url,
-/// leaving room for frame JSON overhead.
-pub const CHUNK_RAW_BYTES: usize = 18 * 1024;
+/// Raw bytes per chunk: 23 KiB encodes to about 30.7 KiB
+/// base64url, leaving over 1 KiB of the 32 KiB frame cap for
+/// frame JSON overhead (type tag, identifiers, offset) with
+/// worst-case identifier and offset widths; 24 KiB raw would
+/// encode to the full 32 KiB cap before any overhead. A
+/// channel test verifies maximum-size stream and transfer
+/// frames serialize under the cap (#500).
+pub const CHUNK_RAW_BYTES: usize = 23 * 1024;
 
 /// Split `data` into frame-sized raw chunks. Empty input yields
 /// one empty chunk so receivers see an explicit end.
