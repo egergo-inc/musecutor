@@ -48,8 +48,10 @@ type AuthorizeClient = openidconnect::core::CoreClient<
 /// comes from discovery, and PKCE, state, and nonce come from the
 /// library. Blocking; call on a blocking thread.
 ///
-/// `fresh_second_factor` adds `prompt=login` and `acr_values`
-/// requesting two-factor authentication, for sudo approval.
+/// `fresh_second_factor` adds `prompt=login`, `acr_values`
+/// requesting two-factor authentication, and `max_age` at the
+/// sudo freshness window, for sudo approval. No route calls
+/// this with `true` yet (#430).
 ///
 /// # Errors
 ///
@@ -104,7 +106,12 @@ fn authorize_request(
         .add_scope(Scope::new("groups".to_owned()))
         .set_pkce_challenge(pkce_challenge);
     if fresh_second_factor {
-        request = request.add_extra_param("prompt", "login");
+        request =
+            request
+                .add_extra_param("prompt", "login")
+                .set_max_age(std::time::Duration::from_secs(
+                    u64::try_from(crate::ui::SUDO_FRESH_AUTH_SECS).unwrap_or(300),
+                ));
         if let Some(acr) = &config.two_factor_acr {
             request = request.add_extra_param("acr_values", acr.as_str());
         }
@@ -280,6 +287,12 @@ pub fn exchange_code(
             .auth_method_refs()
             .as_ref()
             .map_or_default(|refs| refs.iter().map(|r| (**r).clone()).collect()),
+        // `acr` is likewise a standard claim; sudo approval
+        // enforces it when a two-factor value is configured.
+        acr: claims
+            .auth_context_ref()
+            .as_ref()
+            .map(|acr| acr.as_ref().to_owned()),
     })
 }
 
@@ -389,6 +402,7 @@ mod tests {
         assert!(!auth.authorize_url.contains(&auth.code_verifier));
         assert_eq!(params["prompt"], "login");
         assert_eq!(params["acr_values"], "urn:example:level:two_factor");
+        assert_eq!(params["max_age"], "300");
         assert!(!params.contains_key("client_secret"));
         assert!(!auth.authorize_url.contains("test-secret"));
     }
@@ -401,6 +415,7 @@ mod tests {
         let params = query_params(&first.authorize_url);
         assert!(!params.contains_key("prompt"));
         assert!(!params.contains_key("acr_values"));
+        assert!(!params.contains_key("max_age"));
         assert_eq!(params["state"], first.state);
         assert_eq!(params["nonce"], first.nonce);
         // State, nonce, and the PKCE verifier are fresh per request.

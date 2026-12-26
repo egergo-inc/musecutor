@@ -1485,6 +1485,10 @@ async fn ui_approve(
         &request_id,
         form.ttl_secs,
         form.sudo.is_some(),
+        state
+            .oidc
+            .as_ref()
+            .and_then(|config| config.two_factor_acr.as_deref()),
         now(),
     ) {
         Ok(intent) => intent,
@@ -2929,6 +2933,7 @@ pub(crate) mod tests {
                 groups: std::collections::HashSet::from(["admins".to_owned()]),
                 auth_time: now(),
                 amr: std::collections::HashSet::from(["pwd".to_owned()]),
+                acr: None,
             },
             now(),
         )

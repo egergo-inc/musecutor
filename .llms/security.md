@@ -91,10 +91,19 @@
     - A coordinator running on the same host is the coordinator root compromise level above, not this level
     - Recovery requires host recovery, revoking active sessions scoped to that machine, rotating the executor channel keypair and removing the old allowlist pin before reconnect, and treating local audit as compromised; issuer-key rotation is not required by executor-host root alone
   - OIDC provider compromise
-    - Attacker may impersonate Gergo in the approval UI
-    - Sudo fresh-factor checks reduce session-hijack impact
-    - Sudo approval refuses an `auth_time` more than 60 seconds in the future instead of reading it as a negative age that stays fresh (#423)
-    - Recovery requires OIDC provider credential and session revocation
+    - Reviewed 2026-12-25 against the implementation (#423); findings are #430, #431, #432, and #433, with #434 since landed, none silently dropped
+    - Attacker controlling the provider (signing keys, discovery, or account/group administration) may impersonate the approver in the approval UI
+    - The provider asserts subject, `admins` group, `auth_time`, `amr`, and `acr` alike, so a compromised provider passes every approval check including sudo fresh second factor; those claims are evidence only while the provider is honest
+    - Sudo fresh-factor checks reduce hijacked application-session and password-only-login impact; they are not a mitigation against provider compromise
+    - Attacker gains full approval-UI authority: approve as requested or narrowed (never widened past the request), deny, revoke approved sessions, and read pending, sessions, audit, and executors metadata
+    - Approval alone does not yield execution: the minted token is delivered only on poll, which requires the master token and proof of possession of the session private keys
+    - Provider compromise combined with the master token and attacker-held session keys yields execution, sudo included, inside the requested scope and TTL caps
+    - Without the master token the impact is approving a legitimate pending request unreviewed, denial, revocation, and metadata disclosure
+    - Fail-closed defaults while the provider is honest: missing `groups` is not admin, missing `auth_time` or second-factor `amr` refuses sudo, a configured two-factor `acr` must be asserted exactly, and an `auth_time` more than 60 seconds in the future refuses instead of reading as a negative age that stays fresh (#423)
+    - Detection is the Discord ping on every mint (scope, `jti`, expiry); approver attribution is not recorded anywhere today (#431)
+    - Recovery requires provider credential and session revocation, client-secret rotation, and coordinator restart to clear in-memory application sessions; approved sessions are revoked in the UI once the provider is trusted again
+    - Provider compromise alone does not reach issuer keys, executor pins, or session private keys; master-token rotation is required only when combined compromise is suspected
+    - Accepted: the provider is the root of approval trust and no second independent approver factor exists in this repo; subject pinning beyond the `admins` group is undecided (#433)
   - Approved-session misuse
     - Approval does not prevent misuse inside the approved scope
     - Mitigation is narrow machine scope
