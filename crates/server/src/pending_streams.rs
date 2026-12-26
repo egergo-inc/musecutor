@@ -27,6 +27,8 @@ use musecutor_protocol::stream::{
 };
 use tokio::sync::mpsc;
 
+use crate::channel_registry::FrameSource;
+
 /// Relay queue capacity in events per command. At the
 /// protocol chunk size of 18 KiB raw this bounds queued
 /// output near 144 KiB per command while absorbing bursts.
@@ -106,6 +108,10 @@ pub enum RelayOutcome {
     /// No relay is registered for this command; nothing was
     /// queued and nothing may be acknowledged.
     UnknownCommand,
+    /// The frame's authenticated instance is not the instance
+    /// the relay was admitted for; dropped, never
+    /// acknowledged, relay untouched (#542).
+    WrongInstance,
     /// The relay consumer is gone (client disconnect); the
     /// entry is removed and the caller should cancel the
     /// command on the executor.
@@ -127,6 +133,11 @@ pub enum FinalOutcome {
     },
     /// No relay is registered for this command.
     UnknownCommand,
+    /// The frame's authenticated instance (or the audit
+    /// report's identity) is not the instance/session the
+    /// relay was admitted for; dropped, no audit row, relay
+    /// untouched (#542).
+    WrongInstance,
     /// The relay consumer is gone; the entry is removed.
     ReceiverGone,
 }
@@ -285,12 +296,24 @@ impl PendingStreams {
             .collect()
     }
 
-    fn entry(&self, command_id: &str) -> Option<Arc<tokio::sync::Mutex<PendingStream>>> {
+    fn entry(
+        &self,
+        command_id: &str,
+    ) -> Option<(Option<RelaySession>, Arc<tokio::sync::Mutex<PendingStream>>)> {
         self.entries
             .lock()
             .expect("pending streams poisoned")
             .get(command_id)
-            .map(|entry| Arc::clone(&entry.pending))
+            .map(|entry| (entry.session.clone(), Arc::clone(&entry.pending)))
+    }
+
+    /// Whether `source` may feed a relay admitted under
+    /// `session`. Production relays always carry a session;
+    /// a sessionless relay exists only in tests and is
+    /// unbound.
+    fn source_admitted(session: Option<&RelaySession>, source: &FrameSource) -> bool {
+        session
+            .is_none_or(|session| session.machine == source.machine && session.user == source.user)
     }
 
     fn remove_if_same(&self, command_id: &str, entry: &Arc<tokio::sync::Mutex<PendingStream>>) {
@@ -309,10 +332,18 @@ impl PendingStreams {
     /// the receiver state advances only once queue space is
     /// reserved, so a consumer disappearing mid-wait does
     /// not acknowledge bytes nobody received.
-    pub async fn offer_chunk(&self, command_id: &str, chunk: StreamChunk) -> RelayOutcome {
-        let Some(entry) = self.entry(command_id) else {
+    pub async fn offer_chunk(
+        &self,
+        source: &FrameSource,
+        command_id: &str,
+        chunk: StreamChunk,
+    ) -> RelayOutcome {
+        let Some((session, entry)) = self.entry(command_id) else {
             return RelayOutcome::UnknownCommand;
         };
+        if !Self::source_admitted(session.as_ref(), source) {
+            return RelayOutcome::WrongInstance;
+        }
         let mut pending = entry.lock().await;
         let ack = pending.receiver.ack(chunk.stream);
         match pending.receiver.classify(&chunk) {
@@ -353,13 +384,25 @@ impl PendingStreams {
     /// queueing suspends while the relay queue is full.
     pub async fn offer_final(
         &self,
+        source: &FrameSource,
         command_id: &str,
         stream_final: StreamFinal,
         audit: AuditReport,
     ) -> FinalOutcome {
-        let Some(entry) = self.entry(command_id) else {
+        let Some((session, entry)) = self.entry(command_id) else {
             return FinalOutcome::UnknownCommand;
         };
+        // The audit report must name the sending instance and,
+        // for a session relay, the session it was admitted
+        // under; anything else is a forged final (#542).
+        let audit_admitted = audit.machine == source.machine
+            && audit.user == source.user
+            && session
+                .as_ref()
+                .is_none_or(|session| session.jti == audit.jti);
+        if !Self::source_admitted(session.as_ref(), source) || !audit_admitted {
+            return FinalOutcome::WrongInstance;
+        }
         let mut pending = entry.lock().await;
         let complete = pending.receiver.next_offset(OutputStream::Stdout)
             == stream_final.stdout_bytes
@@ -391,9 +434,20 @@ mod tests {
     use musecutor_protocol::channel::AuditReport;
     use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
+    use crate::channel_registry::FrameSource;
+
     use super::{
-        FinalOutcome, MAX_PENDING_STREAMS, PendingStreams, RegisterError, RelayOutcome, StreamEvent,
+        FinalOutcome, MAX_PENDING_STREAMS, PendingStreams, RegisterError, RelayOutcome,
+        RelaySession, StreamEvent,
     };
+
+    fn source() -> FrameSource {
+        FrameSource {
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        }
+    }
 
     fn audit() -> AuditReport {
         AuditReport {
@@ -427,34 +481,41 @@ mod tests {
         assert_eq!(pending.register("c1").err(), Some(RegisterError::Duplicate));
 
         let first = StreamChunk::new(OutputStream::Stdout, 0, b"hello");
-        let RelayOutcome::Queued { ack } = pending.offer_chunk("c1", first.clone()).await else {
+        let RelayOutcome::Queued { ack } =
+            pending.offer_chunk(&source(), "c1", first.clone()).await
+        else {
             panic!("first chunk queued");
         };
         assert_eq!(ack.next_offset, 5);
         // Resend after reconnect: dropped, re-acknowledged.
-        let RelayOutcome::Duplicate { ack } = pending.offer_chunk("c1", first).await else {
+        let RelayOutcome::Duplicate { ack } = pending.offer_chunk(&source(), "c1", first).await
+        else {
             panic!("duplicate chunk");
         };
         assert_eq!(ack.next_offset, 5);
         let gap = StreamChunk::new(OutputStream::Stdout, 10, b"world");
-        let RelayOutcome::Gap { ack } = pending.offer_chunk("c1", gap).await else {
+        let RelayOutcome::Gap { ack } = pending.offer_chunk(&source(), "c1", gap).await else {
             panic!("gap chunk");
         };
         assert_eq!(ack.next_offset, 5);
         let overlap = StreamChunk::new(OutputStream::Stdout, 3, b"lo wo");
         assert!(matches!(
-            pending.offer_chunk("c1", overlap).await,
+            pending.offer_chunk(&source(), "c1", overlap).await,
             RelayOutcome::Malformed { .. }
         ));
         // Stderr advances independently.
         let err = StreamChunk::new(OutputStream::Stderr, 0, b"e");
         assert!(matches!(
-            pending.offer_chunk("c1", err).await,
+            pending.offer_chunk(&source(), "c1", err).await,
             RelayOutcome::Queued { .. }
         ));
         assert_eq!(
             pending
-                .offer_chunk("nope", StreamChunk::new(OutputStream::Stdout, 0, b"x"))
+                .offer_chunk(
+                    &source(),
+                    "nope",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"x")
+                )
                 .await,
             RelayOutcome::UnknownCommand
         );
@@ -470,10 +531,16 @@ mod tests {
         let pending = PendingStreams::default();
         let mut events = pending.register("c1").unwrap();
         pending
-            .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"hello"))
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 0, b"hello"),
+            )
             .await;
         assert_eq!(
-            pending.offer_final("c1", final_frame(5, 0), audit()).await,
+            pending
+                .offer_final(&source(), "c1", final_frame(5, 0), audit())
+                .await,
             FinalOutcome::Queued {
                 complete: true,
                 recorded_stdout: b"hello".to_vec(),
@@ -488,7 +555,9 @@ mod tests {
         // Entry removed: a resent final is unknown, and the
         // queue closes after the final event.
         assert_eq!(
-            pending.offer_final("c1", final_frame(5, 0), audit()).await,
+            pending
+                .offer_final(&source(), "c1", final_frame(5, 0), audit())
+                .await,
             FinalOutcome::UnknownCommand
         );
         assert!(events.recv().await.is_none());
@@ -496,10 +565,16 @@ mod tests {
         // Totals beyond received bytes declare the loss.
         let mut events = pending.register("c2").unwrap();
         pending
-            .offer_chunk("c2", StreamChunk::new(OutputStream::Stdout, 0, b"hi"))
+            .offer_chunk(
+                &source(),
+                "c2",
+                StreamChunk::new(OutputStream::Stdout, 0, b"hi"),
+            )
             .await;
         assert_eq!(
-            pending.offer_final("c2", final_frame(9, 0), audit()).await,
+            pending
+                .offer_final(&source(), "c2", final_frame(9, 0), audit())
+                .await,
             FinalOutcome::Queued {
                 complete: false,
                 recorded_stdout: b"hi".to_vec(),
@@ -518,12 +593,20 @@ mod tests {
         let pending = std::sync::Arc::new(PendingStreams::default());
         let mut events = pending.register_with_capacity("c1", 1).unwrap();
         pending
-            .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"a"))
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 0, b"a"),
+            )
             .await;
         // A duplicate is answered without queue space.
         assert!(matches!(
             pending
-                .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"a"))
+                .offer_chunk(
+                    &source(),
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"a")
+                )
                 .await,
             RelayOutcome::Duplicate { .. }
         ));
@@ -531,7 +614,11 @@ mod tests {
             let pending = std::sync::Arc::clone(&pending);
             tokio::spawn(async move {
                 pending
-                    .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 1, b"b"))
+                    .offer_chunk(
+                        &source(),
+                        "c1",
+                        StreamChunk::new(OutputStream::Stdout, 1, b"b"),
+                    )
                     .await
             })
         };
@@ -555,13 +642,19 @@ mod tests {
         drop(events);
         assert_eq!(
             pending
-                .offer_chunk("c1", StreamChunk::new(OutputStream::Stdout, 0, b"x"))
+                .offer_chunk(
+                    &source(),
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"x")
+                )
                 .await,
             RelayOutcome::ReceiverGone
         );
         // Entry removed with the gone receiver.
         assert_eq!(
-            pending.offer_final("c1", final_frame(0, 0), audit()).await,
+            pending
+                .offer_final(&source(), "c1", final_frame(0, 0), audit())
+                .await,
             FinalOutcome::UnknownCommand
         );
 
@@ -587,5 +680,72 @@ mod tests {
         assert_eq!(pending.register("c0").err(), Some(RegisterError::Duplicate));
         assert!(pending.cancel("c0"));
         held.push(pending.register("one-too-many").unwrap());
+    }
+
+    #[tokio::test]
+    async fn cross_instance_frames_are_refused_and_relay_untouched() {
+        // #542: a relay admitted for host-a/carol refuses
+        // chunks and finals from another allowlisted instance,
+        // and a final whose audit report names another
+        // session; the legitimate instance still completes it.
+        let pending = PendingStreams::default();
+        let mut events = pending
+            .register_for_session(
+                "c1",
+                RelaySession {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+            )
+            .unwrap();
+        let intruder = FrameSource {
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        };
+        assert_eq!(
+            pending
+                .offer_chunk(
+                    &intruder,
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"evil"),
+                )
+                .await,
+            RelayOutcome::WrongInstance
+        );
+        assert_eq!(
+            pending
+                .offer_final(&intruder, "c1", final_frame(4, 0), audit())
+                .await,
+            FinalOutcome::WrongInstance
+        );
+        // Right instance, wrong session in the audit report.
+        let mut forged = audit();
+        forged.jti = "other-session".to_owned();
+        assert_eq!(
+            pending
+                .offer_final(&source(), "c1", final_frame(0, 0), forged)
+                .await,
+            FinalOutcome::WrongInstance
+        );
+        assert!(events.try_recv().is_err());
+        // The admitted instance completes normally afterwards.
+        assert!(matches!(
+            pending
+                .offer_chunk(
+                    &source(),
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"hello"),
+                )
+                .await,
+            RelayOutcome::Queued { .. }
+        ));
+        assert!(matches!(
+            pending
+                .offer_final(&source(), "c1", final_frame(5, 0), audit())
+                .await,
+            FinalOutcome::Queued { complete: true, .. }
+        ));
     }
 }

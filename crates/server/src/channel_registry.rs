@@ -20,6 +20,27 @@ struct Connection {
     last_seen_at: i64,
     sender: Sender<ChannelFrame>,
     notify: Arc<Notify>,
+    close: Arc<Notify>,
+}
+
+/// Authenticated source of an inbound channel frame: the
+/// allowlisted `(machine, user)` instance the connection
+/// proved in the handshake, plus its connection generation.
+/// Relay registries check the identity against the session a
+/// relay was admitted under (#542); the pump checks the
+/// generation is still current, so a superseded connection
+/// cannot inject frames even before its close signal lands.
+/// Generation is a currency check, not a dispatch binding:
+/// buffered chunks and finals legitimately resend from the
+/// reconnected generation of the same instance (#181).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameSource {
+    /// Machine name of the sending instance.
+    pub machine: String,
+    /// User the sending instance executes as.
+    pub user: String,
+    /// Connection generation the frame arrived on.
+    pub generation: u64,
 }
 
 /// One connected executor instance, for display.
@@ -46,8 +67,13 @@ pub struct ChannelRegistry {
 }
 
 impl ChannelRegistry {
-    /// Register a connection, returning the superseded sender if
-    /// this instance was already connected. The caller keeps a
+    /// Register a connection. Returns the new generation, this
+    /// connection's close signal (the caller's frame pump waits
+    /// on it and exits when signalled), and the superseded
+    /// connection's close signal if this instance was already
+    /// connected: the caller signals it so the superseded pump
+    /// terminates actively instead of lingering as a zombie
+    /// that can still inject frames (#542). The caller keeps a
     /// clone of `notify` and waits on it in its frame pump;
     /// [`Self::dispatch`] signals it after queueing a frame, so
     /// the pump needs no polling timeout.
@@ -59,9 +85,10 @@ impl ChannelRegistry {
         now: i64,
         sender: Sender<ChannelFrame>,
         notify: Arc<Notify>,
-    ) -> (u64, Option<Sender<ChannelFrame>>) {
+    ) -> (u64, Arc<Notify>, Option<Arc<Notify>>) {
         self.next_generation += 1;
         let generation = self.next_generation;
+        let close = Arc::new(Notify::new());
         let previous = self
             .connections
             .insert(
@@ -73,10 +100,21 @@ impl ChannelRegistry {
                     last_seen_at: now,
                     sender,
                     notify,
+                    close: Arc::clone(&close),
                 },
             )
-            .map(|connection| connection.sender);
-        (generation, previous)
+            .map(|connection| connection.close);
+        (generation, close, previous)
+    }
+
+    /// Whether `generation` is still the live connection for
+    /// the instance. Frames from a superseded generation are
+    /// refused even if its pump has not exited yet (#542).
+    #[must_use]
+    pub fn is_current(&self, machine: &str, user: &str, generation: u64) -> bool {
+        self.connections
+            .get(&(machine.to_owned(), user.to_owned()))
+            .is_some_and(|connection| connection.generation == generation)
     }
 
     /// Remove a connection only if it is still the current one
@@ -186,7 +224,7 @@ mod tests {
     fn register_supersede_dispatch_unregister() {
         let mut registry = ChannelRegistry::default();
         let (tx1, rx1) = mpsc::channel();
-        let (gen1, previous) =
+        let (gen1, _close1, previous) =
             registry.register("host-a", "alice", true, 100, tx1, Arc::new(Notify::new()));
         assert!(previous.is_none());
         assert!(registry.is_connected("host-a", "alice"));
@@ -196,7 +234,7 @@ mod tests {
         assert!(matches!(rx1.recv().unwrap(), ChannelFrame::Ping { .. }));
 
         let (tx2, _rx2) = mpsc::channel();
-        let (gen2, previous) =
+        let (gen2, _close2, previous) =
             registry.register("host-a", "alice", false, 100, tx2, Arc::new(Notify::new()));
         assert!(previous.is_some());
         // Stale unregister must not remove the new connection.
@@ -225,7 +263,7 @@ mod tests {
             Arc::new(Notify::new()),
         );
         // Bob connecting does not supersede alice.
-        let (_, previous) =
+        let (_, _close, previous) =
             registry.register("host-a", "bob", false, 100, tx_bob, Arc::new(Notify::new()));
         assert!(previous.is_none());
         assert!(registry.is_connected("host-a", "alice"));
@@ -279,7 +317,7 @@ mod tests {
         // pump, not the superseded one.
         let (tx2, _rx2) = mpsc::channel();
         let notify2 = Arc::new(Notify::new());
-        let (gen2, previous) =
+        let (gen2, _close2, previous) =
             registry.register("host-a", "alice", true, 100, tx2, Arc::clone(&notify2));
         assert!(previous.is_some());
         registry
@@ -310,7 +348,7 @@ mod tests {
         let (tx_bob, _rx_bob) = mpsc::channel();
         registry.register("host-b", "bob", false, 200, tx_bob, Arc::new(Notify::new()));
         let (tx_alice, _rx_alice) = mpsc::channel();
-        let (generation, _) = registry.register(
+        let (generation, _close, _) = registry.register(
             "host-a",
             "alice",
             true,
@@ -337,5 +375,32 @@ mod tests {
         // Unregister removes the instance from the snapshot.
         assert!(registry.unregister("host-a", "alice", generation));
         assert_eq!(registry.connected().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn supersede_signals_close_and_stale_generation_is_not_current() {
+        // #542: the superseded connection's pump is actively
+        // terminated via its close signal, and its generation
+        // stops being current immediately.
+        let mut registry = ChannelRegistry::default();
+        let (tx1, _rx1) = mpsc::channel();
+        let (gen1, close1, previous) =
+            registry.register("host-a", "alice", true, 100, tx1, Arc::new(Notify::new()));
+        assert!(previous.is_none());
+        assert!(registry.is_current("host-a", "alice", gen1));
+
+        let (tx2, _rx2) = mpsc::channel();
+        let (gen2, _close2, previous) =
+            registry.register("host-a", "alice", true, 100, tx2, Arc::new(Notify::new()));
+        let superseded_close = previous.expect("superseded close signal");
+        assert!(!registry.is_current("host-a", "alice", gen1));
+        assert!(registry.is_current("host-a", "alice", gen2));
+        // The caller signals the superseded close; the old
+        // pump's wait completes even though it starts waiting
+        // after the signal (stored permit).
+        superseded_close.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), close1.notified())
+            .await
+            .unwrap();
     }
 }
