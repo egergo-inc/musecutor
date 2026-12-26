@@ -55,27 +55,6 @@ pub struct AuditReport {
     pub rejection_reason: Option<String>,
 }
 
-/// One file-transfer chunk. Each chunk is bound to the session by
-/// its own proof of possession over the chunk hash, offset, and
-/// purpose (issue #58); the receiver writes to a temporary path,
-/// verifies the whole-file hash, then renames.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileChunk {
-    /// Token identifier the transfer runs under.
-    pub jti: String,
-    /// Destination path on the executor.
-    pub path: String,
-    /// Byte offset of this chunk in the file.
-    pub offset: u64,
-    /// Chunk bytes, base64url.
-    pub data: String,
-    /// SHA-384 hex of the whole file.
-    pub file_sha384_hex: String,
-    /// Total file size in bytes.
-    pub total_bytes: u64,
-}
-
 /// One frame on the Noise channel, JSON inside the encrypted
 /// transport. Frames are capped near 32 KiB on the wire to limit
 /// head-of-line blocking; large payloads chunk.
@@ -143,13 +122,6 @@ pub enum ChannelFrame {
         command_id: String,
         /// Acknowledged stream and next offset.
         ack: StreamAck,
-    },
-    /// One file-transfer chunk in either direction.
-    File {
-        /// Correlation identifier for this transfer.
-        command_id: String,
-        /// The file chunk.
-        chunk: FileChunk,
     },
     /// Coordinator starts one file transfer: capability token,
     /// dual-signed manifest, and session public keys. The
