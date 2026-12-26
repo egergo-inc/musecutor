@@ -4,7 +4,7 @@
 //! key named by the capability token's `cnf` claim, and carries the
 //! mandatory one-sentence purpose inside the signed payload.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::{
@@ -29,6 +29,14 @@ const POP_DOMAIN: &[u8] = b"musecutor/pop/v1\0";
 pub const MAX_PROOF_AGE_SECS: i64 = 60;
 /// Minimum nonce length in bytes.
 pub const MIN_NONCE_LEN: usize = 16;
+/// Maximum nonce length in bytes. The client sends 16; the cap
+/// keeps a session holder from recording arbitrarily large
+/// nonces in verifier memory (#551).
+pub const MAX_NONCE_LEN: usize = 32;
+/// Hard cap on entries in a [`MemoryNonceStore`]. Pruning past
+/// the freshness window bounds growth by rate; this bounds it
+/// absolutely even inside one window (#551).
+pub const MAX_MEMORY_NONCES: usize = 8192;
 /// Maximum purpose length in characters.
 pub const MAX_PURPOSE_CHARS: usize = 280;
 
@@ -90,7 +98,7 @@ pub struct PopPayload {
     pub body_sha384: String,
     /// Issued-at time, seconds since the Unix epoch.
     pub iat: i64,
-    /// Unpadded base64url random nonce, at least 16 bytes.
+    /// Unpadded base64url random nonce, 16 to 32 bytes.
     pub nonce: String,
     /// Mandatory one-sentence purpose summary.
     pub purpose: String,
@@ -132,22 +140,61 @@ pub enum PopError {
 /// [`verify_pop`] calls this after both signatures verify.
 pub trait NonceStore {
     /// Return `true` and record the nonce if it is new for this `jti`;
-    /// return `false` if it was already recorded.
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool;
+    /// return `false` if it was already recorded (or, for a bounded
+    /// store, if it is full: failing closed beats evicting a live
+    /// entry and reopening its replay). `now` and `max_age_secs` are
+    /// the verifier's freshness parameters, so the store can prune
+    /// entries no verifier would still accept a proof for.
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64, max_age_secs: i64) -> bool;
 }
 
 /// In-memory [`NonceStore`]: tests, and the executor and root
 /// helper in production by decision (#203) — a restart forgets seen
 /// nonces, bounded by the 60-second proof freshness window and the
-/// coordinator's persistent store on the normal route.
+/// coordinator's persistent store on the normal route. Entries are
+/// timestamped and pruned once no proof carrying them can still be
+/// fresh (`recorded_at < now - max_age - skew`, mirroring the
+/// coordinator's SQLite prune), and the store refuses new entries
+/// at [`MAX_MEMORY_NONCES`] instead of growing without bound in a
+/// long-lived process (#551).
 #[derive(Default)]
 pub struct MemoryNonceStore {
-    seen: HashSet<(String, Vec<u8>)>,
+    seen: HashMap<(String, Vec<u8>), i64>,
+}
+
+impl MemoryNonceStore {
+    /// Number of recorded nonces currently retained.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether no nonces are retained.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
 }
 
 impl NonceStore for MemoryNonceStore {
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool {
-        self.seen.insert((jti.to_owned(), nonce.to_vec()))
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64, max_age_secs: i64) -> bool {
+        // A proof recorded at `t` carries `iat <= t + skew` and is
+        // accepted while `iat >= now - max_age`, so it can still
+        // replay until `now = t + max_age + skew`. Prune only
+        // entries strictly older than that horizon.
+        let horizon = now
+            .saturating_sub(max_age_secs)
+            .saturating_sub(MAX_CLOCK_SKEW_SECS);
+        self.seen.retain(|_, recorded_at| *recorded_at >= horizon);
+        let key = (jti.to_owned(), nonce.to_vec());
+        if self.seen.contains_key(&key) {
+            return false;
+        }
+        if self.seen.len() >= MAX_MEMORY_NONCES {
+            return false;
+        }
+        self.seen.insert(key, now);
+        true
     }
 }
 
@@ -184,7 +231,7 @@ fn validate_payload(payload: &PopPayload) -> Result<Vec<u8>, PopError> {
         return Err(PopError::Malformed);
     }
     let nonce = unb64(&payload.nonce)?;
-    if nonce.len() < MIN_NONCE_LEN {
+    if !(MIN_NONCE_LEN..=MAX_NONCE_LEN).contains(&nonce.len()) {
         return Err(PopError::Malformed);
     }
     Ok(nonce)
@@ -304,7 +351,7 @@ pub fn verify_pop(
         return Err(PopError::Signature);
     }
 
-    if !nonce_store.check_and_record(&proof.payload.jti, &nonce) {
+    if !nonce_store.check_and_record(&proof.payload.jti, &nonce, now, max_age_secs) {
         return Err(PopError::Replay);
     }
     Ok(())
@@ -769,5 +816,97 @@ mod tests {
         let public = session().verifying_key().public_key();
         assert_eq!(public.ed25519.len(), 32);
         assert_eq!(public.ml_dsa_65.len(), 1952);
+    }
+
+    #[test]
+    fn oversized_nonce_refused_at_sign_and_verify() {
+        // At the cap is fine; one byte over refuses to sign, and a
+        // proof tampered to carry an oversized nonce refuses at
+        // verification before any signature or store work (#551).
+        let at_cap = proof_at(NOW, &[5; MAX_NONCE_LEN]);
+        let mut store = MemoryNonceStore::default();
+        assert_eq!(
+            verify_pop(
+                &session().verifying_key(),
+                &at_cap,
+                BODY,
+                NOW,
+                MAX_PROOF_AGE_SECS,
+                &mut store
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            sign_pop(
+                &session(),
+                "jti-1",
+                "POST",
+                "/v1/commands",
+                BODY,
+                NOW,
+                &[5; MAX_NONCE_LEN + 1],
+                "Check host-b uptime before deciding on a reboot.",
+            ),
+            Err(PopError::Malformed)
+        );
+        let mut oversized = proof();
+        oversized.payload.nonce = b64(&[5; 4096]);
+        assert_eq!(
+            verify_pop(
+                &session().verifying_key(),
+                &oversized,
+                BODY,
+                NOW,
+                MAX_PROOF_AGE_SECS,
+                &mut store
+            ),
+            Err(PopError::Malformed)
+        );
+        assert_eq!(store.len(), 1, "oversized nonce was not recorded");
+    }
+
+    #[test]
+    fn memory_nonce_store_prunes_past_freshness_window() {
+        let mut store = MemoryNonceStore::default();
+        assert!(store.check_and_record("jti-1", &[5; 16], NOW, MAX_PROOF_AGE_SECS));
+        // Replay refused for the whole window a proof recorded now
+        // could still be fresh: max age plus the skew allowance.
+        let horizon = NOW + MAX_PROOF_AGE_SECS + MAX_CLOCK_SKEW_SECS;
+        assert!(!store.check_and_record("jti-1", &[5; 16], horizon, MAX_PROOF_AGE_SECS));
+        assert_eq!(store.len(), 1);
+        // One second past the horizon the entry prunes: the proof
+        // is stale by then, so recording again guards nothing.
+        assert!(store.check_and_record("jti-1", &[5; 16], horizon + 1, MAX_PROOF_AGE_SECS));
+        assert_eq!(store.len(), 1);
+        // Pruning also drops other stale entries on the same call,
+        // so a long-lived store does not accumulate (#551).
+        assert!(store.check_and_record("jti-2", &[6; 16], horizon + 1, MAX_PROOF_AGE_SECS));
+        assert_eq!(store.len(), 2);
+        let later = horizon + 2 + MAX_PROOF_AGE_SECS + MAX_CLOCK_SKEW_SECS;
+        assert!(store.check_and_record("jti-3", &[7; 16], later, MAX_PROOF_AGE_SECS));
+        assert_eq!(
+            store.len(),
+            1,
+            "stale entries pruned, only the new one kept"
+        );
+    }
+
+    #[test]
+    fn memory_nonce_store_refuses_at_hard_cap() {
+        let mut store = MemoryNonceStore::default();
+        for i in 0..MAX_MEMORY_NONCES {
+            let mut nonce = [0_u8; 16];
+            nonce[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+            assert!(store.check_and_record("jti-1", &nonce, NOW, MAX_PROOF_AGE_SECS));
+        }
+        assert_eq!(store.len(), MAX_MEMORY_NONCES);
+        // A fresh nonce at the cap fails closed instead of evicting
+        // a live entry and reopening its replay.
+        assert!(!store.check_and_record("jti-1", &[9; 16], NOW, MAX_PROOF_AGE_SECS));
+        assert_eq!(store.len(), MAX_MEMORY_NONCES);
+        // After the window passes, pruning frees the store again.
+        let later = NOW + MAX_PROOF_AGE_SECS + MAX_CLOCK_SKEW_SECS + 1;
+        assert!(store.check_and_record("jti-1", &[9; 16], later, MAX_PROOF_AGE_SECS));
+        assert_eq!(store.len(), 1);
     }
 }

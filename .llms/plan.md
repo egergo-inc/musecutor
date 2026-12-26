@@ -18,7 +18,6 @@
   - #547 server: bound relay offers and ack waits so one stuck peer cannot wedge the channel
   - #549 protocol: download start as command-shaped proof, delete download manifest
   - #550 protocol: upload start as command-shaped proof, delete the manifest type
-  - #551 executor: cap nonce store, retained finals, and chunk retention
   - #552 server: move crypto, notify, and rendering out of the store mutex
   - #553 server: stop unauthenticated floods from locking out approval and reconnect
   - #554 server: fail startup on partial configuration and make healthz honest

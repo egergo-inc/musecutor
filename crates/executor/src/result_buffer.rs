@@ -23,6 +23,15 @@ pub struct BufferedStreamFinal {
     pub audit: AuditReport,
 }
 
+/// Maximum stream finals retained awaiting coordinator ack.
+/// A coordinator that never acks plus sequential commands
+/// (including concurrency-rejection finals from a dispatch
+/// flood) otherwise grows executor memory without bound in a
+/// long-lived process (#551). At the cap the channel loop
+/// refuses new dispatches and sends finals unretained instead
+/// of buffering them.
+pub const MAX_UNACKED_FINALS: usize = 64;
+
 /// Stream finals keyed by command identifier. Stream chunks
 /// are kept in emission order across commands until a stream
 /// ack covers them or the final ack ends the command.
@@ -33,9 +42,24 @@ pub struct ResultBuffer {
 }
 
 impl ResultBuffer {
-    /// Store a stream final until acknowledged.
-    pub fn store_final(&mut self, command_id: &str, buffered: BufferedStreamFinal) {
+    /// Store a stream final until acknowledged. Returns
+    /// `false` without storing when the buffer already holds
+    /// [`MAX_UNACKED_FINALS`] other finals: the caller still
+    /// sends the frame, it just cannot promise a resend.
+    /// Replacing an already-buffered final always succeeds.
+    pub fn store_final(&mut self, command_id: &str, buffered: BufferedStreamFinal) -> bool {
+        if !self.finals.contains_key(command_id) && self.finals.len() >= MAX_UNACKED_FINALS {
+            return false;
+        }
         self.finals.insert(command_id.to_owned(), buffered);
+        true
+    }
+
+    /// Whether the finals buffer is at its cap, so a new
+    /// dispatch's final could not be retained for resend.
+    #[must_use]
+    pub fn finals_full(&self) -> bool {
+        self.finals.len() >= MAX_UNACKED_FINALS
     }
 
     /// Retain one emitted stream chunk until a stream ack
@@ -114,7 +138,7 @@ mod tests {
     use musecutor_protocol::channel::AuditReport;
     use musecutor_protocol::stream::{OutputStream, StreamAck, StreamChunk};
 
-    use super::{BufferedStreamFinal, ResultBuffer};
+    use super::{BufferedStreamFinal, MAX_UNACKED_FINALS, ResultBuffer};
 
     fn audit() -> AuditReport {
         AuditReport {
@@ -207,5 +231,26 @@ mod tests {
         assert!(buffer.ack("c1"));
         assert_eq!(buffer.chunk_len(), 1);
         assert_eq!(buffer.pending_chunks()[0].0, "c2");
+    }
+
+    #[test]
+    fn finals_buffer_refuses_past_cap() {
+        let mut buffer = ResultBuffer::default();
+        for i in 0..MAX_UNACKED_FINALS {
+            assert!(buffer.store_final(&format!("c{i}"), buffered_final()));
+        }
+        assert!(buffer.finals_full());
+        assert_eq!(buffer.len(), MAX_UNACKED_FINALS);
+        // A new final past the cap is refused, not buffered, so a
+        // never-acking coordinator cannot grow this without bound.
+        assert!(!buffer.store_final("overflow", buffered_final()));
+        assert_eq!(buffer.len(), MAX_UNACKED_FINALS);
+        // Replacing a buffered final and acking both still work,
+        // and an ack frees room for a new final.
+        assert!(buffer.store_final("c0", buffered_final()));
+        assert!(buffer.ack("c0"));
+        assert!(!buffer.finals_full());
+        assert!(buffer.store_final("overflow", buffered_final()));
+        assert_eq!(buffer.len(), MAX_UNACKED_FINALS);
     }
 }

@@ -49,9 +49,9 @@ struct TimedNonceStore<'a> {
 }
 
 impl NonceStore for TimedNonceStore<'_> {
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool {
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64, max_age_secs: i64) -> bool {
         let started = Instant::now();
-        let recorded = self.inner.check_and_record(jti, nonce);
+        let recorded = self.inner.check_and_record(jti, nonce, now, max_age_secs);
         self.elapsed += started.elapsed();
         recorded
     }
