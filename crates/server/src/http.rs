@@ -118,9 +118,15 @@ pub const EXECUTOR_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
 /// superseding reconnect registers before the old pump
 /// exits, so it never reaches here; an instance that
 /// reconnected inside the grace is connected again and
-/// untouched. Held uploads stay resumable (#550).
-fn fail_disconnected_instance(state: &AppState, machine: &str, user: &str) {
-    if lock_unpoisoned(&state.channel_registry).is_connected(machine, user) {
+/// untouched. The timer is tagged with the disconnected
+/// connection's `generation` and fires only while the
+/// current absence is still that disconnect's (#607): a
+/// drop that recovered and a later disconnect each own
+/// their full grace, so no stale timer truncates a later
+/// absence's resume window. Held uploads stay resumable
+/// (#550).
+fn fail_disconnected_instance(state: &AppState, machine: &str, user: &str, generation: u64) {
+    if !lock_unpoisoned(&state.channel_registry).absence_started_by(machine, user, generation) {
         return;
     }
     let commands = state.pending_streams.cancel_instance(machine, user);
@@ -2765,10 +2771,12 @@ async fn handle_channel_socket(
         // leaving clients on the 130-second deadline. A
         // superseded pump unregisters nothing and schedules
         // nothing: the replacement connection owns the relays.
+        // The timer carries this connection's generation, so
+        // it cannot fire into a later absence (#607).
         let state = state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(EXECUTOR_DISCONNECT_GRACE).await;
-            fail_disconnected_instance(&state, &machine, &user);
+            fail_disconnected_instance(&state, &machine, &user, generation);
         });
     }
 }

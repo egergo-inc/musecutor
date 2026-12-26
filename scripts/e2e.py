@@ -1150,6 +1150,77 @@ def main():
                 "respawned executor serves commands",
             )
 
+            # --- double fault: recovered drop, then death
+            # inside the first grace keeps the full second
+            # grace (#607) ---
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            child_pid_file = os.path.join(work, "double-fault.pid")
+            long_client = subprocess.Popen(
+                [
+                    client_bin, "run-command", session_file,
+                    "E2E double fault check.", "--",
+                    "sh", "-c",
+                    f"echo $$ > {child_pid_file}; exec sleep 60",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=client_env,
+            )
+            deadline = time.time() + 30
+            while not os.path.exists(child_pid_file):
+                check(
+                    time.time() < deadline,
+                    "double-fault command child started",
+                )
+                time.sleep(0.1)
+            with open(child_pid_file) as handle:
+                orphan_pid = int(handle.read().strip())
+            # Brief drop that recovers: kill and respawn at
+            # once, so the instance reconnects well inside the
+            # 15-second grace and the relay stays pending.
+            dropped_at = time.time()
+            executor_proc.kill()
+            executor_proc.wait(timeout=10)
+            executor_proc = spawn_executor()
+            time.sleep(2)  # channel reconnect + hello
+            # Die again 13 seconds after the first drop: the
+            # stale first timer would fire 2 seconds later,
+            # but the client must get the full second grace.
+            while time.time() - dropped_at < 13:
+                time.sleep(0.1)
+            killed_at = time.time()
+            executor_proc.kill()
+            executor_proc.wait(timeout=10)
+            stdout, stderr = long_client.communicate(timeout=60)
+            elapsed = time.time() - killed_at
+            check(
+                12 <= elapsed < 30,
+                "second absence gets its full grace "
+                f"({elapsed:.1f}s after the kill, not the "
+                "stale timer's ~2s)",
+            )
+            check(
+                long_client.returncode != 0
+                and "executor_disconnected" in stdout,
+                "double fault yields executor_disconnected "
+                f"({stdout.strip()[:200]} {stderr.strip()[:200]})",
+            )
+            try:
+                os.kill(orphan_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            print("ok: double fault keeps full second grace")
+            executor_proc = spawn_executor()
+            time.sleep(2)  # channel reconnect + hello
+            result = run_command(
+                "E2E after double fault.", ["echo", "back"]
+            )
+            check(
+                result.returncode == 0 and "back" in result.stdout,
+                "executor serves after double fault",
+            )
+
             # --- revoke mid-command cancels it ---
             time.sleep(1.1)  # command_id is jti + whole seconds
             long_client = subprocess.Popen(

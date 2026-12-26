@@ -69,6 +69,14 @@ pub struct ConnectedExecutor {
 #[derive(Default)]
 pub struct ChannelRegistry {
     connections: HashMap<(String, String), Connection>,
+    /// Generation whose disconnect started the instance's
+    /// current absence (#607). The reconnect-grace timer for a
+    /// disconnect may fail the instance's relays only while
+    /// this still names its own generation: a reconnect clears
+    /// it, and a later disconnect replaces it with the newer
+    /// generation, so a recovered drop's timer can never
+    /// truncate a later absence's resume window.
+    absent_since_generation: HashMap<(String, String), u64>,
     next_generation: u64,
 }
 
@@ -97,6 +105,10 @@ impl ChannelRegistry {
     ) -> (u64, Arc<Notify>, Option<Arc<Notify>>) {
         self.next_generation += 1;
         let generation = self.next_generation;
+        // A live connection ends any absence: grace timers
+        // from earlier disconnects are stale from here (#607).
+        self.absent_since_generation
+            .remove(&(machine.to_owned(), user.to_owned()));
         let close = Arc::new(Notify::new());
         let previous = self
             .connections
@@ -129,7 +141,10 @@ impl ChannelRegistry {
     }
 
     /// Remove a connection only if it is still the current one
-    /// for the instance. Returns whether it was removed.
+    /// for the instance. Returns whether it was removed. A
+    /// removal records `generation` as the disconnect that
+    /// started the absence, tagging the caller's grace timer
+    /// (#607).
     pub fn unregister(&mut self, machine: &str, user: &str, generation: u64) -> bool {
         let key = (machine.to_owned(), user.to_owned());
         let current = self
@@ -138,8 +153,20 @@ impl ChannelRegistry {
             .is_some_and(|connection| connection.generation == generation);
         if current {
             self.connections.remove(&key);
+            self.absent_since_generation.insert(key, generation);
         }
         current
+    }
+
+    /// Whether the instance's current absence is still the one
+    /// `generation`'s disconnect started: no reconnect since,
+    /// and no later disconnect replaced it (#607). The grace
+    /// timer for that disconnect fails relays only then.
+    #[must_use]
+    pub fn absence_started_by(&self, machine: &str, user: &str, generation: u64) -> bool {
+        let key = (machine.to_owned(), user.to_owned());
+        !self.connections.contains_key(&key)
+            && self.absent_since_generation.get(&key) == Some(&generation)
     }
 
     /// Send a frame to a connected executor instance. Fails fast
@@ -487,5 +514,52 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), close1.notified())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn absence_is_tagged_by_disconnect_generation() {
+        // #607: a recovered drop's grace timer must not fire
+        // during a later absence. The absence is tagged with
+        // the generation whose disconnect started it; a
+        // reconnect clears the tag and a later disconnect
+        // replaces it.
+        let mut registry = ChannelRegistry::default();
+        let register = |registry: &mut ChannelRegistry| {
+            let (tx, _rx) = mpsc::channel();
+            registry
+                .register(
+                    "host-a",
+                    "alice",
+                    true,
+                    1,
+                    "0.1.0",
+                    100,
+                    tx,
+                    Arc::new(Notify::new()),
+                )
+                .0
+        };
+        let gen1 = register(&mut registry);
+        assert!(!registry.absence_started_by("host-a", "alice", gen1));
+        // First drop: absence belongs to gen1's timer.
+        assert!(registry.unregister("host-a", "alice", gen1));
+        assert!(registry.absence_started_by("host-a", "alice", gen1));
+        // Reconnect inside the grace clears the tag: gen1's
+        // timer is stale even though it has not fired yet.
+        let gen2 = register(&mut registry);
+        assert!(!registry.absence_started_by("host-a", "alice", gen1));
+        assert!(!registry.absence_started_by("host-a", "alice", gen2));
+        // Second disconnect: only gen2's timer may fail relays;
+        // gen1's timer firing now must be a no-op.
+        assert!(registry.unregister("host-a", "alice", gen2));
+        assert!(!registry.absence_started_by("host-a", "alice", gen1));
+        assert!(registry.absence_started_by("host-a", "alice", gen2));
+        // A superseded generation's late unregister changes
+        // nothing.
+        let gen3 = register(&mut registry);
+        assert!(!registry.unregister("host-a", "alice", gen2));
+        assert!(!registry.absence_started_by("host-a", "alice", gen2));
+        assert!(registry.unregister("host-a", "alice", gen3));
+        assert!(registry.absence_started_by("host-a", "alice", gen3));
     }
 }

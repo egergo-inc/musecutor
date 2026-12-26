@@ -551,10 +551,15 @@ stream with `accepted_no_result` and sends `cancel`.
 Executor disconnect is handled separately from that deadline
 (`EXECUTOR_DISCONNECT_GRACE`, 15 s). When the channel pump
 for the current connection unregisters an instance, the
-coordinator schedules a check after the grace; a superseded
-pump unregisters nothing and schedules nothing, and an
-instance that reconnects inside the grace is untouched, so
-a transient drop still resumes as above. If the instance
+coordinator schedules a check after the grace, tagged with
+that connection's generation; a superseded pump unregisters
+nothing and schedules nothing, an instance that reconnects
+inside the grace is untouched, and the check fires only
+while the current absence is still that generation's
+disconnect, so each disconnect owns its full grace and a
+recovered drop's timer never truncates a later absence's
+resume window. A transient drop therefore still resumes
+as above. If the instance
 is still absent after the grace it is treated as dead: its
 in-flight command relays end with an `executor_disconnected`
 error record (section 8.4, client transport exit 120) and
