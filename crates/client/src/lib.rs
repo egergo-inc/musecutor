@@ -707,6 +707,88 @@ mod tests {
     }
 
     #[test]
+    fn assemble_command_lines_caps_json_output_and_flags_binary() {
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        let chunk_line = |stream, offset, data: &[u8]| {
+            serde_json::json!({"type": "chunk", "chunk": StreamChunk::new(stream, offset, data)})
+                .to_string()
+        };
+        let final_line = |stdout_bytes: u64, stderr_bytes: u64| {
+            serde_json::json!({
+                "type": "final",
+                "stream_final": StreamFinal {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    stdout_bytes,
+                    stderr_bytes,
+                    stdout_sha384_hex: "ab".to_owned(),
+                    stderr_sha384_hex: "cd".to_owned(),
+                },
+                "audit": {"jti": "j"},
+                "complete": true,
+            })
+            .to_string()
+        };
+        // Large output: 20 chunks of 16 KiB = 320 KiB, past
+        // the 256 KiB retained cap. Text is capped with an
+        // explicit marker, totals and flags are exact, and
+        // valid text is not flagged binary.
+        let chunk = vec![b'a'; 16 * 1024];
+        let mut lines: Vec<String> = (0..20_u64)
+            .map(|i| chunk_line(OutputStream::Stdout, i * 16 * 1024, &chunk))
+            .collect();
+        lines.push(final_line(20 * 16 * 1024, 0));
+        let value = assemble_command_lines(std::io::Cursor::new(lines.join("\n"))).unwrap();
+        let response = &value["response"];
+        assert_eq!(response["stdout_bytes_received"], 20 * 16 * 1024);
+        assert_eq!(response["stdout_truncated"], true);
+        assert_eq!(response["stdout_binary"], false);
+        assert_eq!(response["stderr_truncated"], false);
+        let stdout = response["stdout"].as_str().unwrap();
+        assert!(
+            stdout.len() < MAX_JSON_OUTPUT_BYTES + 200,
+            "{}",
+            stdout.len()
+        );
+        assert!(
+            stdout.contains(&format!(
+                "retained first {MAX_JSON_OUTPUT_BYTES} of {} bytes",
+                20 * 16 * 1024
+            )),
+            "truncation marker names retained and total counts"
+        );
+        // Binary output: NUL plus invalid UTF-8 on stdout,
+        // an invalid sequence split across chunks on stderr.
+        // Both are flagged, neither truncated.
+        let body = [
+            chunk_line(OutputStream::Stdout, 0, b"a\x00\xffb"),
+            chunk_line(OutputStream::Stderr, 0, &[0xc3]),
+            chunk_line(OutputStream::Stderr, 1, b"("),
+            final_line(4, 2),
+        ]
+        .join("\n");
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        let response = &value["response"];
+        assert_eq!(response["stdout_binary"], true);
+        assert_eq!(response["stderr_binary"], true);
+        assert_eq!(response["stdout_truncated"], false);
+        assert_eq!(response["stdout_bytes_received"], 4);
+        // A multi-byte character split across chunks is
+        // text, not binary, and reassembles exactly.
+        let body = [
+            chunk_line(OutputStream::Stdout, 0, &[0xc3]),
+            chunk_line(OutputStream::Stdout, 1, &[0xa9]),
+            final_line(2, 0),
+        ]
+        .join("\n");
+        let value = assemble_command_lines(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(value["response"]["stdout_binary"], false);
+        assert_eq!(value["response"]["stdout"], "\u{e9}");
+    }
+
+    #[test]
     fn relay_line_cap_refuses_oversized_lines() {
         // One byte past the cap, with no newline: both command
         // consumers refuse it as a transport error instead of
@@ -1295,6 +1377,15 @@ pub(crate) const MAX_RELAY_LINE_BYTES: usize = 128 * 1024;
 /// headroom; ureq's own default would allow 10 MB.
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 128 * 1024;
 
+/// Maximum bytes of each output stream the client retains
+/// when assembling a command result in JSON mode (#558).
+/// Bytes past the cap are counted and discarded, never
+/// buffered: a flooding command cannot grow client memory
+/// without bound, and the result carries an explicit
+/// truncation marker plus total byte counts. Plain mode
+/// streams exact bytes and is not capped.
+pub(crate) const MAX_JSON_OUTPUT_BYTES: usize = 256 * 1024;
+
 /// Maximum bytes of a non-success coordinator response body
 /// the client will buffer for its error message (#478).
 /// Server error objects are a few hundred bytes.
@@ -1402,6 +1493,133 @@ impl<R: std::io::BufRead> Iterator for BoundedLines<R> {
     }
 }
 
+/// One output stream accumulated for JSON mode (#558):
+/// retains at most [`MAX_JSON_OUTPUT_BYTES`] prefix bytes,
+/// counts every byte received, and detects binary content
+/// (NUL bytes or invalid UTF-8) incrementally over the
+/// whole stream, including bytes past the cap and
+/// multi-byte sequences split across chunks, so binary
+/// output is flagged instead of silently presented as
+/// exact text. There is no base64 mode; plain mode streams
+/// exact bytes.
+#[derive(Default)]
+struct CappedOutput {
+    retained: Vec<u8>,
+    total: u64,
+    binary: bool,
+    /// Incomplete UTF-8 tail (at most 3 bytes) awaiting the
+    /// next chunk.
+    pending: Vec<u8>,
+}
+
+impl CappedOutput {
+    fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        let room = MAX_JSON_OUTPUT_BYTES.saturating_sub(self.retained.len());
+        self.retained
+            .extend_from_slice(&bytes[..room.min(bytes.len())]);
+        if self.binary {
+            return;
+        }
+        if bytes.contains(&0) {
+            self.binary = true;
+            self.pending.clear();
+            return;
+        }
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.extend_from_slice(bytes);
+        match std::str::from_utf8(&combined) {
+            Ok(_) => {}
+            Err(e) if e.error_len().is_some() => {
+                self.binary = true;
+            }
+            Err(e) => {
+                self.pending = combined[e.valid_up_to()..].to_vec();
+            }
+        }
+    }
+
+    fn truncated(&self) -> bool {
+        self.total > self.retained.len() as u64
+    }
+
+    fn is_binary(&self) -> bool {
+        // A dangling incomplete UTF-8 sequence at end of
+        // stream is invalid UTF-8.
+        self.binary || !self.pending.is_empty()
+    }
+
+    /// Retained prefix as text: exact when the stream is
+    /// valid UTF-8 (a multi-byte sequence split by the cap
+    /// is trimmed, not replaced), lossy only when the
+    /// stream is flagged binary.
+    fn text(&self) -> String {
+        if self.is_binary() {
+            return String::from_utf8_lossy(&self.retained).into_owned();
+        }
+        match std::str::from_utf8(&self.retained) {
+            Ok(text) => text.to_owned(),
+            Err(e) => String::from_utf8_lossy(&self.retained[..e.valid_up_to()]).into_owned(),
+        }
+    }
+}
+
+/// Build the `{response, audit}` JSON object for a finished
+/// command (#558): capped stream text with truncation and
+/// incomplete markers, total byte counts, truncation and
+/// binary flags.
+fn json_command_result(
+    stdout: &CappedOutput,
+    stderr: &CappedOutput,
+    stream_final: &musecutor_protocol::stream::StreamFinal,
+    audit: &serde_json::Value,
+    complete: bool,
+) -> serde_json::Value {
+    use std::fmt::Write as _;
+
+    let mut stdout_text = stdout.text();
+    if stdout.truncated() {
+        let _ = write!(
+            stdout_text,
+            "\n[musecutor: stdout truncated in JSON mode: retained first {} of {} bytes; use --plain for exact output]",
+            stdout.retained.len(),
+            stdout.total,
+        );
+    }
+    let mut stderr_text = stderr.text();
+    if stderr.truncated() {
+        let _ = write!(
+            stderr_text,
+            "\n[musecutor: stderr truncated in JSON mode: retained first {} of {} bytes; use --plain for exact output]",
+            stderr.retained.len(),
+            stderr.total,
+        );
+    }
+    if !complete {
+        let _ = write!(
+            stderr_text,
+            "[musecutor: streamed output incomplete: received {} of {} stdout bytes and {} of {} stderr bytes]",
+            stdout.total, stream_final.stdout_bytes, stderr.total, stream_final.stderr_bytes,
+        );
+    }
+    serde_json::json!({
+        "response": {
+            "jti": audit.get("jti").cloned().unwrap_or_default(),
+            "exit_code": stream_final.exit_code,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "stdout_bytes_received": stdout.total,
+            "stderr_bytes_received": stderr.total,
+            "stdout_truncated": stdout.truncated(),
+            "stderr_truncated": stderr.truncated(),
+            "stdout_binary": stdout.is_binary(),
+            "stderr_binary": stderr.is_binary(),
+            "timed_out": stream_final.timed_out,
+        },
+        "audit": audit.clone(),
+    })
+}
+
 /// Assemble one command's NDJSON relay lines incrementally
 /// (#68): chunk records append per stream at their byte
 /// offset as they arrive, and the final record completes
@@ -1409,11 +1627,18 @@ impl<R: std::io::BufRead> Iterator for BoundedLines<R> {
 /// mode; a rejection arrives as a stderr marker chunk and a
 /// final with no exit code. The returned shape is the same
 /// `{response, audit}` object the route returned before
-/// incremental relay. An incomplete final appends an
-/// explicit marker naming received and total byte counts
-/// instead of presenting partial output as whole; an error
-/// record, a gap or duplicate offset, or end of body without
-/// a final record is a transport error.
+/// incremental relay. Each stream retains at most
+/// [`MAX_JSON_OUTPUT_BYTES`] bytes (#558): past the cap the
+/// text carries an explicit truncation marker and the
+/// response carries `stdout_truncated`/`stderr_truncated`,
+/// `stdout_bytes_received`/`stderr_bytes_received` total
+/// counts, and `stdout_binary`/`stderr_binary` flags when
+/// the stream is not valid UTF-8 text, so capped or binary
+/// output is never presented as exact. An incomplete final
+/// appends an explicit marker naming received and total
+/// byte counts instead of presenting partial output as
+/// whole; an error record, a gap or duplicate offset, or
+/// end of body without a final record is a transport error.
 ///
 /// # Errors
 ///
@@ -1425,8 +1650,8 @@ pub fn assemble_command_lines(
 ) -> Result<serde_json::Value, ClientError> {
     use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
 
-    let mut stdout: Vec<u8> = Vec::new();
-    let mut stderr: Vec<u8> = Vec::new();
+    let mut stdout = CappedOutput::default();
+    let mut stderr = CappedOutput::default();
     for line in bounded_lines(reader) {
         let line = line?;
         if line.trim().is_empty() {
@@ -1446,14 +1671,13 @@ pub fn assemble_command_lines(
                     OutputStream::Stdout => &mut stdout,
                     OutputStream::Stderr => &mut stderr,
                 };
-                if chunk.offset != target.len() as u64 {
+                if chunk.offset != target.total {
                     return Err(ClientError::Transport(format!(
                         "stream offset gap: expected {}, got {}",
-                        target.len(),
-                        chunk.offset
+                        target.total, chunk.offset
                     )));
                 }
-                target.extend_from_slice(&bytes);
+                target.push(&bytes);
             }
             Some("final") => {
                 let stream_final: StreamFinal =
@@ -1464,28 +1688,13 @@ pub fn assemble_command_lines(
                     .get("complete")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                let mut stderr_text = String::from_utf8_lossy(&stderr).into_owned();
-                if !complete {
-                    use std::fmt::Write as _;
-                    let _ = write!(
-                        stderr_text,
-                        "[musecutor: streamed output incomplete: received {} of {} stdout bytes and {} of {} stderr bytes]",
-                        stdout.len(),
-                        stream_final.stdout_bytes,
-                        stderr.len(),
-                        stream_final.stderr_bytes,
-                    );
-                }
-                return Ok(serde_json::json!({
-                    "response": {
-                        "jti": audit.get("jti").cloned().unwrap_or_default(),
-                        "exit_code": stream_final.exit_code,
-                        "stdout": String::from_utf8_lossy(&stdout),
-                        "stderr": stderr_text,
-                        "timed_out": stream_final.timed_out,
-                    },
-                    "audit": audit,
-                }));
+                return Ok(json_command_result(
+                    &stdout,
+                    &stderr,
+                    &stream_final,
+                    &audit,
+                    complete,
+                ));
             }
             Some("error") => {
                 let error = value

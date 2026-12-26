@@ -25,7 +25,6 @@
   - #555 executor: enforce filesystem trust assumptions in code
   - #556 server: bound coordinator database growth
   - #557 client: make exit codes and completeness reporting exact
-  - #558 client: cap JSON-mode output and flag binary instead of mangling it
   - #559 client: retry transient poll errors and version the session file
   - #561 ci: gate publishing on e2e and audit, pin actions, schedule supply-chain checks
   - #562 docs: versioning, compatibility, and rollback policy with migration tests
