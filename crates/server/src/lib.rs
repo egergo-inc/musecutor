@@ -1653,6 +1653,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn issuer_signing_key_refuses_all_zero_seeds() {
+        assert!(issuer_signing_key("kid", &[0_u8; 32], &[7_u8; 32]).is_err());
+        assert!(issuer_signing_key("kid", &[7_u8; 32], &[0_u8; 32]).is_err());
+        assert!(issuer_signing_key("kid", &[7_u8; 32], &[8_u8; 32]).is_ok());
+    }
+
+    #[test]
     fn master_token_ok_accepts_only_the_correct_token() {
         let config = config();
         assert!(config.master_token_ok(TOKEN));
@@ -2224,7 +2231,10 @@ pub(crate) mod tests {
 ///
 /// # Errors
 ///
-/// Returns [`ServerError::Store`] when a seed has the wrong length.
+/// Returns [`ServerError::Store`] when a seed has the wrong length
+/// or is all-zero: an all-zero seed is a known signing key (for
+/// example a keygen crash before the file reached disk), never a
+/// generated one (#544).
 pub fn issuer_signing_key(
     kid: &str,
     ed25519_seed: &[u8],
@@ -2233,6 +2243,9 @@ pub fn issuer_signing_key(
     use ml_dsa::{KeyInit, Seed};
     let ed_seed: [u8; 32] = ed25519_seed.try_into().map_err(|_| ServerError::Store)?;
     let ml_seed: [u8; 32] = ml_dsa_65_seed.try_into().map_err(|_| ServerError::Store)?;
+    if ed_seed == [0_u8; 32] || ml_seed == [0_u8; 32] {
+        return Err(ServerError::Store);
+    }
     Ok(musecutor_protocol::jws::IssuerSigningKey {
         kid: kid.to_owned(),
         ed25519: ed25519_dalek::SigningKey::from_bytes(&ed_seed),

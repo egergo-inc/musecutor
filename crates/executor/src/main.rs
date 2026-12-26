@@ -36,6 +36,11 @@ fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
         *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2).unwrap_or_default(), 16)
             .map_err(|_| "expected 64 hex digits (32 bytes)".to_owned())?;
     }
+    // A low-order coordinator pin authenticates nobody: anyone
+    // can complete the XK handshake against it (#544).
+    if musecutor_protocol::noise_channel::is_low_order_x25519(&key) {
+        return Err("coordinator public key is a low-order X25519 point".to_owned());
+    }
     Ok(key)
 }
 
@@ -251,6 +256,10 @@ fn main() -> ExitCode {
         eprintln!("cannot read channel private key (owner-only 0600 file required)");
         return ExitCode::FAILURE;
     };
+    if musecutor_protocol::noise_channel::validate_channel_private_key(&private_key).is_err() {
+        eprintln!("channel private key is all-zero or low-order; refusing to start");
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "executor for ({}, {}) elevation={} dialing {}",
         policy.machine,
@@ -387,7 +396,14 @@ mod tests {
 
     #[test]
     fn rejects_invalid_coordinator_hex() {
-        for hex in ["ab".repeat(31), "ab".repeat(33), "zz".repeat(32)] {
+        for hex in [
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+            // Low-order pins: all-zero placeholder and u=1.
+            "00".repeat(32),
+            format!("01{}", "00".repeat(31)),
+        ] {
             let mut command_line = required();
             *command_line.last_mut().expect("hex is last") = hex;
             assert!(Args::try_parse_from(command_line).is_err());

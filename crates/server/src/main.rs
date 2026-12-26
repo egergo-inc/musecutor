@@ -411,6 +411,18 @@ async fn shutdown_signal() {
     eprintln!("shutdown requested; coordinator draining");
 }
 
+/// Load and validate the coordinator channel private key: an
+/// owner-only file holding 32 bytes that are not all-zero or
+/// low-order (#544).
+fn load_channel_key(path: Option<&std::path::Path>) -> Option<Arc<[u8; 32]>> {
+    let path = path?;
+    let bytes = read_owner_only(path).expect("read channel private key (owner-only file)");
+    let key = <[u8; 32]>::try_from(bytes).expect("channel private key is 32 bytes");
+    musecutor_protocol::noise_channel::validate_channel_private_key(&key)
+        .expect("channel private key is not all-zero or low-order");
+    Some(Arc::new(key))
+}
+
 #[tokio::main]
 async fn main() {
     // Both aws-lc-rs and ring rustls providers are enabled through
@@ -442,7 +454,8 @@ async fn main() {
             let ml_seed =
                 read_owner_only(&ml_path).expect("read ML-DSA-65 issuer seed (owner-only file)");
             Some(Arc::new(
-                issuer_signing_key(&kid, &ed_seed, &ml_seed).expect("issuer seeds are 32 bytes"),
+                issuer_signing_key(&kid, &ed_seed, &ml_seed)
+                    .expect("issuer seeds are 32 non-zero bytes"),
             ))
         }
         _ => None,
@@ -490,10 +503,7 @@ async fn main() {
         },
         oidc_client_secret: args.oidc_client_secret,
         pending_auths: Arc::new(Mutex::new(musecutor_server::oidc::PendingAuths::default())),
-        channel_private_key: args.channel_private_key_file.map(|path| {
-            let bytes = read_owner_only(&path).expect("read channel private key (owner-only file)");
-            Arc::new(<[u8; 32]>::try_from(bytes).expect("channel private key is 32 bytes"))
-        }),
+        channel_private_key: load_channel_key(args.channel_private_key_file.as_deref()),
         executor_allowlist: Arc::new(args.executor_allowlist.unwrap_or_default()),
         channel_registry: Arc::new(Mutex::new(
             musecutor_server::channel_registry::ChannelRegistry::default(),

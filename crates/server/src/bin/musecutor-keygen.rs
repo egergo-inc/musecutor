@@ -8,21 +8,10 @@
 //! configuration. The token itself never reaches the terminal.
 //! Refuses to overwrite.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use sha2::{Digest, Sha384};
-
-fn write_new(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    if secret {
-        options.mode(0o600);
-    }
-    options.open(path)?.write_all(bytes)
-}
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::new();
@@ -77,11 +66,29 @@ fn main() -> ExitCode {
         ("issuer-ml-dsa-65.pub", &verifying.ml_dsa_65.encode(), false),
         ("master-token", token.as_bytes(), true),
     ];
+    // Every file is fsynced as written and the directory after
+    // the set (#544): a crash must not leave zero-filled seeds
+    // behind. On failure the files this run already wrote are
+    // removed, so a partial set never blocks a retry; files
+    // that existed before are never touched.
+    let mut written: Vec<std::path::PathBuf> = Vec::new();
     for (name, bytes, secret) in files {
-        if write_new(&dir.join(name), bytes, secret).is_err() {
+        let path = dir.join(name);
+        if musecutor_protocol::key_file::write_new_key_file(&path, bytes, secret).is_err() {
             eprintln!("refusing to overwrite or cannot write {name}");
+            for path in &written {
+                let _ = std::fs::remove_file(path);
+            }
             return ExitCode::FAILURE;
         }
+        written.push(path);
+    }
+    if musecutor_protocol::key_file::sync_directory(&dir).is_err() {
+        eprintln!("cannot fsync output directory");
+        for path in &written {
+            let _ = std::fs::remove_file(path);
+        }
+        return ExitCode::FAILURE;
     }
     println!("kid: {kid}");
     println!(
