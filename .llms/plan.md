@@ -25,7 +25,6 @@
   - #432 decision: accepted second-factor `amr` vocabulary for sudo approval
   - #433 decision: approver subject allowlist in addition to the admins group
   - #483 server: record command nonces in one transaction (WAL)
-  - #484 executor: emit a per-command timing line splitting verify, audit, and spawn
   - #485 protocol: measure and reduce large-output streaming cost
   - #487 client: poll for approval faster at first instead of fixed five seconds
   - #493 server: cap session-request identity string lengths

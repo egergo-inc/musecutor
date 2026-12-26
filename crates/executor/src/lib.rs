@@ -565,6 +565,48 @@ fn prepare_command(
     Ok(PreparedCommand { spec, entry })
 }
 
+/// Stage durations for one executor-handled command, for the
+/// timing log line (#484). Durations only: never token, proof,
+/// purpose, command, or output material.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CommandTiming {
+    /// Token and proof re-verification, local policy, and
+    /// execution-identity checks, including any wait for the
+    /// shared nonce store lock.
+    verify: std::time::Duration,
+    /// Audit appends with fsync: the start entry before
+    /// execution plus the completion record after it.
+    audit: std::time::Duration,
+    /// Spawn through exit in the streaming core, including
+    /// output draining; for a no-op command this is process
+    /// spawn and teardown.
+    spawn_to_exit: std::time::Duration,
+}
+
+/// One timing log line for an executor-handled command,
+/// mirroring the coordinator's command timing line: stage
+/// durations and outcome only, never token, proof, purpose,
+/// command, or output material. Stages never reached report
+/// zero. The stage sum approximates the coordinator's
+/// `dispatch_wait_ms` minus channel relay time.
+fn command_timing_line(outcome: &str, timing: CommandTiming, total: std::time::Duration) -> String {
+    format!(
+        "executor command timing outcome={outcome} verify_ms={:.3} audit_ms={:.3} \
+         spawn_to_exit_ms={:.3} total_ms={:.3}",
+        timing.verify.as_secs_f64() * 1000.0,
+        timing.audit.as_secs_f64() * 1000.0,
+        timing.spawn_to_exit.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0,
+    )
+}
+
+fn log_command_timing(outcome: &str, timing: CommandTiming, started: std::time::Instant) {
+    eprintln!(
+        "{}",
+        command_timing_line(outcome, timing, started.elapsed())
+    );
+}
+
 /// Spawn the audit-recording tee for one streamed command:
 /// returns the inner chunk sender to hand to the streaming core
 /// and a handle yielding the recorded (stdout, stderr) capped
@@ -648,13 +690,30 @@ pub async fn handle_command_streaming(
     ),
     ExecutorError,
 > {
+    let started = std::time::Instant::now();
+    let mut timing = CommandTiming::default();
+    let stage = std::time::Instant::now();
     let prepared = {
         let mut nonces = nonces
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        prepare_command(policy, issuer, request, now, &mut **nonces)?
+        prepare_command(policy, issuer, request, now, &mut **nonces)
     };
-    append_audit(audit_path, &prepared.entry)?;
+    timing.verify = stage.elapsed();
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            log_command_timing("rejected", timing, started);
+            return Err(err);
+        }
+    };
+    let stage = std::time::Instant::now();
+    let audit_result = append_audit(audit_path, &prepared.entry);
+    timing.audit += stage.elapsed();
+    if let Err(err) = audit_result {
+        log_command_timing("rejected", timing, started);
+        return Err(err);
+    }
     // Tee the chunk queue: a forwarder records each stream's
     // capped prefix for the audit completion record while
     // passing chunks to the caller unchanged, preserving
@@ -662,14 +721,24 @@ pub async fn handle_command_streaming(
     // forwarder, which drops the inner receiver and cancels
     // execution, as a direct queue drop did before.
     let (inner_tx, forwarder) = spawn_recording_forwarder(chunks);
-    let stream_final = stream_exec::execute_streaming(&prepared.spec, inner_tx, cancel).await?;
+    let stage = std::time::Instant::now();
+    let stream_result = stream_exec::execute_streaming(&prepared.spec, inner_tx, cancel).await;
+    timing.spawn_to_exit = stage.elapsed();
+    let stream_final = match stream_result {
+        Ok(stream_final) => stream_final,
+        Err(err) => {
+            log_command_timing("error", timing, started);
+            return Err(err);
+        }
+    };
     let (recorded_stdout, recorded_stderr) = forwarder.await.unwrap_or_default();
     let completed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(prepared.entry.at, |d| {
             i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
         });
-    if append_audit_completion(
+    let stage = std::time::Instant::now();
+    let completion_result = append_audit_completion(
         audit_path,
         &prepared.completion_entry(
             completed_at,
@@ -683,11 +752,19 @@ pub async fn handle_command_streaming(
             &recorded_stdout,
             &recorded_stderr,
         ),
-    )
-    .is_err()
-    {
+    );
+    timing.audit += stage.elapsed();
+    if completion_result.is_err() {
         eprintln!("audit completion append failed; start entry remains the record");
     }
+    let outcome = if stream_final.timed_out {
+        "timed_out"
+    } else if stream_final.cancelled {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    log_command_timing(outcome, timing, started);
     Ok((stream_final, prepared.audit_report()))
 }
 
@@ -730,23 +807,51 @@ pub fn handle_command_streaming_sync(
     ),
     ExecutorError,
 > {
-    let prepared = prepare_command(policy, issuer, request, now, nonces)?;
+    let started = std::time::Instant::now();
+    let mut timing = CommandTiming::default();
+    let stage = std::time::Instant::now();
+    let prepared = prepare_command(policy, issuer, request, now, nonces);
+    timing.verify = stage.elapsed();
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            log_command_timing("rejected", timing, started);
+            return Err(err);
+        }
+    };
     // Bind the connection to the executor identity (#436):
     // the peer uid (SO_PEERCRED) must resolve to claims.user,
     // so socket-group membership alone cannot present a
     // sudo token for another user. Fail closed when peer
     // credentials or the user lookup are unavailable.
     if !peer_uid_matches_user(peer, &prepared.entry.user) {
+        log_command_timing("rejected", timing, started);
         return Err(ExecutorError::Policy);
     }
-    append_audit(audit_path, &prepared.entry)?;
-    let outcome = helper_stream::execute_streaming_sync(&prepared.spec, peer, stall_timeout)?;
+    let stage = std::time::Instant::now();
+    let audit_result = append_audit(audit_path, &prepared.entry);
+    timing.audit += stage.elapsed();
+    if let Err(err) = audit_result {
+        log_command_timing("rejected", timing, started);
+        return Err(err);
+    }
+    let stage = std::time::Instant::now();
+    let outcome_result = helper_stream::execute_streaming_sync(&prepared.spec, peer, stall_timeout);
+    timing.spawn_to_exit = stage.elapsed();
+    let outcome = match outcome_result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            log_command_timing("error", timing, started);
+            return Err(err);
+        }
+    };
     let completed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(prepared.entry.at, |d| {
             i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
         });
-    if append_audit_completion(
+    let stage = std::time::Instant::now();
+    let completion_result = append_audit_completion(
         audit_path,
         &prepared.completion_entry(
             completed_at,
@@ -760,11 +865,19 @@ pub fn handle_command_streaming_sync(
             &outcome.recorded_stdout,
             &outcome.recorded_stderr,
         ),
-    )
-    .is_err()
-    {
+    );
+    timing.audit += stage.elapsed();
+    if completion_result.is_err() {
         eprintln!("audit completion append failed; start entry remains the record");
     }
+    let outcome_name = if outcome.stream_final.timed_out {
+        "timed_out"
+    } else if outcome.stream_final.cancelled {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    log_command_timing(outcome_name, timing, started);
     Ok((outcome, prepared.audit_report()))
 }
 
@@ -1191,6 +1304,24 @@ mod tests {
             allow_sudo: true,
             require_elevate: true,
         }
+    }
+
+    #[test]
+    fn command_timing_line_carries_stages_and_no_material() {
+        let line = command_timing_line(
+            "completed",
+            CommandTiming {
+                verify: std::time::Duration::from_micros(1500),
+                audit: std::time::Duration::from_micros(250),
+                spawn_to_exit: std::time::Duration::from_millis(23),
+            },
+            std::time::Duration::from_micros(24_750),
+        );
+        assert_eq!(
+            line,
+            "executor command timing outcome=completed verify_ms=1.500 audit_ms=0.250 \
+             spawn_to_exit_ms=23.000 total_ms=24.750"
+        );
     }
 
     #[test]
