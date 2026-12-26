@@ -3,7 +3,7 @@
 //! Control frames (hello, welcome, ack, stream ack, transfer
 //! ack, transfer abort, cancel, ping, pong) go first, then stream
 //! chunks, then stream finals, then dispatch and transfer
-//! starts, then file and transfer chunks, then transfer
+//! starts, then transfer chunks, then transfer
 //! trailers. Cancellation is highest priority (#68); a stream
 //! final and a transfer trailer rank below the chunks they
 //! terminate so queued chunks are written before them (#353).
@@ -30,7 +30,7 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         ChannelFrame::Stream { .. } => 1,
         ChannelFrame::StreamFinal { .. } => 2,
         ChannelFrame::Dispatch { .. } | ChannelFrame::TransferStart { .. } => 3,
-        ChannelFrame::File { .. } | ChannelFrame::TransferChunk { .. } => 4,
+        ChannelFrame::TransferChunk { .. } => 4,
         // Below the chunks it terminates: a trailer queued
         // behind a download backlog must never overtake them
         // (#353).

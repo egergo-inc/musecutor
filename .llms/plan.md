@@ -11,7 +11,6 @@
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
   - #539 protocol: reject protocol-version mismatch explicitly, lockstep upgrades
-  - #540 protocol: delete dead legacy file-transfer surface before v1.0 freeze
   - #541 protocol: pin proof method/path/jti at every verifier
   - #542 server: bind channel frames to the authenticated executor instance
   - #544 security: reject low-order X25519 pins and all-zero seeds at startup
