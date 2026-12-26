@@ -482,7 +482,7 @@
   - Workflow uploads release artifacts with `actions/upload-artifact@v7` and fails when no files are found
   - Before any release artifact upload, the release job reads every packaged binary's highest required `GLIBC_x.y` symbol version with `objdump -T` and fails, naming the binary and required version, when it exceeds the 2.35 floor (#258)
   - Workflow has a separate end-to-end job (#252)
-  - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug --log-dir e2e-logs`
+  - End-to-end job builds the workspace with `cargo build --workspace --locked`, then runs `python3 scripts/e2e.py --bin-dir target/debug --log-dir e2e-logs`. Timeout and cancellation are covered end to end: a 2-second `--timeout-secs` sleep yields a timed-out final with the process group dead, and revoking a session mid-command yields a prompt `session_revoked` client error and a cancelled executor audit completion (#527).
   - End-to-end job uploads `e2e-logs/` as an `e2e-logs-<commit sha>` artifact with `actions/upload-artifact@v7` only on failure (`if: failure()`), retained 7 days, ignoring a missing directory; success uploads nothing (#498)
   - `scripts/e2e.py --log-dir DIR` writes spawned server/executor/helper logs into `DIR` and copies the executor/helper audit logs there best-effort (the root-owned helper audit log is skipped when unreadable); only those whitelisted log files leave the harness temp directory, throwaway key material and session files never do (#498)
   - `scripts/e2e.py` is a stdlib-only Python harness spawning the real binaries on localhost in a temp directory: `musecutor-keygen`, `musecutor-channel-keygen` for coordinator and executor, `musecutor-server`, `musecutor-executor` as the current user, `musecutor-root-helper`, and `musecutor-client`
@@ -616,7 +616,7 @@
   - Command environment is cleared plus minimal PATH plus spec additions
   - Command working directory comes from the spec or executor default
   - Command stdin is null; interactive stdin is `undecided` (#14)
-  - Client `run-command` sends a 120-second command timeout
+  - Client `run-command` and `curl-command` take `--timeout-secs` (default 120, bounded 1..=3600, the executor hard cap; the executor also clamps to the session remaining lifetime) (#527)
   - Command spec requires an explicit `timeout_secs` field
   - Executor rejects command timeouts above 3600 seconds, clamps an in-cap timeout to the session's remaining lifetime in `prepare_command` (shared by the executor and root-helper handlers, #424), and process-group kills the command on expiry (children spawn as group leaders via std `process_group(0)`, timeout sends SIGKILL to the group via `nix` `killpg`); tests cover clamping to the remaining lifetime, an unchanged in-window timeout, the final second before expiry, refusal above the cap, and the prepared spec end to end
   - Sudo mechanism is an optional root helper: network executor running as `claims.user` plus tiny no-network root helper over a Unix socket; helper-drops-for-all is rejected
