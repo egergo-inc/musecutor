@@ -27,7 +27,6 @@
   - #433 decision: approver subject allowlist in addition to the admins group
   - #482 client: reuse one coordinator connection across commands (batch mode)
   - #483 server: record command nonces in one transaction (WAL)
-  - #484 executor: emit a per-command timing line splitting verify, audit, and spawn
   - #485 protocol: measure and reduce large-output streaming cost
   - #427 security review: final re-review gate before production and after #58
 - Parents
