@@ -38,6 +38,18 @@ pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
 /// base64url); the cap leaves headroom without letting a
 /// master-token holder store an arbitrarily long identifier.
 pub const MAX_REQUEST_ID_LEN: usize = 64;
+/// Maximum session-request machine name length in characters.
+/// Machine names are operator-chosen identifiers (hostnames or
+/// short labels); the cap leaves headroom for a fully qualified
+/// name without letting a master-token holder store or render
+/// an arbitrarily long identity string.
+pub const MAX_MACHINE_LEN: usize = 128;
+/// Maximum session-request user name length in characters.
+/// Unix login names are short (32 characters on common
+/// systems); the cap leaves headroom without letting a
+/// master-token holder store or render an arbitrarily long
+/// identity string.
+pub const MAX_USER_LEN: usize = 64;
 /// Maximum proof-of-possession age for session requests; the
 /// protocol-wide freshness window, same at every verifier.
 pub const POP_MAX_AGE_SECS: i64 = MAX_PROOF_AGE_SECS;
@@ -708,7 +720,10 @@ impl Store {
         self.expire_pending(now)?;
 
         let body = &request.body;
-        if !valid_request_id(&body.request_id) {
+        if !valid_request_id(&body.request_id)
+            || !valid_machine_name(&body.machine)
+            || !valid_user_name(&body.user)
+        {
             return Err(ServerError::Malformed);
         }
         if !config.allowed_machines.contains(&body.machine)
@@ -1371,6 +1386,37 @@ fn valid_request_id(request_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// A session-request machine name is an operator-chosen
+/// identifier rendered in the approval UI and approver
+/// notification and stored in the request and registry rows.
+/// Only hostname/label characters are accepted, bounded by
+/// [`MAX_MACHINE_LEN`], so a master-token holder cannot store
+/// a pending request whose machine string is arbitrarily long
+/// or carries whitespace, control, or path characters into
+/// those surfaces. The allowlist check still decides which
+/// well-formed names may be targeted.
+fn valid_machine_name(machine: &str) -> bool {
+    !machine.is_empty()
+        && machine.len() <= MAX_MACHINE_LEN
+        && machine.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+}
+
+/// A session-request user name is a Unix login name rendered
+/// and stored like the machine name, so it gets the same
+/// treatment bounded by [`MAX_USER_LEN`]: login-name
+/// characters only, no whitespace, control, or path
+/// characters. The allowlist check still decides which
+/// well-formed names may be targeted.
+fn valid_user_name(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= MAX_USER_LEN
+        && user.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+}
+
 /// Whether approval may mint this stored request: pending, and
 /// the stored row still inside the policy intake enforces.
 ///
@@ -1395,6 +1441,8 @@ fn approval_within_policy(
     };
     let pending_window = request.expires_at.checked_sub(request.created_at);
     request.status == RequestStatus::Pending
+        && valid_machine_name(&request.machine)
+        && valid_user_name(&request.user)
         && config.allowed_machines.contains(&request.machine)
         && config.allowed_users.contains(&request.user)
         && request.ttl_secs > 0
@@ -1867,6 +1915,93 @@ pub(crate) mod tests {
                     )
                     .is_ok(),
                 "request_id {request_id:?} must be accepted"
+            );
+        }
+    }
+
+    fn request_with_identity(machine: &str, user: &str) -> SessionRequest {
+        let mut req = request(false, None);
+        req.body.machine = machine.to_owned();
+        req.body.user = user.to_owned();
+        let body_json = serde_json::to_vec(&req.body).unwrap();
+        req.proof = sign_pop(
+            &session(),
+            &req.body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW,
+            &[8; 16],
+            &req.body.purpose,
+        )
+        .unwrap();
+        req
+    }
+
+    #[test]
+    fn overlong_or_malformed_identity_names_are_rejected_before_storage() {
+        // Machine and user strings are stored and rendered to
+        // the approver; explicit caps refuse them at intake,
+        // before storage or notification, even though the
+        // allowlist would also refuse non-listed values.
+        let overlong_machine = "a".repeat(MAX_MACHINE_LEN + 1);
+        let overlong_user = "a".repeat(MAX_USER_LEN + 1);
+        for (machine, user) in [
+            (overlong_machine.as_str(), "carol"),
+            ("host-b", overlong_user.as_str()),
+            ("", "carol"),
+            ("host-b", ""),
+            ("host b", "carol"),
+            ("host-b", "carol\n"),
+            ("host/b", "carol"),
+            ("host-b", "carol/root"),
+            ("h\u{e9}st", "carol"),
+            ("host-b", "car\u{f6}l"),
+        ] {
+            let mut store = Store::in_memory().unwrap();
+            assert_eq!(
+                store.create_request(
+                    &config(),
+                    TOKEN,
+                    &request_with_identity(machine, user),
+                    None,
+                    None,
+                    NOW
+                ),
+                Err(ServerError::Malformed),
+                "machine {machine:?} user {user:?} must be refused"
+            );
+            assert!(
+                store.list_pending(NOW).unwrap().is_empty(),
+                "machine {machine:?} user {user:?} must not be stored"
+            );
+        }
+        // Boundary lengths and normal label/login shapes still
+        // create when allowlisted.
+        let boundary_machine = "a".repeat(MAX_MACHINE_LEN);
+        let boundary_user = "b".repeat(MAX_USER_LEN);
+        let config = Config::new(
+            TOKEN,
+            HashSet::from([boundary_machine.clone(), "host-1.example".to_owned()]),
+            HashSet::from([boundary_user.clone(), "carol.smith_2".to_owned()]),
+        );
+        for (machine, user) in [
+            (boundary_machine.as_str(), boundary_user.as_str()),
+            ("host-1.example", "carol.smith_2"),
+        ] {
+            let mut store = Store::in_memory().unwrap();
+            assert!(
+                store
+                    .create_request(
+                        &config,
+                        TOKEN,
+                        &request_with_identity(machine, user),
+                        None,
+                        None,
+                        NOW
+                    )
+                    .is_ok(),
+                "machine {machine:?} user {user:?} must be accepted"
             );
         }
     }
