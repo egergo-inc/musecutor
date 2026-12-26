@@ -768,19 +768,24 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
 /// HTTP is required through a buffering proxy.
 const TRANSFER_BATCH_CHUNKS: usize = 32;
 
-/// Body of `POST /v1/transfers` (#337): the prepared signed
-/// request plus the client's resume offset (bytes already
-/// received for a download, `0` for an upload, whose resume
-/// offset the executor reports in the start
-/// acknowledgement). No bearer token travels on transfer
-/// routes; the capability token inside the request and the
-/// dual-signed manifest are the authority, exactly as on
-/// the command route.
+/// Body of `POST /v1/transfers` (#337, #549), discriminated
+/// by `kind`. Upload: the prepared signed-manifest request
+/// plus a zero resume offset (the executor reports the real
+/// one in the start acknowledgement). Download: the
+/// command-shaped proof request, whose body carries the
+/// resume offset inside the proof hash. The capability
+/// token inside the request plus the manifest or proof are
+/// the authority, exactly as on the command route.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TransferStartBody {
-    request: musecutor_protocol::transfer::TransferRequest,
-    resume_offset: u64,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TransferStartBody {
+    Upload {
+        request: musecutor_protocol::transfer::TransferRequest,
+        resume_offset: u64,
+    },
+    Download {
+        request: musecutor_protocol::transfer::DownloadRequest,
+    },
 }
 
 /// One upload chunk batch, before the proof envelope. The
@@ -947,8 +952,10 @@ fn sweep_expired_uploads(state: &AppState) {
 /// Coordinator file-transfer start (#58, shape from #337):
 /// `POST /v1/transfers`.
 ///
-/// The JSON body carries the prepared signed request and
-/// the client's resume offset. Verification and dispatch
+/// The JSON body is discriminated by `kind`: upload carries
+/// the signed-manifest request, download the command-shaped
+/// proof request with the resume offset inside its body
+/// (#549). Verification and dispatch
 /// happen before the response starts, so a refused start
 /// is an HTTP status (400 malformed, 401 unauthorized, 403
 /// policy, 409 a relay for the transfer ID is already
@@ -967,14 +974,12 @@ fn sweep_expired_uploads(state: &AppState) {
 /// batches.
 ///
 /// Download: the response streams NDJSON chunk records
-/// from the resume offset (already-received chunks the
+/// from the body offset (already-received chunks the
 /// executor resends dedup in the relay registry), ending
 /// with a complete trailer, abort, or error record. A
 /// client disconnect aborts the transfer on the executor.
 #[allow(clippy::too_many_lines)]
 async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    use musecutor_protocol::transfer::TransferDirection;
-
     sweep_expired_uploads(&state);
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
@@ -982,22 +987,50 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     let Ok(start) = serde_json::from_slice::<TransferStartBody>(&body) else {
         return error_response(ServerError::Malformed);
     };
-    let manifest = &start.request.signed_manifest.manifest;
-    let direction = manifest.direction;
-    if direction == TransferDirection::Upload && start.resume_offset != 0 {
-        return error_response(ServerError::Malformed);
-    }
-    let transfer_id = manifest.transfer_id.clone();
-    let verified = {
-        let mut store = state.store.lock().expect("store mutex poisoned");
-        crate::proxy::verify_transfer(
-            &mut store,
-            issuer,
-            &start.request.token,
-            &start.request.signed_manifest,
-            now(),
-        )
+    // Normalize the two start shapes: upload carries a signed
+    // manifest, download a command-shaped proof whose body
+    // holds the resume offset (#549).
+    let (transfer_id, resume_offset, presented_ed, presented_ml, verified) = match &start {
+        TransferStartBody::Upload {
+            request,
+            resume_offset,
+        } => {
+            if *resume_offset != 0 {
+                return error_response(ServerError::Malformed);
+            }
+            let verified = {
+                let mut store = state.store.lock().expect("store mutex poisoned");
+                crate::proxy::verify_transfer(
+                    &mut store,
+                    issuer,
+                    &request.token,
+                    &request.signed_manifest,
+                    now(),
+                )
+            };
+            (
+                request.signed_manifest.manifest.transfer_id.clone(),
+                0,
+                request.session_ed25519_public_key.clone(),
+                request.session_ml_dsa_65_public_key.clone(),
+                verified,
+            )
+        }
+        TransferStartBody::Download { request } => {
+            let verified = {
+                let mut store = state.store.lock().expect("store mutex poisoned");
+                crate::proxy::verify_download(&mut store, issuer, request, now())
+            };
+            (
+                request.body.transfer_id.clone(),
+                request.body.offset,
+                request.session_ed25519_public_key.clone(),
+                request.session_ml_dsa_65_public_key.clone(),
+                verified,
+            )
+        }
     };
+    let is_download = matches!(start, TransferStartBody::Download { .. });
     let (claims, record) = match verified {
         Ok(verified) => verified,
         Err(err) => return error_response(err),
@@ -1005,10 +1038,8 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     // The session public keys in the request must be the
     // registry keys; the coordinator forwards the registry
     // keys, never caller-supplied substitutes.
-    if start.request.session_ed25519_public_key
-        != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
-        || start.request.session_ml_dsa_65_public_key
-            != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
+    if presented_ed != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
+        || presented_ml != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
     {
         return error_response(ServerError::Unauthorized);
     }
@@ -1031,7 +1062,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         // retained temp file answers the new start with its
         // received offset. Anything else holding the transfer
         // ID is a conflict.
-        if direction == TransferDirection::Upload {
+        if let TransferStartBody::Upload { request, .. } = &start {
             let held = state
                 .upload_sessions
                 .lock()
@@ -1040,8 +1071,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 .cloned();
             if let Some(held) = held {
                 let same = held.try_lock().is_ok_and(|session| {
-                    session.jti == claims.jti
-                        && session.signed_manifest == start.request.signed_manifest
+                    session.jti == claims.jti && session.signed_manifest == request.signed_manifest
                 });
                 if !same {
                     return error_response(ServerError::Duplicate);
@@ -1057,12 +1087,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         // Register the relay before dispatch, like the command
         // route: executor frames can only arrive for a
         // registered transfer. A download registers at the
-        // client's resume offset so resent chunks dedup.
-        let resume_offset = if direction == TransferDirection::Download {
-            start.resume_offset
-        } else {
-            0
-        };
+        // body's resume offset so resent chunks dedup.
         let events = match state.pending_transfers.register_at_for_session(
             &transfer_id,
             resume_offset,
@@ -1087,23 +1112,29 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
             user: claims.scope.user.clone(),
             transfer_id: transfer_id.clone(),
         };
-        let forward = musecutor_protocol::transfer::TransferRequest {
-            token: start.request.token,
-            signed_manifest: start.request.signed_manifest.clone(),
-            session_ed25519_public_key: Base64UrlUnpadded::encode_string(
-                &record.ed25519_public_key,
-            ),
-            session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
-                &record.ml_dsa_65_public_key,
-            ),
+        let registry_ed = Base64UrlUnpadded::encode_string(&record.ed25519_public_key);
+        let registry_ml = Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key);
+        let frame = match &start {
+            TransferStartBody::Upload { request, .. } => ChannelFrame::TransferStart {
+                request: Box::new(musecutor_protocol::transfer::TransferRequest {
+                    token: request.token.clone(),
+                    signed_manifest: request.signed_manifest.clone(),
+                    session_ed25519_public_key: registry_ed,
+                    session_ml_dsa_65_public_key: registry_ml,
+                }),
+                resume_offset: 0,
+            },
+            TransferStartBody::Download { request } => ChannelFrame::DownloadStart {
+                request: Box::new(musecutor_protocol::transfer::DownloadRequest {
+                    token: request.token.clone(),
+                    proof: request.proof.clone(),
+                    body: request.body.clone(),
+                    session_ed25519_public_key: registry_ed,
+                    session_ml_dsa_65_public_key: registry_ml,
+                }),
+            },
         };
-        if !relay.dispatch(ChannelFrame::TransferStart {
-            request: Box::new(forward),
-            // Forward the download resume offset so the executor
-            // streams only the unacknowledged tail (#349); uploads
-            // carry zero, the retained temp file answering instead.
-            resume_offset,
-        }) {
+        if !relay.dispatch(frame) {
             state.pending_transfers.cancel(&transfer_id);
             // Executor offline: fail fast, no stale queue, shaped
             // like the command route's offline answer.
@@ -1122,7 +1153,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         }
         (events, relay)
     };
-    if direction == TransferDirection::Download {
+    if is_download {
         let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
         // Expiry bounds the download (#428): the relay task
         // aborts on the executor and ends the body when the
@@ -1136,6 +1167,10 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     // Upload: hold the admitted upload for chunk batches,
     // then answer with the executor's initial
     // acknowledgement as the single start record.
+    let TransferStartBody::Upload { request, .. } = start else {
+        return error_response(ServerError::Malformed);
+    };
+    let manifest = &request.signed_manifest.manifest;
     let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
         relay: relay.clone(),
         events,
@@ -1143,7 +1178,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         purpose: manifest.purpose.clone(),
         size: manifest.size.unwrap_or(0),
         sha384: manifest.sha384.clone().unwrap_or_default(),
-        signed_manifest: start.request.signed_manifest,
+        signed_manifest: request.signed_manifest,
         acked: 0,
         expires_at: claims.exp,
     }));
@@ -3950,6 +3985,7 @@ pub(crate) mod tests {
     ) -> String {
         let verifying = crate::tests::session().verifying_key();
         serde_json::json!({
+            "kind": "upload",
             "request": {
                 "token": token,
                 "signed_manifest": signed,
@@ -3959,6 +3995,42 @@ pub(crate) mod tests {
                     Base64UrlUnpadded::encode_string(verifying.ml_dsa_65.encode().as_slice()),
             },
             "resume_offset": resume_offset,
+        })
+        .to_string()
+    }
+
+    fn download_start_body(token: &str, jti: &str, offset: u64, nonce: u8) -> String {
+        use musecutor_protocol::pop::sign_pop;
+        use musecutor_protocol::transfer::{DownloadStart, TRANSFER_START_PATH};
+
+        let verifying = crate::tests::session().verifying_key();
+        let body = DownloadStart {
+            transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
+            path: "/home/carol/report.txt".to_owned(),
+            offset,
+        };
+        let proof = sign_pop(
+            &crate::tests::session(),
+            jti,
+            "POST",
+            TRANSFER_START_PATH,
+            &body.canonical_bytes().unwrap(),
+            now(),
+            &[nonce; 16],
+            "Transfer the report for review.",
+        )
+        .unwrap();
+        serde_json::json!({
+            "kind": "download",
+            "request": {
+                "token": token,
+                "proof": proof,
+                "body": body,
+                "session_ed25519_public_key":
+                    Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+                "session_ml_dsa_65_public_key":
+                    Base64UrlUnpadded::encode_string(verifying.ml_dsa_65.encode().as_slice()),
+            },
         })
         .to_string()
     }
@@ -4273,32 +4345,43 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn download_start_streams_chunks_from_resume_offset() {
-        use musecutor_protocol::transfer::{TransferChunk, TransferDirection, TransferTrailer};
+        use musecutor_protocol::transfer::{TransferChunk, TransferTrailer};
         use sha2::{Digest, Sha384};
 
-        let (state, token, _jti, mut frames) = approved_transfer_state(true);
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
         let pending = Arc::clone(&state.pending_transfers);
-        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
-        let transfer_id = signed.manifest.transfer_id.clone();
+        let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
         let app = router(state);
+        let start_body = download_start_body(&token, &jti, 2, 61);
         let response = app
+            .clone()
             .oneshot(
                 Request::post("/v1/transfers")
-                    .body(Body::from(transfer_start_body(&token, &signed, 2)))
+                    .body(Body::from(start_body.clone()))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        // The dispatched start forwards the client's resume
-        // offset so the executor streams only the tail (#349).
-        assert!(matches!(
-            next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferStart {
-                resume_offset: 2,
-                ..
-            }
-        ));
+        // Replaying the captured start body refuses on the
+        // proof nonce (#549) and dispatches nothing new.
+        let replay = app
+            .oneshot(
+                Request::post("/v1/transfers")
+                    .body(Body::from(start_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        // The dispatched start carries the proof-bound offset
+        // so the executor streams only the tail.
+        let frame = next_dispatched_frame(&mut frames).await;
+        let ChannelFrame::DownloadStart { request } = frame else {
+            panic!("download start expected, got {frame:?}");
+        };
+        assert_eq!(request.body.offset, 2);
+        assert_eq!(request.body.transfer_id, transfer_id);
         // A resent chunk at or below the resume offset
         // dedups in the relay; only the next chunk streams.
         assert_eq!(
@@ -4368,14 +4451,13 @@ pub(crate) mod tests {
         assert!(frames.try_recv().is_err());
         // Executor offline fails fast and frees the relay
         // registration.
-        let (state, token, _jti, _frames) = approved_transfer_state(false);
+        let (state, token, jti, _frames) = approved_transfer_state(false);
         let pending = Arc::clone(&state.pending_transfers);
-        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
-        let transfer_id = signed.manifest.transfer_id.clone();
+        let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
         let response = router(state)
             .oneshot(
                 Request::post("/v1/transfers")
-                    .body(Body::from(transfer_start_body(&token, &signed, 0)))
+                    .body(Body::from(download_start_body(&token, &jti, 0, 62)))
                     .unwrap(),
             )
             .await
@@ -4390,16 +4472,15 @@ pub(crate) mod tests {
         assert!(pending.register(&transfer_id).is_ok());
         // A relay already registered for the transfer ID is a
         // conflict, and nothing dispatches.
-        let (state, token, _jti, frames) = approved_transfer_state(true);
-        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
+        let (state, token, jti, frames) = approved_transfer_state(true);
         let _held = state
             .pending_transfers
-            .register(&signed.manifest.transfer_id)
+            .register(&Base64UrlUnpadded::encode_string(&[7; 16]))
             .unwrap();
         let response = router(state)
             .oneshot(
                 Request::post("/v1/transfers")
-                    .body(Body::from(transfer_start_body(&token, &signed, 0)))
+                    .body(Body::from(download_start_body(&token, &jti, 0, 63)))
                     .unwrap(),
             )
             .await
@@ -4479,21 +4560,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn download_disconnect_cancels_on_executor() {
-        use musecutor_protocol::transfer::{TransferAbortReason, TransferDirection};
+        use musecutor_protocol::transfer::TransferAbortReason;
 
-        let (state, token, _jti, mut frames) = approved_transfer_state(true);
-        let signed = signed_transfer_manifest(TransferDirection::Download, b"hello");
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
         let response = router(state)
             .oneshot(
                 Request::post("/v1/transfers")
-                    .body(Body::from(transfer_start_body(&token, &signed, 0)))
+                    .body(Body::from(download_start_body(&token, &jti, 0, 64)))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferStart { .. }
+            ChannelFrame::DownloadStart { .. }
         ));
         drop(response);
         assert!(matches!(

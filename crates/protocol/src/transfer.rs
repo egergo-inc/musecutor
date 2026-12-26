@@ -1,6 +1,6 @@
-//! Signed file-transfer manifest (issue #58).
+//! File-transfer start authentication and frame payloads (#58, #549).
 //!
-//! Authentication for a transfer is one dual-signed manifest, not
+//! Upload authentication is one dual-signed manifest, not
 //! per-chunk signatures: the ephemeral hybrid session key signs the
 //! transfer ID, direction, machine, user, path, size, SHA-384, mode,
 //! overwrite flag, and one-sentence purpose. Chunks then travel
@@ -8,33 +8,31 @@
 //! and the whole-file hash is verified before the file lands at its
 //! destination, so a tampering coordinator cannot land a wrong file.
 //!
-//! This module is the manifest type plus sign/verify, and the
-//! channel frame payloads (request, chunk, acknowledgement,
-//! trailer, abort reason). The transfer routes, executor
-//! temp-write/rename wiring, and client transport are the
-//! remaining #58 slices; nothing here opens a file or moves a
-//! chunk.
-//!
-//! Direction decides which fields exist. An upload knows its size
-//! and hash up front, so both are required, `mode` is optional
-//! (absent means the executor umask decides), and `overwrite` must
-//! be explicit to replace an existing file. A download cannot know
-//! size or hash before the executor reads the file, so those fields
-//! (and `mode`) must be absent and `overwrite` must be false; the
-//! executor reports the actual size and hash in a trailer after
-//! streaming, and the client verifies before renaming.
+//! Download start is command-shaped instead (#549): the body is
+//! only `{transfer_id, path, offset}` and a dual-signed proof of
+//! possession binds it to the session `jti`, `POST`, the transfer
+//! start route, and the one-sentence purpose, with the usual
+//! freshness window and single-use nonce. Machine and user come
+//! from the token claims; size and hash are executor-side facts
+//! reported in the trailer after streaming. A captured download
+//! start therefore cannot be replayed, unlike the manifest it
+//! replaced. Continuation is a new start at a larger offset under
+//! a fresh proof; the transfer ID is correlation and dedup only,
+//! never authority by itself. The manifest remains upload-only
+//! until the upload start takes the same shape.
 //!
 //! File transfer as root is refused in v1 (decided): a manifest
 //! naming `root` is refused at signing and again at verification,
-//! even when validly signed. The root helper executes commands
-//! only and never receives file chunks.
+//! and a download whose claims name `root` is refused at both
+//! verifiers, even when validly signed. The root helper executes
+//! commands only and never receives file chunks.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::{Signature as EdSignature, Signer};
 use ml_dsa::{MlDsa65, Signature as MlSignature};
 use serde::{Deserialize, Serialize};
 
-use crate::pop::{SessionSigningKey, SessionVerifyingKey, validate_purpose};
+use crate::pop::{ProofOfPossession, SessionSigningKey, SessionVerifyingKey, validate_purpose};
 
 const MANIFEST_DOMAIN: &[u8] = b"musecutor/transfer-manifest/v1\0";
 /// Minimum transfer-ID length in bytes, before base64url encoding.
@@ -114,7 +112,7 @@ pub struct SignedTransferManifest {
     pub ml_dsa_65_signature: String,
 }
 
-/// One transfer as forwarded to the executor: the capability
+/// One upload as forwarded to the executor: the capability
 /// token, the dual-signed manifest, and the session public keys
 /// (bound to the token by its `cnf` thumbprint, checked by the
 /// executor alongside the JWT, exactly as for a command). The
@@ -132,9 +130,92 @@ pub struct TransferRequest {
     pub session_ml_dsa_65_public_key: String,
 }
 
+/// Route a download start proof is bound to, exactly like a
+/// command proof binds its route.
+pub const TRANSFER_START_PATH: &str = "/v1/transfers";
+
+/// Body of one download start (#549): the whole signed
+/// agreement, hashed into the proof of possession. Offset is
+/// the receiver's durably received byte count, so continuation
+/// after an interruption is a fresh start naming the larger
+/// offset under a fresh proof.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadStart {
+    /// Client-generated transfer identifier, unpadded base64url
+    /// for at least [`MIN_TRANSFER_ID_LEN`] random bytes.
+    /// Correlation and dedup only, never authority.
+    pub transfer_id: String,
+    /// Absolute path of the single regular file on the executor.
+    pub path: String,
+    /// Byte offset to stream from: `0` fresh, the retained
+    /// temp length on resume.
+    pub offset: u64,
+}
+
+impl DownloadStart {
+    /// Canonical bytes the proof of possession hashes: the
+    /// struct's own JSON serialization, so client, coordinator,
+    /// and executor hash identical bytes for identical fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferManifestError::Malformed`] if
+    /// serialization fails.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, TransferManifestError> {
+        serde_json::to_vec(self).map_err(|_| TransferManifestError::Malformed)
+    }
+}
+
+/// Structural validation of a download start body. This does
+/// not authenticate it; the proof of possession does, and the
+/// verifiers check the claims scope (including the root
+/// refusal) separately.
+///
+/// # Errors
+///
+/// Returns [`TransferManifestError::Malformed`] for a short or
+/// undecodable transfer ID or a non-absolute, root, trailing-
+/// slash, or NUL-carrying path.
+pub fn validate_download_start(start: &DownloadStart) -> Result<(), TransferManifestError> {
+    if unb64(&start.transfer_id)?.len() < MIN_TRANSFER_ID_LEN {
+        return Err(TransferManifestError::Malformed);
+    }
+    if !start.path.starts_with('/')
+        || start.path == "/"
+        || start.path.ends_with('/')
+        || start.path.contains('\0')
+    {
+        return Err(TransferManifestError::Malformed);
+    }
+    Ok(())
+}
+
+/// One download as presented to the coordinator and forwarded
+/// to the executor: the capability token, the dual-signed
+/// proof of possession over the [`DownloadStart`] body, and
+/// the session public keys (bound to the token by its `cnf`
+/// thumbprint, checked alongside the JWT, exactly as for a
+/// command). The coordinator is a courier, never an authority
+/// on scope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadRequest {
+    /// Dual-signed capability token (JWS General JSON).
+    pub token: String,
+    /// Dual-signed proof of possession over `body`.
+    pub proof: ProofOfPossession,
+    /// The download start body the proof hashes.
+    pub body: DownloadStart,
+    /// Session Ed25519 public key, base64url. Bound by token `cnf`.
+    pub session_ed25519_public_key: String,
+    /// Session ML-DSA-65 public key, base64url. Bound by token `cnf`.
+    pub session_ml_dsa_65_public_key: String,
+}
+
 /// One file-transfer chunk inside the Noise channel. Chunks carry
 /// only the transfer ID and byte offset: authentication is the
-/// signed manifest sent once at transfer start, and the whole-file
+/// verified start sent once at transfer start, and the whole-file
 /// SHA-384 is verified before the file lands, so a chunk needs no
 /// signature of its own. The offset is the dedup and resume key
 /// (#181): a duplicate carries an already-seen offset, a gap is
@@ -142,7 +223,7 @@ pub struct TransferRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferChunk {
-    /// Transfer this chunk belongs to, from the signed manifest.
+    /// Transfer this chunk belongs to, from the verified start.
     pub transfer_id: String,
     /// Byte offset of this chunk within the file, starting at 0.
     pub offset: u64,
@@ -205,7 +286,7 @@ pub struct TransferAck {
 
 /// End-of-transfer trailer: the actual size and whole-file
 /// SHA-384. For a download the executor reports both after
-/// streaming (the manifest cannot know them) and the client
+/// streaming (the start cannot know them) and the client
 /// verifies before renaming; for an upload the executor confirms
 /// the landed file matches the manifest it verified.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -416,17 +497,12 @@ fn validate_manifest(manifest: &TransferManifest) -> Result<(), TransferManifest
             }
         }
         TransferDirection::Download => {
-            // Size, hash, and mode are executor-side facts reported
-            // in the trailer; a download manifest asserting them
-            // (or an overwrite flag, which is meaningless when
-            // reading) is malformed, not merely ignored.
-            if manifest.size.is_some()
-                || manifest.sha384.is_some()
-                || manifest.mode.is_some()
-                || manifest.overwrite
-            {
-                return Err(TransferManifestError::Malformed);
-            }
+            // Download start is a command-shaped proof, not a
+            // manifest (#549). A download-direction manifest is
+            // malformed at signing and at verification, so the
+            // replayable signed start cannot come back through
+            // the upload shape.
+            return Err(TransferManifestError::Malformed);
         }
     }
     Ok(())
@@ -593,9 +669,19 @@ mod tests {
     }
 
     #[test]
-    fn upload_and_download_round_trip() {
+    fn upload_round_trip_and_download_manifest_refused() {
         assert_eq!(verify(&signed(&upload())), Ok(()));
-        assert_eq!(verify(&signed(&download())), Ok(()));
+        // Download start is a command-shaped proof (#549): a
+        // download-direction manifest refuses at signing and at
+        // verification even when validly signed.
+        assert_eq!(
+            sign_transfer_manifest(&session(), &download()),
+            Err(TransferManifestError::Malformed)
+        );
+        assert_eq!(
+            verify(&signed_raw(&download())),
+            Err(TransferManifestError::Malformed)
+        );
         // Mode absent (executor umask) and explicit overwrite are
         // both ordinary uploads.
         let mut manifest = upload();
@@ -627,14 +713,8 @@ mod tests {
         ] {
             assert!(json.contains(field), "missing {field} in {json}");
         }
-        // Absent means false for overwrite, and download omits the
-        // executor-side facts entirely rather than sending nulls.
+        // Absent means false for overwrite.
         assert!(!json.contains("\"overwrite\""));
-        let json = serde_json::to_string(&signed(&download())).unwrap();
-        assert!(json.contains("\"direction\":\"download\""));
-        for absent in ["\"size\"", "\"sha384\"", "\"mode\"", "\"overwrite\""] {
-            assert!(!json.contains(absent), "unexpected {absent} in {json}");
-        }
         // Unknown fields and a missing purpose do not deserialize.
         let mut value = serde_json::to_value(signed(&upload())).unwrap();
         value["manifest"]["elevate"] = serde_json::json!(true);
@@ -816,11 +896,13 @@ mod tests {
             ),
             Err(TransferManifestError::RootRefused)
         );
+        // A root download manifest is malformed before the root
+        // check: downloads do not use manifests at all (#549).
         let mut manifest = download();
         manifest.user = "root".to_owned();
         assert_eq!(
             sign_transfer_manifest(&session(), &manifest),
-            Err(TransferManifestError::RootRefused)
+            Err(TransferManifestError::Malformed)
         );
     }
 
@@ -859,19 +941,8 @@ mod tests {
         let mut manifest = upload();
         manifest.mode = Some(0o100_644);
         cases.push((manifest, TransferManifestError::ModeInvalid));
-        // Download asserting executor-side facts.
-        let mut manifest = download();
-        manifest.size = Some(1);
-        cases.push((manifest, TransferManifestError::Malformed));
-        let mut manifest = download();
-        manifest.sha384 = Some(b64(&Sha384::digest(FILE)));
-        cases.push((manifest, TransferManifestError::Malformed));
-        let mut manifest = download();
-        manifest.mode = Some(0o644);
-        cases.push((manifest, TransferManifestError::Malformed));
-        let mut manifest = download();
-        manifest.overwrite = true;
-        cases.push((manifest, TransferManifestError::Malformed));
+        // Any download-direction manifest (#549).
+        cases.push((download(), TransferManifestError::Malformed));
         for (manifest, expected) in cases {
             assert_eq!(
                 sign_transfer_manifest(&session(), &manifest),
@@ -908,6 +979,55 @@ mod tests {
         );
         manifest.purpose = "x".repeat(crate::pop::MAX_PURPOSE_CHARS);
         assert_eq!(verify(&signed(&manifest)), Ok(()));
+    }
+
+    #[test]
+    fn download_start_shape_and_validation() {
+        let start = DownloadStart {
+            transfer_id: b64(&[7; 16]),
+            path: "/home/carol/report.txt".to_owned(),
+            offset: 41,
+        };
+        assert_eq!(validate_download_start(&start), Ok(()));
+        // Canonical bytes are the exact JSON the proof hashes.
+        assert_eq!(
+            start.canonical_bytes().unwrap(),
+            format!(
+                "{{\"transfer_id\":\"{}\",\"path\":\"/home/carol/report.txt\",\"offset\":41}}",
+                start.transfer_id
+            )
+            .into_bytes()
+        );
+        for bad in [
+            DownloadStart {
+                transfer_id: b64(&[7; 15]),
+                ..start.clone()
+            },
+            DownloadStart {
+                path: "relative.txt".to_owned(),
+                ..start.clone()
+            },
+            DownloadStart {
+                path: "/".to_owned(),
+                ..start.clone()
+            },
+            DownloadStart {
+                path: "/home/carol/".to_owned(),
+                ..start.clone()
+            },
+        ] {
+            assert_eq!(
+                validate_download_start(&bad),
+                Err(TransferManifestError::Malformed)
+            );
+        }
+        // Unknown fields do not deserialize.
+        assert!(
+            serde_json::from_str::<DownloadStart>(
+                r#"{"transfer_id":"x","path":"/a","offset":0,"size":1}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

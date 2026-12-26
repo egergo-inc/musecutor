@@ -227,7 +227,12 @@ enum Command {
     /// existing destination is refused unless `--overwrite`
     /// is given. Bytes land only after the trailer size and
     /// SHA-384 verify. Success prints the transfer ID,
-    /// destination, size, and SHA-384 as JSON.
+    /// destination, size, and SHA-384 as JSON; a transfer
+    /// failure names the transfer ID and the retained temp
+    /// file, and supplying that ID with `--transfer-id` in a
+    /// new invocation, with the same session, purpose,
+    /// source, and destination, resumes from the temp
+    /// file's length.
     Download {
         /// Replace an existing local destination file.
         #[arg(long)]
@@ -242,6 +247,12 @@ enum Command {
         /// caller's explicit decision, no default is invented.
         #[arg(long, value_name = "BYTES")]
         max_bytes: Option<u64>,
+        /// Existing transfer ID to resume, as printed by the
+        /// failed run; without it a fresh transfer ID is
+        /// generated. A malformed ID is refused before any
+        /// transfer starts.
+        #[arg(long = "transfer-id", value_name = "ID")]
+        transfer_id: Option<String>,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -524,10 +535,10 @@ fn print_curl_command(
 }
 
 /// Shared setup for `upload`/`download`: load the session,
-/// require the base URL, and build the transport. No bearer
-/// token travels on transfer routes; the capability token
-/// inside the signed request and the dual-signed manifest
-/// are the authority, exactly as on the command route.
+/// require the base URL, and build the transport. The
+/// capability token inside the signed request plus the
+/// manifest (upload) or proof (download) are the authority,
+/// exactly as on the command route.
 fn transfer_setup(
     base_url: Option<String>,
     session_file_path: &std::path::Path,
@@ -621,6 +632,7 @@ fn download_file(
     overwrite: bool,
     mode: Option<u32>,
     max_bytes: Option<u64>,
+    transfer_id: Option<&str>,
 ) -> ExitCode {
     let (session, token, metadata, transport) = match transfer_setup(base_url, session_file_path) {
         Ok(setup) => setup,
@@ -631,17 +643,20 @@ fn download_file(
         &session,
         &token,
         &DownloadParams {
-            machine: &metadata.machine,
+            jti: &metadata.jti,
+            iat: now(),
             user: &metadata.user,
             path: &paths[0],
             destination: std::path::Path::new(&paths[1]),
             mode,
             overwrite,
             max_bytes,
-            // Fresh transfer ID per run; resuming a retained
-            // temp file by ID is the #335/#339 slice, not
-            // silently half-wired here.
-            transfer_id: None,
+            // A supplied transfer ID reopens the retained
+            // temp file beside the destination and the start
+            // body carries its length as the resume offset
+            // under a fresh proof; omitting it generates a
+            // fresh transfer ID.
+            transfer_id,
             purpose: &purpose,
         },
     ) {
@@ -666,8 +681,9 @@ fn download_file(
         }
         Err(error) => {
             eprintln!(
-                "download failed (transfer_id {}): {error}",
-                prepared.transfer_id()
+                "download failed (transfer_id {}, retained temp {}): {error}",
+                prepared.transfer_id(),
+                prepared.temp_path().display()
             );
             ExitCode::FAILURE
         }
@@ -759,6 +775,7 @@ fn main() -> ExitCode {
             overwrite,
             mode,
             max_bytes,
+            transfer_id,
             session_file,
             purpose,
             paths,
@@ -770,6 +787,7 @@ fn main() -> ExitCode {
             overwrite,
             mode,
             max_bytes,
+            transfer_id.as_deref(),
         ),
         Command::StartSession {
             machine,
@@ -1284,6 +1302,8 @@ mod tests {
             "download",
             "--max-bytes",
             "1048576",
+            "--transfer-id",
+            "BwcHBwcHBwcHBwcHBwcHBw",
             "session.json",
             "fetch",
             "the",
@@ -1297,6 +1317,7 @@ mod tests {
             overwrite,
             mode,
             max_bytes,
+            transfer_id,
             purpose,
             paths,
             ..
@@ -1307,6 +1328,7 @@ mod tests {
         assert!(!overwrite);
         assert_eq!(mode, None);
         assert_eq!(max_bytes, Some(1_048_576));
+        assert_eq!(transfer_id.as_deref(), Some("BwcHBwcHBwcHBwcHBwcHBw"));
         assert_eq!(purpose, ["fetch", "the", "log"]);
         assert_eq!(paths, ["/var/log/app.log", "/tmp/app.log"]);
 

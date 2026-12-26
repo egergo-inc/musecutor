@@ -15,15 +15,17 @@
 //!
 //! Active transfers live across channel reconnects in the
 //! dial-out loop, so a repeated start for the same verified
-//! manifest after a drop resumes instead of double-admitting
-//! or re-auditing: an upload answers with the received
-//! offset, a download keeps streaming into the frame queue
-//! that outlives the connection. A download start carries
-//! the receiver's resume offset (#349): the sender opens
-//! there, rehashing the prefix without emitting it, so a
-//! download resumed after its task ended streams only the
-//! unacknowledged tail; the coordinator forwards the
-//! client's offset in the start frame.
+//! upload manifest after a drop resumes instead of
+//! double-admitting or re-auditing: it answers with the
+//! received offset. A download start is a command-shaped
+//! proof over `{transfer_id, path, offset}` (#549): the
+//! sender opens at the offset, rehashing the prefix without
+//! emitting it, so a download resumed after its task ended
+//! streams only the unacknowledged tail. A repeated download
+//! start for an active transfer under a fresh proof keeps
+//! streaming without re-admitting or re-auditing; a replayed
+//! proof is ignored while that download is active and
+//! refused otherwise.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,9 +34,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::channel::ChannelFrame;
 use musecutor_protocol::jws::IssuerVerifyingKey;
+use musecutor_protocol::pop::NonceStore;
 use musecutor_protocol::transfer::{
-    TransferAbortReason, TransferAck, TransferChunk, TransferDirection, TransferManifest,
-    TransferRequest, TransferTrailer,
+    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferDirection,
+    TransferManifest, TransferRequest, TransferTrailer,
 };
 
 use crate::transfer_policy::{TransferPermit, TransferPolicy};
@@ -418,24 +421,21 @@ impl Transfers {
         frames
     }
 
-    /// Handle one `TransferStart`: verify, admit against the
-    /// explicit local limits, append the audit start entry,
-    /// then open the upload receiver or download sender. An
-    /// upload answers with the received offset (non-zero when
-    /// a retained temp file resumes); a download answers
-    /// with no frame and streams chunks plus trailer through
-    /// `frame_tx` from its own task. Refusals answer
-    /// `TransferAbort` naming only the failure class; a
-    /// refused start opens nothing and writes no audit entry
-    /// before the start append. A repeated start for an
-    /// active transfer with the identical verified manifest
-    /// is the reconnect-resume path: an upload acknowledges
-    /// the current offset, a download keeps streaming, and
-    /// neither double-admits nor re-audits. `resume_offset`
-    /// is the receiver's durably received count for a
-    /// download; a nonzero value on an upload is refused
-    /// before admission, because the retained temp file is
-    /// the authoritative upload resume state.
+    /// Handle one upload `TransferStart`: verify, admit
+    /// against the explicit local limits, append the audit
+    /// start entry, then open the upload receiver. Answers
+    /// with the received offset (non-zero when a retained
+    /// temp file resumes). Refusals answer `TransferAbort`
+    /// naming only the failure class; a refused start opens
+    /// nothing and writes no audit entry before the start
+    /// append. A repeated start for an active upload with
+    /// the identical verified manifest is the
+    /// reconnect-resume path: it acknowledges the current
+    /// offset without double-admitting or re-auditing. A
+    /// nonzero `resume_offset` is refused before admission,
+    /// because the retained temp file is the authoritative
+    /// upload resume state. Downloads arrive as
+    /// `DownloadStart` frames instead (#549).
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_start(
         &mut self,
@@ -445,7 +445,7 @@ impl Transfers {
         limits: Option<&TransferPolicy>,
         request: &TransferRequest,
         resume_offset: u64,
-        frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+        _frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
         now: i64,
     ) -> Option<ChannelFrame> {
         self.prune_finished();
@@ -522,11 +522,113 @@ impl Transfers {
                 );
                 Some(ack(&transfer_id, next_offset))
             }
-            TransferDirection::Download => {
-                self.start_download(prepared, permit, audit_log, resume_offset, frame_tx, now)
-                    .await
-            }
+            // Unreachable: manifest verification refuses the
+            // download direction (#549). Refuse defensively
+            // rather than streaming on a manifest.
+            TransferDirection::Download => Some(abort(&transfer_id, TransferAbortReason::Policy)),
         }
+    }
+
+    /// Handle one `DownloadStart` (#549): verify the token,
+    /// binding, root refusal, and proof of possession
+    /// (freshness and nonce replay included), admit against
+    /// the explicit local limits, append the audit start
+    /// entry, then stream from the body's offset. Answers
+    /// no frame once streaming; refusals answer
+    /// `TransferAbort` naming only the failure class and
+    /// open nothing. A repeated start for the active
+    /// download with the same path and purpose, under a
+    /// fresh proof, keeps streaming without re-admitting or
+    /// re-auditing; an unverifiable start naming the active
+    /// download is ignored rather than aborting the
+    /// originally authorized stream.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_download_start(
+        &mut self,
+        policy: &Policy,
+        issuer: &IssuerVerifyingKey,
+        audit_log: &std::path::Path,
+        limits: Option<&TransferPolicy>,
+        request: &DownloadRequest,
+        nonces: &Arc<std::sync::Mutex<Box<dyn NonceStore + Send>>>,
+        frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+        now: i64,
+    ) -> Option<ChannelFrame> {
+        self.prune_finished();
+        let transfer_id = request.body.transfer_id.clone();
+        let prepared = {
+            let mut nonces = nonces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::prepare_download(
+                policy,
+                issuer,
+                &request.token,
+                &request.session_ed25519_public_key,
+                &request.session_ml_dsa_65_public_key,
+                &request.proof,
+                &request.body,
+                now,
+                &mut **nonces,
+            )
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // An unverifiable start (replayed proof
+                // included) naming the active download changes
+                // nothing: the stream was authorized by its
+                // original start.
+                if matches!(
+                    self.active.get(&transfer_id),
+                    Some(ActiveTransfer::Download(download))
+                        if download.manifest.path == request.body.path
+                ) {
+                    return None;
+                }
+                let reason = match error {
+                    crate::ExecutorError::TransferRefused(reason) => reason,
+                    _ => TransferAbortReason::Policy,
+                };
+                return Some(abort(&transfer_id, reason));
+            }
+        };
+        if let Some(active) = self.active.get(&transfer_id) {
+            return match active {
+                ActiveTransfer::Download(download) if download.manifest == prepared.manifest => {
+                    None
+                }
+                _ => Some(abort(&transfer_id, TransferAbortReason::Policy)),
+            };
+        }
+        let Some(limits) = limits else {
+            return Some(abort(
+                &transfer_id,
+                TransferAbortReason::TransfersNotConfigured,
+            ));
+        };
+        let permit = match limits.admit(&prepared.manifest) {
+            Ok(permit) => permit,
+            Err(crate::transfer_policy::TransferPolicyError::TooLarge { .. }) => {
+                return Some(abort(&transfer_id, TransferAbortReason::SizeCapExceeded));
+            }
+            Err(crate::transfer_policy::TransferPolicyError::ConcurrencyLimit { .. }) => {
+                return Some(abort(&transfer_id, TransferAbortReason::ConcurrencyLimit));
+            }
+            Err(_) => return Some(abort(&transfer_id, TransferAbortReason::Policy)),
+        };
+        if crate::append_audit(audit_log, &prepared.entry).is_err() {
+            return Some(abort(&transfer_id, TransferAbortReason::Io));
+        }
+        self.start_download(
+            prepared,
+            permit,
+            audit_log,
+            request.body.offset,
+            frame_tx,
+            now,
+        )
+        .await
     }
 
     /// Open one admitted download and spawn its streaming
@@ -555,7 +657,7 @@ impl Transfers {
                 return Some(abort(&transfer_id, reason));
             }
         };
-        // The manifest declares no size, so the cap is
+        // The download declares no size, so the cap is
         // checked against the opened file before any
         // byte streams; the task re-checks per chunk.
         if permit.check_streamed(sender.size()).is_err() {
@@ -834,9 +936,10 @@ mod tests {
     use ed25519_dalek::SigningKey as EdSigningKey;
     use ml_dsa::{Seed, SigningKey as MlSigningKey};
     use musecutor_protocol::jws::{IssuerSigningKey, sign_claims};
-    use musecutor_protocol::pop::SessionSigningKey;
+    use musecutor_protocol::pop::{MemoryNonceStore, SessionSigningKey, sign_pop};
     use musecutor_protocol::transfer::{
-        TransferDirection, TransferManifest, sign_transfer_manifest,
+        DownloadRequest, DownloadStart, TRANSFER_START_PATH, TransferDirection, TransferManifest,
+        sign_transfer_manifest,
     };
     use musecutor_protocol::types::{Claims, Cnf, Scope};
     use sha2::{Digest, Sha384};
@@ -920,6 +1023,53 @@ mod tests {
                 require_elevate: false,
             },
         )
+    }
+
+    fn make_download_request(
+        dir: &std::path::Path,
+        offset: u64,
+        nonce: u8,
+    ) -> (DownloadRequest, Policy) {
+        make_download_request_exp(dir, offset, nonce, NOW + 900)
+    }
+
+    fn make_download_request_exp(
+        dir: &std::path::Path,
+        offset: u64,
+        nonce: u8,
+        exp: i64,
+    ) -> (DownloadRequest, Policy) {
+        let (upload, policy) = make_request_exp(dir, TransferDirection::Upload, exp);
+        let body = DownloadStart {
+            transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
+            path: dir.join("report.txt").to_str().unwrap().to_owned(),
+            offset,
+        };
+        let proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            TRANSFER_START_PATH,
+            &body.canonical_bytes().unwrap(),
+            NOW,
+            &[nonce; 16],
+            "Move the report for review.",
+        )
+        .unwrap();
+        (
+            DownloadRequest {
+                token: upload.token,
+                proof,
+                body,
+                session_ed25519_public_key: upload.session_ed25519_public_key,
+                session_ml_dsa_65_public_key: upload.session_ml_dsa_65_public_key,
+            },
+            policy,
+        )
+    }
+
+    fn nonce_store() -> Arc<std::sync::Mutex<Box<dyn NonceStore + Send>>> {
+        Arc::new(std::sync::Mutex::new(Box::new(MemoryNonceStore::default())))
     }
 
     fn limits() -> TransferPolicy {
@@ -1205,9 +1355,10 @@ mod tests {
         std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
         let audit = dir.join("audit.jsonl");
         let issuer = issuer().verifying_key();
-        let (request, policy) = make_request(&dir, TransferDirection::Download);
-        let id = request.signed_manifest.manifest.transfer_id.clone();
+        let (request, policy) = make_download_request(&dir, 0, 31);
+        let id = request.body.transfer_id.clone();
         let limits = limits();
+        let nonces = nonce_store();
         let mut transfers = Transfers::default();
         // Capacity 1: the chunk fills the queue and the trailer
         // parks behind it, so the download task cannot finish
@@ -1217,7 +1368,9 @@ mod tests {
 
         // No configured limits: refused before audit or open.
         let frame = transfers
-            .handle_start(&policy, &issuer, &audit, None, &request, 0, &frame_tx, NOW)
+            .handle_download_start(
+                &policy, &issuer, &audit, None, &request, &nonces, &frame_tx, NOW,
+            )
             .await
             .expect("abort frame");
         assert!(matches!(
@@ -1230,33 +1383,55 @@ mod tests {
         assert!(!audit.exists());
 
         // Start answers no frame; chunks and trailer stream
-        // through the frame queue.
+        // through the frame queue. Each attempt presents a
+        // fresh proof: the refused start above burned its
+        // nonce, exactly as a re-prepared client start would
+        // sign anew.
+        let (request, policy) = make_download_request(&dir, 0, 32);
         assert!(
             transfers
-                .handle_start(
+                .handle_download_start(
                     &policy,
                     &issuer,
                     &audit,
                     Some(&limits),
                     &request,
-                    0,
+                    &nonces,
                     &frame_tx,
                     NOW
                 )
                 .await
                 .is_none()
         );
-        // Repeated start while active neither re-admits nor
-        // re-audits.
+        // Repeated start while active under a fresh proof
+        // neither re-admits nor re-audits; replaying the
+        // active start's exact proof is ignored, not an
+        // abort of the authorized stream.
+        let (again, policy) = make_download_request(&dir, 0, 33);
         assert!(
             transfers
-                .handle_start(
+                .handle_download_start(
+                    &policy,
+                    &issuer,
+                    &audit,
+                    Some(&limits),
+                    &again,
+                    &nonces,
+                    &frame_tx,
+                    NOW
+                )
+                .await
+                .is_none()
+        );
+        assert!(
+            transfers
+                .handle_download_start(
                     &policy,
                     &issuer,
                     &audit,
                     Some(&limits),
                     &request,
-                    0,
+                    &nonces,
                     &frame_tx,
                     NOW
                 )
@@ -1350,22 +1525,23 @@ mod tests {
         std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
         let audit = dir.join("audit.jsonl");
         let issuer = issuer().verifying_key();
-        let (request, policy) = make_request(&dir, TransferDirection::Download);
-        let id = request.signed_manifest.manifest.transfer_id.clone();
+        let (request, policy) = make_download_request(&dir, 0, 41);
+        let id = request.body.transfer_id.clone();
         let limits = limits();
+        let nonces = nonce_store();
         let mut transfers = Transfers::default();
         // One queue slot: the chunk fills it and the trailer
         // parks, so the abort lands mid-stream.
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
         assert!(
             transfers
-                .handle_start(
+                .handle_download_start(
                     &policy,
                     &issuer,
                     &audit,
                     Some(&limits),
                     &request,
-                    0,
+                    &nonces,
                     &frame_tx,
                     NOW
                 )
@@ -1421,9 +1597,9 @@ mod tests {
         std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
         let audit = dir.join("audit.jsonl");
         let issuer = issuer().verifying_key();
-        let (request, policy) = make_request(&dir, TransferDirection::Download);
-        let id = request.signed_manifest.manifest.transfer_id.clone();
+        let id = Base64UrlUnpadded::encode_string(&[7; 16]);
         let limits = limits();
+        let nonces = nonce_store();
         let mut transfers = Transfers::default();
         // One queue slot parks the trailer behind the chunk, so
         // the entry cannot prune before the assertions below.
@@ -1432,14 +1608,15 @@ mod tests {
         // A resume offset past the end is refused; nothing
         // streams.
         let past_end = u64::try_from(CONTENTS.len()).unwrap() + 1;
+        let (request, policy) = make_download_request(&dir, past_end, 51);
         let frame = transfers
-            .handle_start(
+            .handle_download_start(
                 &policy,
                 &issuer,
                 &audit,
                 Some(&limits),
                 &request,
-                past_end,
+                &nonces,
                 &frame_tx,
                 NOW,
             )
@@ -1455,17 +1632,19 @@ mod tests {
         assert!(frame_rx.try_recv().is_err());
         assert_eq!(transfers.active_count(), 0);
 
-        // Resume at 5: only the tail streams, at its whole-file
-        // offset, and the trailer still covers the whole file.
+        // Resume at 5 under a fresh proof: only the tail
+        // streams, at its whole-file offset, and the trailer
+        // still covers the whole file.
+        let (request, policy) = make_download_request(&dir, 5, 52);
         assert!(
             transfers
-                .handle_start(
+                .handle_download_start(
                     &policy,
                     &issuer,
                     &audit,
                     Some(&limits),
                     &request,
-                    5,
+                    &nonces,
                     &frame_tx,
                     NOW,
                 )
@@ -1663,19 +1842,20 @@ mod tests {
         // One second of session left at start; the trailer
         // parks behind the chunk in the single queue slot, so
         // expiry lands mid-stream.
-        let (request, policy) = make_request_exp(&dir, TransferDirection::Download, NOW + 1);
+        let (request, policy) = make_download_request_exp(&dir, 0, 41, NOW + 1);
         let limits = limits();
+        let nonces = nonce_store();
         let mut transfers = Transfers::default();
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
         assert!(
             transfers
-                .handle_start(
+                .handle_download_start(
                     &policy,
                     &issuer,
                     &audit,
                     Some(&limits),
                     &request,
-                    0,
+                    &nonces,
                     &frame_tx,
                     NOW,
                 )

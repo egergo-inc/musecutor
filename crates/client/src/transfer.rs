@@ -10,9 +10,10 @@
 //! file changed between hashing and sending fails the
 //! executor hash check instead of landing wrong bytes.
 //!
-//! Preparing a download dual-signs a manifest with no size,
-//! hash, mode, or overwrite assertion (those are executor
-//! facts reported in the trailer) and opens the local
+//! Preparing a download dual-signs a proof of possession
+//! over the `{transfer_id, path, offset}` start body (#549;
+//! size and hash are executor facts reported in the trailer)
+//! and opens the local
 //! receiver: bytes land in a temp file in the destination
 //! directory, sequential chunks append, exact resends dedup
 //! against the stored bytes, gaps name the expected offset,
@@ -44,10 +45,12 @@ use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
+use musecutor_protocol::pop::sign_pop;
 use musecutor_protocol::transfer::{
-    MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TransferAbortReason, TransferAck, TransferChunk,
-    TransferDirection, TransferManifest, TransferManifestError, TransferRequest, TransferTrailer,
-    sign_transfer_manifest,
+    DownloadRequest, DownloadStart, MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TRANSFER_START_PATH,
+    TransferAbortReason, TransferAck, TransferChunk, TransferDirection, TransferManifest,
+    TransferManifestError, TransferRequest, TransferTrailer, sign_transfer_manifest,
+    validate_download_start,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
@@ -373,10 +376,17 @@ fn transfer_request(
 /// on the executor; `destination` is the local file the
 /// verified bytes land at.
 pub struct DownloadParams<'a> {
-    /// Target machine; must match the session scope.
-    pub machine: &'a str,
+    /// Approved session identifier the proof binds to.
+    pub jti: &'a str,
+    /// Proof issued-at time, seconds since the Unix epoch;
+    /// the start must be presented inside the freshness
+    /// window, so preparation and transport stay adjacent.
+    pub iat: i64,
     /// Unix user on the target machine; must match the
-    /// session scope and must not be `root` in v1.
+    /// session scope and must not be `root` in v1. Machine
+    /// and user authority come from the token claims; the
+    /// user is checked here only to refuse root before any
+    /// temp file is created.
     pub user: &'a str,
     /// Absolute source path on the executor.
     pub path: &'a str,
@@ -386,12 +396,11 @@ pub struct DownloadParams<'a> {
     /// Permission bits for the landed local file, at most
     /// `0o777`; `None` lets the local umask decide at temp
     /// creation. This is a local decision only and never
-    /// enters the signed manifest, whose mode is upload-only.
+    /// enters the signed start body.
     pub mode: Option<u32>,
     /// Whether an existing local destination may be
     /// replaced. Default refuse: `false` unless the caller
-    /// decided. Local only; the manifest overwrite flag is
-    /// always false for a download.
+    /// decided. Local only; it never enters the start body.
     pub overwrite: bool,
     /// Largest download the caller accepts, in bytes. A
     /// chunk crossing the cap aborts and deletes the temp
@@ -406,7 +415,7 @@ pub struct DownloadParams<'a> {
     /// exactly as a generated one is.
     pub transfer_id: Option<&'a str>,
     /// Mandatory one-sentence purpose summary, inside both
-    /// manifest signatures.
+    /// proof signatures.
     pub purpose: &'a str,
 }
 
@@ -523,13 +532,13 @@ fn download_io<T>(result: std::io::Result<T>) -> Result<T, DownloadReceiveError>
     result.map_err(|_| DownloadReceiveError::Io)
 }
 
-/// One prepared download: the signed request ready for the
-/// transfer route, plus the local temp file chunks land in
-/// until the trailer verifies. The transfer ID inside the
-/// manifest names the transfer for acknowledgements and
-/// resume.
+/// One prepared download: the proof-signed request ready
+/// for the transfer route, plus the local temp file chunks
+/// land in until the trailer verifies. The transfer ID
+/// inside the start body names the transfer for
+/// acknowledgements and resume.
 pub struct PreparedDownload {
-    request: TransferRequest,
+    request: DownloadRequest,
     destination: PathBuf,
     temp_path: PathBuf,
     file: File,
@@ -542,18 +551,19 @@ pub struct PreparedDownload {
 }
 
 impl PreparedDownload {
-    /// The signed transfer request: capability token,
-    /// dual-signed manifest, and session public keys.
+    /// The download request: capability token, dual-signed
+    /// proof of possession over the start body, and session
+    /// public keys.
     #[must_use]
-    pub const fn request(&self) -> &TransferRequest {
+    pub const fn request(&self) -> &DownloadRequest {
         &self.request
     }
 
-    /// Client-generated transfer identifier from the signed
-    /// manifest.
+    /// Client-generated transfer identifier from the start
+    /// body.
     #[must_use]
     pub fn transfer_id(&self) -> &str {
-        &self.request.signed_manifest.manifest.transfer_id
+        &self.request.body.transfer_id
     }
 
     /// Local destination the verified bytes land at.
@@ -814,18 +824,20 @@ fn open_retained_download_temp(
     Ok(Some((file, received, hasher)))
 }
 
-/// Prepare one download: dual-sign the manifest with the
-/// session key and open the local receiver. Signing refuses
-/// a malformed manifest and a `root` user before any temp
-/// file is created; executor verification re-checks both
-/// and is authoritative. A retained temp file under a
-/// supplied transfer ID is rehashed and resumed from its
-/// length.
+/// Prepare one download: dual-sign the proof of possession
+/// over the start body with the session key and open the
+/// local receiver. Preparation refuses a malformed body, a
+/// malformed purpose, and a `root` user before any temp
+/// file is created; coordinator and executor verification
+/// re-check all of it and are authoritative. A retained
+/// temp file under a supplied transfer ID is rehashed and
+/// resumed from its length, which becomes the body offset.
 ///
 /// # Errors
 ///
 /// Returns [`DownloadReceiveError::Malformed`] for a
-/// malformed manifest, transfer ID, or local mode, a
+/// malformed start body, purpose, transfer ID, or local
+/// mode, a
 /// missing destination parent, or a non-regular destination
 /// or retained temp file,
 /// [`DownloadReceiveError::Exists`] when the destination
@@ -840,6 +852,9 @@ pub fn prepare_download(
     token: &str,
     params: &DownloadParams<'_>,
 ) -> Result<PreparedDownload, DownloadReceiveError> {
+    if params.user == "root" {
+        return Err(DownloadReceiveError::RootRefused);
+    }
     if params.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
         return Err(DownloadReceiveError::ModeInvalid);
     }
@@ -875,19 +890,35 @@ pub fn prepare_download(
     // signing, so a refused preparation mutates nothing.
     let retained = open_retained_download_temp(&temp_path, params.max_bytes)?;
 
-    let manifest = TransferManifest {
+    let body = DownloadStart {
         transfer_id,
-        direction: TransferDirection::Download,
-        machine: params.machine.to_owned(),
-        user: params.user.to_owned(),
         path: params.path.to_owned(),
-        size: None,
-        sha384: None,
-        mode: None,
-        overwrite: false,
-        purpose: params.purpose.to_owned(),
+        offset: retained.as_ref().map_or(0, |(_, received, _)| *received),
     };
-    let request = transfer_request(session, token, &manifest)?;
+    validate_download_start(&body).map_err(|_| DownloadReceiveError::Malformed)?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| DownloadReceiveError::Random)?;
+    let proof = sign_pop(
+        &session.signing_key,
+        params.jti,
+        "POST",
+        TRANSFER_START_PATH,
+        &body
+            .canonical_bytes()
+            .map_err(|_| DownloadReceiveError::Malformed)?,
+        params.iat,
+        &nonce,
+        params.purpose,
+    )
+    .map_err(|_| DownloadReceiveError::Malformed)?;
+    let public = session.signing_key.verifying_key().public_key();
+    let request = DownloadRequest {
+        token: token.to_owned(),
+        proof,
+        body,
+        session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
+        session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
+    };
 
     let (mut file, received, hasher) = if let Some(retained) = retained {
         retained
@@ -977,19 +1008,29 @@ fn transfer_records(
     })
 }
 
-/// Body of `POST /v1/transfers`: the prepared signed
-/// request plus the client's resume offset (bytes already
-/// received for a download, `0` for an upload, whose
-/// resume offset the executor reports in the start
-/// acknowledgement). No bearer token travels on transfer
-/// routes; the capability token inside the request and
-/// the dual-signed manifest are the authority, exactly as
-/// on the command route.
+/// Body of `POST /v1/transfers` for an upload: the
+/// prepared signed-manifest request plus a zero resume
+/// offset (the executor reports the real one in the start
+/// acknowledgement). The capability token inside the
+/// request and the dual-signed manifest are the authority,
+/// exactly as on the command route.
 #[must_use]
 pub fn transfer_start_body(request: &TransferRequest, resume_offset: u64) -> serde_json::Value {
     serde_json::json!({
+        "kind": "upload",
         "request": request,
         "resume_offset": resume_offset,
+    })
+}
+
+/// Body of `POST /v1/transfers` for a download (#549): the
+/// command-shaped proof request, whose body carries the
+/// resume offset inside the proof hash.
+#[must_use]
+pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "download",
+        "request": request,
     })
 }
 
@@ -1470,7 +1511,8 @@ mod tests {
     fn preparation_refusals_name_the_enumerated_reason() {
         fn download(destination: &Path, mode: Option<u32>) -> DownloadParams<'_> {
             DownloadParams {
-                machine: "host-b",
+                jti: "session-1",
+                iat: 1_700_000_000,
                 user: "carol",
                 path: "/home/carol/report.bin",
                 destination,
@@ -1639,7 +1681,8 @@ mod tests {
         transfer_id: Option<&'a str>,
     ) -> DownloadParams<'a> {
         DownloadParams {
-            machine: "host-b",
+            jti: "jti-1",
+            iat: 1_800_000_000,
             user,
             path: "/home/carol/report.bin",
             destination,
@@ -1664,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_download_signs_manifest_receives_and_lands() {
+    fn prepared_download_signs_proof_receives_and_lands() {
         let dir = temp_dir();
         let destination = dir.join("report.bin");
         std::fs::write(&destination, b"old").unwrap();
@@ -1673,17 +1716,24 @@ mod tests {
         params.overwrite = true;
         let mut prepared = prepare_download(&session, "token", &params).unwrap();
 
-        let manifest = &prepared.request().signed_manifest.manifest;
-        assert_eq!(manifest.direction, TransferDirection::Download);
-        assert_eq!(manifest.size, None);
-        assert_eq!(manifest.sha384, None);
-        assert_eq!(manifest.mode, None);
-        assert!(!manifest.overwrite);
-        verify_transfer_manifest(
+        let request = prepared.request();
+        assert_eq!(request.body.path, "/home/carol/report.bin");
+        assert_eq!(request.body.offset, 0);
+        assert_eq!(request.proof.payload.jti, "jti-1");
+        assert_eq!(request.proof.payload.method, "POST");
+        assert_eq!(request.proof.payload.path, TRANSFER_START_PATH);
+        assert_eq!(
+            request.proof.payload.purpose,
+            "Download the report for review."
+        );
+        assert!(!request.proof.payload.elevate);
+        musecutor_protocol::pop::verify_pop(
             &session.signing_key.verifying_key(),
-            &prepared.request().signed_manifest,
-            "host-b",
-            "carol",
+            &request.proof,
+            &request.body.canonical_bytes().unwrap(),
+            1_800_000_000,
+            60,
+            &mut musecutor_protocol::pop::MemoryNonceStore::default(),
         )
         .unwrap();
         assert_eq!(prepared.received(), 0);
@@ -1788,6 +1838,8 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.received(), 6);
         assert_eq!(prepared.resume_offset(), 6);
+        // The resume offset rides inside the proof-bound body.
+        assert_eq!(prepared.request().body.offset, 6);
         assert_eq!(prepared.ack().next_offset, 6);
         assert_eq!(prepared.ack().transfer_id, transfer_id);
         assert_eq!(

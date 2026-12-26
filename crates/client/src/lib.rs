@@ -2310,8 +2310,8 @@ impl Transport {
     }
 
     /// Download one prepared file over
-    /// `POST /v1/transfers` (#58): the signed request and
-    /// the receiver's resume offset go up, NDJSON chunk
+    /// `POST /v1/transfers` (#58, #549): the command-shaped
+    /// proof request goes up, NDJSON chunk
     /// records stream back into the receiver, and only a
     /// verified completion trailer lands the file. On
     /// failure the temp file is retained for resume
@@ -2332,7 +2332,7 @@ impl Transport {
         ),
         ClientError,
     > {
-        let body = transfer::transfer_start_body(prepared.request(), prepared.received());
+        let body = transfer::download_start_body(prepared.request());
         let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
         self.post_ndjson(
             &format!("download transfer {}", prepared.transfer_id()),

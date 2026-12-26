@@ -5,10 +5,10 @@
 //! local policy half of the decided semantics — a maximum file
 //! size and a maximum number of concurrently active transfers,
 //! enforced by the executor regardless of what a verified
-//! manifest asks for. The limits are explicit configuration;
+//! transfer asks for. The limits are explicit configuration;
 //! this module invents no defaults, so wiring must supply them.
 //!
-//! Admission is by signed manifest: an upload declares its size
+//! Admission is by verified transfer record: an upload declares its size
 //! up front and is refused before any byte lands when it
 //! exceeds the cap. A download declares no size, so its permit
 //! checks the cumulative streamed byte count against the same

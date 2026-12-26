@@ -888,6 +888,42 @@ def main():
             )
             print("ok: file upload and download byte-exact")
 
+            # --- interrupted download resumes by transfer ID ---
+            # A retained temp holding the first 100,000 bytes
+            # plus the printed transfer ID is the whole resume
+            # state: a new client process re-prepares under
+            # that ID, the start body carries offset 100000
+            # under a fresh proof, and only the tail streams.
+            resume_dst = os.path.join(work, "download-resume.bin")
+            resume_id = "BwcHBwcHBwcHBwcHBwcHBw"
+            resume_temp = os.path.join(
+                work, f".musecutor-download-{resume_id}.part"
+            )
+            with open(resume_temp, "wb") as handle:
+                handle.write(payload[:100_000])
+            result = run(client_bin, [
+                "download", "--transfer-id", resume_id,
+                session_file,
+                "E2E resumed download check.", "--",
+                upload_dst, resume_dst,
+            ], env=client_env, timeout=120)
+            check(
+                result.returncode == 0,
+                "resumed download exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            with open(resume_dst, "rb") as handle:
+                resumed = handle.read()
+            check(
+                resumed == payload
+                and hashlib.sha384(resumed).hexdigest()
+                == payload_hash
+                and not os.path.exists(resume_temp),
+                "resumed download byte-exact, temp landed "
+                f"({len(resumed)} of {len(payload)} bytes)",
+            )
+            print("ok: interrupted download resumed byte-exact")
+
             # --- command timeout kills the process group ---
             time.sleep(1.1)  # command_id is jti + whole seconds
             pid_file = os.path.join(work, "timeout-child.pid")

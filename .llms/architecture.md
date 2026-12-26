@@ -26,7 +26,7 @@
     - Requests sessions
     - Polls for approval
     - Sends commands with purpose summaries
-    - Uploads and downloads single files over the transfer transport with purpose summaries (#346), resuming a failed upload from a new process by supplied transfer ID (#358)
+    - Uploads and downloads single files over the transfer transport with purpose summaries (#346), resuming a failed upload or download from a new process by supplied transfer ID (#358, #549)
     - Writes token and session seeds only to a `0600` session file, printing metadata only
     - Stays agnostic to Muse internals; credential acquisition is the caller's wrapper
 - Topology
