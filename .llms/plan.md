@@ -10,3 +10,29 @@
   - A remainder line is split into task issues before any part of it is claimed; the remainder issue itself is not claimable
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
+  - #539 protocol: reject protocol-version mismatch explicitly, lockstep upgrades
+  - #540 protocol: delete dead legacy file-transfer surface before v1.0 freeze
+  - #541 protocol: pin proof method/path/jti at every verifier
+  - #542 server: bind channel frames to the authenticated executor instance
+  - #543 executor: make the backup coordinator pin actually fail over
+  - #544 security: reject low-order X25519 pins and all-zero seeds at startup
+  - #545 protocol: enforce honest 120s command cap and fail-fast size limits at intake
+  - #546 executor: make cancel/revoke/shutdown actually stop silent and elevated work
+  - #547 server: bound relay offers and ack waits so one stuck peer cannot wedge the channel
+  - #548 executor: bound transfers by session expiry and idle time
+  - #549 protocol: download start as command-shaped proof, delete download manifest
+  - #550 protocol: upload start as command-shaped proof, delete the manifest type
+  - #551 executor: cap nonce store, retained finals, and chunk retention
+  - #552 server: move crypto, notify, and rendering out of the store mutex
+  - #553 server: stop unauthenticated floods from locking out approval and reconnect
+  - #554 server: fail startup on partial configuration and make healthz honest
+  - #555 executor: enforce filesystem trust assumptions in code
+  - #556 server: bound coordinator database growth
+  - #557 client: make exit codes and completeness reporting exact
+  - #558 client: cap JSON-mode output and flag binary instead of mangling it
+  - #559 client: retry transient poll errors and version the session file
+  - #560 client: enumerated error reasons and --cwd/--env flags
+  - #561 ci: gate publishing on e2e and audit, pin actions, schedule supply-chain checks
+  - #562 docs: versioning, compatibility, and rollback policy with migration tests
+  - #563 docs: Apache-2.0 license, README, and spec drift sweep
+  - #564 docs: tag v1.0.0, publish release, deploy and verify live
