@@ -242,9 +242,6 @@ impl PendingStreams {
     /// A capacity of zero is treated as one, matching the
     /// bounded-channel minimum.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     ///
     /// # Errors
     ///
@@ -273,7 +270,7 @@ impl PendingStreams {
                 recorded_stderr: Vec::new(),
             })),
         };
-        let mut entries = self.entries.lock().expect("pending streams poisoned");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         if entries.contains_key(command_id) {
             return Err(RegisterError::Duplicate);
         }
@@ -288,13 +285,8 @@ impl PendingStreams {
     /// queue. Returns whether one existed. The consumer
     /// sees the queue end without a final event.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     pub fn cancel(&self, command_id: &str) -> bool {
-        self.entries
-            .lock()
-            .expect("pending streams poisoned")
+        crate::lock_unpoisoned(&self.entries)
             .remove(command_id)
             .is_some()
     }
@@ -306,11 +298,8 @@ impl PendingStreams {
     /// Relays of other sessions and relays registered
     /// without a session are untouched.
     ///
-    /// # Panics
-    ///
-    /// Panics if the registry lock is poisoned.
     pub fn cancel_session(&self, jti: &str) -> Vec<(String, RelaySession)> {
-        let mut entries = self.entries.lock().expect("pending streams poisoned");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         let ids: Vec<String> = entries
             .iter()
             .filter(|(_, entry)| {
@@ -334,31 +323,19 @@ impl PendingStreams {
     /// stalled, clearing the mark (#547). The relay task
     /// calls this when its event queue ends and again on
     /// exit, so marks never accumulate.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the stalled lock is poisoned.
     pub fn take_stalled(&self, command_id: &str) -> bool {
-        self.stalled
-            .lock()
-            .expect("pending streams poisoned")
-            .remove(command_id)
+        crate::lock_unpoisoned(&self.stalled).remove(command_id)
     }
 
     fn mark_stalled(&self, command_id: &str) {
-        self.stalled
-            .lock()
-            .expect("pending streams poisoned")
-            .insert(command_id.to_owned());
+        crate::lock_unpoisoned(&self.stalled).insert(command_id.to_owned());
     }
 
     fn entry(
         &self,
         command_id: &str,
     ) -> Option<(Option<RelaySession>, Arc<tokio::sync::Mutex<PendingStream>>)> {
-        self.entries
-            .lock()
-            .expect("pending streams poisoned")
+        crate::lock_unpoisoned(&self.entries)
             .get(command_id)
             .map(|entry| (entry.session.clone(), Arc::clone(&entry.pending)))
     }
@@ -373,7 +350,7 @@ impl PendingStreams {
     }
 
     fn remove_if_same(&self, command_id: &str, entry: &Arc<tokio::sync::Mutex<PendingStream>>) {
-        let mut entries = self.entries.lock().expect("pending streams poisoned");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         if entries
             .get(command_id)
             .is_some_and(|current| Arc::ptr_eq(&current.pending, entry))
