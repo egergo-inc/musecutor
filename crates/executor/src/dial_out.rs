@@ -434,6 +434,46 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 16;
 /// answers each ping with a pong.
 const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Deadline for the coordinator to answer a keepalive ping
+/// (a WebSocket pong, or any other inbound frame proving the
+/// peer is responsive). Shorter than the ping interval, so a
+/// peer that stops responding without closing is detected
+/// before the next ping is due and the channel loop returns
+/// into reconnect backoff instead of sitting on a dead
+/// connection until a proxy idle timeout notices (#501).
+const PONG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Keepalive liveness state for one connected channel: the
+/// instant by which a ping must be answered, if one is
+/// outstanding.
+#[derive(Debug, Default)]
+struct PongTracker {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl PongTracker {
+    /// Record a keepalive ping queued at `now`; the answer is
+    /// due within [`PONG_DEADLINE`]. A ping queued while an
+    /// earlier one is still unanswered keeps the earlier
+    /// deadline, so repeated pings never extend it.
+    fn on_ping(&mut self, now: tokio::time::Instant) {
+        if self.deadline.is_none() {
+            self.deadline = Some(now + PONG_DEADLINE);
+        }
+    }
+
+    /// Any inbound frame (pong, ping, or channel frame) proves
+    /// the peer is responsive and clears the deadline.
+    fn on_activity(&mut self) {
+        self.deadline = None;
+    }
+
+    /// The outstanding answer deadline, if a ping is unanswered.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+}
+
 /// One finished command: identifier plus handler outcome.
 type CommandOutcome = (String, Outcome);
 
@@ -474,6 +514,9 @@ enum Inbound {
     /// WebSocket ping payload; the loop queues a pong for the
     /// priority writer, the only task writing to the sink.
     WsPing(Vec<u8>),
+    /// WebSocket pong answering a keepalive ping; clears the
+    /// pong deadline in the channel loop.
+    WsPong,
 }
 
 /// Run the dial-out loop forever.
@@ -986,6 +1029,7 @@ async fn reader_task(
                 Inbound::Frame(Box::new(frame))
             }
             Ok(Message::Ping(payload)) => Inbound::WsPing(payload.to_vec()),
+            Ok(Message::Pong(_)) => Inbound::WsPong,
             Ok(_) => continue,
             Err(_) => return,
         };
@@ -1097,17 +1141,36 @@ async fn channel_loop(
         KEEPALIVE_INTERVAL,
     );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pong = PongTracker::default();
     loop {
+        // The deadline arm is disabled while no ping is
+        // outstanding; the far-future instant is never awaited
+        // then, it only gives `sleep_until` a value.
+        let pong_deadline = pong
+            .deadline()
+            .unwrap_or_else(|| tokio::time::Instant::now() + KEEPALIVE_INTERVAL);
         tokio::select! {
             _ = keepalive.tick() => {
+                pong.on_ping(tokio::time::Instant::now());
                 queue_outbound(outbound_tx, Outbound::WsPing).await?;
+            }
+            () = tokio::time::sleep_until(pong_deadline), if pong.deadline().is_some() => {
+                return Err(
+                    "keepalive pong deadline exceeded; reconnecting".to_owned(),
+                );
             }
             inbound = inbound_rx.recv() => {
                 match inbound {
+                    Some(Inbound::WsPong) => {
+                        pong.on_activity();
+                    }
                     Some(Inbound::WsPing(payload)) => {
+                        pong.on_activity();
                         queue_outbound(outbound_tx, Outbound::WsPong(payload)).await?;
                     }
-                    Some(Inbound::Frame(frame)) => match *frame {
+                    Some(Inbound::Frame(frame)) => {
+                        pong.on_activity();
+                        match *frame {
                     ChannelFrame::Ping { sequence } => {
                         queue_outbound(
                             outbound_tx,
@@ -1273,7 +1336,8 @@ async fn channel_loop(
                         buffer.ack_stream(&command_id, ack);
                     }
                     _ => {}
-                    },
+                        }
+                    }
                     None => return Err("connection closed".to_owned()),
                 }
             }
@@ -1373,9 +1437,10 @@ mod tests {
 
     use super::{
         CONCURRENCY_STDERR, CommandOutcome, ForwardedOutput, NO_HELPER_STDERR, Outbound, Outcome,
-        POLICY_STDERR, UNAUTHORIZED_STDERR, apply_outcome, connect_and_handshake, drain_outbound,
-        forward_elevated_streaming_or_reject, handle_streaming_or_reject, needs_helper,
-        rejection_outcome, root_cert_store, spawn_command,
+        POLICY_STDERR, PONG_DEADLINE, PongTracker, UNAUTHORIZED_STDERR, apply_outcome,
+        connect_and_handshake, drain_outbound, forward_elevated_streaming_or_reject,
+        handle_streaming_or_reject, needs_helper, rejection_outcome, root_cert_store,
+        spawn_command,
     };
 
     #[tokio::test]
@@ -1411,6 +1476,27 @@ mod tests {
             Some("channel handshake deadline exceeded")
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn pong_deadline_tracks_unanswered_ping() {
+        let start = tokio::time::Instant::now();
+        let mut pong = PongTracker::default();
+        // Healthy idle channel: no ping outstanding, no deadline.
+        assert_eq!(pong.deadline(), None);
+        pong.on_ping(start);
+        assert_eq!(pong.deadline(), Some(start + PONG_DEADLINE));
+        // A further ping never extends the earlier deadline.
+        pong.on_ping(start + std::time::Duration::from_secs(5));
+        assert_eq!(pong.deadline(), Some(start + PONG_DEADLINE));
+        // A pong (or any inbound activity) clears it, so the
+        // next ping starts a fresh deadline.
+        pong.on_activity();
+        assert_eq!(pong.deadline(), None);
+        let later = start + std::time::Duration::from_secs(60);
+        pong.on_ping(later);
+        assert_eq!(pong.deadline(), Some(later + PONG_DEADLINE));
+        assert!(PONG_DEADLINE < super::KEEPALIVE_INTERVAL);
     }
 
     fn audit() -> AuditReport {

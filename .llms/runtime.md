@@ -70,6 +70,7 @@
   - The TLS certificate is publicly trusted, because client and executor verify against the webpki roots; a private or intercepting CA is trusted only when its PEM bundle is named by `SSL_CERT_FILE` in the client and executor environments, in addition to the webpki roots
   - An unreadable or certificate-free `SSL_CERT_FILE` fails client and executor TLS setup loudly; there is no silent fallback
   - Whatever fronts the coordinator passes WebSocket upgrades to `/v1/channel` and holds those connections open indefinitely; the executor sends a keepalive ping every 30 seconds, so idle timeouts must exceed that or not cut upgraded connections
+  - The executor expects each keepalive ping answered (pong or any inbound frame) within 20 seconds and otherwise drops the channel and reconnects with backoff, so a fronting layer must not swallow WebSocket pings or pongs on an otherwise healthy channel (#501)
   - The fronting layer does not buffer streamed responses: command and transfer answers are chunked NDJSON relayed incrementally and carry `x-accel-buffering: no`
   - The fronting layer allows request bodies of at least 1 MiB, the largest legitimate upload batch, and response durations past the 130-second command relay wait; transfer downloads run as long as the file takes
   - The fronting layer does not throttle executor reconnect bursts; executor backoff doubles from 1 second to a 60-second cap after a coordinator outage
