@@ -60,7 +60,8 @@
   - Leaked master token alone cannot use the returned JWT
   - Returned JWT is bound to the ephemeral session private keys
   - Client writes the JWT and both ephemeral session seeds to the `--session-file` path, mode `0600`, created before the request and never overwritten
-  - Client prints only machine, user, expiry, and `jti` metadata to stdout; token and seeds never reach stdout or logs
+  - Client prints only machine, user, expiry, remaining lifetime, sudo, and `jti` metadata to stdout; token and seeds never reach stdout or logs
+  - Client retries transient poll errors inside the pending lifetime and keeps the reserved session file; only a terminal status, a terminal poll error, or the poll budget running out discards it (#559)
 - Command flow
   - Client `run-command` reads token and session seeds from the session file, refusing group/other-readable files
   - Client creates a one-sentence purpose for the command

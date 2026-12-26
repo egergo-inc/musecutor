@@ -35,6 +35,39 @@ pub enum ClientError {
     /// (HTTP status, TLS, or I/O) preserved for the operator.
     /// Never contains bearer or token material.
     Transport(String),
+    /// The coordinator answered with a non-success HTTP status.
+    /// The status is structured so callers can tell a transient
+    /// failure (429, 5xx) from a terminal refusal (other 4xx)
+    /// without parsing the message. The body is the server's
+    /// error object and never carries credential material.
+    Http {
+        /// HTTP status code.
+        status: u16,
+        /// Server error body, possibly empty.
+        body: String,
+    },
+    /// The session-file path already exists and holds content;
+    /// refusing to overwrite it.
+    AlreadyExists,
+    /// The session-file path exists as an empty regular file: a
+    /// stale reservation left by an interrupted `start-session`,
+    /// safe for the operator to remove and retry.
+    StaleReservation,
+}
+
+impl ClientError {
+    /// Whether retrying the same request later could succeed:
+    /// transport failures (network, TLS, decode) and HTTP 429 or
+    /// 5xx are transient; other HTTP statuses are terminal
+    /// refusals and every local error is terminal.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Http { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for ClientError {
@@ -46,6 +79,18 @@ impl std::fmt::Display for ClientError {
             Self::Serialize => write!(f, "serialization failed"),
             Self::Io => write!(f, "session-file I/O failed"),
             Self::Transport(cause) => write!(f, "{cause}"),
+            Self::Http { status, body } if body.is_empty() => {
+                write!(f, "http status {status}")
+            }
+            Self::Http { status, body } => write!(f, "http status {status}: {body}"),
+            Self::AlreadyExists => {
+                write!(f, "session file already exists; refusing to overwrite")
+            }
+            Self::StaleReservation => write!(
+                f,
+                "session file is a stale empty reservation from an interrupted \
+                 start-session; remove it and retry"
+            ),
         }
     }
 }
@@ -146,6 +191,10 @@ impl Session {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionFile {
+    /// Session-file format version; see [`SESSION_FILE_VERSION`].
+    /// Files without it (pre-v1.0) or with any other value are
+    /// refused rather than guessed at.
+    pub version: u32,
     /// Client-chosen unique request identifier.
     pub request_id: String,
     /// Minted capability token.
@@ -155,6 +204,10 @@ pub struct SessionFile {
     /// Unpadded base64url ML-DSA-65 session seed.
     pub ml_dsa_65_seed: String,
 }
+
+/// The only session-file format version this client writes and
+/// reads. Bump on any incompatible change to [`SessionFile`].
+pub const SESSION_FILE_VERSION: u32 = 1;
 
 impl SessionFile {
     /// Rebuild the signing session from the stored seeds.
@@ -190,6 +243,11 @@ pub struct SessionMetadata {
     pub user: String,
     /// Expiry time from the token claims, seconds since the Unix epoch.
     pub expiry: i64,
+    /// Seconds of session lifetime remaining when this metadata
+    /// was read; zero or negative once expired.
+    pub remaining_secs: i64,
+    /// Whether the session may use sudo, from the token claims.
+    pub sudo: bool,
     /// Unique token identifier from the token claims.
     pub jti: String,
 }
@@ -203,6 +261,20 @@ pub struct SessionMetadata {
 /// Returns [`ClientError::Invalid`] if the token or its claims do
 /// not have the expected shape.
 pub fn token_metadata(token: &str) -> Result<SessionMetadata, ClientError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    token_metadata_at(token, now)
+}
+
+/// [`token_metadata`] with the reading time supplied, so the
+/// remaining lifetime is exact and testable.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Invalid`] if the token or its claims do
+/// not have the expected shape.
+pub fn token_metadata_at(token: &str, now: i64) -> Result<SessionMetadata, ClientError> {
     let value: serde_json::Value = serde_json::from_str(token).map_err(|_| ClientError::Invalid)?;
     let payload = value
         .get("payload")
@@ -220,12 +292,18 @@ pub fn token_metadata(token: &str) -> Result<SessionMetadata, ClientError> {
             .map(str::to_owned)
             .ok_or(ClientError::Invalid)
     };
+    let expiry = claims
+        .get("exp")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or(ClientError::Invalid)?;
     Ok(SessionMetadata {
         machine: text("machine")?,
         user: text("user")?,
-        expiry: claims
-            .get("exp")
-            .and_then(serde_json::Value::as_i64)
+        expiry,
+        remaining_secs: expiry.saturating_sub(now),
+        sudo: claims
+            .get("sudo")
+            .and_then(serde_json::Value::as_bool)
             .ok_or(ClientError::Invalid)?,
         jti: text("jti")?,
     })
@@ -239,15 +317,34 @@ pub fn token_metadata(token: &str) -> Result<SessionMetadata, ClientError> {
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Io`] if the file cannot be created with
-/// owner-only permissions.
+/// Returns [`ClientError::AlreadyExists`] if the path is taken,
+/// [`ClientError::StaleReservation`] if it is taken by an empty
+/// regular file (an interrupted `start-session` reservation the
+/// operator may remove), and [`ClientError::Io`] if the file
+/// cannot be created with owner-only permissions.
 pub fn create_session_file(path: &Path) -> Result<std::fs::File, ClientError> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|_| ClientError::Io)?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                // An empty regular file is the reservation a
+                // killed start-session leaves behind; anything
+                // else (content, symlink, directory) is a real
+                // file the operator must not be told to delete.
+                let stale = std::fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+                if stale {
+                    ClientError::StaleReservation
+                } else {
+                    ClientError::AlreadyExists
+                }
+            } else {
+                ClientError::Io
+            }
+        })?;
     // The creation mode is masked by umask; set it exactly so the
     // file is 0600 regardless of the caller's umask.
     if file
@@ -278,6 +375,7 @@ pub fn write_session_file(
     let metadata = token_metadata(token)?;
     let (ed25519_seed, ml_dsa_65_seed) = session.export_seeds();
     let contents = SessionFile {
+        version: SESSION_FILE_VERSION,
         request_id: session.request_id.clone(),
         token: token.to_owned(),
         ed25519_seed,
@@ -350,7 +448,10 @@ pub fn read_session_file(path: &Path) -> Result<SessionFile, ClientError> {
         return Err(ClientError::Invalid);
     }
     let contents: SessionFile = serde_json::from_str(&text).map_err(|_| ClientError::Invalid)?;
-    if contents.request_id.is_empty() || contents.token.is_empty() {
+    if contents.version != SESSION_FILE_VERSION
+        || contents.request_id.is_empty()
+        || contents.token.is_empty()
+    {
         return Err(ClientError::Invalid);
     }
     // Validate the seeds and token shape now, not mid-command.
@@ -1117,15 +1218,16 @@ mod tests {
         assert_eq!(loaded.ml_dsa_65_seed, ml_seed);
         assert_eq!(loaded.session().unwrap().export_seeds(), (ed_seed, ml_seed));
 
-        assert_eq!(
-            metadata,
-            SessionMetadata {
-                machine: "host-b".to_owned(),
-                user: "carol".to_owned(),
-                expiry: NOW + 1800,
-                jti: "test-jti".to_owned(),
-            }
-        );
+        assert_eq!(metadata.machine, "host-b");
+        assert_eq!(metadata.user, "carol");
+        assert_eq!(metadata.expiry, NOW + 1800);
+        assert!(!metadata.sudo);
+        assert_eq!(metadata.jti, "test-jti");
+        assert_eq!(loaded.version, SESSION_FILE_VERSION);
+        // Remaining lifetime is exact at a supplied reading time.
+        let at = token_metadata_at(&token, NOW + 60).unwrap();
+        assert_eq!(at.remaining_secs, 1740);
+        assert!(!at.sudo);
         // The printed metadata must carry no credential material.
         let printed = serde_json::to_string(&metadata).unwrap();
         let (ed_seed, ml_seed) = session.export_seeds();
@@ -1147,7 +1249,7 @@ mod tests {
 
         assert_eq!(
             write_new_session_file(&path, &session, &token),
-            Err(ClientError::Io)
+            Err(ClientError::AlreadyExists)
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
@@ -1170,6 +1272,156 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_session_file(&path).err(), Some(ClientError::Invalid));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stale_empty_reservation_is_named() {
+        let path = temp_session_path("stale-reservation");
+        // What a killed start-session leaves: empty, 0600.
+        let file = create_session_file(&path).unwrap();
+        drop(file);
+        assert_eq!(
+            create_session_file(&path).err(),
+            Some(ClientError::StaleReservation)
+        );
+        assert!(
+            ClientError::StaleReservation
+                .to_string()
+                .contains("stale empty reservation")
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // A symlink to an empty file is not a reservation the
+        // operator is told to delete.
+        let target = temp_session_path("stale-target");
+        std::fs::write(&target, b"").unwrap();
+        let link = temp_session_path("stale-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            create_session_file(&link).err(),
+            Some(ClientError::AlreadyExists)
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_file(&target).unwrap();
+    }
+
+    #[test]
+    fn session_file_version_is_required_and_checked() {
+        let session = Session::from_seeds("request-3".to_owned(), [5_u8; 32], [6_u8; 32]);
+        let token = fixture_token();
+        let path = temp_session_path("versioned");
+        write_new_session_file(&path, &session, &token).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("\"version\":{SESSION_FILE_VERSION}")));
+
+        // A future version is refused, not guessed at.
+        let future = text.replace(
+            &format!("\"version\":{SESSION_FILE_VERSION}"),
+            "\"version\":99",
+        );
+        std::fs::write(&path, future).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_session_file(&path).err(), Some(ClientError::Invalid));
+
+        // A pre-v1.0 file without the field is refused too.
+        let unversioned = text.replace(&format!("\"version\":{SESSION_FILE_VERSION},"), "");
+        std::fs::write(&path, unversioned).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_session_file(&path).err(), Some(ClientError::Invalid));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn transient_poll_failure_then_approval_succeeds() {
+        let mut calls = 0_u32;
+        let mut transient_seen = Vec::new();
+        let outcome = poll_with_retry(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(ClientError::Transport("connection reset".to_owned())),
+                    2 => Err(ClientError::Http {
+                        status: 503,
+                        body: String::new(),
+                    }),
+                    3 => Err(ClientError::Http {
+                        status: 429,
+                        body: String::new(),
+                    }),
+                    4 => Ok(PollOutcome {
+                        request: serde_json::json!({ "status": "pending" }),
+                        token: None,
+                    }),
+                    _ => Ok(PollOutcome {
+                        request: serde_json::json!({ "status": "approved" }),
+                        token: Some("minted".to_owned()),
+                    }),
+                }
+            },
+            60,
+            std::time::Duration::ZERO,
+            |_| {},
+            |error| transient_seen.push(error.to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.token.as_deref(), Some("minted"));
+        assert_eq!(calls, 5);
+        assert_eq!(transient_seen.len(), 3);
+    }
+
+    #[test]
+    fn terminal_poll_outcomes_do_not_retry() {
+        // Terminal HTTP refusal: one attempt, no retry.
+        let mut calls = 0_u32;
+        let failure = poll_with_retry(
+            || {
+                calls += 1;
+                Err(ClientError::Http {
+                    status: 401,
+                    body: "unauthorized".to_owned(),
+                })
+            },
+            60,
+            std::time::Duration::ZERO,
+            |_| {},
+            |_| {},
+        )
+        .err();
+        assert_eq!(calls, 1);
+        assert!(matches!(failure, Some(PollFailure::Error(_))));
+
+        // Denied status: terminal, named.
+        let failure = poll_with_retry(
+            || {
+                Ok(PollOutcome {
+                    request: serde_json::json!({ "status": "denied" }),
+                    token: None,
+                })
+            },
+            60,
+            std::time::Duration::ZERO,
+            |_| {},
+            |_| {},
+        )
+        .err();
+        assert_eq!(failure, Some(PollFailure::Terminal("denied".to_owned())));
+
+        // Transient errors until the budget runs out: timed out,
+        // carrying the last transient error.
+        let failure = poll_with_retry(
+            || Err(ClientError::Transport("down".to_owned())),
+            3,
+            std::time::Duration::ZERO,
+            |_| {},
+            |_| {},
+        )
+        .err();
+        assert_eq!(
+            failure,
+            Some(PollFailure::TimedOut(Some(ClientError::Transport(
+                "down".to_owned()
+            ))))
+        );
     }
 
     #[test]
@@ -1408,6 +1660,75 @@ pub struct PollOutcome {
     pub request: serde_json::Value,
     /// Minted capability token once approved.
     pub token: Option<String>,
+}
+
+/// Why polling for approval ended without a token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PollFailure {
+    /// The request reached a terminal non-pending status
+    /// (denied, expired, revoked); retrying cannot help.
+    Terminal(String),
+    /// A terminal poll error (HTTP 4xx other than 429, or a
+    /// local error); retrying cannot help.
+    Error(ClientError),
+    /// The attempt budget ran out while still pending, possibly
+    /// after transient errors; carries the last transient error
+    /// when there was one. The session file reservation is the
+    /// caller's to discard: the pending request has expired or
+    /// is about to, so the token can no longer be recovered.
+    TimedOut(Option<ClientError>),
+}
+
+/// Poll until approval, a terminal status or error, or the
+/// attempt budget runs out. Transient poll errors (network
+/// blip, HTTP 429, 5xx) are reported through `on_transient` and
+/// retried: approval may land seconds later, and abandoning
+/// the poll would burn the human's approval because the minted
+/// token is only recoverable through this poll. `sleep` runs
+/// before every attempt, including the first, matching the
+/// coordinator's pending-request lifetime budget of
+/// `max_attempts * interval`.
+///
+/// # Errors
+///
+/// Returns [`PollFailure`] naming why polling ended.
+pub fn poll_with_retry<F, S, R>(
+    mut poll: F,
+    max_attempts: u32,
+    interval: std::time::Duration,
+    mut sleep: S,
+    mut on_transient: R,
+) -> Result<PollOutcome, PollFailure>
+where
+    F: FnMut() -> Result<PollOutcome, ClientError>,
+    S: FnMut(std::time::Duration),
+    R: FnMut(&ClientError),
+{
+    let mut last_transient = None;
+    for _ in 0..max_attempts {
+        sleep(interval);
+        match poll() {
+            Ok(outcome) => {
+                if outcome.token.is_some() {
+                    return Ok(outcome);
+                }
+                let status = outcome
+                    .request
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending");
+                if status != "pending" {
+                    return Err(PollFailure::Terminal(status.to_owned()));
+                }
+            }
+            Err(error) if error.is_transient() => {
+                on_transient(&error);
+                last_transient = Some(error);
+            }
+            Err(error) => return Err(PollFailure::Error(error)),
+        }
+    }
+    Err(PollFailure::TimedOut(last_transient))
 }
 
 /// Maximum bytes in one coordinator NDJSON relay line the
@@ -2132,11 +2453,10 @@ impl Transport {
         let status = response.status();
         if !status.is_success() {
             let text = error_body_text(response.body_mut().as_reader());
-            return Err(ClientError::Transport(if text.is_empty() {
-                format!("http status {status}")
-            } else {
-                format!("http status {status}: {text}")
-            }));
+            return Err(ClientError::Http {
+                status: status.as_u16(),
+                body: text,
+            });
         }
         let bytes = read_capped(response.body_mut().as_reader(), MAX_JSON_RESPONSE_BYTES)?;
         serde_json::from_slice(&bytes).map_err(|e| ClientError::Transport(e.to_string()))
@@ -2293,11 +2613,10 @@ impl Transport {
         let status = response.status();
         if !status.is_success() {
             let text = error_body_text(response.body_mut().as_reader());
-            return Err(ClientError::Transport(if text.is_empty() {
-                format!("http status {status}")
-            } else {
-                format!("http status {status}: {text}")
-            }));
+            return Err(ClientError::Http {
+                status: status.as_u16(),
+                body: text,
+            });
         }
         let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
         // Name the call on streaming failures too (#547): a
