@@ -25,6 +25,10 @@ fn approve_mints_polls_and_revokes() {
         request_id: "req-1".to_owned(),
         ttl_secs: 900,
         sudo: false,
+        approver_subject: "approver-1".to_owned(),
+        approver_auth_time: NOW,
+        approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
+        approver_acr: Some("urn:example:2fa".to_owned()),
     };
     let (jti, token) = store
         .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
@@ -37,6 +41,10 @@ fn approve_mints_polls_and_revokes() {
     let record = store.registry_record(&jti).unwrap().unwrap();
     assert_eq!(record.status, "active");
     assert_eq!(record.cnf_thumbprint, claims.cnf.hybrid_thumbprint);
+    assert_eq!(record.approver_subject.as_deref(), Some("approver-1"));
+    assert_eq!(record.approver_auth_time, Some(NOW));
+    assert_eq!(record.approver_amr.as_deref(), Some("pwd,totp"));
+    assert_eq!(record.approver_acr.as_deref(), Some("urn:example:2fa"));
 
     // Second approval of the same request fails.
     assert!(
@@ -73,6 +81,10 @@ fn intent(ttl_secs: i64, sudo: bool) -> ApprovalIntent {
         request_id: "req-1".to_owned(),
         ttl_secs,
         sudo,
+        approver_subject: "approver-1".to_owned(),
+        approver_auth_time: NOW,
+        approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
+        approver_acr: Some("urn:example:2fa".to_owned()),
     }
 }
 
@@ -128,6 +140,10 @@ fn approval_narrows_sudo_and_ttl_in_record_and_claims() {
     assert_eq!(record.user, claims.scope.user);
     assert_eq!(record.sudo, claims.scope.sudo);
     assert_eq!(record.cnf_thumbprint, claims.cnf.hybrid_thumbprint);
+    assert_eq!(record.approver_subject.as_deref(), Some("approver-1"));
+    assert_eq!(record.approver_auth_time, Some(NOW));
+    assert_eq!(record.approver_amr.as_deref(), Some("pwd,totp"));
+    assert_eq!(record.approver_acr.as_deref(), Some("urn:example:2fa"));
     assert_eq!(record.issued_at, NOW);
     assert_eq!(record.expires_at, claims.exp);
     let verifying = session().verifying_key();
@@ -163,6 +179,10 @@ fn failed_approval_leaves_no_record_and_request_pending() {
         request_id: "req-unknown".to_owned(),
         ttl_secs: 900,
         sudo: false,
+        approver_subject: "approver-1".to_owned(),
+        approver_auth_time: NOW,
+        approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
+        approver_acr: Some("urn:example:2fa".to_owned()),
     };
     assert_eq!(
         store.approve_and_mint(&config(), &unknown, &issuer(), "musecutor", NOW, None),
