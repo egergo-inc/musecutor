@@ -3062,6 +3062,7 @@ pub(crate) mod tests {
             command_id: command_id.to_owned(),
             stream_final: StreamFinal {
                 exit_code: Some(0),
+                signal: None,
                 timed_out: false,
                 cancelled: false,
                 stdout_bytes: 0,
