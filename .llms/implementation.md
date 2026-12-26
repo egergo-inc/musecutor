@@ -256,6 +256,8 @@
   - Client `start-session` stdout is metadata JSON only: `machine`, `user`, `expiry`, and `jti` read unverified from the token claims for display; it contains neither the token nor any seed material
   - Session seeds are never printed or logged by the client; the session-file type is not `Debug`
   - Client `run-command` reads the session file through the client library, which refuses symlinks and other non-regular files and any file with group or other permission bits set, checking the mode on the opened handle
+  - Client session-file subcommands (`run-command`, `curl-command`, `upload`, `download`) refuse an expired session locally before any network request, naming the expiry, instead of sending a proof the coordinator answers with an opaque 401; the boundary is the coordinator's (`now >= exp` is expired), the expiry is unverified token metadata under the synchronized-clocks assumption, and coordinator and executor verification stays authoritative for every session let through (#471)
+  - Client test verifies the expiry boundary: one second before `exp` is live, at and after `exp` is expired
   - Client library session-file tests verify mode `0600`, contents round-trip into a signing session with the same seeds, overwrite refusal leaving the file unchanged, refusal of a `0644` session file and of a symlink to one, malformed-token metadata rejection, and printed metadata containing neither seeds nor token
   - Executor handles a forwarded command end to end
   - Login route redirects to the hand-built OIDC authorize URL and stores pending state for 10 minutes
