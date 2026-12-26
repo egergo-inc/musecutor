@@ -298,6 +298,7 @@
   - Unauthenticated requests to those UI routes redirect with 303 See Other to `/ui/login`, which starts the OIDC flow, instead of returning a plain 401 body; a test verifies the redirect on every UI page and POST route (#262)
   - Login and callback routes do not require an existing session cookie
   - Executor execution is argv-form with a timeout cap; unflagged and elevate-flagged wired commands stream output through dial-out, and the helper streams elevated execution for `execute_streaming` requests
+  - Executor `CommandSpec` size caps are enforced executor-side independent of coordinator body and channel frame caps (#491): `MAX_COMMAND_ARGV_COUNT` 1024, `MAX_COMMAND_ARGV_BYTES` 64 KiB total, `MAX_COMMAND_ENV_COUNT` 256, `MAX_COMMAND_ENV_BYTES` 64 KiB total key plus value bytes, `MAX_COMMAND_CWD_BYTES` 4096, plus non-empty argv and the timeout cap, all checked by `validate_command_spec` in `prepare_command` before the audit entry is built and again in `spawn_command` before spawn, refusing as policy; boundary tests accept at-cap and refuse one-past-cap for every dimension
   - Privilege elevation is implemented by the optional root helper; the executor itself never switches uid/gid
   - Streaming output semantics are decided (#68): Streaming-only, offset-tagged chunks, backpressure without dropping, final frame with totals, audit counts/hash plus capped output content (#297), disconnect cancels, channel drop resumes from acknowledged offset
   - Executor dial-out uses `tokio-tungstenite` 0.29.0 with rustls and WebPKI roots

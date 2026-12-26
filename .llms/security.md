@@ -166,6 +166,7 @@
   - Proxy tests verify commands verify one second before expiry and are rejected at expiry
   - Error responses carry only a coarse error code
   - Session-request create/poll bodies cap at 32 KiB and UI form posts at 4 KiB (#363); command and transfer-start signed envelopes cap at 128 KiB and one windowed upload chunk batch at 1 MiB (#384)
+  - Executor command-spec caps (#491) bound argv count and total bytes, env count and total bytes, and cwd bytes executor-side, so a compromised coordinator cannot make the executor clone, audit, or spawn an unbounded command shape even if its own body caps are bypassed; over-cap specs refuse as policy before audit append or spawn
   - Approval page HTML-escapes request fields
   - Every response carries `nosniff`, `no-referrer`, frame denial (`X-Frame-Options: DENY` plus CSP `frame-ancestors 'none'`), and `Cache-Control: no-store` (#362)
   - CSRF comparison does not early-exit on first differing byte

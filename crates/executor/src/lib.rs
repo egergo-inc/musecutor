@@ -544,6 +544,9 @@ fn prepare_command(
     )?;
     let mut spec: CommandSpec =
         serde_json::from_value(request.command.clone()).map_err(|_| ExecutorError::Policy)?;
+    // Size caps before the audit entry clones argv/cwd/env, so an
+    // over-cap spec is refused before audit or spawn (#491).
+    validate_command_spec(&spec)?;
     spec.timeout_secs = clamp_timeout_to_session(spec.timeout_secs, now, claims.exp)?;
     let entry = AuditEntry {
         jti: claims.jti.clone(),
@@ -2300,6 +2303,62 @@ pub struct CommandSpec {
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Hard cap on command timeout.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Hard cap on `CommandSpec` argv element count (#491).
+pub const MAX_COMMAND_ARGV_COUNT: usize = 1024;
+/// Hard cap on total `CommandSpec` argv bytes (#491).
+pub const MAX_COMMAND_ARGV_BYTES: usize = 64 * 1024;
+/// Hard cap on `CommandSpec` env pair count (#491).
+pub const MAX_COMMAND_ENV_COUNT: usize = 256;
+/// Hard cap on total `CommandSpec` env key plus value bytes (#491).
+pub const MAX_COMMAND_ENV_BYTES: usize = 64 * 1024;
+/// Hard cap on `CommandSpec` cwd bytes (#491).
+pub const MAX_COMMAND_CWD_BYTES: usize = 4096;
+
+/// Enforce the executor's own `CommandSpec` size caps (#491),
+/// independent of coordinator body caps and channel frame caps:
+/// a compromised coordinator must not make the executor clone,
+/// audit, or spawn an unbounded command shape. Called in
+/// `prepare_command` before the audit entry is built, and again
+/// in `spawn_command` so direct streaming-core callers (the
+/// root helper path) get the same refusal before spawn.
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Policy`] when argv is empty, the
+/// timeout exceeds [`MAX_TIMEOUT_SECS`], or any count/byte cap
+/// above is exceeded. Byte totals use checked addition, so an
+/// overflowing total refuses instead of wrapping under a cap.
+pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), ExecutorError> {
+    if spec.argv.is_empty()
+        || spec.argv.len() > MAX_COMMAND_ARGV_COUNT
+        || spec.env.len() > MAX_COMMAND_ENV_COUNT
+        || spec.timeout_secs > MAX_TIMEOUT_SECS
+    {
+        return Err(ExecutorError::Policy);
+    }
+    let argv_bytes = spec
+        .argv
+        .iter()
+        .try_fold(0_usize, |total, arg| total.checked_add(arg.len()))
+        .ok_or(ExecutorError::Policy)?;
+    let env_bytes = spec
+        .env
+        .iter()
+        .try_fold(0_usize, |total, (key, value)| {
+            total.checked_add(key.len())?.checked_add(value.len())
+        })
+        .ok_or(ExecutorError::Policy)?;
+    if argv_bytes > MAX_COMMAND_ARGV_BYTES
+        || env_bytes > MAX_COMMAND_ENV_BYTES
+        || spec
+            .cwd
+            .as_ref()
+            .is_some_and(|cwd| cwd.len() > MAX_COMMAND_CWD_BYTES)
+    {
+        return Err(ExecutorError::Policy);
+    }
+    Ok(())
+}
 
 /// Current process uid/gid via `getuid`/`getgid`.
 #[must_use]
@@ -2360,10 +2419,8 @@ pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, E
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
+    validate_command_spec(spec)?;
     let (program, args) = spec.argv.split_first().ok_or(ExecutorError::Policy)?;
-    if spec.timeout_secs > MAX_TIMEOUT_SECS {
-        return Err(ExecutorError::Policy);
-    }
     let mut command = Command::new(program);
     command
         .args(args)
@@ -2413,6 +2470,50 @@ mod identity_and_audit_tests {
             validate_execution_identity(false, "musecutor-no-such-user", root),
             Err(ExecutorError::Policy)
         );
+    }
+
+    #[test]
+    fn command_spec_caps_refuse_over_cap_and_accept_at_cap() {
+        fn spec() -> CommandSpec {
+            CommandSpec {
+                argv: vec!["/bin/true".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+                timeout_secs: DEFAULT_TIMEOUT_SECS,
+            }
+        }
+        // Normal and at-cap specs pass.
+        assert!(validate_command_spec(&spec()).is_ok());
+        let mut at_cap = spec();
+        at_cap.argv = vec!["x".to_owned(); MAX_COMMAND_ARGV_COUNT];
+        assert!(validate_command_spec(&at_cap).is_ok());
+        at_cap.argv = vec!["x".repeat(MAX_COMMAND_ARGV_BYTES)];
+        assert!(validate_command_spec(&at_cap).is_ok());
+        at_cap = spec();
+        at_cap.env = vec![("K".to_owned(), "v".to_owned()); MAX_COMMAND_ENV_COUNT];
+        assert!(validate_command_spec(&at_cap).is_ok());
+        at_cap.env = vec![("K".to_owned(), "v".repeat(MAX_COMMAND_ENV_BYTES - 1))];
+        assert!(validate_command_spec(&at_cap).is_ok());
+        at_cap.cwd = Some("x".repeat(MAX_COMMAND_CWD_BYTES));
+        assert!(validate_command_spec(&at_cap).is_ok());
+
+        // One past each cap refuses as policy.
+        let mut over = spec();
+        over.argv = vec!["x".to_owned(); MAX_COMMAND_ARGV_COUNT + 1];
+        assert_eq!(validate_command_spec(&over), Err(ExecutorError::Policy));
+        over.argv = vec!["x".repeat(MAX_COMMAND_ARGV_BYTES + 1)];
+        assert_eq!(validate_command_spec(&over), Err(ExecutorError::Policy));
+        over = spec();
+        over.env = vec![("K".to_owned(), "v".to_owned()); MAX_COMMAND_ENV_COUNT + 1];
+        assert_eq!(validate_command_spec(&over), Err(ExecutorError::Policy));
+        over.env = vec![("K".to_owned(), "v".repeat(MAX_COMMAND_ENV_BYTES))];
+        assert_eq!(validate_command_spec(&over), Err(ExecutorError::Policy));
+        over = spec();
+        over.cwd = Some("x".repeat(MAX_COMMAND_CWD_BYTES + 1));
+        assert_eq!(validate_command_spec(&over), Err(ExecutorError::Policy));
+        over = spec();
+        over.argv.clear();
+        assert_eq!(validate_command_spec(&over), Err(ExecutorError::Policy));
     }
 
     #[test]
