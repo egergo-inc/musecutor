@@ -3344,6 +3344,10 @@ pub(crate) mod tests {
             request_id: "req-1".to_owned(),
             ttl_secs: 900,
             sudo: false,
+            approver_subject: "approver-1".to_owned(),
+            approver_auth_time: wall,
+            approver_amr: vec!["pwd".to_owned()],
+            approver_acr: None,
         };
         let (jti, token) = store
             .approve_and_mint(

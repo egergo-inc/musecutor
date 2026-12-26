@@ -243,6 +243,15 @@ pub struct RegistryRecord {
     pub issued_at: i64,
     /// Expiry time, Unix seconds.
     pub expires_at: i64,
+    /// Approver OIDC subject (#431); `None` for rows approved
+    /// before attribution was recorded.
+    pub approver_subject: Option<String>,
+    /// Approver `auth_time`, Unix seconds (#431).
+    pub approver_auth_time: Option<i64>,
+    /// Approver `amr` values, comma-joined sorted (#431).
+    pub approver_amr: Option<String>,
+    /// Approver `acr`, when asserted (#431).
+    pub approver_acr: Option<String>,
 }
 
 impl RegistryRecord {
@@ -438,6 +447,13 @@ const MIGRATIONS: &[&str] = &[
     // entries (#455): a rejected command is recorded as
     // rejected with its reason, never as if it ran.
     "ALTER TABLE audit_entries ADD COLUMN rejection_reason TEXT;",
+    // v9: approver attribution on the registry record (#431):
+    // subject and the authentication claims relied on, stored
+    // atomically with approval; pre-existing rows keep nulls.
+    "ALTER TABLE approved_sessions ADD COLUMN approver_subject TEXT;
+     ALTER TABLE approved_sessions ADD COLUMN approver_auth_time INTEGER;
+     ALTER TABLE approved_sessions ADD COLUMN approver_amr TEXT;
+     ALTER TABLE approved_sessions ADD COLUMN approver_acr TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1015,8 +1031,10 @@ impl Store {
             "INSERT INTO approved_sessions
              (jti, request_id, request_hash, machine, user, sudo,
               cnf_thumbprint, ed25519_public_key, ml_dsa_65_public_key,
-              token, status, issued_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12)",
+              token, status, issued_at, expires_at, approver_subject,
+              approver_auth_time, approver_amr, approver_acr)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active',
+                     ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 jti,
                 request.request_id,
@@ -1030,6 +1048,10 @@ impl Store {
                 token,
                 now,
                 now + intent.ttl_secs,
+                &intent.approver_subject,
+                intent.approver_auth_time,
+                intent.approver_amr.join(","),
+                &intent.approver_acr,
             ],
         )
         .map_err(|_| ServerError::Store)?;
@@ -1070,7 +1092,9 @@ impl Store {
                         a.user, a.sudo, COALESCE(r.purpose, ''),
                         a.cnf_thumbprint, a.ed25519_public_key,
                         a.ml_dsa_65_public_key, a.status, a.issued_at,
-                        a.expires_at
+                        a.expires_at, a.approver_subject,
+                        a.approver_auth_time, a.approver_amr,
+                        a.approver_acr
                  FROM approved_sessions a
                  LEFT JOIN session_requests r
                    ON r.request_id = a.request_id
@@ -1091,6 +1115,10 @@ impl Store {
                         status: row.get(10)?,
                         issued_at: row.get(11)?,
                         expires_at: row.get(12)?,
+                        approver_subject: row.get(13)?,
+                        approver_auth_time: row.get(14)?,
+                        approver_amr: row.get(15)?,
+                        approver_acr: row.get(16)?,
                     })
                 },
             )
@@ -1111,7 +1139,9 @@ impl Store {
                         a.user, a.sudo, COALESCE(r.purpose, ''),
                         a.cnf_thumbprint, a.ed25519_public_key,
                         a.ml_dsa_65_public_key, a.status, a.issued_at,
-                        a.expires_at
+                        a.expires_at, a.approver_subject,
+                        a.approver_auth_time, a.approver_amr,
+                        a.approver_acr
                  FROM approved_sessions a
                  LEFT JOIN session_requests r
                    ON r.request_id = a.request_id
@@ -1134,6 +1164,10 @@ impl Store {
                     status: row.get(10)?,
                     issued_at: row.get(11)?,
                     expires_at: row.get(12)?,
+                    approver_subject: row.get(13)?,
+                    approver_auth_time: row.get(14)?,
+                    approver_amr: row.get(15)?,
+                    approver_acr: row.get(16)?,
                 })
             })
             .map_err(|_| ServerError::Store)?;

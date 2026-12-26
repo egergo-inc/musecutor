@@ -100,7 +100,7 @@
     - Provider compromise combined with the master token and attacker-held session keys yields execution, sudo included, inside the requested scope and TTL caps
     - Without the master token the impact is approving a legitimate pending request unreviewed, denial, revocation, and metadata disclosure
     - Fail-closed defaults while the provider is honest: missing `groups` is not admin, missing `auth_time` or second-factor `amr` refuses sudo, a configured two-factor `acr` must be asserted exactly, and an `auth_time` more than 60 seconds in the future refuses instead of reading as a negative age that stays fresh (#423)
-    - Detection is the Discord ping on every mint (scope, `jti`, expiry); approver attribution is not recorded anywhere today (#431)
+    - Detection is the Discord ping on every mint (scope, `jti`, expiry), and approval attribution is recorded atomically with the registry record: approver subject, `auth_time`, sorted `amr`, and `acr` when asserted, shown as the approver on the sessions page; rows approved before #431 render approver `unknown`
     - Recovery requires provider credential and session revocation, client-secret rotation, and coordinator restart to clear in-memory application sessions; approved sessions are revoked in the UI once the provider is trusted again
     - Provider compromise alone does not reach issuer keys, executor pins, or session private keys; master-token rotation is required only when combined compromise is suspected
     - Accepted: the provider is the root of approval trust and no second independent approver factor exists in this repo; subject pinning beyond the `admins` group is undecided (#433)

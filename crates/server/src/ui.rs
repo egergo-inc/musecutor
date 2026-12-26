@@ -314,8 +314,8 @@ fn stream_parts(completion: &AuditCompletion, stdout: bool) -> (u64, Option<&str
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Status<th>Expires<th></tr>\
-{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Approver<th>Status<th>Expires<th></tr>\
+{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.approver }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. The status
 /// column is derived at `now` (Unix seconds), so expired sessions
@@ -338,6 +338,15 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) 
                 ("user", minijinja::Value::from(session.user.clone())),
                 ("sudo", minijinja::Value::from(session.sudo)),
                 ("purpose", minijinja::Value::from(session.purpose.clone())),
+                (
+                    "approver",
+                    minijinja::Value::from(
+                        session
+                            .approver_subject
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                    ),
+                ),
                 (
                     "status",
                     minijinja::Value::from(session.effective_status(now)),
@@ -444,6 +453,14 @@ pub struct ApprovalIntent {
     pub ttl_secs: i64,
     /// Effective sudo flag after narrowing.
     pub sudo: bool,
+    /// Approver subject from the OIDC principal (#431).
+    pub approver_subject: String,
+    /// Approver `auth_time`, Unix seconds (#431).
+    pub approver_auth_time: i64,
+    /// Approver `amr` values, sorted (#431).
+    pub approver_amr: Vec<String>,
+    /// Approver `acr`, when asserted (#431).
+    pub approver_acr: Option<String>,
 }
 
 /// Validate an approve action: pending state, narrowing only,
@@ -477,10 +494,16 @@ pub fn approve(
     if sudo && !session.principal.has_fresh_second_factor(now, required_acr) {
         return Err(ServerError::Unauthorized);
     }
+    let mut approver_amr: Vec<String> = session.principal.amr.iter().cloned().collect();
+    approver_amr.sort();
     Ok(ApprovalIntent {
         request_id: request_id.to_owned(),
         ttl_secs,
         sudo,
+        approver_subject: session.principal.subject.clone(),
+        approver_auth_time: session.principal.auth_time,
+        approver_amr,
+        approver_acr: session.principal.acr.clone(),
     })
 }
 
@@ -572,9 +595,18 @@ mod tests {
             status: "active".to_owned(),
             issued_at: NOW,
             expires_at: NOW + 1800,
+            approver_subject: Some("approver-<b>1</b>".to_owned()),
+            approver_auth_time: Some(NOW),
+            approver_amr: Some("pwd,totp".to_owned()),
+            approver_acr: None,
         };
         let html = render_sessions(&[session], "tok123", NOW);
         assert!(html.contains("<th>Purpose"), "{html}");
+        assert!(html.contains("<th>Approver"), "{html}");
+        assert!(
+            html.contains("approver-&lt;b&gt;1&lt;&#x2f;b&gt;"),
+            "{html}"
+        );
         assert!(
             html.contains("Check &lt;b&gt;uptime&lt;&#x2f;b&gt; before reboot."),
             "{html}"
@@ -599,6 +631,10 @@ mod tests {
             status: "active".to_owned(),
             issued_at: NOW,
             expires_at: NOW + 1800,
+            approver_subject: Some("approver-<b>1</b>".to_owned()),
+            approver_auth_time: Some(NOW),
+            approver_amr: Some("pwd,totp".to_owned()),
+            approver_acr: None,
         };
         let html = render_sessions(&[session], "tok123", NOW);
         assert!(html.contains("2023-11-14 22:13:20 UTC"), "{html}");
@@ -686,6 +722,10 @@ mod tests {
             status: status.to_owned(),
             issued_at: NOW - 7200,
             expires_at,
+            approver_subject: None,
+            approver_auth_time: None,
+            approver_amr: None,
+            approver_acr: None,
         };
         let sessions = [
             session("jti-live", "active", NOW + 1800),
