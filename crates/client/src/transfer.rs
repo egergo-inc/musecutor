@@ -933,7 +933,7 @@ pub fn prepare_download(
     let body = DownloadStart {
         transfer_id,
         path: params.path.to_owned(),
-        offset: retained.as_ref().map_or(0, |(_, received, _)| *received),
+        offset: retained.as_ref().map_or(0, |(_, received, _, _)| *received),
     };
     validate_download_start(&body).map_err(|_| DownloadReceiveError::Malformed)?;
     let mut nonce = [0_u8; 16];

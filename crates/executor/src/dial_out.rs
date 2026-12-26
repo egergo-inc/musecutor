@@ -2535,6 +2535,7 @@ mod tests {
             forward_elevated_streaming_or_reject(
                 &policy,
                 Some(&consumer_path),
+                nix::unistd::getuid().as_raw(),
                 &request,
                 42,
                 "c10",
