@@ -14,6 +14,5 @@
   - #552 server: move crypto, notify, and rendering out of the store mutex
   - #553 server: stop unauthenticated floods from locking out approval and reconnect
   - #554 server: fail startup on partial configuration and make healthz honest
-  - #556 server: bound coordinator database growth
   - #557 client: make exit codes and completeness reporting exact
   - #564 docs: tag v1.0.0, publish release, deploy and verify live
