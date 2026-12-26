@@ -550,12 +550,13 @@
   - Honoring `HTTPS_PROXY` is an external egress requirement; the client transport sets no explicit proxy configuration
   - Client transport TLS roots are the webpki (Mozilla) roots from `webpki-root-certs` 1.0.12 plus every PEM certificate in the file named by `SSL_CERT_FILE` when set and non-empty, so a TLS-intercepting egress proxy CA distributed through `SSL_CERT_FILE` is trusted in addition to, never instead of, the webpki roots
   - An unreadable or certificate-free `SSL_CERT_FILE` fails the client transport loudly with the path and cause; there is no silent fallback to webpki-only roots
+  - The client and executor read `SSL_CERT_FILE` through the protocol crate's shared `cert_file::read_ssl_cert_file` helper, which refuses a bundle over the shared 4 MiB `MAX_SSL_CERT_FILE_BYTES` cap with `InvalidData` before buffering it whole; the size is checked on the opened handle and the read itself is capped one byte past the bound, so a file growing during the read is still refused
   - Client transport errors preserve the underlying cause: non-success HTTP status with the server error body, or the TLS/IO error text, surfaced by `start-session`, poll, and `run-command` instead of a bare failure line, never containing bearer or token material
-  - Client root-certificate tests verify the webpki-only count, that a PEM file adds its certificates on top of the webpki set, and that a certificate-free file is an error
+  - Client root-certificate tests verify the webpki-only count, that a PEM file adds its certificates on top of the webpki set, and that a certificate-free or over-cap file is an error; protocol `cert_file` tests verify a bundle at the cap reads and one byte over is refused
   - Executor channel TLS roots mirror the client: webpki roots from `webpki-root-certs` 1.0.12 plus every PEM certificate in `SSL_CERT_FILE` when set and non-empty, parsed with `rustls-pemfile` 2.2.0 into the rustls root store passed as the WebSocket connector; plain `ws://` ignores the connector
   - Executor channel URL validation (`parse_channel_url`, #392) runs as the clap value parser for `MUSECUTOR_CHANNEL_URL`, so a refused URL fails argument parsing before any dial-out; a binary test verifies `wss://` and loopback `ws://` parse while non-loopback `ws://`, other schemes, userinfo, query, fragment, empty host, and port 0 are refused
   - An unreadable or certificate-free `SSL_CERT_FILE` fails the executor channel connection loudly with the path and cause; there is no silent fallback to webpki-only roots
-  - Executor root-store tests verify the webpki-only count, that a PEM file is accepted on top of the webpki set, and that a certificate-free file is an error
+  - Executor root-store tests verify the webpki-only count, that a PEM file is accepted on top of the webpki set, and that a certificate-free or over-cap file is an error
   - Client transport disables redirects
   - Bearer value attaches only to session-request create calls
   - Bearer value attaches only to session-request poll calls

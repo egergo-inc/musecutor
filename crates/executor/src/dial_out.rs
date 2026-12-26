@@ -571,8 +571,8 @@ fn root_cert_store(
             .map_err(|e| format!("webpki root: {e}"))?;
     }
     if let Some(path) = ssl_cert_file {
-        let pem =
-            std::fs::read(path).map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.display()))?;
+        let pem = musecutor_protocol::cert_file::read_ssl_cert_file(path)
+            .map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.display()))?;
         let mut added = 0_usize;
         for cert in rustls_pemfile::certs(&mut &pem[..]) {
             let cert = cert.map_err(|e| format!("SSL_CERT_FILE {}: {e}", path.display()))?;
@@ -2075,6 +2075,11 @@ mod tests {
 
         // A certificate-free file is a loud error, not a fallback.
         std::fs::write(&path, "not a pem file\n").unwrap();
+        assert!(root_cert_store(Some(&path)).is_err());
+
+        // An over-cap file is refused before it is read whole.
+        let cap = usize::try_from(musecutor_protocol::cert_file::MAX_SSL_CERT_FILE_BYTES).unwrap();
+        std::fs::write(&path, vec![b'x'; cap + 1]).unwrap();
         assert!(root_cert_store(Some(&path)).is_err());
         std::fs::remove_file(&path).unwrap();
     }

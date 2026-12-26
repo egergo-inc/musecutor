@@ -12,6 +12,7 @@
 pub use ml_dsa;
 
 pub mod allowlist;
+pub mod cert_file;
 pub mod channel;
 pub mod chunking;
 pub mod helper;
