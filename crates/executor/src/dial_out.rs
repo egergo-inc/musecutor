@@ -464,6 +464,20 @@ const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3
 /// connection until a proxy idle timeout notices (#501).
 const PONG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Longest the channel loop may wait for outbound queue
+/// space before treating the channel as dead (#547). The
+/// loop queues inline, so an unbounded wait on a full
+/// queue (writer blocked writing to a peer that stopped
+/// reading) would starve the pong-deadline and cancel
+/// arms indefinitely: dead-peer detection defeating
+/// itself. The writer drains the whole queue into its
+/// priority backlog after every send, so a queue still
+/// full after this long means the socket write itself is
+/// stuck; the loop exits into reconnect backoff, retained
+/// chunks and finals resend on the next connection, and
+/// the bound sits well under [`PONG_DEADLINE`].
+const OUTBOUND_QUEUE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Keepalive liveness state for one connected channel: the
 /// instant by which a ping must be answered, if one is
 /// outstanding.
@@ -1252,15 +1266,27 @@ async fn writer_task(
 
 /// Queue one outbound item for the priority writer. A closed
 /// outbound queue means the writer ended (write failure), read
-/// as disconnect.
+/// as disconnect; a queue still full at
+/// [`OUTBOUND_QUEUE_DEADLINE`] is a stuck socket write, also
+/// read as disconnect so the loop cannot starve its
+/// pong-deadline and cancel arms behind it (#547).
 async fn queue_outbound(
     outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
     item: Outbound,
 ) -> Result<(), String> {
-    outbound_tx
-        .send(item)
-        .await
-        .map_err(|_| "connection closed".to_owned())
+    queue_outbound_with_deadline(outbound_tx, item, OUTBOUND_QUEUE_DEADLINE).await
+}
+
+async fn queue_outbound_with_deadline(
+    outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
+    item: Outbound,
+    deadline: std::time::Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(deadline, outbound_tx.send(item)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("connection closed".to_owned()),
+        Err(_elapsed) => Err("outbound queue stalled; reconnecting".to_owned()),
+    }
 }
 
 /// Current Unix time in seconds for transfer verification
@@ -1611,8 +1637,33 @@ mod tests {
         PONG_DEADLINE, PongTracker, STREAM_QUEUE_CAPACITY, UNAUTHORIZED_STDERR, apply_outcome,
         connect_and_handshake, drain_outbound, drain_queued_stream_frames,
         forward_elevated_streaming_or_reject, handle_streaming_or_reject, needs_helper,
-        rejection_outcome, root_cert_store, shutdown_commands, spawn_command,
+        queue_outbound_with_deadline, rejection_outcome, root_cert_store, shutdown_commands,
+        spawn_command,
     };
+
+    #[tokio::test]
+    async fn stalled_outbound_queue_fails_at_the_deadline() {
+        // #547: a full outbound queue whose writer never
+        // drains (peer stopped reading) must fail the queue
+        // wait at the deadline instead of starving the
+        // channel loop's pong-deadline and cancel arms.
+        let (outbound_tx, _outbound_rx) = tokio::sync::mpsc::channel(1);
+        queue_outbound_with_deadline(
+            &outbound_tx,
+            Outbound::WsPing,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        let err = queue_outbound_with_deadline(
+            &outbound_tx,
+            Outbound::WsPing,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("stalled"), "{err}");
+    }
 
     #[tokio::test]
     async fn stalled_handshake_fails_at_the_deadline() {

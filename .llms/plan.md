@@ -14,7 +14,6 @@
   - #541 protocol: pin proof method/path/jti at every verifier
   - #544 security: reject low-order X25519 pins and all-zero seeds at startup
   - #545 protocol: enforce honest 120s command cap and fail-fast size limits at intake
-  - #547 server: bound relay offers and ack waits so one stuck peer cannot wedge the channel
   - #549 protocol: download start as command-shaped proof, delete download manifest
   - #550 protocol: upload start as command-shaped proof, delete the manifest type
   - #552 server: move crypto, notify, and rendering out of the store mutex

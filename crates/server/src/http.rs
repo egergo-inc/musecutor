@@ -76,6 +76,30 @@ pub struct AppState {
 /// at once.
 pub const MAX_CONCURRENT_CHANNEL_HANDSHAKES: usize = 32;
 
+/// Longest an upload route waits for one executor
+/// acknowledgement: the start acknowledgement, each chunk
+/// acknowledgement in a batch, and the completion
+/// acknowledgement (#547). The wait holds the upload
+/// session lock, so an unbounded wait would block
+/// revocation, expiry sweep, and later batches for that
+/// transfer forever when the executor goes silent without
+/// closing the channel. Expiry answers an `ack_timeout`
+/// error record, aborts the transfer on the executor, and
+/// releases the held upload; the client resumes by
+/// re-running the upload start, which re-admits at the
+/// executor's retained offset.
+pub const TRANSFER_ACK_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Receive one transfer relay event within `deadline`.
+/// `None` is the deadline expiring with no event; the
+/// inner `None` is the relay queue closing.
+async fn recv_transfer_event(
+    events: &mut tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+    deadline: Duration,
+) -> Option<Option<crate::pending_transfers::TransferEvent>> {
+    tokio::time::timeout(deadline, events.recv()).await.ok()
+}
+
 /// Admission gate for pre-registration channel handshakes
 /// (#399): a fixed semaphore acquired before the WebSocket
 /// upgrade, so an over-cap attempt is refused without
@@ -381,20 +405,28 @@ fn command_relay_response(
                     None => {
                         // The relay registration was dropped
                         // under the command: session revocation
-                        // cancelled it (#428). End the body
+                        // cancelled it (#428), or the relay
+                        // queue stayed full past the offer
+                        // deadline and the relay was cancelled
+                        // as stalled (#547). End the body
                         // promptly with an explicit error
                         // instead of waiting out the deadline;
                         // the executor already got the cancel
-                        // frame from the revoking path.
+                        // frame from the cancelling path.
+                        let error = if pending_streams.take_stalled(&command_id) {
+                            "relay_stalled"
+                        } else {
+                            "session_revoked"
+                        };
                         let mut line = serde_json::to_vec(&serde_json::json!({
                             "type": "error",
-                            "error": "session_revoked",
+                            "error": error,
                             "command_id": command_id,
                         }))
                         .unwrap_or_default();
                         line.push(b'\n');
                         let _ = line_tx.send(axum::body::Bytes::from(line)).await;
-                        break "session_revoked";
+                        break error;
                     }
                 },
                 () = line_tx.closed() => {
@@ -431,6 +463,9 @@ fn command_relay_response(
                 );
             }
         }
+        // Clear any stalled mark the body-ending path did
+        // not consume, so marks never accumulate (#547).
+        pending_streams.take_stalled(&command_id);
         log_command_timing(outcome, timing, dispatch_started.elapsed(), started);
     });
     ndjson_response(line_rx)
@@ -1118,18 +1153,27 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         .expect("upload sessions poisoned")
         .insert(transfer_id.clone(), Arc::clone(&session));
     let mut session = session.lock().await;
-    let event = session.events.recv().await;
+    // Bounded start-acknowledgement wait (#547): a silent
+    // executor must not hold the session lock and the HTTP
+    // request forever.
+    let event = recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await;
     match event {
-        Some(crate::pending_transfers::TransferEvent::Ack(ack)) => {
+        Some(Some(crate::pending_transfers::TransferEvent::Ack(ack))) => {
             session.acked = ack.next_offset;
             ndjson_lines_response(vec![transfer_event_line(
                 &crate::pending_transfers::TransferEvent::Ack(ack),
             )])
         }
-        Some(event @ crate::pending_transfers::TransferEvent::Abort { .. }) => {
+        Some(Some(event @ crate::pending_transfers::TransferEvent::Abort { .. })) => {
             drop(session);
             remove_upload_session(&state, &transfer_id);
             ndjson_lines_response(vec![transfer_event_line(&event)])
+        }
+        None => {
+            relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Cancelled);
+            drop(session);
+            remove_upload_session(&state, &transfer_id);
+            ndjson_lines_response(vec![transfer_error_line("ack_timeout", &transfer_id)])
         }
         _ => {
             relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Policy);
@@ -1190,8 +1234,16 @@ async fn transfer_download_task(
                     relay.dispatch_abort(
                         musecutor_protocol::transfer::TransferAbortReason::Cancelled,
                     );
+                    // A relay cancelled for a full queue
+                    // names itself (#547); other closures
+                    // (revocation) keep the generic record.
+                    let error = if relay.pending_transfers.take_stalled(&relay.transfer_id) {
+                        "relay_stalled"
+                    } else {
+                        "transfer_closed"
+                    };
                     let _ = line_tx
-                        .send(transfer_error_line("transfer_closed", &relay.transfer_id))
+                        .send(transfer_error_line(error, &relay.transfer_id))
                         .await;
                     break;
                 }
@@ -1220,6 +1272,7 @@ async fn transfer_download_task(
         }
     }
     relay.pending_transfers.cancel(&relay.transfer_id);
+    relay.pending_transfers.take_stalled(&relay.transfer_id);
 }
 
 /// One windowed upload chunk batch (#337):
@@ -1351,8 +1404,8 @@ async fn transfer_chunks(
             terminal = true;
             break;
         }
-        match session.events.recv().await {
-            Some(TransferEvent::Ack(ack)) => {
+        match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
+            Some(Some(TransferEvent::Ack(ack))) => {
                 session.acked = ack.next_offset;
                 let covered = ack.next_offset >= next_offset;
                 lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
@@ -1365,14 +1418,29 @@ async fn transfer_chunks(
                     return ndjson_lines_response(lines);
                 }
             }
-            Some(event @ TransferEvent::Abort { .. }) => {
+            Some(Some(event @ TransferEvent::Abort { .. })) => {
                 lines.push(transfer_event_line(&event));
+                terminal = true;
+                break;
+            }
+            None => {
+                // No acknowledgement within the deadline
+                // (#547): answer ack_timeout and release
+                // the held upload instead of holding the
+                // session lock forever.
+                session.relay.dispatch_abort(TransferAbortReason::Cancelled);
+                lines.push(transfer_error_line("ack_timeout", &transfer_id));
                 terminal = true;
                 break;
             }
             _ => {
                 session.relay.dispatch_abort(TransferAbortReason::Policy);
-                lines.push(transfer_error_line("malformed", &transfer_id));
+                let error = if session.relay.pending_transfers.take_stalled(&transfer_id) {
+                    "relay_stalled"
+                } else {
+                    "malformed"
+                };
+                lines.push(transfer_error_line(error, &transfer_id));
                 terminal = true;
                 break;
             }
@@ -1408,8 +1476,8 @@ async fn transfer_chunks(
                 .relay
                 .dispatch(ChannelFrame::TransferComplete { trailer })
             {
-                match session.events.recv().await {
-                    Some(TransferEvent::Ack(ack)) if ack.next_offset == session.size => {
+                match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
+                    Some(Some(TransferEvent::Ack(ack))) if ack.next_offset == session.size => {
                         session.acked = ack.next_offset;
                         lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
                         lines.push(transfer_event_line(&TransferEvent::Complete(
@@ -1421,7 +1489,7 @@ async fn transfer_chunks(
                         )));
                         terminal = true;
                     }
-                    Some(TransferEvent::Ack(ack)) => {
+                    Some(Some(TransferEvent::Ack(ack))) => {
                         // Incomplete on the executor: answer
                         // with its received offset and keep
                         // the upload held for resend.
@@ -1429,13 +1497,23 @@ async fn transfer_chunks(
                         lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
                         return ndjson_lines_response(lines);
                     }
-                    Some(event @ TransferEvent::Abort { .. }) => {
+                    Some(Some(event @ TransferEvent::Abort { .. })) => {
                         lines.push(transfer_event_line(&event));
+                        terminal = true;
+                    }
+                    None => {
+                        session.relay.dispatch_abort(TransferAbortReason::Cancelled);
+                        lines.push(transfer_error_line("ack_timeout", &transfer_id));
                         terminal = true;
                     }
                     _ => {
                         session.relay.dispatch_abort(TransferAbortReason::Policy);
-                        lines.push(transfer_error_line("malformed", &transfer_id));
+                        let error = if session.relay.pending_transfers.take_stalled(&transfer_id) {
+                            "relay_stalled"
+                        } else {
+                            "malformed"
+                        };
+                        lines.push(transfer_error_line(error, &transfer_id));
                         terminal = true;
                     }
                 }
@@ -1952,7 +2030,12 @@ async fn handle_stream_frame(
                     );
                     None
                 }
-                RelayOutcome::ReceiverGone => Some(ChannelFrame::Cancel { command_id }),
+                // Gone or stalled (#547): cancel the command
+                // on the executor; the relay is already
+                // removed either way.
+                RelayOutcome::ReceiverGone | RelayOutcome::ReceiverStalled => {
+                    Some(ChannelFrame::Cancel { command_id })
+                }
             }
         }
         ChannelFrame::StreamFinal {
@@ -2055,20 +2138,37 @@ async fn handle_transfer_frame(
                     );
                     None
                 }
-                ChunkOutcome::ReceiverGone => Some(ChannelFrame::TransferAbort {
-                    transfer_id,
-                    reason: TransferAbortReason::Cancelled,
-                }),
+                // Gone or stalled (#547): abort the transfer
+                // on the executor; the relay is already
+                // removed either way.
+                ChunkOutcome::ReceiverGone | ChunkOutcome::ReceiverStalled => {
+                    Some(ChannelFrame::TransferAbort {
+                        transfer_id,
+                        reason: TransferAbortReason::Cancelled,
+                    })
+                }
             }
         }
         ChannelFrame::TransferAck { ack } => {
-            if state.pending_transfers.offer_ack(source, ack).await == AckOutcome::WrongInstance {
-                eprintln!(
-                    "musecutor-server: transfer ack from wrong instance {}/{} dropped",
-                    source.machine, source.user
-                );
+            let transfer_id = ack.transfer_id.clone();
+            match state.pending_transfers.offer_ack(source, ack).await {
+                AckOutcome::WrongInstance => {
+                    eprintln!(
+                        "musecutor-server: transfer ack from wrong instance {}/{} dropped",
+                        source.machine, source.user
+                    );
+                    None
+                }
+                // A stalled acknowledgement relay is already
+                // removed (#547); abort on the executor so
+                // it frees the upload instead of holding it
+                // for a client that stopped reading.
+                AckOutcome::ReceiverStalled => Some(ChannelFrame::TransferAbort {
+                    transfer_id,
+                    reason: TransferAbortReason::Cancelled,
+                }),
+                _ => None,
             }
-            None
         }
         ChannelFrame::TransferComplete { trailer } => {
             if state
@@ -2655,6 +2755,42 @@ pub(crate) mod tests {
         assert!(matches!(queue.pop(), Some(ChannelFrame::Ping { .. })));
         assert!(matches!(queue.pop(), Some(ChannelFrame::Stream { .. })));
         assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transfer_ack_wait_times_out_without_an_event() {
+        // #547: an upload acknowledgement that never
+        // arrives must end the wait at the deadline instead
+        // of holding the session lock forever; an event
+        // inside the deadline and a closed relay both
+        // answer immediately.
+        let (_sender, mut events) = tokio::sync::mpsc::channel(1);
+        let short = std::time::Duration::from_millis(50);
+        assert!(
+            super::recv_transfer_event(&mut events, short)
+                .await
+                .is_none()
+        );
+        let (sender, mut events) = tokio::sync::mpsc::channel(1);
+        sender
+            .send(crate::pending_transfers::TransferEvent::Ack(
+                musecutor_protocol::transfer::TransferAck {
+                    transfer_id: "t1".to_owned(),
+                    next_offset: 0,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::recv_transfer_event(&mut events, short).await,
+            Some(Some(crate::pending_transfers::TransferEvent::Ack(_)))
+        ));
+        drop(sender);
+        assert!(
+            super::recv_transfer_event(&mut events, short)
+                .await
+                .is_some_and(|event| event.is_none())
+        );
     }
 
     #[tokio::test]
