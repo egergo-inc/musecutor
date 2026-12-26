@@ -2913,6 +2913,9 @@ pub mod pending_transfers;
 /// HTTP routing for the public session-request API.
 pub mod http;
 
+/// Embedded next-UI app shell and assets (#613).
+pub mod next_ui;
+
 /// Approval UI core: principal checks, sessions, CSRF, and actions.
 ///
 /// OIDC transport (#9) produces [`ui::Principal`] values; minting and
