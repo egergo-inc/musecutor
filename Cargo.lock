@@ -1783,6 +1783,7 @@ name = "musecutor-protocol"
 version = "0.1.0"
 dependencies = [
  "base64ct",
+ "curve25519-dalek",
  "ed25519-dalek",
  "ml-dsa",
  "serde",

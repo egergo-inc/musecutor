@@ -4,18 +4,7 @@
 //! `channel-private.key` (0600) and `channel-public.key`, prints
 //! the public key hex for pinning. Refuses to overwrite.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
-
-fn write_new(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    if secret {
-        options.mode(0o600);
-    }
-    options.open(path)?.write_all(bytes)
-}
 
 fn main() -> ExitCode {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
@@ -38,10 +27,26 @@ fn main() -> ExitCode {
         eprintln!("key generation failed");
         return ExitCode::FAILURE;
     };
-    if write_new(&dir.join("channel-private.key"), &private, true).is_err()
-        || write_new(&dir.join("channel-public.key"), &public, false).is_err()
+    // Files are fsynced as written and the directory after the
+    // pair (#544): a crash must not leave a zero-filled private
+    // key behind. On failure the file this run already wrote is
+    // removed, so a partial pair never blocks a retry; a file
+    // that existed before is never touched.
+    let private_path = dir.join("channel-private.key");
+    if musecutor_protocol::key_file::write_new_key_file(&private_path, &private, true).is_err() {
+        eprintln!("refusing to overwrite or cannot write key files");
+        return ExitCode::FAILURE;
+    }
+    if musecutor_protocol::key_file::write_new_key_file(
+        &dir.join("channel-public.key"),
+        &public,
+        false,
+    )
+    .is_err()
+        || musecutor_protocol::key_file::sync_directory(&dir).is_err()
     {
         eprintln!("refusing to overwrite or cannot write key files");
+        let _ = std::fs::remove_file(&private_path);
         return ExitCode::FAILURE;
     }
     let mut hex = String::new();

@@ -12,7 +12,6 @@
   - Filing the PR releases the claim; the open PR then holds the task
   - #539 protocol: reject protocol-version mismatch explicitly, lockstep upgrades
   - #541 protocol: pin proof method/path/jti at every verifier
-  - #544 security: reject low-order X25519 pins and all-zero seeds at startup
   - #545 protocol: enforce honest 120s command cap and fail-fast size limits at intake
   - #547 server: bound relay offers and ack waits so one stuck peer cannot wedge the channel
   - #549 protocol: download start as command-shaped proof, delete download manifest

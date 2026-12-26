@@ -177,7 +177,7 @@
   - Executor channel endpoint is `GET /v1/channel` WebSocket upgrade
   - Channel frames are tagged JSON: hello, welcome, dispatch, ack, stream, stream_final, cancel, stream_ack, file, transfer_start, transfer_chunk, transfer_ack, transfer_complete, transfer_abort, ping, pong
   - Keygen takes kid argument, writes master token to 0600 file, prints fingerprints
-  - Noise XK handshake core in protocol crate via snow 0.10.3 pinned
+  - Noise XK handshake core in protocol crate via snow 0.10.3 pinned; `curve25519-dalek` 5.1.0 is also a direct protocol dependency (exact pin, no default features, already transitive through snow) for the low-order pin check (#544)
   - Snow audit status is recorded in `security.md` (#411): one Trail of Bits audit in 2024-03 predating the pinned 0.10.3
   - No container or runtime image is defined in this repo
   - CI audits dependencies with cargo-audit

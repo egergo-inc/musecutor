@@ -173,7 +173,11 @@ impl SessionFile {
 }
 
 fn decode_seed(text: &str) -> Option<[u8; 32]> {
-    Base64UrlUnpadded::decode_vec(text).ok()?.try_into().ok()
+    let seed: [u8; 32] = Base64UrlUnpadded::decode_vec(text).ok()?.try_into().ok()?;
+    // An all-zero seed is a known signing key, never a generated
+    // session seed (#544); a session file carrying one is corrupt
+    // or planted, not usable.
+    (seed != [0_u8; 32]).then_some(seed)
 }
 
 /// Non-secret session metadata, the only thing `start-session`
@@ -520,6 +524,14 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn all_zero_session_seed_is_refused() {
+        let zero = Base64UrlUnpadded::encode_string(&[0_u8; 32]);
+        assert_eq!(decode_seed(&zero), None);
+        let real = Base64UrlUnpadded::encode_string(&[7_u8; 32]);
+        assert_eq!(decode_seed(&real), Some([7_u8; 32]));
+    }
 
     #[test]
     fn base_url_requires_https_except_loopback_http() {

@@ -8,6 +8,7 @@
 //! never authorization; commands still carry JWT plus proof of
 //! possession, re-verified by the executor.
 
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use snow::{Builder, HandshakeState};
 
 pub use snow::TransportState;
@@ -37,17 +38,60 @@ pub enum ChannelError {
     Transport,
 }
 
+/// Whether `key` is a low-order X25519 public key (#544).
+///
+/// A low-order point multiplied by any clamped scalar is the
+/// identity, so the Diffie-Hellman result against it is the
+/// all-zero value anyone can compute: pinning one (the all-zero
+/// placeholder is the realistic case) collapses XK static-key
+/// authentication for that identity, because no private key is
+/// needed to complete the handshake. The check is the RFC 7748
+/// contributory check run through the same `MontgomeryPoint`
+/// code `snow` performs the handshake DH with, so non-canonical
+/// encodings are judged exactly as the handshake would use them.
+#[must_use]
+pub fn is_low_order_x25519(key: &[u8; 32]) -> bool {
+    // Any clamped scalar works: clamping makes it a multiple of
+    // the cofactor, which annihilates exactly the low-order
+    // points. The scalar is a fixed public constant, not key
+    // material.
+    MontgomeryPoint(*key).mul_clamped([0x42; 32]).to_bytes() == [0_u8; 32]
+}
+
+/// Validate a channel static private key at load time (#544):
+/// an all-zero key is a known key (for example a keygen crash
+/// before the file reached disk), and a key whose public half
+/// is low-order authenticates nobody.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Key`] for an all-zero private key or
+/// a low-order derived public key.
+pub fn validate_channel_private_key(private: &[u8; 32]) -> Result<(), ChannelError> {
+    if *private == [0_u8; 32]
+        || is_low_order_x25519(&MontgomeryPoint::mul_base_clamped(*private).to_bytes())
+    {
+        return Err(ChannelError::Key);
+    }
+    Ok(())
+}
+
 /// Generate an X25519 static keypair. Returns (private, public),
 /// 32 bytes each. Store the private key like a credential.
 ///
 /// # Errors
 ///
-/// Returns [`ChannelError::Key`] if key generation fails.
+/// Returns [`ChannelError::Key`] if key generation fails or the
+/// generated keypair does not pass load-time validation.
 pub fn generate_static_keypair() -> Result<([u8; 32], [u8; 32]), ChannelError> {
     let builder = Builder::new(NOISE_PARAMS.parse().map_err(|_| ChannelError::Key)?);
     let keypair = builder.generate_keypair().map_err(|_| ChannelError::Key)?;
     let private: [u8; 32] = keypair.private.try_into().map_err(|_| ChannelError::Key)?;
     let public: [u8; 32] = keypair.public.try_into().map_err(|_| ChannelError::Key)?;
+    validate_channel_private_key(&private)?;
+    if is_low_order_x25519(&public) {
+        return Err(ChannelError::Key);
+    }
     Ok((private, public))
 }
 
@@ -62,6 +106,10 @@ pub fn executor_handshake(
     executor_private: &[u8; 32],
     coordinator_pin: &[u8; 32],
 ) -> Result<HandshakeState, ChannelError> {
+    validate_channel_private_key(executor_private)?;
+    if is_low_order_x25519(coordinator_pin) {
+        return Err(ChannelError::Key);
+    }
     Builder::new(NOISE_PARAMS.parse().map_err(|_| ChannelError::Key)?)
         .local_private_key(executor_private)
         .map_err(|_| ChannelError::Key)?
@@ -81,6 +129,7 @@ pub fn executor_handshake(
 pub fn coordinator_handshake(
     coordinator_private: &[u8; 32],
 ) -> Result<HandshakeState, ChannelError> {
+    validate_channel_private_key(coordinator_private)?;
     Builder::new(NOISE_PARAMS.parse().map_err(|_| ChannelError::Key)?)
         .local_private_key(coordinator_private)
         .map_err(|_| ChannelError::Key)?
@@ -166,9 +215,44 @@ pub fn decrypt_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        HANDSHAKE_DEADLINE, MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, coordinator_handshake,
-        encrypt_frame, executor_handshake, generate_static_keypair, into_transport, remote_static,
+        ChannelError, HANDSHAKE_DEADLINE, MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
+        coordinator_handshake, encrypt_frame, executor_handshake, generate_static_keypair,
+        into_transport, is_low_order_x25519, remote_static, validate_channel_private_key,
     };
+
+    #[test]
+    fn low_order_public_keys_are_detected() {
+        // All-zero placeholder and the order-4 point u=1.
+        assert!(is_low_order_x25519(&[0_u8; 32]));
+        let mut one = [0_u8; 32];
+        one[0] = 1;
+        assert!(is_low_order_x25519(&one));
+        // Non-canonical encoding of u=0 (u = p = 2^255-19) is
+        // judged as the handshake DH would use it: identity.
+        let mut p = [0xff_u8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        assert!(is_low_order_x25519(&p));
+        // A generated public key and the repeated-byte pins the
+        // config tests use are not low-order.
+        let (_, public) = generate_static_keypair().unwrap();
+        assert!(!is_low_order_x25519(&public));
+        assert!(!is_low_order_x25519(&[0xab; 32]));
+    }
+
+    #[test]
+    fn all_zero_private_key_is_refused_everywhere() {
+        assert_eq!(
+            validate_channel_private_key(&[0_u8; 32]),
+            Err(ChannelError::Key)
+        );
+        let (private, public) = generate_static_keypair().unwrap();
+        assert_eq!(validate_channel_private_key(&private), Ok(()));
+        assert!(executor_handshake(&[0_u8; 32], &public).is_err());
+        assert!(coordinator_handshake(&[0_u8; 32]).is_err());
+        // A low-order coordinator pin never starts a handshake.
+        assert!(executor_handshake(&private, &[0_u8; 32]).is_err());
+    }
 
     #[test]
     fn handshake_deadline_is_fifteen_seconds() {

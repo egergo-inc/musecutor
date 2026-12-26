@@ -41,6 +41,13 @@ impl ExecutorAllowlist {
             let mut entry_keys: Vec<[u8; 32]> = Vec::new();
             for hex in list.split(',').filter(|h| !h.trim().is_empty()) {
                 let key = parse_hex_key(hex.trim()).ok_or_else(|| hex.trim().to_owned())?;
+                // A low-order pin authenticates nobody: anyone
+                // can complete the XK handshake against it
+                // without a private key (#544). Refuse at
+                // startup instead of pinning a placeholder.
+                if crate::noise_channel::is_low_order_x25519(&key) {
+                    return Err(hex.trim().to_owned());
+                }
                 // One static key names one instance. The same
                 // key pinned twice for this instance is a
                 // config typo, and the same key pinned for a
@@ -141,6 +148,10 @@ mod tests {
         assert!(
             ExecutorAllowlist::parse(&format!("host-a/alice={key};host-b/alice={key}")).is_err()
         );
+        // Low-order pins (all-zero placeholder, u=1) fail
+        // startup: anyone could handshake as that instance.
+        assert!(ExecutorAllowlist::parse(&format!("host-a/alice={}", "00".repeat(32))).is_err());
+        assert!(ExecutorAllowlist::parse(&format!("host-a/alice=01{}", "00".repeat(31))).is_err());
         assert!(ExecutorAllowlist::parse("host-a").is_err());
         // Machine-only identity is no longer accepted.
         assert!(ExecutorAllowlist::parse(&format!("host-a={key}")).is_err());
