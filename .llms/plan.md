@@ -16,7 +16,6 @@
   - #552 server: move crypto, notify, and rendering out of the store mutex
   - #553 server: stop unauthenticated floods from locking out approval and reconnect
   - #554 server: fail startup on partial configuration and make healthz honest
-  - #555 executor: enforce filesystem trust assumptions in code
   - #556 server: bound coordinator database growth
   - #557 client: make exit codes and completeness reporting exact
   - #559 client: retry transient poll errors and version the session file

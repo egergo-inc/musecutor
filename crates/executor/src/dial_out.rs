@@ -194,9 +194,11 @@ fn rejection_outcome(
 /// is silent: the helper sees the connection close, kills
 /// the process group, and the rejection final reports
 /// cancelled. A chunk arriving after cancel is also refused.
+#[allow(clippy::too_many_arguments)]
 fn forward_elevated_streaming_or_reject(
     policy: &crate::Policy,
     helper_socket: Option<&std::path::Path>,
+    expected_helper_uid: u32,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     command_id: &str,
@@ -224,6 +226,7 @@ fn forward_elevated_streaming_or_reject(
     let result = crate::helper_client::forward_elevated_streaming(
         socket,
         request,
+        expected_helper_uid,
         cancel.clone(),
         &mut |chunk| {
             if *cancel.borrow() {
@@ -246,6 +249,34 @@ fn forward_elevated_streaming_or_reject(
             accepted
         },
     );
+    // Sanity-check the helper's audit report against the
+    // request (#555): a helper answering for a different
+    // session, user, or command than the one forwarded is
+    // broken or fake, and its final is not trusted.
+    let result = result.and_then(|(stream_final, audit)| {
+        let command = request
+            .command
+            .get("argv")
+            .and_then(serde_json::Value::as_array)
+            .map(|argv| {
+                argv.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+        if audit.jti == request.proof.payload.jti
+            && audit.machine == policy.machine
+            && audit.user == policy.user.clone().unwrap_or_default()
+            && audit.sudo
+            && audit.purpose == request.proof.payload.purpose
+            && command.as_deref() == Some(audit.command.as_str())
+            && audit.rejection_reason.is_none()
+        {
+            Ok((stream_final, audit))
+        } else {
+            Err(crate::helper_client::HelperForwardError::Unavailable)
+        }
+    });
     match result {
         Ok((stream_final, audit)) => Outcome {
             stream_final,
@@ -862,6 +893,8 @@ fn spawn_elevated_streaming(
         let outcome = forward_elevated_streaming_or_reject(
             &policy,
             helper_socket.as_deref(),
+            // The production helper runs as root (#555).
+            0,
             &request,
             now,
             &task_id,
@@ -2120,7 +2153,14 @@ mod tests {
             let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
             let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let outcome = forward_elevated_streaming_or_reject(
-                &policy, socket, &request, 42, "c1", &stream_tx, &cancel_rx,
+                &policy,
+                socket,
+                nix::unistd::getuid().as_raw(),
+                &request,
+                42,
+                "c1",
+                &stream_tx,
+                &cancel_rx,
             );
             assert_eq!(marker_chunk(&mut stream_rx, "c1", 0), marker.as_bytes());
             assert_eq!(outcome.stream_final.exit_code, None);
@@ -2184,6 +2224,7 @@ mod tests {
         let outcome = forward_elevated_streaming_or_reject(
             &test_policy(),
             Some(&path),
+            nix::unistd::getuid().as_raw(),
             &elevated_request(),
             42,
             "c1",
@@ -2270,6 +2311,7 @@ mod tests {
         let outcome = forward_elevated_streaming_or_reject(
             &test_policy(),
             Some(&path),
+            nix::unistd::getuid().as_raw(),
             &elevated_request(),
             42,
             "c9",
@@ -2314,6 +2356,7 @@ mod tests {
         let outcome = forward_elevated_streaming_or_reject(
             &test_policy(),
             Some(&path),
+            nix::unistd::getuid().as_raw(),
             &elevated_request(),
             42,
             "c9",
@@ -2351,6 +2394,7 @@ mod tests {
         let outcome = forward_elevated_streaming_or_reject(
             &test_policy(),
             Some(&path),
+            nix::unistd::getuid().as_raw(),
             &elevated_request(),
             42,
             "c9",
@@ -2409,6 +2453,7 @@ mod tests {
         let outcome = forward_elevated_streaming_or_reject(
             &test_policy(),
             Some(&path),
+            nix::unistd::getuid().as_raw(),
             &elevated_request(),
             42,
             "c9",

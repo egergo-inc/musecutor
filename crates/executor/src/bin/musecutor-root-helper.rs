@@ -13,7 +13,7 @@
 //! secret: issuer keys are public and only paths are configured.
 
 use std::collections::HashSet;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -139,7 +139,36 @@ fn handle_request(
 /// unlinked and rebound. Any other existing file -- regular
 /// file, directory, symlink, or a socket whose liveness cannot
 /// be proven -- is refused and left untouched, never unlinked.
+/// Verify the socket's parent directory before binding
+/// (#555): whoever can write the directory can unlink the
+/// socket and plant a fake helper, or swap the path between
+/// check and bind. The directory must be a real directory
+/// (not a symlink) owned by root or this process's euid;
+/// group- or other-writable is accepted only with the
+/// sticky bit, which prevents unlinking files owned by
+/// others.
+fn verify_socket_parent(socket_path: &std::path::Path) -> std::io::Result<()> {
+    let parent = socket_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let metadata = std::fs::symlink_metadata(parent)?;
+    let mode = metadata.mode();
+    let euid = nix::unistd::geteuid().as_raw();
+    if !metadata.is_dir()
+        || (metadata.uid() != 0 && metadata.uid() != euid)
+        || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "helper socket parent directory fails ownership or mode check",
+        ));
+    }
+    Ok(())
+}
+
 fn bind_helper_socket(socket_path: &std::path::Path) -> std::io::Result<UnixListener> {
+    verify_socket_parent(socket_path)?;
     match std::fs::symlink_metadata(socket_path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
             match UnixStream::connect(socket_path) {
@@ -343,5 +372,24 @@ mod tests {
         assert_eq!(std::fs::read(&target).expect("target survives"), b"target");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn refuses_group_writable_socket_parent() {
+        // #555: whoever can write the socket directory can
+        // swap the socket for a fake helper.
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-helper-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let err = bind_helper_socket(&dir.join("helper.sock"))
+            .expect_err("group-writable parent must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let listener = bind_helper_socket(&dir.join("helper.sock")).expect("0750 parent binds");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

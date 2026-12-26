@@ -45,8 +45,8 @@
   - File transfer requires both `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` and `MUSECUTOR_TRANSFER_MAX_CONCURRENT`, with no invented defaults; without both, every transfer start is refused as policy
   - The executor has no health endpoint; its log lines report channel connect, clean disconnect, and connection failure
 - Root helper configuration
-  - Required: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS` naming at least one user, `MUSECUTOR_ISSUER_KID`, and both issuer public key files; an empty sudo allowlist refuses startup
-  - `MUSECUTOR_HELPER_SOCKET` defaults to `/run/musecutor/helper.sock`; the socket's parent directory must exist and be writable by the helper before it starts
+  - Required: `MUSECUTOR_MACHINE`, `MUSECUTOR_SUDO_ALLOWED_USERS` naming at least one user, `MUSECUTOR_ISSUER_KID`, and both issuer public key files; an empty sudo allowlist refuses startup, and issuer public-key files must be regular files owned by root or the process user and not group- or other-writable, or startup refuses (#555)
+  - `MUSECUTOR_HELPER_SOCKET` defaults to `/run/musecutor/helper.sock`; the socket's parent directory must exist before the helper starts, owned by root or the helper user, group- or other-writable only with the sticky bit, or startup refuses (#555); `0750` root-owned with the socket group is the expected shape
   - `MUSECUTOR_HELPER_SOCKET_GROUP` names the group granted connect access (socket mode `0660`); the executor user must be in that group when the helper runs as root, and without a group the socket is owner-only `0600`
   - The helper audit log path is distinct from every executor audit path, so root-owned and user-owned records never share a file
   - A second helper on the same socket path refuses to start while the first is live; a stale socket file left by a dead helper is cleaned up and rebound, and a non-socket file at the socket path refuses startup without being removed (#503)
