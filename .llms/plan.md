@@ -25,7 +25,6 @@
   - #353 e2e: file upload and download byte-exact through real binaries
   - #417 security review: master-token leak remainder: session-request row retention and approval-spam bounds beyond the create rate limit
   - #438 security: issuer-key rotation has no dual-kid overlap or epoch mechanism
-  - #439 security review: database-write revocation, nonce, and audit integrity
   - #430 approval UI: wire stale-sudo re-authentication through the OIDC provider
   - #431 approval audit: record approver subject and authentication claims with each approval
   - #432 decision: accepted second-factor `amr` vocabulary for sudo approval
