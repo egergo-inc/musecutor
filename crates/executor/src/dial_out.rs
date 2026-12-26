@@ -57,6 +57,13 @@ const NO_HELPER_STDERR: &str =
 const CONCURRENCY_STDERR: &str =
     "[musecutor: executor concurrency limit reached; command not executed]";
 
+/// Stderr marker when the unacknowledged-final buffer is at
+/// its cap and the dispatch is refused without spawning, so
+/// finals cannot accumulate without bound behind a
+/// coordinator that never acks (#551).
+const FINALS_FULL_STDERR: &str =
+    "[musecutor: executor unacknowledged-final buffer full; command not executed]";
+
 /// Stderr marker when token, proof, or binding verification
 /// fails on the executor. Names the class only, never which
 /// check failed.
@@ -288,17 +295,22 @@ const STREAM_QUEUE_CAPACITY: usize = 16;
 /// Retained unacknowledged stream chunks the channel loop
 /// holds for resend after a channel drop (#68/#181). At the
 /// 18 KiB raw chunk size this bounds retained output near
-/// 1.1 MiB; at the cap the loop stops draining the stream
-/// queue, so command pipes backpressure until stream acks
-/// prune the buffer instead of output being dropped. A
-/// finished command's outcome drain may exceed the cap by at
-/// most one stream queue of already-queued chunks, keeping
-/// its final behind its chunks.
+/// 1.1 MiB. Every retention path enforces the cap (#551):
+/// at the cap the loop stops draining the stream queue, so
+/// command pipes backpressure until stream acks prune the
+/// buffer, and frames that must go out anyway (a finished
+/// command's queued chunks ahead of its final, rejection
+/// markers, the reconnect resend drain) are sent unretained
+/// rather than retained past the cap.
 const MAX_UNACKED_STREAM_CHUNKS: usize = 64;
 
 /// Retain a stream frame's chunk for unacked resend before it
-/// is queued for the writer; other frames retain nothing.
+/// is queued for the writer, unless retention is already at
+/// [`MAX_UNACKED_STREAM_CHUNKS`]; other frames retain nothing.
 fn retain_stream_frame(buffer: &mut crate::result_buffer::ResultBuffer, frame: &ChannelFrame) {
+    if buffer.chunk_len() >= MAX_UNACKED_STREAM_CHUNKS {
+        return;
+    }
     if let ChannelFrame::Stream { command_id, chunk } = frame {
         buffer.store_chunk(command_id, chunk.clone());
     }
@@ -872,18 +884,52 @@ fn apply_outcome(
     command_id: String,
     outcome: Outcome,
 ) -> ChannelFrame {
-    buffer.store_final(
+    // At the finals cap the frame still goes out, unretained:
+    // buffering it would grow memory without bound behind a
+    // coordinator that never acks (#551).
+    if !buffer.store_final(
         &command_id,
         crate::result_buffer::BufferedStreamFinal {
             stream_final: outcome.stream_final.clone(),
             audit: outcome.audit.clone(),
         },
-    );
+    ) {
+        eprintln!("stream final sent unretained: unacknowledged-final buffer at cap");
+    }
     ChannelFrame::StreamFinal {
         command_id,
         stream_final: outcome.stream_final,
         audit: outcome.audit,
     }
+}
+
+/// Forward stream frames already queued ahead of a finished
+/// command's outcome, so the relay never sees the final
+/// before its chunks. The drain is bounded at one stream
+/// queue (#551): the finished command's forwarder drained
+/// before reporting the outcome, so all of its chunks are
+/// already in the queue, and the queue holds at most
+/// [`STREAM_QUEUE_CAPACITY`] frames, so draining that many
+/// in FIFO order forwards every one of them. Frames a
+/// flooding producer refills behind them belong to other
+/// commands and wait for the stream arm, so the outcome arm
+/// cannot be kept busy (starving cancel/pong handling) or
+/// retain chunks past the cap. Returns how many forwarded.
+async fn drain_queued_stream_frames(
+    stream_rx: &mut tokio::sync::mpsc::Receiver<ChannelFrame>,
+    buffer: &mut crate::result_buffer::ResultBuffer,
+    outbound_tx: &tokio::sync::mpsc::Sender<Outbound>,
+) -> Result<usize, String> {
+    let mut forwarded = 0;
+    for _ in 0..STREAM_QUEUE_CAPACITY {
+        let Ok(frame) = stream_rx.try_recv() else {
+            break;
+        };
+        retain_stream_frame(buffer, &frame);
+        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+        forwarded += 1;
+    }
+    Ok(forwarded)
 }
 
 /// Connect and complete the pre-registration phase (WebSocket
@@ -1310,7 +1356,18 @@ async fn channel_loop(
                         // it refuses.
                         let refused = request.clone();
                         let refused_id = command_id.clone();
-                        let accepted = if needs_helper(&request) {
+                        // At the unacknowledged-final cap a new
+                        // dispatch is refused without spawning:
+                        // running it would produce a final that
+                        // cannot be retained for resend, and
+                        // buffering refusal finals would grow
+                        // memory without bound (#551). The
+                        // refusal final itself goes out
+                        // unretained via apply_outcome.
+                        let finals_full = buffer.finals_full();
+                        let accepted = if finals_full {
+                            false
+                        } else if needs_helper(&request) {
                             spawn_elevated_streaming(
                                 command_slots,
                                 cancels,
@@ -1338,17 +1395,25 @@ async fn channel_loop(
                             )
                         };
                         if !accepted {
-                            eprintln!(
-                                "dispatched command refused: \
-                                 concurrency limit reached"
-                            );
+                            let (marker, reason) = if finals_full {
+                                (
+                                    FINALS_FULL_STDERR,
+                                    "executor unacknowledged-final buffer full",
+                                )
+                            } else {
+                                (
+                                    CONCURRENCY_STDERR,
+                                    "executor concurrency limit reached",
+                                )
+                            };
+                            eprintln!("dispatched command refused: {reason}");
                             let (chunk, outcome) = rejection_outcome(
                                 &config.policy,
                                 &refused,
                                 now,
                                 refused.proof.payload.elevate,
-                                CONCURRENCY_STDERR,
-                                "executor concurrency limit reached",
+                                marker,
+                                reason,
                                 ForwardedOutput::default(),
                                 false,
                             );
@@ -1470,19 +1535,10 @@ async fn channel_loop(
                     return Err("outcome queue closed".to_owned());
                 };
                 // Chunks queued ahead of this outcome reach the
-                // writer before its final frame: the streaming
-                // handler drains its forwarder before reporting
-                // the outcome, so every chunk of a finished
-                // command is already on the stream queue, and
-                // the relay must not see the final first.
-                while let Ok(stream_frame) = stream_rx.try_recv() {
-                    retain_stream_frame(buffer, &stream_frame);
-                    queue_outbound(
-                        outbound_tx,
-                        Outbound::Frame(Box::new(stream_frame)),
-                    )
-                    .await?;
-                }
+                // writer before its final frame, bounded so a
+                // refilling producer cannot keep this arm busy
+                // or retain past the chunk cap (#551).
+                drain_queued_stream_frames(stream_rx, buffer, outbound_tx).await?;
                 let frame = apply_outcome(buffer, command_id, handled);
                 queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
             }
@@ -1550,11 +1606,12 @@ mod tests {
     use musecutor_protocol::channel::AuditReport;
 
     use super::{
-        CONCURRENCY_STDERR, CommandOutcome, ForwardedOutput, NO_HELPER_STDERR, Outbound, Outcome,
-        POLICY_STDERR, PONG_DEADLINE, PongTracker, UNAUTHORIZED_STDERR, apply_outcome,
-        connect_and_handshake, drain_outbound, forward_elevated_streaming_or_reject,
-        handle_streaming_or_reject, needs_helper, rejection_outcome, root_cert_store,
-        shutdown_commands, spawn_command,
+        CONCURRENCY_STDERR, CommandOutcome, FINALS_FULL_STDERR, ForwardedOutput,
+        MAX_UNACKED_STREAM_CHUNKS, NO_HELPER_STDERR, Outbound, Outcome, POLICY_STDERR,
+        PONG_DEADLINE, PongTracker, STREAM_QUEUE_CAPACITY, UNAUTHORIZED_STDERR, apply_outcome,
+        connect_and_handshake, drain_outbound, drain_queued_stream_frames,
+        forward_elevated_streaming_or_reject, handle_streaming_or_reject, needs_helper,
+        rejection_outcome, root_cert_store, shutdown_commands, spawn_command,
     };
 
     #[tokio::test]
@@ -1741,6 +1798,85 @@ mod tests {
             connected.err()
         );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn outcome_drain_bounded_under_flooding_producer() {
+        // A producer refilling the stream queue as fast as the
+        // outcome drain empties it must not keep the drain (and
+        // with it the channel loop) busy past one queue, nor
+        // retain chunks past the cap (#551).
+        use musecutor_protocol::stream::{OutputStream, StreamChunk};
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<
+            musecutor_protocol::channel::ChannelFrame,
+        >(STREAM_QUEUE_CAPACITY);
+        let frame = |offset: u64| musecutor_protocol::channel::ChannelFrame::Stream {
+            command_id: "flood".to_owned(),
+            chunk: StreamChunk::new(OutputStream::Stdout, offset, b"x"),
+        };
+        for i in 0..STREAM_QUEUE_CAPACITY {
+            stream_tx
+                .try_send(frame(u64::try_from(i).unwrap()))
+                .unwrap();
+        }
+        // Flooding producer: refills every slot the drain frees.
+        let producer = tokio::spawn(async move {
+            let mut offset = 1000_u64;
+            loop {
+                if stream_tx.send(frame(offset)).await.is_err() {
+                    return;
+                }
+                offset += 1;
+            }
+        });
+        // Retention already near the cap: only the headroom may
+        // be retained, the rest forwards unretained.
+        let mut buffer = crate::result_buffer::ResultBuffer::default();
+        for i in 0..MAX_UNACKED_STREAM_CHUNKS - 2 {
+            buffer.store_chunk(
+                "old",
+                StreamChunk::new(OutputStream::Stdout, u64::try_from(i).unwrap(), b"y"),
+            );
+        }
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Outbound>(64);
+        let forwarded = drain_queued_stream_frames(&mut stream_rx, &mut buffer, &outbound_tx)
+            .await
+            .unwrap();
+        assert_eq!(forwarded, STREAM_QUEUE_CAPACITY);
+        assert_eq!(buffer.chunk_len(), MAX_UNACKED_STREAM_CHUNKS);
+        let mut sent = 0;
+        while outbound_rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, STREAM_QUEUE_CAPACITY);
+        producer.abort();
+    }
+
+    #[test]
+    fn finals_full_outcome_sent_unretained() {
+        // At the finals cap, apply_outcome still produces the
+        // frame to send but retains nothing, so refusal and
+        // completion finals cannot grow the buffer (#551).
+        let mut buffer = crate::result_buffer::ResultBuffer::default();
+        for i in 0..crate::result_buffer::MAX_UNACKED_FINALS {
+            let frame = apply_outcome(&mut buffer, format!("c{i}"), outcome(0));
+            assert!(matches!(
+                frame,
+                musecutor_protocol::channel::ChannelFrame::StreamFinal { .. }
+            ));
+        }
+        assert!(buffer.finals_full());
+        assert!(FINALS_FULL_STDERR.contains("not executed"));
+        let frame = apply_outcome(&mut buffer, "overflow".to_owned(), outcome(0));
+        assert!(matches!(
+            frame,
+            musecutor_protocol::channel::ChannelFrame::StreamFinal { .. }
+        ));
+        assert_eq!(
+            buffer.len(),
+            crate::result_buffer::MAX_UNACKED_FINALS,
+            "overflow final sent but not retained"
+        );
     }
 
     #[test]

@@ -2277,7 +2277,9 @@ pub(crate) struct StoreNonceStore<'a> {
 }
 
 impl musecutor_protocol::pop::NonceStore for StoreNonceStore<'_> {
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8]) -> bool {
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8], _now: i64, _max_age_secs: i64) -> bool {
+        // The SQLite store prunes inside its own transaction
+        // against its own clock (#397/#483).
         self.store.check_and_record_nonce(jti, nonce)
     }
 }

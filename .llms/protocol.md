@@ -183,7 +183,7 @@
   - Refused proofs (wrong `jti`, elevate without sudo, wrong body, empty purpose, stale, future, wrong key) do not record the nonce
   - Proof signing input is domain `musecutor/pop/v1` plus zero byte plus payload JSON
   - Body hash is SHA-384 of the exact request body
-  - Nonce is at least 16 bytes
+  - Nonce is at least 16 bytes and at most 32 bytes (`MAX_NONCE_LEN`); signing refuses an oversized nonce and verification refuses a proof carrying one before signature or store work, and the client sends 16 bytes (#551)
   - Proof freshness window is 60 seconds maximum age at every verifier (coordinator, executor, root helper), `MAX_PROOF_AGE_SECS` in the protocol crate
   - Proof future clock-skew allowance is 60 seconds
   - Nonce is recorded only after purpose, freshness, body, and both signatures pass

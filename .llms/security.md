@@ -216,6 +216,7 @@
   - Implemented behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename on both the executor upload receiver and the client download receiver, so a tampering coordinator cannot land a wrong file
 - Accepted risk: memory-only executor and helper nonce stores (#203, decided 2026-12-24)
   - Executor and root helper nonce stores are memory-only; a restart forgets seen nonces
+  - Memory nonce store entries are timestamped and pruned once no proof carrying them can still be fresh (recorded before `now - max_age - skew`, mirroring the coordinator SQLite prune), and the store refuses new entries at a hard cap of 8192 instead of evicting a live entry and reopening its replay, so executor and helper memory cannot grow without bound (#551)
   - Coordinator nonce store persists in SQLite and blocks replay through the normal proxy route
   - Replay of a captured proof additionally requires a restart inside the 60-second freshness window and a path bypassing the coordinator
   - Executor has no listener; commands arrive only over the authenticated Noise channel
