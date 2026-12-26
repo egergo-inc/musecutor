@@ -12,4 +12,3 @@
   - Filing the PR releases the claim; the open PR then holds the task
 - Remaining, in order
   - #416 test revocation live before a second host; first-host rollout itself is external
-  - #427 security review: final re-review gate before production and after #58
