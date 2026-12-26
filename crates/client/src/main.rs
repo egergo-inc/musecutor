@@ -46,8 +46,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
 use musecutor_client::{
-    Session, SessionMetadata, Transport, build_session_request, create_session_file, curl_command,
-    process_exit_code, read_session_file, token_metadata, validate_base_url, write_session_file,
+    PollFailure, Session, SessionMetadata, Transport, build_session_request, create_session_file,
+    curl_command, poll_with_retry, process_exit_code, read_session_file, token_metadata,
+    validate_base_url, write_session_file,
 };
 
 /// Agent-VM client for requesting sessions and running commands.
@@ -868,9 +869,14 @@ fn start_session(
     };
     // Reserve the 0600 session file before asking for approval, so
     // a taken or unwritable path fails before approval is spent.
-    let Ok(session_file) = create_session_file(session_file_path) else {
-        eprintln!("cannot create session file; refusing to overwrite");
-        return ExitCode::FAILURE;
+    let session_file = match create_session_file(session_file_path) {
+        Ok(file) => file,
+        Err(error) => {
+            // Names a stale empty reservation as such, with the
+            // remove-and-retry remedy, instead of a bare refusal.
+            eprintln!("cannot create session file: {error}");
+            return ExitCode::FAILURE;
+        }
     };
     let discard_session_file = |file: std::fs::File| {
         drop(file);
@@ -902,44 +908,64 @@ fn poll_for_token(
         let _ = std::fs::remove_file(session_file_path);
     };
     eprintln!("request {} pending approval", session.request_id);
-    for _ in 0..60 {
-        std::thread::sleep(Duration::from_secs(5));
-        match transport.poll(session, purpose, now()) {
-            Ok(outcome) => {
-                if let Some(token) = outcome.token {
-                    if let Ok(metadata) = write_session_file(&mut session_file, session, &token) {
-                        // Metadata only: no token, no seeds, ever.
-                        println!(
-                            "{}",
-                            serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_owned())
-                        );
-                        return ExitCode::SUCCESS;
-                    }
-                    discard_session_file(session_file);
-                    eprintln!("cannot write session file");
-                    return ExitCode::FAILURE;
-                }
-                let status = outcome
-                    .request
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("pending");
-                if status != "pending" {
-                    discard_session_file(session_file);
-                    eprintln!("request {status}");
-                    return ExitCode::FAILURE;
-                }
-            }
-            Err(error) => {
+    // 60 attempts at 5s matches the coordinator's 5-minute
+    // pending-request lifetime. Transient poll errors are
+    // retried inside that budget and the reserved session file
+    // is kept: approval may land seconds after a network blip,
+    // and the minted token is only recoverable through this
+    // poll. Only a terminal status, a terminal error, or the
+    // budget running out discards the reservation.
+    let outcome = poll_with_retry(
+        || transport.poll(session, purpose, now()),
+        60,
+        Duration::from_secs(5),
+        std::thread::sleep,
+        |error| eprintln!("poll failed transiently, retrying: {error}"),
+    );
+    match outcome {
+        Ok(outcome) => {
+            let Some(token) = outcome.token else {
                 discard_session_file(session_file);
-                eprintln!("poll failed: {error}");
+                eprintln!("poll approved without a token");
                 return ExitCode::FAILURE;
+            };
+            if let Ok(metadata) = write_session_file(&mut session_file, session, &token) {
+                // Metadata only: no token, no seeds, ever. It
+                // includes sudo and remaining lifetime so the
+                // operator knows what the session can do and
+                // for how long.
+                println!(
+                    "{}",
+                    serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_owned())
+                );
+                ExitCode::SUCCESS
+            } else {
+                discard_session_file(session_file);
+                eprintln!("cannot write session file");
+                ExitCode::FAILURE
             }
         }
+        Err(PollFailure::Terminal(status)) => {
+            discard_session_file(session_file);
+            eprintln!("request {status}");
+            ExitCode::FAILURE
+        }
+        Err(PollFailure::Error(error)) => {
+            discard_session_file(session_file);
+            eprintln!("poll failed: {error}");
+            ExitCode::FAILURE
+        }
+        Err(PollFailure::TimedOut(last_transient)) => {
+            discard_session_file(session_file);
+            match last_transient {
+                Some(error) => {
+                    eprintln!("approval timed out; last poll error: {error}");
+                }
+                None => eprintln!("approval timed out"),
+            }
+            ExitCode::FAILURE
+        }
     }
-    discard_session_file(session_file);
-    eprintln!("approval timed out");
-    ExitCode::FAILURE
 }
 
 #[cfg(test)]
