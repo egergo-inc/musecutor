@@ -2722,6 +2722,37 @@ const SIGNED_ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 /// full batch.
 const TRANSFER_BATCH_BODY_LIMIT: usize = 1024 * 1024;
 
+/// Whether the configured subsystems are internally complete
+/// (#554): startup refuses partial configuration groups, and
+/// `/healthz` re-checks the same invariants so a state built
+/// around that validation still cannot report ready while a
+/// subsystem is half-configured. A subsystem that is entirely
+/// absent is complete; half of one is not.
+fn config_complete(state: &AppState) -> bool {
+    !state.config.allowed_machines.is_empty()
+        && !state.config.allowed_users.is_empty()
+        && state.issuer.is_some() == state.issuer_signing.is_some()
+        && state.oidc.is_some() == state.oidc_client_secret.is_some()
+        && state.channel_private_key.is_some() != state.executor_allowlist.instances().is_empty()
+        && (state.notifier.is_none() || !state.approval_base.is_empty())
+}
+
+/// Readiness probe (#554): `ok` only when the store answers
+/// with its schema intact and the configuration is complete.
+/// The failure body names no detail: this route is
+/// unauthenticated, so it reports readiness, not diagnosis.
+async fn healthz(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    let store_ok = state
+        .store
+        .lock()
+        .is_ok_and(|store| store.health_check().is_ok());
+    if store_ok && config_complete(&state) {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    }
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 /// Every body-bearing route carries an explicit body cap
@@ -2731,7 +2762,7 @@ const TRANSFER_BATCH_BODY_LIMIT: usize = 1024 * 1024;
 pub fn router(state: AppState) -> Router {
     let session_store = state.session_store.clone();
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route(
             "/v1/session-requests",
             post(create).layer(DefaultBodyLimit::max(SMALL_JSON_BODY_LIMIT)),
@@ -3736,6 +3767,56 @@ pub(crate) mod tests {
             );
             assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn healthz_ok_only_when_store_and_config_complete() {
+        // Complete (subsystems entirely absent) + live store: ok.
+        let app = router(test_state(tower_sessions::MemoryStore::default()));
+        let response = app
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Half a channel (key without allowlist): not ready.
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        state.channel_private_key = Some(Arc::new([7_u8; 32]));
+        let response = router(state)
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Empty machine allowlist rejects everything: not ready.
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        state.config = Arc::new(Config {
+            master_token_sha384: [0_u8; 48],
+            allowed_machines: std::collections::HashSet::new(),
+            allowed_users: std::collections::HashSet::from(["carol".to_owned()]),
+        });
+        let response = router(state)
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn healthz_fails_when_store_lock_is_poisoned() {
+        // A wedged store must not report ready (#554).
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let store = state.store.clone();
+        let poisoner = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            panic!("poison the store lock");
+        });
+        assert!(poisoner.join().is_err());
+        let response = router(state)
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

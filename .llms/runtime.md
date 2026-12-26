@@ -22,13 +22,14 @@
   - An executor on the coordinator's own host reverse-connects like any other executor
 - Coordinator configuration
   - `MUSECUTOR_MASTER_TOKEN_SHA384_HEX` is required, environment-only, and exactly 96 hex digits; startup fails without it
-  - `MUSECUTOR_ALLOWED_MACHINES` and `MUSECUTOR_ALLOWED_USERS` name every machine and user a session request may name; an unnamed machine or user is rejected before storage, so an empty list rejects everything
-  - Issuer signing requires all of `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_SEED_FILE`, and `MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE`; a partial set silently disables minting, so a deployment sets all three
+  - `MUSECUTOR_ALLOWED_MACHINES` and `MUSECUTOR_ALLOWED_USERS` name every machine and user a session request may name; an unnamed machine or user is rejected before storage, and an empty list refuses startup instead of rejecting everything silently (#554)
+  - Issuer signing requires all of `MUSECUTOR_ISSUER_KID`, `MUSECUTOR_ISSUER_ED25519_SEED_FILE`, and `MUSECUTOR_ISSUER_ML_DSA_65_SEED_FILE`; a partial set refuses startup naming the missing variables, never their values (#554)
   - Planned issuer rotation optionally sets `MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, and `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE` together on the coordinator, every executor, and every root helper; a partial previous set refuses startup, and emergency rotation sets none of them
-  - The approval UI requires all of `MUSECUTOR_OIDC_ISSUER`, `MUSECUTOR_OIDC_CLIENT_ID`, `MUSECUTOR_OIDC_REDIRECT_URI`, and the environment-only `MUSECUTOR_OIDC_CLIENT_SECRET`; a partial set disables login
-  - The executor channel requires `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE` and `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form; without the key file no executor can connect, and an instance absent from the allowlist is refused
+  - The approval UI requires all of `MUSECUTOR_OIDC_ISSUER`, `MUSECUTOR_OIDC_CLIENT_ID`, `MUSECUTOR_OIDC_REDIRECT_URI`, and the environment-only `MUSECUTOR_OIDC_CLIENT_SECRET`; a partial set refuses startup naming the missing variables, and `MUSECUTOR_OIDC_TWO_FACTOR_ACR` without the full set also refuses (#554)
+  - The executor channel requires `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE` and `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form together, or neither; one without the other, or an allowlist naming no instance, refuses startup naming the missing variable, and an instance absent from the allowlist is refused (#554)
   - `MUSECUTOR_BIND` defaults to `127.0.0.1:8125`, `MUSECUTOR_DB` defaults to `musecutor.sqlite3`, and `MUSECUTOR_ISS` defaults to `musecutor`
-  - `MUSECUTOR_APPROVAL_BASE` is the public base URL approval links are built from and is required for usable notification links
+  - `MUSECUTOR_APPROVAL_BASE` is the public base URL approval links are built from; setting `MUSECUTOR_DISCORD_WEBHOOK_URL` without it refuses startup, because notification links would be broken (#554)
+  - Startup logs one line naming the bind address and which subsystems enabled (issuer signing, OIDC, channel, notifications, machine/user counts), with no configured values (#554)
   - `MUSECUTOR_DISCORD_WEBHOOK_URL` is optional and environment-only; without it no request or mint ping is sent and approval relies on the UI pending page
   - `MUSECUTOR_OIDC_TWO_FACTOR_ACR` is optional; when set, sudo approval requires the ID token's asserted `acr` to equal it exactly, so the provider must assert that value after second-factor authentication (#423)
   - `MUSECUTOR_TRUSTED_PROXIES` lists the proxy addresses and CIDR ranges whose `X-Forwarded-For` headers are honoured for requestor-IP recording; unset trusts none, and only actual proxy hops are listed
@@ -114,7 +115,7 @@
   - Rollback is restore, never downgrade in place: stop the coordinator, move the migrated database set aside, restore the pre-upgrade backup set in its place, put the previous release's binaries back everywhere, and restart; the older binary then opens the restored schema it understands
   - State approved or recorded after the backup is lost on rollback: sessions minted since the backup fail registry checks and clients request fresh approval, and coordinator audit rows since the backup are gone, while executor and helper audit logs on their hosts are untouched
   - After an upgrade or a rollback, confirm every executor instance reconnected on the UI executors page before new sessions are approved
-  - Implemented: `GET /healthz` answers `ok` without authentication and without checking the database or configuration completeness, so it proves only that the process serves HTTP; honest readiness checks are #554, and executor readiness is visible as a connected instance on the UI executors page
+  - `GET /healthz` answers `ok` without authentication only when the store answers with its schema intact and the configuration is complete, and `503` otherwise; it is the coordinator readiness probe, and executor readiness is visible as a connected instance on the UI executors page (#554)
 - Command execution environment
   - Commands run argv-form with a cleared environment plus `PATH=/usr/local/bin:/usr/bin:/bin` plus spec additions, null stdin, and the executor's working directory unless the spec names one; tools a command needs are installed on the executor host under that PATH or named absolutely
   - Unflagged commands run as the executor user and elevate-flagged commands as root through the helper; host file permissions and group memberships are therefore the execution boundary the deployment maintains
