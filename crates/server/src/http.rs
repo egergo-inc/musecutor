@@ -361,7 +361,8 @@ fn stream_event_line(event: &crate::pending_streams::StreamEvent) -> axum::body:
 /// when the client is slow. Streaming is the only output
 /// mode: rejections arrive as a stderr marker chunk and a
 /// final with no exit code, like any other command end. One
-/// 130-second deadline covers the wait; expiry ends the body
+/// deadline of the 120-second command cap (#545) plus a
+/// 10-second grace covers the wait; expiry ends the body
 /// with an explicit error line. A client disconnect is
 /// noticed through the line channel closing, even while the
 /// command is silent. Disconnect and deadline both dispatch
@@ -383,7 +384,9 @@ fn command_relay_response(
     let channel_registry = Arc::clone(&state.channel_registry);
     tokio::spawn(async move {
         let mut stream_events = Some(stream_events);
-        let deadline = tokio::time::sleep(Duration::from_secs(130));
+        let deadline = tokio::time::sleep(Duration::from_secs(
+            musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS + 10,
+        ));
         tokio::pin!(deadline);
         let outcome = loop {
             tokio::select! {
@@ -600,6 +603,32 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     let Ok(command_json) = serde_json::to_vec(&parsed.command) else {
         return error_response(ServerError::Malformed);
     };
+    // Intake limits before proof verification records the
+    // nonce (#545): an oversized command or an out-of-cap
+    // timeout is refused fast, naming the limit, and the
+    // single-use proof is not burned.
+    if let Some(refusal) =
+        musecutor_protocol::types::command_intake_refusal(&command_json, &parsed.command)
+    {
+        log_command_timing(
+            refusal,
+            crate::proxy::CommandTiming::default(),
+            Duration::ZERO,
+            started,
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": refusal,
+                "max_command_json_bytes":
+                    musecutor_protocol::types::MAX_COMMAND_JSON_BYTES,
+                "max_command_timeout_secs":
+                    musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS,
+                "hint": "longer work runs as a background process on the executor and is polled",
+            })),
+        )
+            .into_response();
+    }
     let (result, timing) = {
         let mut store = state.store.lock().expect("store mutex poisoned");
         crate::proxy::verify_command_timed(
@@ -1376,6 +1405,24 @@ async fn transfer_chunks(
     let Ok(batch_bytes) = serde_json::to_vec(&batch_value) else {
         return error_response(ServerError::Malformed);
     };
+    // Chunk-size intake cap before proof verification
+    // records the batch nonce (#545): an oversized chunk is
+    // refused by its encoded length, without decoding it
+    // and without burning the single-use proof.
+    if batch
+        .chunks
+        .iter()
+        .any(|chunk| chunk.data.len() > musecutor_protocol::chunking::MAX_CHUNK_DATA_CHARS)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "chunk_too_large",
+                "max_chunk_raw_bytes": musecutor_protocol::chunking::CHUNK_RAW_BYTES,
+            })),
+        )
+            .into_response();
+    }
     let mut session = session.lock().await;
     let path = format!("/v1/transfers/{transfer_id}/chunks");
     let verified = {
@@ -2479,11 +2526,42 @@ async fn handle_channel_socket(
     'pump: loop {
         drain_dispatch(&mut outbound, &receiver);
         while let Some(frame) = outbound.pop() {
-            let Ok(json) = serde_json::to_vec(&frame) else {
-                drain_dispatch(&mut outbound, &receiver);
-                continue;
-            };
-            let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+            let encoded = serde_json::to_vec(&frame).ok().and_then(|json| {
+                let len = json.len();
+                noise::encrypt_frame(&mut transport, &json)
+                    .ok()
+                    .map(|ciphertext| (len, ciphertext))
+                    .or_else(|| {
+                        eprintln!(
+                            "channel frame encode failed: {len} bytes over \
+                                 the {}-byte frame cap; failing its relay",
+                            noise::MAX_FRAME_BYTES
+                        );
+                        None
+                    })
+            });
+            let Some((_len, ciphertext)) = encoded else {
+                // Never silently drop a frame its relay is
+                // waiting on (#545): cancel the relay so the
+                // client fails fast instead of waiting out a
+                // deadline.
+                match &frame {
+                    ChannelFrame::Dispatch { command_id, .. } => {
+                        state.pending_streams.cancel(command_id);
+                    }
+                    ChannelFrame::TransferChunk { chunk } => {
+                        state.pending_transfers.cancel(&chunk.transfer_id);
+                    }
+                    ChannelFrame::TransferComplete { trailer } => {
+                        state.pending_transfers.cancel(&trailer.transfer_id);
+                    }
+                    ChannelFrame::TransferStart { request, .. } => {
+                        state
+                            .pending_transfers
+                            .cancel(&request.signed_manifest.manifest.transfer_id);
+                    }
+                    _ => {}
+                }
                 drain_dispatch(&mut outbound, &receiver);
                 continue;
             };
@@ -3150,7 +3228,7 @@ pub(crate) mod tests {
         // dispatches Cancel for its command and a cancelled
         // TransferAbort for its download, and ends the
         // command relay body promptly with an explicit
-        // session_revoked error instead of the 130-second
+        // session_revoked error instead of the relay
         // deadline.
         let state = test_state(tower_sessions::MemoryStore::default());
         let (sender, receiver) = std::sync::mpsc::channel();

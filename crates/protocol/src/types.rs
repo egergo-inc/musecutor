@@ -21,6 +21,44 @@ pub const MAX_SUDO_SESSION_LIFETIME_SECS: i64 = 30 * 60;
 /// Clock-skew allowance for timestamps dated slightly in the
 /// future, shared by proofs of possession and token `iat`.
 pub const MAX_CLOCK_SKEW_SECS: i64 = 60;
+/// Hard cap on one command's timeout, enforced identically by
+/// client, coordinator, and executor (#545). The coordinator
+/// relay deadline is this cap plus a small grace, so a longer
+/// advertised timeout could never be honoured end to end;
+/// work that runs longer uses a background process on the
+/// executor plus polling commands.
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// Hard cap on the serialized command JSON (argv, cwd, env,
+/// timeout) accepted at intake (#545). A dispatch frame also
+/// carries the dual-signed token, the dual-signed proof, and
+/// both session public keys inside the 32 KiB Noise frame cap,
+/// which leaves well under 32 KiB for the command itself;
+/// 16 KiB keeps every accepted command dispatchable. Checked
+/// before the proof nonce is recorded, so a refused command
+/// does not burn its single-use proof.
+pub const MAX_COMMAND_JSON_BYTES: usize = 16 * 1024;
+
+/// Why a command payload is refused at intake before any
+/// nonce is recorded, or `None` when it is within limits.
+/// The timeout must be present as an integer in
+/// `1..=MAX_COMMAND_TIMEOUT_SECS`; anything else is refused
+/// here rather than at the executor after dispatch.
+#[must_use]
+pub fn command_intake_refusal(
+    command_json: &[u8],
+    command: &serde_json::Value,
+) -> Option<&'static str> {
+    if command_json.len() > MAX_COMMAND_JSON_BYTES {
+        return Some("command_too_large");
+    }
+    match command
+        .get("timeout_secs")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(secs) if (1..=MAX_COMMAND_TIMEOUT_SECS).contains(&secs) => None,
+        _ => Some("timeout_out_of_range"),
+    }
+}
 
 const HYBRID_THUMBPRINT_DOMAIN: &[u8] = b"musecutor/hybrid-session-key/v1";
 
@@ -213,6 +251,41 @@ impl Claims {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_intake_refusal_bounds_timeout_and_size() {
+        let ok = serde_json::json!({"argv": ["true"], "timeout_secs": 120});
+        let ok_bytes = serde_json::to_vec(&ok).unwrap();
+        assert_eq!(command_intake_refusal(&ok_bytes, &ok), None);
+        for bad in [0, 121, 3600] {
+            let command = serde_json::json!({"argv": ["true"], "timeout_secs": bad});
+            let bytes = serde_json::to_vec(&command).unwrap();
+            assert_eq!(
+                command_intake_refusal(&bytes, &command),
+                Some("timeout_out_of_range"),
+                "timeout {bad}"
+            );
+        }
+        let missing = serde_json::json!({"argv": ["true"]});
+        let bytes = serde_json::to_vec(&missing).unwrap();
+        assert_eq!(
+            command_intake_refusal(&bytes, &missing),
+            Some("timeout_out_of_range")
+        );
+        // At the size cap passes; one byte over refuses.
+        let filler = "x".repeat(MAX_COMMAND_JSON_BYTES);
+        let big = serde_json::json!({"argv": [filler], "timeout_secs": 120});
+        let bytes = serde_json::to_vec(&big).unwrap();
+        assert!(bytes.len() > MAX_COMMAND_JSON_BYTES);
+        assert_eq!(
+            command_intake_refusal(&bytes, &big),
+            Some("command_too_large")
+        );
+        assert_eq!(
+            command_intake_refusal(&bytes[..MAX_COMMAND_JSON_BYTES], &ok),
+            None
+        );
+    }
 
     fn hybrid_key(ed_byte: u8, ml_byte: u8) -> HybridPublicKey {
         HybridPublicKey {

@@ -115,14 +115,15 @@ enum Command {
         /// response; exit with the command's exit code.
         #[arg(long)]
         plain: bool,
-        /// Command timeout in seconds, at most the executor
-        /// hard cap; the executor also clamps it to the
-        /// session's remaining lifetime.
+        /// Command timeout in seconds, at most the 120-second
+        /// protocol cap; longer work runs as a background
+        /// process on the executor and is polled. The executor
+        /// also clamps it to the session's remaining lifetime.
         #[arg(
             long = "timeout-secs",
             value_name = "SECS",
             default_value_t = 120,
-            value_parser = clap::value_parser!(u64).range(1..=3600)
+            value_parser = clap::value_parser!(u64).range(1..=musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS)
         )]
         timeout_secs: u64,
         /// Working directory on the executor; without it the
@@ -163,7 +164,7 @@ enum Command {
             long = "timeout-secs",
             value_name = "SECS",
             default_value_t = 120,
-            value_parser = clap::value_parser!(u64).range(1..=3600)
+            value_parser = clap::value_parser!(u64).range(1..=musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS)
         )]
         timeout_secs: u64,
         /// Working directory on the executor; without it the
@@ -424,6 +425,23 @@ fn command_json(
     })
 }
 
+/// Refuse a command payload over the protocol intake cap
+/// locally, naming the cap, instead of signing a proof the
+/// coordinator must refuse (#545).
+fn command_within_intake_cap(command: &serde_json::Value) -> bool {
+    let bytes = serde_json::to_vec(command).unwrap_or_default();
+    if bytes.len() > musecutor_protocol::types::MAX_COMMAND_JSON_BYTES {
+        eprintln!(
+            "command payload is {} bytes, over the {}-byte intake cap; \
+             shorten argv/env or pass data by file transfer",
+            bytes.len(),
+            musecutor_protocol::types::MAX_COMMAND_JSON_BYTES
+        );
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_command(
     base_url: Option<String>,
@@ -451,6 +469,9 @@ fn run_command(
     };
     let purpose = purpose.join(" ");
     let command = command_json(argv, cwd, env, timeout_secs);
+    if !command_within_intake_cap(&command) {
+        return ExitCode::FAILURE;
+    }
     if plain {
         use std::io::Write as _;
         let stdout = std::io::stdout();
@@ -513,6 +534,9 @@ fn print_curl_command(
     };
     let purpose = purpose.join(" ");
     let command = command_json(argv, cwd, env, timeout_secs);
+    if !command_within_intake_cap(&command) {
+        return ExitCode::FAILURE;
+    }
     match curl_command(
         &base_url,
         &session,
@@ -1134,7 +1158,7 @@ mod tests {
 
     #[test]
     fn timeout_secs_is_bounded_by_executor_cap() {
-        for bad in ["0", "3601"] {
+        for bad in ["0", "121", "3600"] {
             assert!(
                 parse_args_from([
                     "musecutor-client",
