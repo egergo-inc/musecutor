@@ -25,7 +25,8 @@ use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
 use musecutor_protocol::pop::{
-    MAX_PROOF_AGE_SECS, NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop,
+    ExpectedProof, MAX_PROOF_AGE_SECS, NonceStore, ProofOfPossession, SessionVerifyingKey,
+    verify_pop,
 };
 use musecutor_protocol::types::Claims;
 use serde::{Deserialize, Serialize};
@@ -1213,6 +1214,11 @@ pub fn prepare_download(
     verify_pop(
         &session_key,
         proof,
+        &ExpectedProof {
+            jti: &claims.jti,
+            method: "POST",
+            path: musecutor_protocol::transfer::TRANSFER_START_PATH,
+        },
         &canonical,
         now,
         POP_MAX_AGE_SECS,
@@ -1311,6 +1317,7 @@ pub async fn open_transfer(
 /// host, local policy (instance user or helper sudo allowlist,
 /// sudo/elevate flags), session-key
 /// binding against token `cnf`, and dual-signed proof of possession
+/// pinned to the token `jti` and the `POST /v1/commands` context,
 /// with mandatory purpose and replay-checked nonce.
 ///
 /// # Errors
@@ -1332,7 +1339,6 @@ pub fn verify_command(
     if claims.validate_at(now).is_err()
         || claims.aud != policy.machine
         || claims.scope.machine != policy.machine
-        || proof.payload.jti != claims.jti
     {
         return Err(ExecutorError::Unauthorized);
     }
@@ -1361,8 +1367,25 @@ pub fn verify_command(
     if session_key.public_key().thumbprint().to_base64url() != claims.cnf.hybrid_thumbprint {
         return Err(ExecutorError::Unauthorized);
     }
-    verify_pop(&session_key, proof, body, now, POP_MAX_AGE_SECS, nonces)
-        .map_err(|_| ExecutorError::Unauthorized)?;
+    // The proof must be bound to this token and to the command
+    // route: a proof minted for session create, poll, or an
+    // upload batch is refused here even if its body parses as a
+    // command. The root helper inherits this through the same
+    // verification.
+    verify_pop(
+        &session_key,
+        proof,
+        &ExpectedProof {
+            jti: &claims.jti,
+            method: "POST",
+            path: "/v1/commands",
+        },
+        body,
+        now,
+        POP_MAX_AGE_SECS,
+        nonces,
+    )
+    .map_err(|_| ExecutorError::Unauthorized)?;
     Ok(claims)
 }
 
@@ -1522,6 +1545,45 @@ mod tests {
             ),
             Err(ExecutorError::Policy)
         );
+    }
+
+    #[test]
+    fn proof_minted_for_another_route_is_refused_as_command() {
+        // Cross-context replay (#541): a validly signed proof for
+        // session create or an upload batch, over the exact
+        // command body and token jti, is not a command proof.
+        // The signed path binding refuses it; body shape is not
+        // the defence.
+        let body = br#"{"argv":["true"]}"#;
+        let public = session().verifying_key().public_key();
+        for path in ["/v1/session-requests", "/v1/transfers/t-1/chunks"] {
+            let foreign = sign_pop(
+                &session(),
+                "jti-1",
+                "POST",
+                path,
+                body,
+                NOW,
+                &[8; 16],
+                "Check the host is alive.",
+            )
+            .unwrap();
+            assert_eq!(
+                verify_command(
+                    &policy(false),
+                    &issuer().verifying_key(),
+                    &token(false, "host-b"),
+                    &public.ed25519,
+                    &*public.ml_dsa_65,
+                    &foreign,
+                    body,
+                    NOW,
+                    &mut MemoryNonceStore::default(),
+                ),
+                Err(ExecutorError::Unauthorized),
+                "path={path}"
+            );
+        }
     }
 
     #[test]

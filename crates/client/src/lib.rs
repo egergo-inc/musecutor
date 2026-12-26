@@ -519,7 +519,9 @@ pub(crate) fn build_proof(
 
 #[cfg(test)]
 mod tests {
-    use musecutor_protocol::pop::{MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop};
+    use musecutor_protocol::pop::{
+        ExpectedProof, MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop,
+    };
 
     use super::*;
 
@@ -677,6 +679,11 @@ mod tests {
         verify_pop(
             &session.signing_key.verifying_key(),
             &proof,
+            &ExpectedProof {
+                jti: "test-jti",
+                method: "POST",
+                path: "/v1/commands",
+            },
             &serde_json::to_vec(&command).unwrap(),
             NOW,
             MAX_PROOF_AGE_SECS,
@@ -1199,6 +1206,11 @@ mod tests {
         verify_pop(
             &session.signing_key.verifying_key(),
             &request.proof,
+            &ExpectedProof {
+                jti: &request.body.request_id,
+                method: "POST",
+                path: "/v1/session-requests",
+            },
             &body_json,
             NOW,
             MAX_PROOF_AGE_SECS,
@@ -1219,6 +1231,11 @@ mod tests {
         verify_pop(
             &session.signing_key.verifying_key(),
             &elevated,
+            &ExpectedProof {
+                jti: "test-jti",
+                method: "POST",
+                path: "/v1/commands",
+            },
             b"{\"argv\":[\"id\"]}",
             NOW,
             MAX_PROOF_AGE_SECS,
@@ -1240,6 +1257,11 @@ mod tests {
         verify_pop(
             &session.signing_key.verifying_key(),
             &poll,
+            &ExpectedProof {
+                jti: &session.request_id,
+                method: "POST",
+                path: &format!("/v1/session-requests/{}/poll", session.request_id),
+            },
             session.request_id.as_bytes(),
             NOW,
             MAX_PROOF_AGE_SECS,

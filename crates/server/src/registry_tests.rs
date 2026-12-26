@@ -61,7 +61,7 @@ fn approve_mints_polls_and_revokes() {
         b"req-1",
         NOW,
         &[8; 16],
-        "Poll for the approved session token.",
+        "Check host-b uptime before deciding on a reboot.",
     )
     .unwrap();
     let outcome = store
@@ -97,7 +97,7 @@ fn poll_proof(nonce: u8) -> musecutor_protocol::pop::ProofOfPossession {
         b"req-1",
         NOW,
         &[nonce; 16],
-        "Poll for the approved session token.",
+        "Check host-b uptime before deciding on a reboot.",
     )
     .unwrap()
 }
@@ -441,7 +441,7 @@ fn stored_token_is_cleared_on_revoke_and_expiry() {
         b"req-1",
         NOW + 900,
         &[13; 16],
-        "Poll for the approved session token.",
+        "Check host-b uptime before deciding on a reboot.",
     )
     .unwrap();
     let outcome = store

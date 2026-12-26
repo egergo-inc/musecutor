@@ -11,8 +11,8 @@ use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerSigningKey, sign_claims};
 use musecutor_protocol::pop::{
-    MAX_PROOF_AGE_SECS, MemoryNonceStore, ProofOfPossession, SessionVerifyingKey, validate_purpose,
-    verify_pop,
+    ExpectedProof, MAX_PROOF_AGE_SECS, MemoryNonceStore, ProofOfPossession, SessionVerifyingKey,
+    validate_purpose, verify_pop,
 };
 use musecutor_protocol::types::{
     Claims, Cnf, HybridPublicKey, MAX_SESSION_LIFETIME_SECS, MAX_SUDO_SESSION_LIFETIME_SECS, Scope,
@@ -1013,10 +1013,9 @@ impl Store {
             .try_into()
             .map_err(|_| ServerError::Store)?;
         let path = format!("/v1/session-requests/{request_id}/poll");
-        if proof.payload.jti != request_id
-            || proof.payload.method != "POST"
-            || proof.payload.path != path
-        {
+        // Poll is not an elevating operation and its purpose is
+        // the stored request purpose, exactly as at create.
+        if proof.payload.elevate || proof.payload.purpose != stored.purpose {
             return Err(ServerError::Malformed);
         }
         let encoded_ml: EncodedVerifyingKey<MlDsa65> = ml_bytes.into();
@@ -1028,6 +1027,11 @@ impl Store {
         verify_pop(
             &key,
             proof,
+            &ExpectedProof {
+                jti: request_id,
+                method: "POST",
+                path: &path,
+            },
             request_id.as_bytes(),
             now,
             POP_MAX_AGE_SECS,
@@ -1608,11 +1612,9 @@ fn verify_request_proof(
     now: i64,
 ) -> Result<(), ServerError> {
     let body_json = serde_json::to_vec(&request.body).map_err(|_| ServerError::Malformed)?;
-    if request.proof.payload.jti != request.body.request_id
-        || request.proof.payload.method != "POST"
-        || request.proof.payload.path != "/v1/session-requests"
-        || request.proof.payload.purpose != request.body.purpose
-    {
+    // Create is not an elevating operation; elevation exists
+    // only on command proofs inside an approved sudo session.
+    if request.proof.payload.elevate || request.proof.payload.purpose != request.body.purpose {
         return Err(ServerError::Malformed);
     }
     let encoded_ml: EncodedVerifyingKey<MlDsa65> = (*ml_bytes).into();
@@ -1624,6 +1626,11 @@ fn verify_request_proof(
     verify_pop(
         &key,
         &request.proof,
+        &ExpectedProof {
+            jti: &request.body.request_id,
+            method: "POST",
+            path: "/v1/session-requests",
+        },
         &body_json,
         now,
         POP_MAX_AGE_SECS,
@@ -1637,7 +1644,7 @@ pub(crate) mod tests {
     use base64ct::{Base64UrlUnpadded, Encoding};
     use ed25519_dalek::SigningKey as EdSigningKey;
     use ml_dsa::{Seed, SigningKey as MlSigningKey};
-    use musecutor_protocol::pop::{SessionSigningKey, sign_pop};
+    use musecutor_protocol::pop::{SessionSigningKey, sign_pop, sign_pop_elevated};
 
     use super::*;
 
@@ -2000,6 +2007,89 @@ pub(crate) mod tests {
         assert_eq!(
             store.create_request(&config(), TOKEN, &bad, Some("192.0.2.1"), None, NOW + 60),
             Err(ServerError::Policy)
+        );
+    }
+
+    #[test]
+    fn create_and_poll_proofs_refuse_elevation_and_poll_purpose_is_pinned() {
+        // Elevation exists only on command proofs inside an
+        // approved sudo session (#541): an elevate=true create or
+        // poll proof is refused, and the poll purpose must equal
+        // the stored request purpose exactly as at create.
+        // Separate store: a refused create still counts as a
+        // create attempt for the rate limit.
+        let mut refused = Store::in_memory().unwrap();
+        let mut elevated_create = request(false, None);
+        let body_json = serde_json::to_vec(&elevated_create.body).unwrap();
+        elevated_create.proof = sign_pop_elevated(
+            &session(),
+            "req-1",
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW,
+            &[11; 16],
+            &elevated_create.body.purpose,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            refused.create_request(&config(), TOKEN, &elevated_create, None, None, NOW),
+            Err(ServerError::Malformed)
+        );
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        let purpose = "Check host-b uptime before deciding on a reboot.";
+        let poll_path = "/v1/session-requests/req-1/poll";
+        let elevated_poll = sign_pop_elevated(
+            &session(),
+            "req-1",
+            "POST",
+            poll_path,
+            b"req-1",
+            NOW,
+            &[12; 16],
+            purpose,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            store.poll_request(&config(), TOKEN, "req-1", &elevated_poll, NOW),
+            Err(ServerError::Malformed)
+        );
+        let wrong_purpose_poll = sign_pop(
+            &session(),
+            "req-1",
+            "POST",
+            poll_path,
+            b"req-1",
+            NOW,
+            &[13; 16],
+            "Poll for approval.",
+        )
+        .unwrap();
+        assert_eq!(
+            store.poll_request(&config(), TOKEN, "req-1", &wrong_purpose_poll, NOW),
+            Err(ServerError::Malformed)
+        );
+        // The genuine poll proof still verifies.
+        let poll = sign_pop(
+            &session(),
+            "req-1",
+            "POST",
+            poll_path,
+            b"req-1",
+            NOW,
+            &[14; 16],
+            purpose,
+        )
+        .unwrap();
+        assert!(
+            store
+                .poll_request(&config(), TOKEN, "req-1", &poll, NOW)
+                .is_ok()
         );
     }
 

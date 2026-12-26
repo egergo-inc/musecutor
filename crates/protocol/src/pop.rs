@@ -121,6 +121,23 @@ pub struct ProofOfPossession {
     pub ml_dsa_65_signature: String,
 }
 
+/// The context a verifier expects a proof to be bound to: the
+/// session `jti`, HTTP method, and request path of the operation
+/// being authorized. [`verify_pop`] requires it so no caller can
+/// forget to pin the signed fields, and a proof minted for one
+/// operation (session create, poll, upload batch) cannot be
+/// presented for another (command dispatch) even when the body
+/// shapes happen to parse alike.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpectedProof<'a> {
+    /// Expected capability-token identifier.
+    pub jti: &'a str,
+    /// Expected HTTP method.
+    pub method: &'a str,
+    /// Expected request path.
+    pub path: &'a str,
+}
+
 /// Why proof creation or verification failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PopError {
@@ -134,6 +151,10 @@ pub enum PopError {
     Replay,
     /// A signature does not verify.
     Signature,
+    /// The signed `jti`, method, or path differs from the context
+    /// the verifier expected: the proof was minted for a different
+    /// operation.
+    ContextMismatch,
 }
 
 /// Replay cache interface. Implementations record a nonce only when
@@ -309,9 +330,11 @@ pub fn sign_pop_elevated(
     })
 }
 
-/// Verify a proof: purpose and fields, freshness, both signatures, body
-/// hash, and finally nonce replay. The nonce is recorded only after
-/// every other check passes, so a forged proof cannot burn a nonce.
+/// Verify a proof: purpose and fields, expected `jti`/method/path
+/// context, freshness, both signatures, body hash, and finally
+/// nonce replay. The nonce is recorded only after every other
+/// check passes, so a forged or cross-context proof cannot burn
+/// a nonce.
 ///
 /// # Errors
 ///
@@ -319,12 +342,19 @@ pub fn sign_pop_elevated(
 pub fn verify_pop(
     key: &SessionVerifyingKey,
     proof: &ProofOfPossession,
+    expected: &ExpectedProof<'_>,
     body: &[u8],
     now: i64,
     max_age_secs: i64,
     nonce_store: &mut dyn NonceStore,
 ) -> Result<(), PopError> {
     let nonce = validate_payload(&proof.payload)?;
+    if proof.payload.jti != expected.jti
+        || proof.payload.method != expected.method
+        || proof.payload.path != expected.path
+    {
+        return Err(PopError::ContextMismatch);
+    }
     if proof.payload.iat < now - max_age_secs || proof.payload.iat > now + MAX_CLOCK_SKEW_SECS {
         return Err(PopError::Stale);
     }
@@ -391,6 +421,32 @@ mod tests {
         .unwrap()
     }
 
+    /// Verify expecting the context the proof itself names; the
+    /// context-pinning test calls `verify_pop` directly with a
+    /// deliberately different expectation.
+    fn verify(
+        key: &SessionVerifyingKey,
+        proof: &ProofOfPossession,
+        body: &[u8],
+        now: i64,
+        max_age_secs: i64,
+        nonce_store: &mut dyn NonceStore,
+    ) -> Result<(), PopError> {
+        verify_pop(
+            key,
+            proof,
+            &ExpectedProof {
+                jti: &proof.payload.jti,
+                method: &proof.payload.method,
+                path: &proof.payload.path,
+            },
+            body,
+            now,
+            max_age_secs,
+            nonce_store,
+        )
+    }
+
     fn other_session() -> SessionSigningKey {
         SessionSigningKey {
             ed25519: EdSigningKey::from_bytes(&[13; 32]),
@@ -403,11 +459,11 @@ mod tests {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
+            verify(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
             Ok(())
         );
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
+            verify(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
             Err(PopError::Replay)
         );
     }
@@ -433,7 +489,7 @@ mod tests {
         tampered.payload.purpose = "A different purpose entirely.".to_owned();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify_pop(
+            verify(
                 &session().verifying_key(),
                 &tampered,
                 BODY,
@@ -450,7 +506,7 @@ mod tests {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify_pop(
+            verify(
                 &key,
                 &proof(),
                 b"other body",
@@ -461,7 +517,7 @@ mod tests {
             Err(PopError::Signature)
         );
         assert_eq!(
-            verify_pop(
+            verify(
                 &key,
                 &proof(),
                 BODY,
@@ -473,7 +529,7 @@ mod tests {
         );
         // Neither failure recorded the nonce.
         assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
+            verify(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
             Ok(())
         );
     }
@@ -495,7 +551,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_pop(
+            verify(
                 &key,
                 &signed,
                 BODY,
@@ -530,7 +586,7 @@ mod tests {
             let mut tampered = proof();
             tampered.payload.purpose = purpose;
             assert_eq!(
-                verify_pop(
+                verify(
                     &key,
                     &tampered,
                     BODY,
@@ -553,7 +609,7 @@ mod tests {
         // Exactly max-age old and exactly the skew allowance ahead pass.
         for (iat, nonce) in [(NOW - 300, [7; 16]), (NOW + MAX_CLOCK_SKEW_SECS, [8; 16])] {
             assert_eq!(
-                verify_pop(
+                verify(
                     &key,
                     &proof_at(iat, &nonce),
                     BODY,
@@ -570,10 +626,10 @@ mod tests {
             let proof = proof_at(iat, &[9; 16]);
             let mut store = MemoryNonceStore::default();
             assert_eq!(
-                verify_pop(&key, &proof, BODY, NOW, 300, &mut store),
+                verify(&key, &proof, BODY, NOW, 300, &mut store),
                 Err(PopError::Stale)
             );
-            assert_eq!(verify_pop(&key, &proof, BODY, iat, 300, &mut store), Ok(()));
+            assert_eq!(verify(&key, &proof, BODY, iat, 300, &mut store), Ok(()));
         }
     }
 
@@ -586,7 +642,7 @@ mod tests {
         let mut rebound = proof();
         rebound.payload.body_sha384 = b64(&Sha384::digest(other_body));
         assert_eq!(
-            verify_pop(
+            verify(
                 &key,
                 &rebound,
                 other_body,
@@ -627,7 +683,7 @@ mod tests {
             de_elevated,
         ] {
             assert_eq!(
-                verify_pop(
+                verify(
                     &key,
                     &proof,
                     BODY,
@@ -659,13 +715,13 @@ mod tests {
         let mut store = MemoryNonceStore::default();
         for key in &wrong_keys {
             assert_eq!(
-                verify_pop(key, &proof(), BODY, NOW, 300, &mut store),
+                verify(key, &proof(), BODY, NOW, 300, &mut store),
                 Err(PopError::Signature)
             );
         }
         // Forged-key attempts did not burn the nonce.
         assert_eq!(
-            verify_pop(&correct, &proof(), BODY, NOW, 300, &mut store),
+            verify(&correct, &proof(), BODY, NOW, 300, &mut store),
             Ok(())
         );
     }
@@ -701,17 +757,14 @@ mod tests {
                     tampered.ml_dsa_65_signature = signature;
                 }
                 assert_eq!(
-                    verify_pop(&key, &tampered, BODY, NOW, 300, &mut store),
+                    verify(&key, &tampered, BODY, NOW, 300, &mut store),
                     Err(PopError::Signature),
                     "half={half}"
                 );
             }
         }
         // None of the refused attempts burned the nonce.
-        assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
-            Ok(())
-        );
+        assert_eq!(verify(&key, &proof(), BODY, NOW, 300, &mut store), Ok(()));
     }
 
     #[test]
@@ -724,7 +777,7 @@ mod tests {
             &mut swapped.ml_dsa_65_signature,
         );
         assert_eq!(
-            verify_pop(
+            verify(
                 &key,
                 &swapped,
                 BODY,
@@ -754,7 +807,7 @@ mod tests {
         ml_transplanted.ml_dsa_65_signature = foreign.ml_dsa_65_signature;
         for tampered in [ed_transplanted, ml_transplanted] {
             assert_eq!(
-                verify_pop(
+                verify(
                     &key,
                     &tampered,
                     BODY,
@@ -771,10 +824,7 @@ mod tests {
     fn nonce_replay_is_scoped_to_jti() {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
-        assert_eq!(
-            verify_pop(&key, &proof(), BODY, NOW, 300, &mut store),
-            Ok(())
-        );
+        assert_eq!(verify(&key, &proof(), BODY, NOW, 300, &mut store), Ok(()));
         // A different, validly signed proof reusing the nonce under
         // the same jti is still a replay.
         let reused = sign_pop(
@@ -789,7 +839,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_pop(&key, &reused, b"other body", NOW, 300, &mut store),
+            verify(&key, &reused, b"other body", NOW, 300, &mut store),
             Err(PopError::Replay)
         );
         // The same nonce under a different jti is a different
@@ -805,8 +855,61 @@ mod tests {
             "Check host-b uptime before deciding on a reboot.",
         )
         .unwrap();
+        assert_eq!(verify(&key, &other_jti, BODY, NOW, 300, &mut store), Ok(()));
+    }
+
+    #[test]
+    fn proof_for_another_context_is_rejected() {
+        // A validly signed proof minted for session create or an
+        // upload batch must not verify as a command proof, even
+        // over the same body: the signed method/path binding is
+        // enforced by the verifier, not by body shapes failing to
+        // parse. Wrong jti and wrong method reject the same way,
+        // and none of the refusals burns the nonce.
+        let key = session().verifying_key();
+        let command = ExpectedProof {
+            jti: "jti-1",
+            method: "POST",
+            path: "/v1/commands",
+        };
+        let mut store = MemoryNonceStore::default();
+        for path in ["/v1/session-requests", "/v1/transfers/t-1/chunks"] {
+            let foreign = sign_pop(
+                &session(),
+                "jti-1",
+                "POST",
+                path,
+                BODY,
+                NOW,
+                &[5; 16],
+                "Check host-b uptime before deciding on a reboot.",
+            )
+            .unwrap();
+            assert_eq!(
+                verify_pop(&key, &foreign, &command, BODY, NOW, 300, &mut store),
+                Err(PopError::ContextMismatch),
+                "path={path}"
+            );
+        }
+        for expected in [
+            ExpectedProof {
+                jti: "jti-2",
+                ..command
+            },
+            ExpectedProof {
+                method: "GET",
+                ..command
+            },
+        ] {
+            assert_eq!(
+                verify_pop(&key, &proof(), &expected, BODY, NOW, 300, &mut store),
+                Err(PopError::ContextMismatch)
+            );
+        }
+        // The genuine command proof still verifies: no refusal
+        // above recorded its nonce.
         assert_eq!(
-            verify_pop(&key, &other_jti, BODY, NOW, 300, &mut store),
+            verify_pop(&key, &proof(), &command, BODY, NOW, 300, &mut store),
             Ok(())
         );
     }
@@ -826,7 +929,7 @@ mod tests {
         let at_cap = proof_at(NOW, &[5; MAX_NONCE_LEN]);
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify_pop(
+            verify(
                 &session().verifying_key(),
                 &at_cap,
                 BODY,
@@ -852,7 +955,7 @@ mod tests {
         let mut oversized = proof();
         oversized.payload.nonce = b64(&[5; 4096]);
         assert_eq!(
-            verify_pop(
+            verify(
                 &session().verifying_key(),
                 &oversized,
                 BODY,
