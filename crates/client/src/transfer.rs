@@ -46,7 +46,8 @@ use base64ct::{Base64UrlUnpadded, Encoding as _};
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use musecutor_protocol::transfer::{
     MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TransferAbortReason, TransferAck, TransferChunk,
-    TransferDirection, TransferManifest, TransferRequest, TransferTrailer, sign_transfer_manifest,
+    TransferDirection, TransferManifest, TransferManifestError, TransferRequest, TransferTrailer,
+    sign_transfer_manifest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
@@ -275,14 +276,22 @@ pub fn prepare_upload(
 ) -> Result<PreparedUpload, ClientError> {
     let transfer_id = match params.transfer_id {
         Some(id) => {
-            validate_transfer_id(id).map_err(|_| ClientError::Invalid)?;
+            validate_transfer_id(id).map_err(|_| {
+                ClientError::Refused(
+                    "transfer_id_invalid: transfer ID must be unpadded base64url for at least 16 bytes, as printed by the failed run"
+                        .to_owned(),
+                )
+            })?;
             id.to_owned()
         }
         None => generate_transfer_id().map_err(|_| ClientError::Random)?,
     };
     let mut file = File::open(params.source).map_err(|_| ClientError::Io)?;
     if !file.metadata().map_err(|_| ClientError::Io)?.is_file() {
-        return Err(ClientError::Invalid);
+        return Err(ClientError::Refused(
+            "not_regular_file: upload source is not a regular file; name the file directly"
+                .to_owned(),
+        ));
     }
     let mut hasher = Sha384::new();
     let mut size: u64 = 0;
@@ -308,7 +317,8 @@ pub fn prepare_upload(
         purpose: params.purpose.to_owned(),
     };
     Ok(PreparedUpload {
-        request: transfer_request(session, token, &manifest).map_err(|_| ClientError::Invalid)?,
+        request: transfer_request(session, token, &manifest)
+            .map_err(|error| ClientError::Refused(error.to_string()))?,
         source: params.source.to_path_buf(),
         size,
         acked: 0,
@@ -342,8 +352,14 @@ fn transfer_request(
     token: &str,
     manifest: &TransferManifest,
 ) -> Result<TransferRequest, DownloadReceiveError> {
-    let signed_manifest = sign_transfer_manifest(&session.signing_key, manifest)
-        .map_err(|_| DownloadReceiveError::Malformed)?;
+    let signed_manifest =
+        sign_transfer_manifest(&session.signing_key, manifest).map_err(|error| match error {
+            TransferManifestError::Purpose => DownloadReceiveError::PurposeInvalid,
+            TransferManifestError::RootRefused => DownloadReceiveError::RootRefused,
+            TransferManifestError::PathInvalid => DownloadReceiveError::PathInvalid,
+            TransferManifestError::ModeInvalid => DownloadReceiveError::ModeInvalid,
+            _ => DownloadReceiveError::Malformed,
+        })?;
     let public = session.signing_key.verifying_key().public_key();
     Ok(TransferRequest {
         token: token.to_owned(),
@@ -432,6 +448,18 @@ pub enum DownloadReceiveError {
     /// Destination exists and the caller did not explicitly
     /// overwrite it.
     Exists,
+    /// Purpose missing, empty, multi-line, or over the cap.
+    PurposeInvalid,
+    /// File transfer as root is refused.
+    RootRefused,
+    /// Executor path is not one absolute regular-file path,
+    /// or the local destination names no file.
+    PathInvalid,
+    /// Local mode exceeds the permission-bit cap.
+    ModeInvalid,
+    /// Destination parent directory is missing or not a
+    /// directory.
+    ParentMissing,
     /// A chunk would cross the caller's `max_bytes` cap;
     /// the temp file was deleted.
     TooLarge,
@@ -455,7 +483,30 @@ impl std::fmt::Display for DownloadReceiveError {
         match self {
             Self::Random => write!(f, "random generation failed"),
             Self::Malformed => write!(f, "malformed download"),
-            Self::Exists => write!(f, "download destination exists"),
+            Self::Exists => write!(
+                f,
+                "destination_exists: download destination exists; pass --overwrite to replace it"
+            ),
+            Self::PurposeInvalid => write!(
+                f,
+                "purpose_invalid: purpose must be one non-empty line within the length cap; shorten it and retry"
+            ),
+            Self::RootRefused => write!(
+                f,
+                "root_refused: file transfer as root is refused; use a session for the file-owning user"
+            ),
+            Self::PathInvalid => write!(
+                f,
+                "path_invalid: path must be one absolute regular-file path; fix the path and retry"
+            ),
+            Self::ModeInvalid => write!(
+                f,
+                "mode_invalid: mode must be octal permission bits at most 777; fix --mode and retry"
+            ),
+            Self::ParentMissing => write!(
+                f,
+                "parent_missing: destination parent directory does not exist; create it first, nothing creates directories"
+            ),
             Self::TooLarge => write!(f, "download exceeds the accepted size"),
             Self::HashMismatch => write!(f, "download hash mismatch"),
             Self::Incomplete { received, size } => {
@@ -789,10 +840,11 @@ pub fn prepare_download(
     token: &str,
     params: &DownloadParams<'_>,
 ) -> Result<PreparedDownload, DownloadReceiveError> {
-    if params.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE)
-        || params.destination.file_name().is_none()
-    {
-        return Err(DownloadReceiveError::Malformed);
+    if params.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
+        return Err(DownloadReceiveError::ModeInvalid);
+    }
+    if params.destination.file_name().is_none() {
+        return Err(DownloadReceiveError::PathInvalid);
     }
     let transfer_id = match params.transfer_id {
         Some(id) => {
@@ -809,12 +861,12 @@ pub fn prepare_download(
     let parent_meta = match std::fs::metadata(&parent) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(DownloadReceiveError::Malformed);
+            return Err(DownloadReceiveError::ParentMissing);
         }
         Err(_) => return Err(DownloadReceiveError::Io),
     };
     if !parent_meta.is_dir() {
-        return Err(DownloadReceiveError::Malformed);
+        return Err(DownloadReceiveError::ParentMissing);
     }
     check_download_destination(&destination, params.overwrite)?;
     let temp_path = parent.join(format!(".musecutor-download-{transfer_id}.part"));
@@ -903,13 +955,7 @@ enum TransferRecord {
 }
 
 fn abort_reason_name(reason: TransferAbortReason) -> &'static str {
-    match reason {
-        TransferAbortReason::Cancelled => "cancelled",
-        TransferAbortReason::Policy => "policy",
-        TransferAbortReason::HashMismatch => "hash_mismatch",
-        TransferAbortReason::ChangedWhileReading => "changed_while_reading",
-        TransferAbortReason::Io => "io",
-    }
+    reason.message()
 }
 
 /// Iterate NDJSON transfer records from a response body,
@@ -1238,7 +1284,7 @@ pub fn drive_upload(
 pub fn receive_download(
     prepared: &mut PreparedDownload,
     reader: impl BufRead,
-) -> Result<PathBuf, ClientError> {
+) -> Result<(PathBuf, TransferTrailer), ClientError> {
     for record in transfer_records(reader) {
         match record? {
             TransferRecord::Chunk { chunk } => match prepared.write_chunk(&chunk) {
@@ -1260,12 +1306,13 @@ pub fn receive_download(
                 }
             },
             TransferRecord::Complete { trailer } => {
-                return prepared.finish(&trailer).map_err(|error| {
+                let landed = prepared.finish(&trailer).map_err(|error| {
                     ClientError::Transport(format!(
                         "download finish failed at offset {}: {error}",
                         prepared.received()
                     ))
-                });
+                })?;
+                return Ok((landed, trailer));
             }
             TransferRecord::Abort {
                 transfer_id,
@@ -1402,7 +1449,7 @@ mod tests {
         let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
         assert!(matches!(
             prepare_upload(&session, "token", &params(&source, "root")),
-            Err(ClientError::Invalid)
+            Err(ClientError::Refused(message)) if message.starts_with("root_refused:")
         ));
         let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
         assert!(matches!(
@@ -1415,8 +1462,68 @@ mod tests {
         let directory = std::env::temp_dir();
         assert!(matches!(
             prepare_upload(&session, "token", &params(&directory, "carol")),
-            Err(ClientError::Invalid)
+            Err(ClientError::Refused(message)) if message.starts_with("not_regular_file:")
         ));
+    }
+
+    #[test]
+    fn preparation_refusals_name_the_enumerated_reason() {
+        fn download(destination: &Path, mode: Option<u32>) -> DownloadParams<'_> {
+            DownloadParams {
+                machine: "host-b",
+                user: "carol",
+                path: "/home/carol/report.bin",
+                destination,
+                mode,
+                overwrite: false,
+                max_bytes: None,
+                transfer_id: None,
+                purpose: "Download the report for review.",
+            }
+        }
+        let source = temp_source(b"hello");
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let refused = |params: &UploadParams<'_>| match prepare_upload(&session, "token", params) {
+            Err(ClientError::Refused(message)) => message,
+            Err(other) => panic!("expected enumerated refusal, got {other}"),
+            Ok(_) => panic!("expected refusal"),
+        };
+        let mut bad_path = params(&source, "carol");
+        bad_path.path = "relative/path.bin";
+        assert!(refused(&bad_path).starts_with("path_invalid:"));
+        let mut bad_mode = params(&source, "carol");
+        bad_mode.mode = Some(0o1000);
+        assert!(refused(&bad_mode).starts_with("mode_invalid:"));
+        let mut bad_purpose = params(&source, "carol");
+        bad_purpose.purpose = "two\nlines";
+        assert!(refused(&bad_purpose).starts_with("purpose_invalid:"));
+        std::fs::remove_file(&source).unwrap();
+
+        // Download preparation: missing parent, bad mode,
+        // and existing destination are distinct reasons.
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-client-reasons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("out.bin");
+        assert_eq!(
+            prepare_download(
+                &session,
+                "token",
+                &download(&dir.join("nope/out.bin"), None)
+            )
+            .err(),
+            Some(DownloadReceiveError::ParentMissing)
+        );
+        assert_eq!(
+            prepare_download(&session, "token", &download(&destination, Some(0o1000))).err(),
+            Some(DownloadReceiveError::ModeInvalid)
+        );
+        std::fs::write(&destination, b"existing").unwrap();
+        assert_eq!(
+            prepare_download(&session, "token", &download(&destination, None)).err(),
+            Some(DownloadReceiveError::Exists)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1501,7 +1608,7 @@ mod tests {
         bad.transfer_id = Some("short");
         assert!(matches!(
             prepare_upload(&session, "token", &bad),
-            Err(ClientError::Invalid)
+            Err(ClientError::Refused(message)) if message.starts_with("transfer_id_invalid:")
         ));
         std::fs::remove_file(&source).unwrap();
     }
@@ -1710,7 +1817,7 @@ mod tests {
                 "token",
                 &download_params(&destination, "root", None),
             ),
-            Err(DownloadReceiveError::Malformed)
+            Err(DownloadReceiveError::RootRefused)
         ));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
@@ -1730,7 +1837,7 @@ mod tests {
         let missing = dir.join("nope/report.bin");
         assert!(matches!(
             prepare_download(&session, "token", &download_params(&missing, "carol", None),),
-            Err(DownloadReceiveError::Malformed)
+            Err(DownloadReceiveError::ParentMissing)
         ));
         let other = dir.join("other.bin");
         assert!(matches!(
@@ -1745,7 +1852,7 @@ mod tests {
         params.mode = Some(0o1000);
         assert!(matches!(
             prepare_download(&session, "token", &params),
-            Err(DownloadReceiveError::Malformed)
+            Err(DownloadReceiveError::ModeInvalid)
         ));
 
         // Abort deletes the temp file and lands nothing.
@@ -2040,8 +2147,14 @@ mod tests {
             .to_string(),
         ]
         .join("\n");
-        let landed = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap();
+        let (landed, trailer) =
+            receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap();
         assert_eq!(landed, destination);
+        assert_eq!(trailer.size, bytes.len() as u64);
+        assert_eq!(
+            trailer.sha384,
+            Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes))
+        );
         assert_eq!(std::fs::read(&destination).unwrap(), bytes);
         std::fs::remove_dir_all(&dir).unwrap();
     }

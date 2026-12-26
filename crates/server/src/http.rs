@@ -159,6 +159,14 @@ fn error_response(err: ServerError) -> Response {
         ServerError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
         ServerError::Duplicate => (StatusCode::CONFLICT, "duplicate"),
         ServerError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "store"),
+        ServerError::Coded(code) => (
+            if code == "root_refused" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            code,
+        ),
     };
     (status, Json(ErrorBody { error })).into_response()
 }
@@ -606,7 +614,20 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         // without a relay would strand the client on a wait
         // that can never complete.
         Err(crate::pending_streams::RegisterError::Full) => {
-            return error_response(ServerError::RateLimited);
+            // Enumerated, distinct from executor_offline and
+            // from the session-create rate limit (#560).
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "verified": true,
+                    "executed": false,
+                    "error": "dispatch_queue_full",
+                    "message": "dispatch_queue_full: coordinator command relay queue is full; retry shortly",
+                    "machine": claims.scope.machine,
+                    "jti": claims.jti,
+                })),
+            )
+                .into_response();
         }
         Err(crate::pending_streams::RegisterError::Duplicate) => {
             return error_response(ServerError::Duplicate);
@@ -620,18 +641,39 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // fails fast when the matching instance advertises no root
     // helper. Unflagged commands in a sudo session still run
     // as the executor user.
-    let dispatched = match state.channel_registry.lock() {
+    // Enumerated dispatch refusal (#560): an elevate-flagged
+    // command to a connected instance with no root helper is
+    // elevation_unavailable, not executor_offline; only a
+    // missing/closed channel is executor_offline.
+    let dispatch_error: Option<(&'static str, &'static str)> = match state.channel_registry.lock() {
         Ok(registry) => {
-            (!parsed.proof.payload.elevate
-                || registry.elevation_available(&claims.scope.machine, &claims.scope.user))
-                && registry
-                    .dispatch(&claims.scope.machine, &claims.scope.user, frame)
-                    .is_ok()
+            if parsed.proof.payload.elevate
+                && registry.is_connected(&claims.scope.machine, &claims.scope.user)
+                && !registry.elevation_available(&claims.scope.machine, &claims.scope.user)
+            {
+                Some((
+                    "elevation_unavailable",
+                    "elevation_unavailable: executor instance has no root helper configured; run without --elevate or configure the helper",
+                ))
+            } else if registry
+                .dispatch(&claims.scope.machine, &claims.scope.user, frame)
+                .is_ok()
+            {
+                None
+            } else {
+                Some((
+                    "executor_offline",
+                    "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
+                ))
+            }
         }
-        Err(_) => false,
+        Err(_) => Some((
+            "executor_offline",
+            "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
+        )),
     };
     drop(store_guard);
-    if dispatched {
+    if dispatch_error.is_none() {
         return command_relay_response(
             &state,
             command_id,
@@ -642,14 +684,16 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         );
     }
     state.pending_streams.cancel(&command_id);
-    log_command_timing("executor_offline", timing, Duration::ZERO, started);
-    // Executor offline: fail fast, no stale queue.
+    let (code, message) = dispatch_error.expect("checked above");
+    log_command_timing(code, timing, Duration::ZERO, started);
+    // Dispatch refused: fail fast, no stale queue.
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({
             "verified": true,
             "executed": false,
-            "error": "executor_offline",
+            "error": code,
+            "message": message,
             "machine": claims.scope.machine,
             "jti": claims.jti,
         })),
@@ -3911,6 +3955,58 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn command_dispatch_refusals_are_enumerated() {
+        use musecutor_protocol::pop::sign_pop_elevated;
+
+        // Connected instance without a root helper: an
+        // elevate-flagged command is elevation_unavailable,
+        // not executor_offline (#560).
+        for (executor, expected) in [(true, "elevation_unavailable"), (false, "executor_offline")] {
+            let (state, token, jti, frames) = approved_transfer_state(executor);
+            let command = serde_json::json!({
+                "argv": ["id"],
+                "cwd": "/srv/work dir",
+                "env": [["MODE", "x y"]],
+                "timeout_secs": 120,
+            });
+            let proof = sign_pop_elevated(
+                &crate::tests::session(),
+                &jti,
+                "POST",
+                "/v1/commands",
+                &serde_json::to_vec(&command).unwrap(),
+                now(),
+                &[11; 16],
+                "Check root identity.",
+                true,
+            )
+            .unwrap();
+            let body =
+                serde_json::json!({"token": token, "proof": proof, "command": command}).to_string();
+            let response = router(state)
+                .oneshot(
+                    Request::post("/v1/commands")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error"], expected);
+            assert!(
+                value["message"].as_str().unwrap().starts_with(expected),
+                "{value}"
+            );
+            assert!(frames.try_recv().is_err(), "nothing dispatched");
+        }
     }
 
     #[tokio::test]

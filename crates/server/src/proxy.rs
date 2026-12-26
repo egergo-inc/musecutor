@@ -202,11 +202,13 @@ fn verify_token_and_registry(
 /// and replaying a start for the same ID is the resume path,
 /// refused while a relay for it is already registered.
 ///
-/// Error mapping: a malformed manifest or purpose is
+/// Error mapping: purpose, path, mode, and `root` refusals
+/// carry enumerated codes ([`ServerError::Coded`]) the
+/// client prints verbatim, other malformed manifests are
 /// [`ServerError::Malformed`], a signature failure is
 /// [`ServerError::Unauthorized`] like every other signature
-/// failure at the proxy, and a scope mismatch or a `root`
-/// transfer is [`ServerError::Policy`].
+/// failure at the proxy, and a scope mismatch is
+/// [`ServerError::Policy`].
 ///
 /// # Errors
 ///
@@ -228,11 +230,15 @@ pub fn verify_transfer(
         &claims.scope.user,
     )
     .map_err(|err| match err {
-        TransferManifestError::Purpose | TransferManifestError::Malformed => ServerError::Malformed,
+        // Enumerated codes reach the client verbatim so the
+        // operator can act on the exact cause (#560).
+        TransferManifestError::Purpose => ServerError::Coded("purpose_invalid"),
+        TransferManifestError::PathInvalid => ServerError::Coded("path_invalid"),
+        TransferManifestError::ModeInvalid => ServerError::Coded("mode_invalid"),
+        TransferManifestError::RootRefused => ServerError::Coded("root_refused"),
+        TransferManifestError::Malformed => ServerError::Malformed,
         TransferManifestError::Signature => ServerError::Unauthorized,
-        TransferManifestError::ScopeMismatch | TransferManifestError::RootRefused => {
-            ServerError::Policy
-        }
+        TransferManifestError::ScopeMismatch => ServerError::Policy,
     })?;
     Ok((claims, record))
 }
@@ -827,7 +833,8 @@ mod tests {
         let signed = sign_transfer_manifest(&session(), &scoped).unwrap();
         assert_eq!(verify(&mut store, &signed), Err(crate::ServerError::Policy));
         // Malformed purpose inside an otherwise signed
-        // manifest: malformed. Signing refuses it, so sign a
+        // manifest: enumerated purpose_invalid. Signing
+        // refuses it, so sign a
         // good manifest and blank the purpose; the structural
         // check fires before the signature check.
         let mut signed =
@@ -835,7 +842,7 @@ mod tests {
         signed.manifest.purpose.clear();
         assert_eq!(
             verify(&mut store, &signed),
-            Err(crate::ServerError::Malformed)
+            Err(crate::ServerError::Coded("purpose_invalid"))
         );
         // Revocation blocks transfers like commands.
         let signed =

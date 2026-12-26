@@ -125,6 +125,16 @@ enum Command {
             value_parser = clap::value_parser!(u64).range(1..=3600)
         )]
         timeout_secs: u64,
+        /// Working directory on the executor; without it the
+        /// executor default applies. Recorded exactly in the
+        /// audit log.
+        #[arg(long, value_name = "PATH")]
+        cwd: Option<String>,
+        /// Environment variable for the command, KEY=VALUE;
+        /// repeatable. Recorded exactly in the audit log, so
+        /// do not pass secrets you would not write down.
+        #[arg(long = "env", value_name = "KEY=VALUE", value_parser = parse_env_pair)]
+        env: Vec<(String, String)>,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -156,6 +166,16 @@ enum Command {
             value_parser = clap::value_parser!(u64).range(1..=3600)
         )]
         timeout_secs: u64,
+        /// Working directory on the executor; without it the
+        /// executor default applies. Recorded exactly in the
+        /// audit log.
+        #[arg(long, value_name = "PATH")]
+        cwd: Option<String>,
+        /// Environment variable for the command, KEY=VALUE;
+        /// repeatable. Recorded exactly in the audit log, so
+        /// do not pass secrets you would not write down.
+        #[arg(long = "env", value_name = "KEY=VALUE", value_parser = parse_env_pair)]
+        env: Vec<(String, String)>,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -206,8 +226,8 @@ enum Command {
     /// destination's parent must already exist and an
     /// existing destination is refused unless `--overwrite`
     /// is given. Bytes land only after the trailer size and
-    /// SHA-384 verify. Success prints the transfer ID and
-    /// destination as JSON.
+    /// SHA-384 verify. Success prints the transfer ID,
+    /// destination, size, and SHA-384 as JSON.
     Download {
         /// Replace an existing local destination file.
         #[arg(long)]
@@ -239,6 +259,20 @@ enum Command {
 /// `644` means exactly the permission bits `0o644`, as with
 /// `chmod`; `888`, `1000`, and empty input are refused here
 /// instead of reaching the manifest or the local receiver.
+/// Parse one `--env KEY=VALUE` pair: key non-empty without
+/// `=` or whitespace, value anything (including empty and
+/// further `=` signs), exactly as the executor spec carries
+/// it into the audit log.
+fn parse_env_pair(text: &str) -> Result<(String, String), String> {
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| "env must be KEY=VALUE".to_owned())?;
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return Err("env key must be non-empty without whitespace".to_owned());
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
 fn parse_octal_mode(text: &str) -> Result<u32, String> {
     let mode = u32::from_str_radix(text, 8)
         .map_err(|_| "mode must be octal permission bits, at most 777".to_owned())?;
@@ -365,15 +399,21 @@ fn load_session(
     Ok((session, token, metadata))
 }
 
-fn command_json(argv: &[String], timeout_secs: u64) -> serde_json::Value {
+fn command_json(
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    timeout_secs: u64,
+) -> serde_json::Value {
     serde_json::json!({
         "argv": argv,
-        "cwd": null,
-        "env": [],
+        "cwd": cwd,
+        "env": env,
         "timeout_secs": timeout_secs,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_command(
     base_url: Option<String>,
     session_file_path: &std::path::Path,
@@ -382,6 +422,8 @@ fn run_command(
     elevate: bool,
     plain: bool,
     timeout_secs: u64,
+    cwd: Option<&str>,
+    env: &[(String, String)],
 ) -> ExitCode {
     let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
@@ -397,7 +439,7 @@ fn run_command(
         bearer_token: String::new(),
     };
     let purpose = purpose.join(" ");
-    let command = command_json(argv, timeout_secs);
+    let command = command_json(argv, cwd, env, timeout_secs);
     if plain {
         use std::io::Write as _;
         let stdout = std::io::stdout();
@@ -439,6 +481,7 @@ fn run_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_curl_command(
     base_url: Option<String>,
     session_file_path: &std::path::Path,
@@ -446,6 +489,8 @@ fn print_curl_command(
     argv: &[String],
     elevate: bool,
     timeout_secs: u64,
+    cwd: Option<&str>,
+    env: &[(String, String)],
 ) -> ExitCode {
     let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
@@ -456,7 +501,7 @@ fn print_curl_command(
         Err(code) => return code,
     };
     let purpose = purpose.join(" ");
-    let command = command_json(argv, timeout_secs);
+    let command = command_json(argv, cwd, env, timeout_secs);
     match curl_command(
         &base_url,
         &session,
@@ -607,12 +652,14 @@ fn download_file(
         }
     };
     match transport.transfer_download(&mut prepared) {
-        Ok(destination) => {
+        Ok((destination, trailer)) => {
             println!(
                 "{}",
                 serde_json::json!({
                     "transfer_id": prepared.transfer_id(),
                     "destination": destination.display().to_string(),
+                    "size": trailer.size,
+                    "sha384": trailer.sha384,
                 })
             );
             ExitCode::SUCCESS
@@ -658,6 +705,8 @@ fn main() -> ExitCode {
             elevate,
             plain,
             timeout_secs,
+            cwd,
+            env,
             session_file,
             purpose,
             argv,
@@ -669,10 +718,14 @@ fn main() -> ExitCode {
             elevate,
             plain,
             timeout_secs,
+            cwd.as_deref(),
+            &env,
         ),
         Command::PrintCurl {
             elevate,
             timeout_secs,
+            cwd,
+            env,
             session_file,
             purpose,
             argv,
@@ -683,6 +736,8 @@ fn main() -> ExitCode {
             &argv,
             elevate,
             timeout_secs,
+            cwd.as_deref(),
+            &env,
         ),
         Command::Upload {
             overwrite,
@@ -983,6 +1038,8 @@ mod tests {
             elevate,
             plain,
             timeout_secs,
+            cwd,
+            env,
             session_file,
             purpose,
             argv,
@@ -996,6 +1053,65 @@ mod tests {
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["check", "disk"]);
         assert_eq!(argv, ["df", "-h", "/"]);
+        assert_eq!(cwd, None);
+        assert_eq!(env.len(), 0);
+    }
+
+    #[test]
+    fn cwd_and_env_reach_the_command_spec_exactly() {
+        let args = parse_args_from([
+            "musecutor-client",
+            "run-command",
+            "--cwd",
+            "/srv/work dir",
+            "--env",
+            "MODE=x y",
+            "--env",
+            "EMPTY=",
+            "--env",
+            "EQ=a=b",
+            "session.json",
+            "check",
+            "disk",
+            "--",
+            "pwd",
+        ])
+        .expect("run-command with cwd/env parses");
+        let Command::Run {
+            cwd,
+            env,
+            argv,
+            timeout_secs,
+            ..
+        } = args.command
+        else {
+            panic!("expected run-command");
+        };
+        // The exact JSON the executor deserializes as its
+        // spec (and audits): cwd string, env as key/value
+        // pairs in order.
+        let spec = super::command_json(&argv, cwd.as_deref(), &env, timeout_secs);
+        assert_eq!(spec["cwd"], "/srv/work dir");
+        assert_eq!(
+            spec["env"],
+            serde_json::json!([["MODE", "x y"], ["EMPTY", ""], ["EQ", "a=b"]])
+        );
+        for bad in ["NOEQUALS", "=value", "BAD KEY=value"] {
+            assert!(
+                parse_args_from([
+                    "musecutor-client",
+                    "run-command",
+                    "--env",
+                    bad,
+                    "session.json",
+                    "purpose",
+                    "--",
+                    "true",
+                ])
+                .is_err(),
+                "env {bad} refused"
+            );
+        }
     }
 
     #[test]
@@ -1083,6 +1199,8 @@ mod tests {
         let Command::PrintCurl {
             elevate,
             timeout_secs,
+            cwd: _,
+            env: _,
             session_file,
             purpose,
             argv,

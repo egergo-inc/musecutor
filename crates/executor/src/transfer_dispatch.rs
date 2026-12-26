@@ -100,20 +100,24 @@ fn upload_reason(error: UploadError) -> TransferAbortReason {
     match error {
         UploadError::HashMismatch => TransferAbortReason::HashMismatch,
         UploadError::Io => TransferAbortReason::Io,
-        UploadError::Malformed | UploadError::Exists | UploadError::Incomplete { .. } => {
-            TransferAbortReason::Policy
-        }
+        UploadError::Exists => TransferAbortReason::DestinationExists,
+        UploadError::ParentMissing => TransferAbortReason::ParentMissing,
+        UploadError::ModeInvalid => TransferAbortReason::ModeInvalid,
+        UploadError::Malformed | UploadError::Incomplete { .. } => TransferAbortReason::Policy,
     }
 }
 
 fn download_reason(error: &DownloadError) -> TransferAbortReason {
     match error {
         DownloadError::ChangedDuringRead => TransferAbortReason::ChangedWhileReading,
+        DownloadError::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            TransferAbortReason::PathNotFound
+        }
         DownloadError::Io(_) => TransferAbortReason::Io,
-        DownloadError::Symlink
-        | DownloadError::NotRegularFile
-        | DownloadError::OffsetBeyondEnd
-        | DownloadError::Incomplete => TransferAbortReason::Policy,
+        DownloadError::Symlink | DownloadError::NotRegularFile => {
+            TransferAbortReason::NotRegularFile
+        }
+        DownloadError::OffsetBeyondEnd | DownloadError::Incomplete => TransferAbortReason::Policy,
     }
 }
 
@@ -190,7 +194,7 @@ async fn run_download(
             };
             let next_offset = chunk.offset + u64::try_from(chunk.data.len()).unwrap_or(u64::MAX);
             if permit.check_streamed(next_offset).is_err() {
-                return Err((TransferAbortReason::Policy, true));
+                return Err((TransferAbortReason::SizeCapExceeded, true));
             }
             let frame = ChannelFrame::TransferChunk {
                 chunk: TransferChunk::new(transfer_id.clone(), chunk.offset, &chunk.data),
@@ -317,7 +321,7 @@ impl Transfers {
     ) -> Option<ChannelFrame> {
         self.prune_finished();
         let transfer_id = request.signed_manifest.manifest.transfer_id.clone();
-        let Ok(prepared) = crate::prepare_transfer(
+        let prepared = match crate::prepare_transfer(
             policy,
             issuer,
             &request.token,
@@ -325,8 +329,12 @@ impl Transfers {
             &request.session_ml_dsa_65_public_key,
             &request.signed_manifest,
             now,
-        ) else {
-            return Some(abort(&transfer_id, TransferAbortReason::Policy));
+        ) {
+            Ok(prepared) => prepared,
+            Err(crate::ExecutorError::TransferRefused(reason)) => {
+                return Some(abort(&transfer_id, reason));
+            }
+            Err(_) => return Some(abort(&transfer_id, TransferAbortReason::Policy)),
         };
         if let Some(active) = self.active.get(&transfer_id) {
             return match active {
@@ -343,10 +351,20 @@ impl Transfers {
             return Some(abort(&transfer_id, TransferAbortReason::Policy));
         }
         let Some(limits) = limits else {
-            return Some(abort(&transfer_id, TransferAbortReason::Policy));
+            return Some(abort(
+                &transfer_id,
+                TransferAbortReason::TransfersNotConfigured,
+            ));
         };
-        let Ok(permit) = limits.admit(&prepared.manifest) else {
-            return Some(abort(&transfer_id, TransferAbortReason::Policy));
+        let permit = match limits.admit(&prepared.manifest) {
+            Ok(permit) => permit,
+            Err(crate::transfer_policy::TransferPolicyError::TooLarge { .. }) => {
+                return Some(abort(&transfer_id, TransferAbortReason::SizeCapExceeded));
+            }
+            Err(crate::transfer_policy::TransferPolicyError::ConcurrencyLimit { .. }) => {
+                return Some(abort(&transfer_id, TransferAbortReason::ConcurrencyLimit));
+            }
+            Err(_) => return Some(abort(&transfer_id, TransferAbortReason::Policy)),
         };
         if crate::append_audit(audit_log, &prepared.entry).is_err() {
             return Some(abort(&transfer_id, TransferAbortReason::Io));
@@ -411,9 +429,9 @@ impl Transfers {
         if permit.check_streamed(sender.size()).is_err() {
             record_outcome(
                 audit_log,
-                &prepared.abort_entry(now, TransferAbortReason::Policy, 0),
+                &prepared.abort_entry(now, TransferAbortReason::SizeCapExceeded, 0),
             );
-            return Some(abort(&transfer_id, TransferAbortReason::Policy));
+            return Some(abort(&transfer_id, TransferAbortReason::SizeCapExceeded));
         }
         let manifest = prepared.manifest.clone();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
@@ -744,6 +762,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_refusals_name_the_enumerated_reason() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-transfer-reasons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let issuer = issuer().verifying_key();
+        let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(16);
+        let reason_of = |frame: Option<ChannelFrame>| match frame {
+            Some(ChannelFrame::TransferAbort { reason, .. }) => reason,
+            other => panic!("expected abort frame, got {other:?}"),
+        };
+
+        // Size cap: declared size over the configured limit.
+        let (request, policy) = make_request(&dir, TransferDirection::Upload);
+        let tiny = TransferPolicy::new(TransferLimits {
+            max_file_bytes: 4,
+            max_concurrent: 2,
+        })
+        .unwrap();
+        let mut transfers = Transfers::default();
+        assert_eq!(
+            reason_of(
+                transfers
+                    .handle_start(
+                        &policy,
+                        &issuer,
+                        &audit,
+                        Some(&tiny),
+                        &request,
+                        0,
+                        &frame_tx,
+                        NOW
+                    )
+                    .await
+            ),
+            TransferAbortReason::SizeCapExceeded
+        );
+
+        // Destination exists without overwrite.
+        std::fs::write(dir.join("report.txt"), b"existing").unwrap();
+        assert_eq!(
+            reason_of(
+                transfers
+                    .handle_start(
+                        &policy,
+                        &issuer,
+                        &audit,
+                        Some(&limits()),
+                        &request,
+                        0,
+                        &frame_tx,
+                        NOW,
+                    )
+                    .await
+            ),
+            TransferAbortReason::DestinationExists
+        );
+        std::fs::remove_file(dir.join("report.txt")).unwrap();
+
+        // Missing destination parent.
+        let (request, policy) = make_request(&dir.join("nope"), TransferDirection::Upload);
+        assert_eq!(
+            reason_of(
+                transfers
+                    .handle_start(
+                        &policy,
+                        &issuer,
+                        &audit,
+                        Some(&limits()),
+                        &request,
+                        0,
+                        &frame_tx,
+                        NOW,
+                    )
+                    .await
+            ),
+            TransferAbortReason::ParentMissing
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn upload_dispatch_acks_lands_and_audits() {
         if nix::unistd::getuid().is_root() {
@@ -763,7 +867,8 @@ mod tests {
         let mut transfers = Transfers::default();
         let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(16);
 
-        // No configured limits: refused before audit or open.
+        // No configured limits: refused before audit or open,
+        // with its enumerated reason (#560).
         let frame = transfers
             .handle_start(&policy, &issuer, &audit, None, &request, 0, &frame_tx, NOW)
             .await
@@ -771,7 +876,7 @@ mod tests {
         assert!(matches!(
             frame,
             ChannelFrame::TransferAbort {
-                reason: TransferAbortReason::Policy,
+                reason: TransferAbortReason::TransfersNotConfigured,
                 ..
             }
         ));
@@ -942,7 +1047,7 @@ mod tests {
         assert!(matches!(
             frame,
             ChannelFrame::TransferAbort {
-                reason: TransferAbortReason::Policy,
+                reason: TransferAbortReason::TransfersNotConfigured,
                 ..
             }
         ));

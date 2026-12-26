@@ -74,6 +74,11 @@ pub enum UploadError {
     /// Destination exists and the manifest does not explicitly
     /// overwrite it.
     Exists,
+    /// Destination parent directory is missing or not a
+    /// directory.
+    ParentMissing,
+    /// Manifest mode exceeds the permission-bit cap.
+    ModeInvalid,
     /// Received bytes do not hash to the manifest SHA-384;
     /// the temp file was deleted.
     HashMismatch,
@@ -124,8 +129,10 @@ impl UploadReceiver {
     /// without explicit overwrite; [`UploadError::Io`] on
     /// filesystem failure.
     pub async fn open(manifest: &TransferManifest) -> Result<Self, UploadError> {
+        if manifest.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
+            return Err(UploadError::ModeInvalid);
+        }
         if manifest.direction != TransferDirection::Upload
-            || manifest.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE)
             || manifest
                 .transfer_id
                 .chars()
@@ -147,12 +154,12 @@ impl UploadReceiver {
         let parent_meta = match tokio::fs::metadata(parent).await {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(UploadError::Malformed);
+                return Err(UploadError::ParentMissing);
             }
             Err(_) => return Err(UploadError::Io),
         };
         if !parent_meta.is_dir() {
-            return Err(UploadError::Malformed);
+            return Err(UploadError::ParentMissing);
         }
         check_destination(&destination, manifest.overwrite).await?;
         let temp_path = parent.join(format!(".musecutor-upload-{}.part", manifest.transfer_id));
@@ -525,7 +532,7 @@ mod tests {
         manifest.path = dir.join("missing/report.txt").to_str().unwrap().to_owned();
         assert_eq!(
             UploadReceiver::open(&manifest).await.err(),
-            Some(UploadError::Malformed)
+            Some(UploadError::ParentMissing)
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

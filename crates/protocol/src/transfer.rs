@@ -236,9 +236,32 @@ impl TransferTrailer {
 pub enum TransferAbortReason {
     /// The client disconnected or cancelled explicitly.
     Cancelled,
-    /// Local policy refused the transfer (size or concurrency
-    /// limit, existing destination without overwrite, missing
-    /// parent directory, non-regular file).
+    /// Purpose missing, empty, multi-line, or over the cap.
+    PurposeInvalid,
+    /// File transfer as root is refused.
+    RootRefused,
+    /// Path is not one absolute regular-file path.
+    PathInvalid,
+    /// Permission mode exceeds `0o777`.
+    ModeInvalid,
+    /// Destination parent directory is missing or not a
+    /// directory; nothing creates directories.
+    ParentMissing,
+    /// Source path does not exist on the executor.
+    PathNotFound,
+    /// Destination exists and overwrite was not explicit.
+    DestinationExists,
+    /// Declared or streamed size exceeds the executor cap.
+    SizeCapExceeded,
+    /// Executor has no transfer limits configured, so every
+    /// transfer is refused.
+    TransfersNotConfigured,
+    /// Executor concurrency cap for transfers is reached.
+    ConcurrencyLimit,
+    /// Path exists but is not a regular file (or is a link).
+    NotRegularFile,
+    /// Local policy or protocol violation without a more
+    /// specific enumerated reason.
     Policy,
     /// The whole-file hash did not match at completion.
     HashMismatch,
@@ -246,6 +269,82 @@ pub enum TransferAbortReason {
     ChangedWhileReading,
     /// An I/O error ended the transfer.
     Io,
+}
+
+impl TransferAbortReason {
+    /// Stable `snake_case` wire code, matching the serialized
+    /// form; clients print it verbatim so an operator (or an
+    /// LLM) can branch on it without parsing prose.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::PurposeInvalid => "purpose_invalid",
+            Self::RootRefused => "root_refused",
+            Self::PathInvalid => "path_invalid",
+            Self::ModeInvalid => "mode_invalid",
+            Self::ParentMissing => "parent_missing",
+            Self::PathNotFound => "path_not_found",
+            Self::DestinationExists => "destination_exists",
+            Self::SizeCapExceeded => "size_cap_exceeded",
+            Self::TransfersNotConfigured => "transfers_not_configured",
+            Self::ConcurrencyLimit => "concurrency_limit",
+            Self::NotRegularFile => "not_regular_file",
+            Self::Policy => "policy",
+            Self::HashMismatch => "hash_mismatch",
+            Self::ChangedWhileReading => "changed_while_reading",
+            Self::Io => "io",
+        }
+    }
+
+    /// Operator message naming the cause and, where one
+    /// exists, the remedy. Never carries path or file
+    /// content; the caller already knows what it asked for.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled: the client disconnected or cancelled",
+            Self::PurposeInvalid => {
+                "purpose_invalid: purpose must be one non-empty line within the length cap; shorten it and retry"
+            }
+            Self::RootRefused => {
+                "root_refused: file transfer as root is refused; use a session for the file-owning user"
+            }
+            Self::PathInvalid => {
+                "path_invalid: path must be one absolute regular-file path; fix the path and retry"
+            }
+            Self::ModeInvalid => {
+                "mode_invalid: mode must be octal permission bits at most 777; fix --mode and retry"
+            }
+            Self::ParentMissing => {
+                "parent_missing: destination parent directory does not exist; create it first, nothing creates directories"
+            }
+            Self::PathNotFound => {
+                "path_not_found: source path does not exist on the executor; check the path and retry"
+            }
+            Self::DestinationExists => {
+                "destination_exists: destination exists; pass --overwrite to replace it"
+            }
+            Self::SizeCapExceeded => {
+                "size_cap_exceeded: file exceeds the executor transfer size cap; split it or raise the executor limit"
+            }
+            Self::TransfersNotConfigured => {
+                "transfers_not_configured: executor has no transfer limits configured; configure transfer limits on the executor"
+            }
+            Self::ConcurrencyLimit => {
+                "concurrency_limit: executor transfer concurrency cap reached; retry when a transfer finishes"
+            }
+            Self::NotRegularFile => {
+                "not_regular_file: path is not a regular file (or is a symbolic link); name the file directly"
+            }
+            Self::Policy => "policy: refused by executor local policy",
+            Self::HashMismatch => "hash_mismatch: received bytes do not match the signed SHA-384",
+            Self::ChangedWhileReading => {
+                "changed_while_reading: file changed while being read; retry"
+            }
+            Self::Io => "io: filesystem I/O failed on the executor",
+        }
+    }
 }
 
 /// Why manifest creation or verification failed.
@@ -256,6 +355,10 @@ pub enum TransferManifestError {
     /// Manifest fields are malformed or inconsistent with the
     /// direction.
     Malformed,
+    /// Path is not one absolute regular-file path.
+    PathInvalid,
+    /// Permission mode exceeds [`MAX_TRANSFER_MODE`].
+    ModeInvalid,
     /// Manifest machine or user differs from the expected session
     /// scope.
     ScopeMismatch,
@@ -294,7 +397,7 @@ fn validate_manifest(manifest: &TransferManifest) -> Result<(), TransferManifest
         || manifest.path.ends_with('/')
         || manifest.path.contains('\0')
     {
-        return Err(TransferManifestError::Malformed);
+        return Err(TransferManifestError::PathInvalid);
     }
     match manifest.direction {
         TransferDirection::Upload => {
@@ -309,7 +412,7 @@ fn validate_manifest(manifest: &TransferManifest) -> Result<(), TransferManifest
                 return Err(TransferManifestError::Malformed);
             }
             if manifest.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
-                return Err(TransferManifestError::Malformed);
+                return Err(TransferManifestError::ModeInvalid);
             }
         }
         TransferDirection::Download => {
@@ -723,61 +826,61 @@ mod tests {
 
     #[test]
     fn malformed_manifests_are_refused_at_signing_and_verification() {
-        let mut cases: Vec<TransferManifest> = Vec::new();
+        let mut cases: Vec<(TransferManifest, TransferManifestError)> = Vec::new();
         let mut manifest = upload();
         manifest.transfer_id = b64(&[7; 15]);
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = upload();
         manifest.transfer_id = "not base64url!".to_owned();
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = upload();
         manifest.machine.clear();
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = upload();
         manifest.user.clear();
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         for path in ["relative.txt", "", "/", "/home/carol/", "/a\0b"] {
             let mut manifest = upload();
             manifest.path = path.to_owned();
-            cases.push(manifest);
+            cases.push((manifest, TransferManifestError::PathInvalid));
         }
         let mut manifest = upload();
         manifest.size = None;
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = upload();
         manifest.sha384 = None;
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = upload();
         manifest.sha384 = Some(b64(&[0; 32]));
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = upload();
         manifest.mode = Some(0o1000);
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::ModeInvalid));
         let mut manifest = upload();
         manifest.mode = Some(0o100_644);
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::ModeInvalid));
         // Download asserting executor-side facts.
         let mut manifest = download();
         manifest.size = Some(1);
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = download();
         manifest.sha384 = Some(b64(&Sha384::digest(FILE)));
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = download();
         manifest.mode = Some(0o644);
-        cases.push(manifest);
+        cases.push((manifest, TransferManifestError::Malformed));
         let mut manifest = download();
         manifest.overwrite = true;
-        cases.push(manifest);
-        for manifest in cases {
+        cases.push((manifest, TransferManifestError::Malformed));
+        for (manifest, expected) in cases {
             assert_eq!(
                 sign_transfer_manifest(&session(), &manifest),
-                Err(TransferManifestError::Malformed),
+                Err(expected),
                 "{manifest:?}"
             );
             assert_eq!(
                 verify(&signed_raw(&manifest)),
-                Err(TransferManifestError::Malformed),
+                Err(expected),
                 "{manifest:?}"
             );
         }
@@ -847,6 +950,29 @@ mod tests {
 
         for (reason, json) in [
             (TransferAbortReason::Cancelled, "\"cancelled\""),
+            (TransferAbortReason::PurposeInvalid, "\"purpose_invalid\""),
+            (TransferAbortReason::RootRefused, "\"root_refused\""),
+            (TransferAbortReason::PathInvalid, "\"path_invalid\""),
+            (TransferAbortReason::ModeInvalid, "\"mode_invalid\""),
+            (TransferAbortReason::ParentMissing, "\"parent_missing\""),
+            (TransferAbortReason::PathNotFound, "\"path_not_found\""),
+            (
+                TransferAbortReason::DestinationExists,
+                "\"destination_exists\"",
+            ),
+            (
+                TransferAbortReason::SizeCapExceeded,
+                "\"size_cap_exceeded\"",
+            ),
+            (
+                TransferAbortReason::TransfersNotConfigured,
+                "\"transfers_not_configured\"",
+            ),
+            (
+                TransferAbortReason::ConcurrencyLimit,
+                "\"concurrency_limit\"",
+            ),
+            (TransferAbortReason::NotRegularFile, "\"not_regular_file\""),
             (TransferAbortReason::Policy, "\"policy\""),
             (TransferAbortReason::HashMismatch, "\"hash_mismatch\""),
             (
@@ -856,6 +982,8 @@ mod tests {
             (TransferAbortReason::Io, "\"io\""),
         ] {
             assert_eq!(serde_json::to_string(&reason).unwrap(), json);
+            assert_eq!(reason.code(), json.trim_matches('"'));
+            assert!(reason.message().starts_with(reason.code()));
             assert_eq!(
                 serde_json::from_str::<TransferAbortReason>(json).unwrap(),
                 reason
