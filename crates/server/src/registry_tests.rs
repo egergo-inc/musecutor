@@ -452,6 +452,74 @@ fn stored_token_is_cleared_on_revoke_and_expiry() {
     assert_eq!(stored, "");
 }
 
+#[test]
+fn terminal_registry_rows_are_pruned_past_retention() {
+    let mut store = Store::in_memory().unwrap();
+    // Plant registry rows directly at chosen expiry/status
+    // combinations: live, revoked-but-unexpired, expired inside
+    // retention, exactly at the retention boundary, and past it
+    // in both expired and revoked form.
+    let plant = |store: &Store, jti: &str, status: &str, expires_at: i64| {
+        store
+            .conn
+            .execute(
+                "INSERT INTO approved_sessions
+                 (jti, request_id, request_hash, machine, user, sudo,
+                  cnf_thumbprint, ed25519_public_key, ml_dsa_65_public_key,
+                  token, status, issued_at, expires_at)
+                 VALUES (?1, ?2, X'00', 'host-b', 'carol', 0,
+                         'x', X'00', X'00', '', ?3, ?4, ?5)",
+                params![jti, format!("req-{jti}"), status, NOW - 7200, expires_at],
+            )
+            .unwrap();
+    };
+    plant(&store, "live", "active", NOW + 900);
+    plant(&store, "revoked-live", "revoked", NOW + 900);
+    plant(&store, "expired-recent", "active", NOW - 900);
+    plant(
+        &store,
+        "expired-boundary",
+        "active",
+        NOW - APPROVED_SESSION_RETENTION_SECS,
+    );
+    plant(
+        &store,
+        "expired-old",
+        "active",
+        NOW - APPROVED_SESSION_RETENTION_SECS - 1,
+    );
+    plant(
+        &store,
+        "revoked-old",
+        "revoked",
+        NOW - APPROVED_SESSION_RETENTION_SECS - 1,
+    );
+
+    // The lazy-expiry touch every create/list/get/poll passes
+    // through performs the prune.
+    store.expire_pending(NOW).unwrap();
+
+    let kept: Vec<String> = store
+        .list_sessions(10)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.jti)
+        .collect();
+    assert!(kept.contains(&"live".to_owned()), "kept: {kept:?}");
+    assert!(kept.contains(&"revoked-live".to_owned()), "kept: {kept:?}");
+    assert!(
+        kept.contains(&"expired-recent".to_owned()),
+        "kept: {kept:?}"
+    );
+    assert!(
+        kept.contains(&"expired-boundary".to_owned()),
+        "kept: {kept:?}"
+    );
+    assert!(!kept.contains(&"expired-old".to_owned()), "kept: {kept:?}");
+    assert!(!kept.contains(&"revoked-old".to_owned()), "kept: {kept:?}");
+    assert_eq!(kept.len(), 4);
+}
+
 /// Insert a pending row directly, as database write alone could:
 /// no master token, no proof of possession, no intake policy.
 #[allow(clippy::too_many_arguments)]

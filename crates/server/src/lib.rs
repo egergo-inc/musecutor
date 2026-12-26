@@ -41,6 +41,15 @@ pub const MAX_REQUEST_ID_LEN: usize = 64;
 /// Maximum proof-of-possession age for session requests; the
 /// protocol-wide freshness window, same at every verifier.
 pub const POP_MAX_AGE_SECS: i64 = MAX_PROOF_AGE_SECS;
+/// How long a terminal approved-session registry row is kept
+/// past its `expires_at` before pruning (#492). Seven days
+/// keeps the row available for audit joins, the sessions UI,
+/// and revocation evidence well past any session lifetime
+/// (capped at two hours), while bounding registry growth.
+/// A session revoked before expiry is pruned on the same
+/// schedule, so revocation evidence is kept at least this
+/// long; there is no separate revoked-at timestamp.
+pub const APPROVED_SESSION_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Server configuration. The master token itself is never stored; only
 /// its SHA-384 hash.
@@ -666,6 +675,20 @@ impl Store {
                 "UPDATE approved_sessions SET token = ''
                  WHERE token <> '' AND expires_at <= ?1",
                 params![now],
+            )
+            .map_err(|_| ServerError::Store)?;
+        // Terminal registry rows are pruned once they are older
+        // than the retention window past expiry (#492), on the
+        // same lazy touch, so the registry cannot grow without
+        // bound and no background sweeper is needed. A live
+        // session's `expires_at` is always ahead of `now`, so
+        // active rows are never pruned; a revoked row is kept
+        // until its would-be expiry plus retention.
+        self.conn
+            .execute(
+                "DELETE FROM approved_sessions
+                 WHERE expires_at < ?1",
+                params![now - APPROVED_SESSION_RETENTION_SECS],
             )
             .map_err(|_| ServerError::Store)?;
         self.expired_unnotified.extend(expiring);
