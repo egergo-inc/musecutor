@@ -190,6 +190,17 @@ pub struct PendingAuths {
 }
 
 impl PendingAuths {
+    /// Drop every entry whose expiry has passed. Called on each
+    /// login capacity check, insert, and callback consume, so
+    /// abandoned logins are pruned on the next pending-auth
+    /// activity of any kind instead of lingering until a later
+    /// login happens to check capacity; live entries are
+    /// untouched. The expiry boundary is exclusive: an entry
+    /// expiring at `now` is dead.
+    fn prune_expired(&mut self, now: i64) {
+        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+    }
+
     /// Drop expired entries, then report whether a new entry fits
     /// under the cap. The login route checks this before the
     /// blocking provider discovery fetch, so a flood past the cap
@@ -198,7 +209,7 @@ impl PendingAuths {
     ///
     /// [`insert`]: PendingAuths::insert
     pub fn has_capacity(&mut self, now: i64) -> bool {
-        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        self.prune_expired(now);
         self.entries.len() < MAX_PENDING_AUTHS
     }
 
@@ -208,7 +219,7 @@ impl PendingAuths {
     /// first, so the cap counts live entries only. Re-inserting a
     /// state already held replaces it and never needs new capacity.
     pub fn insert(&mut self, request: AuthRequest, now: i64) -> bool {
-        self.entries.retain(|_, (_, expires_at)| *expires_at > now);
+        self.prune_expired(now);
         if self.entries.len() >= MAX_PENDING_AUTHS && !self.entries.contains_key(&request.state) {
             return false;
         }
@@ -218,9 +229,12 @@ impl PendingAuths {
     }
 
     /// Consume the request for `state` if present and unexpired.
+    /// Every other expired entry is pruned on the way, so a
+    /// callback also clears abandoned logins past their expiry
+    /// instead of leaving them for the next login to sweep.
     pub fn take(&mut self, state: &str, now: i64) -> Option<AuthRequest> {
-        let (request, expires_at) = self.entries.remove(state)?;
-        (expires_at > now).then_some(request)
+        self.prune_expired(now);
+        self.entries.remove(state).map(|(request, _)| request)
     }
 }
 
@@ -544,6 +558,28 @@ mod tests {
         assert!(pending.take("state-0", now + 600).is_none());
         assert!(pending.insert(auth_request("state-fresh"), now + 600));
         assert!(pending.take("state-fresh", now + 600).is_some());
+    }
+
+    #[test]
+    fn pending_auths_take_prunes_expired_entries_at_boundary() {
+        let now = 1_800_000_000;
+        let mut pending = PendingAuths::default();
+        assert!(pending.insert(auth_request("state-stale"), now));
+        assert!(pending.insert(auth_request("state-live"), now + 1));
+        // One second before the stale entry expires, a callback
+        // consume prunes nothing: both entries are still live.
+        assert!(pending.take("state-unknown", now + 599).is_none());
+        assert_eq!(pending.entries.len(), 2);
+        // At the stale entry's expiry boundary the callback path
+        // prunes it even though the callback names another state,
+        // while the entry with a second of life left survives and
+        // still consumes exactly once.
+        assert!(pending.take("state-unknown", now + 600).is_none());
+        assert_eq!(pending.entries.len(), 1);
+        assert!(pending.take("state-stale", now + 600).is_none());
+        let live = pending.take("state-live", now + 600).unwrap();
+        assert_eq!(live.nonce, "nonce-state-live");
+        assert!(pending.entries.is_empty());
     }
 
     #[test]
