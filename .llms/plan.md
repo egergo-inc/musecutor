@@ -34,5 +34,4 @@
   - #560 client: enumerated error reasons and --cwd/--env flags
   - #561 ci: gate publishing on e2e and audit, pin actions, schedule supply-chain checks
   - #562 docs: versioning, compatibility, and rollback policy with migration tests
-  - #563 docs: Apache-2.0 license, README, and spec drift sweep
   - #564 docs: tag v1.0.0, publish release, deploy and verify live

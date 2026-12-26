@@ -1,8 +1,12 @@
 # Security review checklist (#22)
 
-First pass performed 2026-12-24 against the implementation.
-Channel authentication (#15/#100) and sudo mechanism (#14) have
-landed; re-review before first production use and after #68/#58.
+First pass performed 2026-12-24 against the implementation;
+channel authentication (#15/#100), sudo mechanism (#14),
+streaming (#68), and file transfer (#58) have since landed and
+the entries below were refreshed 2026-12-26. Current invariants
+live in `.llms/security.md`; this file is the review evidence
+trail. A full five-area code review on 2026-12-26 filed the
+v1.0 task list as issues #539-#564.
 
 - Token verification: exactly two signatures, expected kid, no
   unprotected headers, claims read only after both verify, both
@@ -127,13 +131,15 @@ landed; re-review before first production use and after #68/#58.
     root-owned helper allowlist. Startup now refuses uid 0
     and non-elevated execution refuses a uid-0 identity even
     when the process already is uid 0, with tests.
-  - Finding: captured output is unbounded and an oversized
-    Result frame exceeds the 32 KiB Noise cap, tearing down
-    the channel and resend-looping. Filed as #202, decided
-    with #68 streaming semantics.
-  - File receiver is not wired to the channel; path/symlink
-    policy is a #58 semantics decision, and file transfer as
-    root is refused in v1.
+  - Finding resolved: captured output was unbounded and an
+    oversized Result frame exceeded the 32 KiB Noise cap,
+    tearing down the channel and resend-looping (#202). The
+    captured-output path is deleted; streaming (#68) is the
+    only output mode, with bounded queues and backpressure.
+  - File transfer is wired end to end (#58): signed manifest,
+    windowed-batch upload, offset download with trailer
+    size/SHA-384 verification, and file transfer as root is
+    refused.
 - Channel: authentication both directions, executor-initiated
   reconnect, coordinator compromise blast radius.
   - Verified: Noise XK with pinned static keys both ways,

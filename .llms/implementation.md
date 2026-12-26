@@ -178,12 +178,12 @@
   - Snow audit status is recorded in `security.md` (#411): one Trail of Bits audit in 2024-03 predating the pinned 0.10.3
   - No container or runtime image is defined in this repo
   - CI audits dependencies with cargo-audit
-  - Security review first pass performed 2026-12-24; findings and evidence in `docs/security-review.md`
+  - Security review first pass performed 2026-12-24 and refreshed 2026-12-26; findings and evidence in `docs/security-review.md`, current invariants in `security.md`
   - There is no buffered captured execution: unflagged commands run through the tokio streaming core and elevated commands through the root helper's synchronous `poll(2)` streaming core, both emitting offset-tagged chunks as output is produced; output beyond the pipe buffer does not deadlock
   - Root-helper streaming execution (`helper_stream::execute_streaming_sync`, #68) is the synchronous `poll(2)` counterpart of the tokio streaming core: one thread polls the child pipes and the executor connection together, writes each chunk as an offset-tagged `stream_chunk` reply frame as produced, buffers at most one pending frame while the socket is full (neither pipe is read meanwhile, so the command backpressures), and enforces the command timeout and connection-close cancellation in the same loop, killing the process group on either; a pending frame with no write progress for the helper reply timeout abandons the connection and cancels a running command, bounding a dead but open consumer
   - Executor library `handle_command_streaming_sync` is the root helper's verified streaming handler: the same preparation and audit-before-execution as the tokio streaming handler, then the synchronous streaming core, then the audit completion record (counts, hashes, capped output content, cancelled state) even when the connection closed mid-command; the caller sends the `stream_final` reply unless the outcome reports the peer gone
   - Decided (#223): the executor event loop is tokio (channel, `tokio::process`, pipe draining, transfer IO, one task per command, bounded queues, cancellation) and the root helper stays a synchronous poll(2) loop via nix with no runtime; the helper poll loop, one-task-per-command dial-out dispatch, streaming dispatch wiring, executor and server priority writers, and upload and download transfer IO are done
-  - README summarizes design and components
+  - README summarizes design, components, all six binaries, client subcommands, build, quickstart, status, and license, and embeds approval-UI screenshots from `docs/screenshots/`
   - Pending, sessions, and audit pages share navigation and logout
   - Approval page does not render the shared navigation
   - Client library builds file upload chunks, receives file download chunks, and moves both over the HTTP transfer transport (`Transport::transfer_upload`/`transfer_download`), and the coordinator transfer routes relay both to and from the executor
@@ -471,8 +471,9 @@
   - Check and release jobs share one Rust cache through the toolchain action's `cache-shared-key: check-release`; the release job restores the cache the check job saved
   - Release job runs only on pushes to `main`; pull requests and merge groups run no release job and store no release artifacts, because the optimized build on every pull-request push made pull-request CI too slow
   - Release build runs `cargo build --release --locked --workspace`
+  - `[profile.release]` is explicit (#563): symbols stripped for smaller artifacts, `panic = "unwind"` so a panicking task does not take down the coordinator or executor process, overflow checks on because the shipped binaries parse untrusted lengths and offsets, debug info off
   - Every main commit stores a per-commit artifact named `musecutor-binaries-main-<commit sha>`; concurrency grouping main runs by commit prevents a newer push cancelling or skipping an intermediate commit's artifact
-  - The newest main commit is also published as a rolling GitHub Release tagged `latest-main` (#374): exactly one such release exists, at the stable URL `https://github.com/egergo/musecutor/releases/tag/latest-main`, with each binary downloadable from `https://github.com/egergo/musecutor/releases/download/latest-main/<binary name>`; an artifact named `musecutor-binaries-latest-main` is no longer uploaded, because every run's copy was a separate artifact and the newest copy went stale whenever merges landed during a build
+  - The newest main commit is also published as a rolling GitHub Release tagged `latest-main` (#374): exactly one such release exists, at the stable URL `https://github.com/egergo-inc/musecutor/releases/tag/latest-main`, with each binary downloadable from `https://github.com/egergo-inc/musecutor/releases/download/latest-main/<binary name>`; an artifact named `musecutor-binaries-latest-main` is no longer uploaded, because every run's copy was a separate artifact and the newest copy went stale whenever merges landed during a build
   - The release job itself publishes the rolling release from the `dist/` package it just built and uploaded as the per-commit artifact; there is no separate publish job and no artifact download
   - Immediately before publishing, the release job re-reads the `main` head and skips publishing when a newer commit has landed, so a slow older run cannot overwrite a newer commit's assets; a newer commit's run still has to pass the check job and rebuild before it can publish, so it cannot overtake a publish already past the re-check
   - Publishing replaces the release assets in place (`gh release upload --clobber`) before moving the `latest-main` tag to the published commit and updating the release title and notes to name that commit, so the release never names a commit whose binaries are not uploaded yet; the first publish creates the release as a prerelease targeted at that commit
@@ -611,11 +612,11 @@
   - Commands are one HTTP request at the client whose chunked NDJSON response streams executor output incrementally, unflagged and elevated alike; the client assembles per stream as records arrive
   - Command streaming output semantics are decided (#68) and recorded in `protocol.md`; executor dispatch, cancel, incremental HTTP relay, client incremental receive, stream-ack resume, elevated streaming, and captured-path deletion are wired
   - Command cancellation semantics are decided with #68: highest-priority cancel frame, process-group kill, cancelled final frame; executor cancel wiring is done for unflagged and elevated commands
-  - File upload semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the upload path is not
-  - File download semantics are decided Dec 24 and recorded on #58; signed manifest types are implemented, the download path is not
+  - File upload semantics are decided Dec 24 and recorded on #58; signed manifest types and the upload path are implemented
+  - File download semantics are decided Dec 24 and recorded on #58; signed manifest types and the download path are implemented
   - Command environment is cleared plus minimal PATH plus spec additions
   - Command working directory comes from the spec or executor default
-  - Command stdin is null; interactive stdin is `undecided` (#14)
+  - Command stdin is null; interactive stdin is decided deferred past v1.0 (#14, #563)
   - Client `run-command` and `curl-command` take `--timeout-secs` (default 120, bounded 1..=3600, the executor hard cap; the executor also clamps to the session remaining lifetime) (#527)
   - Command spec requires an explicit `timeout_secs` field
   - Executor rejects command timeouts above 3600 seconds, clamps an in-cap timeout to the session's remaining lifetime in `prepare_command` (shared by the executor and root-helper handlers, #424), and process-group kills the command on expiry (children spawn as group leaders via std `process_group(0)`, timeout sends SIGKILL to the group via `nix` `killpg`); tests cover clamping to the remaining lifetime, an unchanged in-window timeout, the final second before expiry, refusal above the cap, and the prepared spec end to end
@@ -653,8 +654,9 @@
   - An executor on the coordinator's own host reverse-connects like any other executor
   - Revocation is tested live before a second host is added
 - Development rules
-  - Repository is `musecutor` on GitHub
-  - Repository is private
+  - Repository is `egergo-inc/musecutor` on GitHub
+  - Repository is public; deployment specifics never enter it
+  - Licensed Apache-2.0 only, copyright Gergo Ertli (#563): `LICENSE` at the repo root, workspace `license` field inherited by every crate, README license line
   - Every change is made as a pull request
   - Pull requests are relatively small
   - Pull requests address a single issue

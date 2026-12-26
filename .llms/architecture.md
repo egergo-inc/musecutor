@@ -50,7 +50,7 @@
   - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
-  - Implemented: the executor outbound writer schedules its backlog by frame priority, control first and FIFO within a class; the coordinator-side pump is still FIFO
+  - Implemented: both outbound writers schedule their backlogs by frame priority, control first and FIFO within a class; the coordinator pump drains dispatch, stream, transfer, and pong frames into the same priority backlog
   - Stream finals and unacknowledged stream chunks are buffered in executor memory only until coordinator ack, lost on executor restart
   - Buffered stream finals and retained chunks resend on reconnect until acked, chunks in emission order ahead of finals; the coordinator dedups by `command_id` application key and per-stream byte offset, no envelope sequence numbers
   - Streaming is the only output mode (#68): chunks are tagged by command, stream, and byte offset within that stream, and a final frame reports exit status, timeout/cancellation state, and total bytes per stream; there is no whole-output result frame, which deletes #202 rather than capping it

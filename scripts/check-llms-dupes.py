@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Fail on exact duplicate lines within any .llms/*.md file.
 
-`.llms/*.md` merges with `merge=union` (see .gitattributes), which keeps
-lines from both sides and can therefore duplicate a line both sides
-added. Each .llms item states one fact, so an exact duplicate line in
-one file is always a merge artifact, never content.
+`.llms/*.md` merges with the normal merge driver, never `merge=union`
+(union silently duplicates and resurrects lines). Parallel branches
+can still each add the same line and merge cleanly, so this check
+fails on the result. Each .llms item states one fact, so an exact
+duplicate line in one file is always a merge artifact, never content.
 """
 import collections
 import pathlib
