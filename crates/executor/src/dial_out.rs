@@ -371,7 +371,10 @@ async fn handle_streaming_or_reject(
                 .await;
             outcome
         }
-        Err(crate::ExecutorError::Policy) => {
+        // TransferRefused is only produced by transfer
+        // preparation, never on the command path; it shares
+        // the policy rejection shape if it ever appears.
+        Err(crate::ExecutorError::Policy | crate::ExecutorError::TransferRefused(_)) => {
             let (chunk, outcome) = rejection_outcome(
                 policy,
                 request,

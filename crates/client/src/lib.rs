@@ -7,7 +7,9 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ed25519_dalek::SigningKey as EdSigningKey;
 use ml_dsa::{MlDsa65, Seed, SigningKey as MlSigningKey};
-use musecutor_protocol::pop::{ProofOfPossession, SessionSigningKey, sign_pop, sign_pop_elevated};
+use musecutor_protocol::pop::{
+    MAX_PURPOSE_CHARS, PopError, ProofOfPossession, SessionSigningKey, sign_pop, sign_pop_elevated,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -22,6 +24,9 @@ pub enum ClientError {
     Random,
     /// Purpose or field validation failed.
     Invalid,
+    /// Enumerated refusal the operator can act on: stable
+    /// code, cause, and remedy in one message (#560).
+    Refused(String),
     /// Serialization failed.
     Serialize,
     /// Session-file I/O failed, or its permissions are too open.
@@ -37,6 +42,7 @@ impl std::fmt::Display for ClientError {
         match self {
             Self::Random => write!(f, "random generation failed"),
             Self::Invalid => write!(f, "invalid input"),
+            Self::Refused(message) => write!(f, "{message}"),
             Self::Serialize => write!(f, "serialization failed"),
             Self::Io => write!(f, "session-file I/O failed"),
             Self::Transport(cause) => write!(f, "{cause}"),
@@ -45,6 +51,25 @@ impl std::fmt::Display for ClientError {
 }
 
 impl std::error::Error for ClientError {}
+
+/// Enumerated purpose refusal (#560): names the cap and the
+/// actual length so the operator shortens instead of
+/// guessing which validation failed.
+pub(crate) fn purpose_refused(purpose: &str) -> ClientError {
+    ClientError::Refused(format!(
+        "purpose_invalid: purpose must be one non-empty line of at most {MAX_PURPOSE_CHARS} characters (got {}); shorten it and retry",
+        purpose.chars().count()
+    ))
+}
+
+/// Map a proof-signing failure: purpose gets its enumerated
+/// refusal, everything else stays generic invalid input.
+pub(crate) fn proof_error(purpose: &str) -> impl Fn(PopError) -> ClientError + '_ {
+    move |error| match error {
+        PopError::Purpose => purpose_refused(purpose),
+        _ => ClientError::Invalid,
+    }
+}
 
 /// One ephemeral session: hybrid keypair plus request identifier.
 /// The seeds live in this process and, after approval, in the
@@ -402,7 +427,7 @@ pub fn build_session_request(
         &nonce()?,
         purpose,
     )
-    .map_err(|_| ClientError::Invalid)?;
+    .map_err(proof_error(purpose))?;
     Ok(SessionRequest { body, proof })
 }
 
@@ -427,7 +452,7 @@ pub fn build_poll_proof(
         &nonce()?,
         purpose,
     )
-    .map_err(|_| ClientError::Invalid)
+    .map_err(proof_error(purpose))
 }
 
 /// Build a dual-signed command proof bound to the approved `jti`.
@@ -456,7 +481,7 @@ pub fn build_command_proof(
         purpose,
         elevate,
     )
-    .map_err(|_| ClientError::Invalid)
+    .map_err(proof_error(purpose))
 }
 
 /// Build a dual-signed proof of possession for one POST
@@ -485,7 +510,7 @@ pub(crate) fn build_proof(
         &nonce()?,
         purpose,
     )
-    .map_err(|_| ClientError::Invalid)
+    .map_err(proof_error(purpose))
 }
 
 #[cfg(test)]
@@ -1090,6 +1115,24 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn overlong_purpose_names_the_cap_and_length() {
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let purpose = "x".repeat(MAX_PURPOSE_CHARS + 1);
+        let error = build_command_proof(&session, "jti", b"{}", &purpose, NOW, false)
+            .expect_err("overlong purpose refused");
+        let message = error.to_string();
+        assert!(message.starts_with("purpose_invalid:"), "{message}");
+        assert!(
+            message.contains(&MAX_PURPOSE_CHARS.to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&(MAX_PURPOSE_CHARS + 1).to_string()),
+            "{message}"
+        );
+    }
+
     #[test]
     fn root_certificates_add_ssl_cert_file_to_webpki() {
         use base64ct::{Base64, Encoding as _};
@@ -1930,7 +1973,13 @@ impl Transport {
     pub fn transfer_download(
         &self,
         prepared: &mut transfer::PreparedDownload,
-    ) -> Result<std::path::PathBuf, ClientError> {
+    ) -> Result<
+        (
+            std::path::PathBuf,
+            musecutor_protocol::transfer::TransferTrailer,
+        ),
+        ClientError,
+    > {
         let body = transfer::transfer_start_body(prepared.request(), prepared.received());
         let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
         self.post_ndjson("/v1/transfers", &body, |reader| {

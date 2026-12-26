@@ -125,6 +125,9 @@ pub enum ExecutorError {
     Unauthorized,
     /// Verified claims violate local policy.
     Policy,
+    /// Transfer refused for an enumerated reason the client
+    /// prints verbatim (#560).
+    TransferRefused(musecutor_protocol::transfer::TransferAbortReason),
     /// The audit log could not be appended, so the command
     /// was refused before execution; carries the OS error.
     Audit(Box<str>),
@@ -1078,11 +1081,26 @@ pub fn prepare_transfer(
         &claims.scope.machine,
         &claims.scope.user,
     )
-    .map_err(|err| match err {
-        musecutor_protocol::transfer::TransferManifestError::Signature => {
-            ExecutorError::Unauthorized
+    .map_err(|err| {
+        use musecutor_protocol::transfer::{TransferAbortReason, TransferManifestError};
+        match err {
+            TransferManifestError::Signature => ExecutorError::Unauthorized,
+            TransferManifestError::Purpose => {
+                ExecutorError::TransferRefused(TransferAbortReason::PurposeInvalid)
+            }
+            TransferManifestError::RootRefused => {
+                ExecutorError::TransferRefused(TransferAbortReason::RootRefused)
+            }
+            TransferManifestError::PathInvalid => {
+                ExecutorError::TransferRefused(TransferAbortReason::PathInvalid)
+            }
+            TransferManifestError::ModeInvalid => {
+                ExecutorError::TransferRefused(TransferAbortReason::ModeInvalid)
+            }
+            TransferManifestError::Malformed | TransferManifestError::ScopeMismatch => {
+                ExecutorError::Policy
+            }
         }
-        _ => ExecutorError::Policy,
     })?;
     validate_execution_identity(false, &claims.scope.user, current_ids())?;
     let manifest = signed.manifest.clone();

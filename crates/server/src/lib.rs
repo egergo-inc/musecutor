@@ -221,6 +221,10 @@ pub enum ServerError {
     Duplicate,
     /// Storage failure.
     Store,
+    /// Enumerated refusal code the client prints verbatim
+    /// (`purpose_invalid`, `path_invalid`, `mode_invalid`,
+    /// `root_refused`); the HTTP status is derived from it.
+    Coded(&'static str),
 }
 
 /// Poll result: the request, plus the minted token once approved.
