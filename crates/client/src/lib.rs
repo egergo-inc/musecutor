@@ -1892,7 +1892,11 @@ impl Transport {
                 format!("http status {status}: {text}")
             }));
         }
-        let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
+        // 64 KiB buffer: relay records are ~24 KiB lines, so
+        // the 8 KiB default refilled several times per record
+        // on large output (#485).
+        let mut reader =
+            std::io::BufReader::with_capacity(64 * 1024, response.body_mut().as_reader());
         consume(&mut reader)
     }
 

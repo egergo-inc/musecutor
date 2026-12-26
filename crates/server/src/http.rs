@@ -320,6 +320,43 @@ fn stream_event_line(event: &crate::pending_streams::StreamEvent) -> axum::body:
     axum::body::Bytes::from(line)
 }
 
+/// Byte cap for one coalesced relay body frame (#485).
+/// Chunk lines already queued behind a slow client are
+/// concatenated into one frame up to this size, so a large
+/// output crosses the HTTP layer in ~256 KiB writes instead
+/// of one 24 KiB frame per chunk; nothing waits to fill the
+/// cap, so a slow command's output still streams as produced.
+const RELAY_COALESCE_BYTES: usize = 256 * 1024;
+
+/// Coalesce one chunk event plus every chunk event already
+/// queued behind it into a single NDJSON body frame (#485).
+/// The wire format is unchanged: the frame holds whole
+/// newline-terminated records in order. Returns the frame
+/// and whether a final record was coalesced into it, which
+/// ends the relay as completed. A closed event queue is not
+/// consumed here; the caller's next receive observes it and
+/// emits the revocation error as before.
+fn coalesce_chunk_lines(
+    first: &crate::pending_streams::StreamEvent,
+    events: &mut tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
+) -> (axum::body::Bytes, bool) {
+    use crate::pending_streams::StreamEvent;
+    let mut frame = stream_event_line(first).to_vec();
+    while frame.len() < RELAY_COALESCE_BYTES {
+        match events.try_recv() {
+            Ok(event @ StreamEvent::Chunk(_)) => {
+                frame.extend_from_slice(&stream_event_line(&event));
+            }
+            Ok(event @ StreamEvent::Final { .. }) => {
+                frame.extend_from_slice(&stream_event_line(&event));
+                return (axum::body::Bytes::from(frame), true);
+            }
+            Err(_) => break,
+        }
+    }
+    (axum::body::Bytes::from(frame), false)
+}
+
 /// Relay one dispatched command to the client incrementally
 /// over chunked HTTP (#68): stream chunks are written as
 /// NDJSON lines as they arrive, never assembled first, so a
@@ -357,8 +394,15 @@ fn command_relay_response(
                     }
                 } => match event {
                     Some(event @ crate::pending_streams::StreamEvent::Chunk(_)) => {
-                        if line_tx.send(stream_event_line(&event)).await.is_err() {
+                        let (frame, completed) = match &mut stream_events {
+                            Some(events) => coalesce_chunk_lines(&event, events),
+                            None => (stream_event_line(&event), false),
+                        };
+                        if line_tx.send(frame).await.is_err() {
                             break "client_disconnected";
+                        }
+                        if completed {
+                            break "completed";
                         }
                     }
                     Some(event @ crate::pending_streams::StreamEvent::Final { .. }) => {
@@ -2824,6 +2868,76 @@ pub(crate) mod tests {
         assert_eq!(value["stream_final"]["exit_code"], 3);
         assert_eq!(value["audit"]["jti"], "j");
         assert_eq!(value["complete"], false);
+    }
+
+    #[test]
+    fn relay_coalesces_queued_chunk_lines_into_one_frame() {
+        use musecutor_protocol::channel::AuditReport;
+        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
+
+        use crate::pending_streams::StreamEvent;
+
+        // Twenty full-size chunks queued behind the first:
+        // one frame holds many whole records, bounded by the
+        // coalesce cap plus one line, and the rest stay
+        // queued in order (#485).
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let data = vec![b'x'; 18 * 1024];
+        for index in 0..20_u64 {
+            tx.try_send(StreamEvent::Chunk(StreamChunk::new(
+                OutputStream::Stdout,
+                index * 18 * 1024,
+                &data,
+            )))
+            .unwrap();
+        }
+        let first = rx.try_recv().unwrap();
+        let (frame, completed) = super::coalesce_chunk_lines(&first, &mut rx);
+        assert!(!completed);
+        let lines: Vec<&[u8]> = frame.split(|byte| *byte == b'\n').collect();
+        // Trailing empty piece after the final newline.
+        let records = lines.len() - 1;
+        assert!(records > 1, "coalesced {records} records");
+        assert!(frame.len() <= super::RELAY_COALESCE_BYTES + 25 * 1024);
+        for (index, line) in lines[..records].iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(value["type"], "chunk");
+            assert_eq!(value["chunk"]["offset"], index as u64 * 18 * 1024);
+        }
+        // Remaining chunks plus a final coalesce into one
+        // frame ending with the final record.
+        tx.try_send(StreamEvent::Final {
+            stream_final: StreamFinal {
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes: 20 * 18 * 1024,
+                stderr_bytes: 0,
+                stdout_sha384_hex: "ab".to_owned(),
+                stderr_sha384_hex: "cd".to_owned(),
+            },
+            audit: Box::new(AuditReport {
+                jti: "j".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "carol".to_owned(),
+                sudo: false,
+                purpose: "Test.".to_owned(),
+                command: "true".to_owned(),
+                at: 0,
+                rejection_reason: None,
+            }),
+            complete: true,
+        })
+        .unwrap();
+        let mut frames = 0;
+        let mut completed = false;
+        while !completed {
+            let event = rx.try_recv().unwrap();
+            let (_frame, done) = super::coalesce_chunk_lines(&event, &mut rx);
+            frames += 1;
+            completed = done;
+        }
+        assert!(frames >= 1);
     }
 
     #[test]

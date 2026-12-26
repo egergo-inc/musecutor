@@ -28,7 +28,6 @@
   - #482 client: reuse one coordinator connection across commands (batch mode)
   - #483 server: record command nonces in one transaction (WAL)
   - #484 executor: emit a per-command timing line splitting verify, audit, and spawn
-  - #485 protocol: measure and reduce large-output streaming cost
   - #427 security review: final re-review gate before production and after #58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
