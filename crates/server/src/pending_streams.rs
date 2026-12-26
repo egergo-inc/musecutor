@@ -10,7 +10,15 @@
 //! A full queue suspends the offering task instead of
 //! dropping output, which is the coordinator half of the
 //! decided backpressure rule; the HTTP relay draining the
-//! queue is what ultimately unblocks the executor.
+//! queue is what ultimately unblocks the executor. The
+//! suspension is bounded by [`RELAY_OFFER_DEADLINE`]: the
+//! channel pump offers inline, so an unbounded wait would
+//! let one non-reading client stall pings, acks, and cancel
+//! frames for every command on that executor (#547). A
+//! relay that cannot accept in time is cancelled instead:
+//! its queue closes, the client body ends with a
+//! `relay_stalled` error record, and the caller answers the
+//! executor with a cancel frame.
 //!
 //! The channel handler offers stream and stream-final
 //! frames to this registry and answers with stream acks
@@ -18,8 +26,9 @@
 //! dispatch and drains them incrementally over chunked
 //! NDJSON HTTP (#68).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use musecutor_protocol::channel::AuditReport;
 use musecutor_protocol::stream::{
@@ -41,6 +50,16 @@ pub const STREAM_RELAY_QUEUE_CAPACITY: usize = 8;
 /// approved session opening relays faster than they complete
 /// is refused instead of growing coordinator memory.
 pub const MAX_PENDING_STREAMS: usize = 64;
+
+/// Longest an offer may wait for relay queue space before
+/// the relay is cancelled as stalled (#547). The channel
+/// pump offers inline, so this bounds how long one
+/// non-reading client can delay pings, acks, other relays,
+/// and cancel frames on the same executor channel; it sits
+/// well under the executor's 20-second pong deadline, and
+/// a client draining steadily frees a queue slot far
+/// sooner than this.
+pub const RELAY_OFFER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Recorded output cap per stream for coordinator audit
 /// (#405), matching the executor-local audit cap.
@@ -116,6 +135,12 @@ pub enum RelayOutcome {
     /// entry is removed and the caller should cancel the
     /// command on the executor.
     ReceiverGone,
+    /// The relay queue stayed full for
+    /// [`RELAY_OFFER_DEADLINE`] (client not reading); the
+    /// entry is removed, its queue closes after the
+    /// buffered events, and the caller should cancel the
+    /// command on the executor (#547).
+    ReceiverStalled,
 }
 
 /// Outcome of offering the final frame to the relay.
@@ -140,6 +165,10 @@ pub enum FinalOutcome {
     WrongInstance,
     /// The relay consumer is gone; the entry is removed.
     ReceiverGone,
+    /// The relay queue stayed full for
+    /// [`RELAY_OFFER_DEADLINE`]; the entry is removed and
+    /// its queue closes after the buffered events (#547).
+    ReceiverStalled,
 }
 
 /// Session a relay was admitted under, so revoking that
@@ -175,6 +204,11 @@ struct StreamEntry {
 #[derive(Default)]
 pub struct PendingStreams {
     entries: Mutex<HashMap<String, StreamEntry>>,
+    /// Commands whose relay was cancelled as stalled, so
+    /// the relay task ending their client body can name
+    /// `relay_stalled` instead of `session_revoked` (#547).
+    /// Taken by that task on every exit path.
+    stalled: Mutex<HashSet<String>>,
 }
 
 impl PendingStreams {
@@ -296,6 +330,28 @@ impl PendingStreams {
             .collect()
     }
 
+    /// Whether `command_id`'s relay was cancelled as
+    /// stalled, clearing the mark (#547). The relay task
+    /// calls this when its event queue ends and again on
+    /// exit, so marks never accumulate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stalled lock is poisoned.
+    pub fn take_stalled(&self, command_id: &str) -> bool {
+        self.stalled
+            .lock()
+            .expect("pending streams poisoned")
+            .remove(command_id)
+    }
+
+    fn mark_stalled(&self, command_id: &str) {
+        self.stalled
+            .lock()
+            .expect("pending streams poisoned")
+            .insert(command_id.to_owned());
+    }
+
     fn entry(
         &self,
         command_id: &str,
@@ -338,6 +394,17 @@ impl PendingStreams {
         command_id: &str,
         chunk: StreamChunk,
     ) -> RelayOutcome {
+        self.offer_chunk_with_deadline(source, command_id, chunk, RELAY_OFFER_DEADLINE)
+            .await
+    }
+
+    async fn offer_chunk_with_deadline(
+        &self,
+        source: &FrameSource,
+        command_id: &str,
+        chunk: StreamChunk,
+        deadline: Duration,
+    ) -> RelayOutcome {
         let Some((session, entry)) = self.entry(command_id) else {
             return RelayOutcome::UnknownCommand;
         };
@@ -354,10 +421,19 @@ impl PendingStreams {
                 // Clone the sender so the permit does not borrow
                 // `pending` while the receiver state advances.
                 let sender = pending.sender.clone();
-                let Ok(permit) = sender.reserve().await else {
-                    drop(pending);
-                    self.remove_if_same(command_id, &entry);
-                    return RelayOutcome::ReceiverGone;
+                let permit = match tokio::time::timeout(deadline, sender.reserve()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        drop(pending);
+                        self.remove_if_same(command_id, &entry);
+                        return RelayOutcome::ReceiverGone;
+                    }
+                    Err(_elapsed) => {
+                        drop(pending);
+                        self.remove_if_same(command_id, &entry);
+                        self.mark_stalled(command_id);
+                        return RelayOutcome::ReceiverStalled;
+                    }
                 };
                 let outcome = pending.receiver.accept(&chunk);
                 debug_assert_eq!(outcome, ChunkOutcome::Accepted);
@@ -389,6 +465,24 @@ impl PendingStreams {
         stream_final: StreamFinal,
         audit: AuditReport,
     ) -> FinalOutcome {
+        self.offer_final_with_deadline(
+            source,
+            command_id,
+            stream_final,
+            audit,
+            RELAY_OFFER_DEADLINE,
+        )
+        .await
+    }
+
+    async fn offer_final_with_deadline(
+        &self,
+        source: &FrameSource,
+        command_id: &str,
+        stream_final: StreamFinal,
+        audit: AuditReport,
+        deadline: Duration,
+    ) -> FinalOutcome {
         let Some((session, entry)) = self.entry(command_id) else {
             return FinalOutcome::UnknownCommand;
         };
@@ -407,10 +501,20 @@ impl PendingStreams {
         let complete = pending.receiver.next_offset(OutputStream::Stdout)
             == stream_final.stdout_bytes
             && pending.receiver.next_offset(OutputStream::Stderr) == stream_final.stderr_bytes;
-        let Ok(permit) = pending.sender.reserve().await else {
-            drop(pending);
-            self.remove_if_same(command_id, &entry);
-            return FinalOutcome::ReceiverGone;
+        let sender = pending.sender.clone();
+        let permit = match tokio::time::timeout(deadline, sender.reserve()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                drop(pending);
+                self.remove_if_same(command_id, &entry);
+                return FinalOutcome::ReceiverGone;
+            }
+            Err(_elapsed) => {
+                drop(pending);
+                self.remove_if_same(command_id, &entry);
+                self.mark_stalled(command_id);
+                return FinalOutcome::ReceiverStalled;
+            }
         };
         permit.send(StreamEvent::Final {
             stream_final,
@@ -662,6 +766,92 @@ mod tests {
         assert!(pending.cancel("c2"));
         assert!(!pending.cancel("c2"));
         assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_relay_is_cancelled_and_others_unaffected() {
+        // #547: a non-reading client fills its relay queue;
+        // the next offer must time out and cancel only that
+        // relay instead of suspending the channel pump
+        // behind it, while a concurrent command still relays.
+        let pending = PendingStreams::default();
+        let mut stalled_events = pending.register_with_capacity("c1", 1).unwrap();
+        let mut other_events = pending.register("c2").unwrap();
+        let short = std::time::Duration::from_millis(50);
+        pending
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 0, b"a"),
+            )
+            .await;
+        assert_eq!(
+            pending
+                .offer_chunk_with_deadline(
+                    &source(),
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, 1, b"b"),
+                    short,
+                )
+                .await,
+            RelayOutcome::ReceiverStalled
+        );
+        assert!(pending.take_stalled("c1"));
+        assert!(!pending.take_stalled("c1"));
+        // Buffered events still drain, then the queue closes
+        // so the client body ends instead of hanging.
+        assert!(matches!(
+            stalled_events.recv().await,
+            Some(StreamEvent::Chunk(_))
+        ));
+        assert!(stalled_events.recv().await.is_none());
+        // The entry is gone: later frames are unknown, never
+        // acknowledged.
+        assert_eq!(
+            pending
+                .offer_chunk(
+                    &source(),
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, 1, b"b")
+                )
+                .await,
+            RelayOutcome::UnknownCommand
+        );
+        // A concurrent command relays normally.
+        assert!(matches!(
+            pending
+                .offer_chunk(
+                    &source(),
+                    "c2",
+                    StreamChunk::new(OutputStream::Stdout, 0, b"x")
+                )
+                .await,
+            RelayOutcome::Queued { .. }
+        ));
+        assert!(matches!(
+            other_events.recv().await,
+            Some(StreamEvent::Chunk(_))
+        ));
+        // A final offered to a full queue stalls the same way.
+        let mut final_events = pending.register_with_capacity("c3", 1).unwrap();
+        pending
+            .offer_chunk(
+                &source(),
+                "c3",
+                StreamChunk::new(OutputStream::Stdout, 0, b"a"),
+            )
+            .await;
+        assert_eq!(
+            pending
+                .offer_final_with_deadline(&source(), "c3", final_frame(1, 0), audit(), short)
+                .await,
+            FinalOutcome::ReceiverStalled
+        );
+        assert!(matches!(
+            final_events.recv().await,
+            Some(StreamEvent::Chunk(_))
+        ));
+        assert!(final_events.recv().await.is_none());
     }
 
     #[test]

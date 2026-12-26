@@ -17,19 +17,27 @@
 //! admission and resume offset, possibly zero) and the
 //! completion acknowledgement (the full size, already
 //! acknowledged by the last chunk) are the only signals
-//! those transitions happened. A full queue suspends the offering task
-//! instead of dropping a frame, which is the coordinator
-//! half of the decided backpressure rule; the HTTP relay
-//! draining the queue is what ultimately unblocks the
-//! executor.
+//! those transitions happened. A full queue suspends the
+//! offering task instead of dropping a frame, which is the
+//! coordinator half of the decided backpressure rule; the
+//! HTTP relay draining the queue is what ultimately
+//! unblocks the executor. The suspension is bounded by
+//! [`RELAY_OFFER_DEADLINE`]: the channel pump offers
+//! inline, so an unbounded wait would let one non-reading
+//! client, or a flood of advancing acknowledgements, stall
+//! pings, acks, and aborts for every transfer on that
+//! executor (#547). A relay that cannot accept in time is
+//! cancelled instead: its queue closes and the caller
+//! aborts the transfer on the executor.
 //!
 //! The channel handler offers transfer frames to this
 //! registry and answers download chunks with transfer acks
 //! (#181). The transfer routes register and drain relays
 //! (#336); client transport is a later #58 slice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use musecutor_protocol::transfer::{
     TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
@@ -51,6 +59,14 @@ pub const TRANSFER_RELAY_QUEUE_CAPACITY: usize = 8;
 /// they complete is refused instead of growing coordinator
 /// memory without bound.
 pub const MAX_PENDING_TRANSFERS: usize = 64;
+
+/// Longest an offer may wait for relay queue space before
+/// the relay is cancelled as stalled (#547), matching the
+/// pending-stream offer deadline: the channel pump offers
+/// inline, so this bounds how long one non-reading client
+/// or acknowledgement flood can delay pings and other
+/// relays on the same executor channel.
+pub const RELAY_OFFER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Why relay registration was refused (#396).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +139,12 @@ pub enum ChunkOutcome {
     /// entry is removed and the caller should abort the
     /// transfer on the executor.
     ReceiverGone,
+    /// The relay queue stayed full for
+    /// [`RELAY_OFFER_DEADLINE`] (client not reading); the
+    /// entry is removed, its queue closes after the
+    /// buffered events, and the caller should abort the
+    /// transfer on the executor (#547).
+    ReceiverStalled,
 }
 
 /// Outcome of offering one upload acknowledgement.
@@ -143,6 +165,10 @@ pub enum AckOutcome {
     WrongInstance,
     /// The relay consumer is gone; the entry is removed.
     ReceiverGone,
+    /// The relay queue stayed full for
+    /// [`RELAY_OFFER_DEADLINE`]; the entry is removed and
+    /// its queue closes after the buffered events (#547).
+    ReceiverStalled,
 }
 
 /// Outcome of offering a terminal completion or abort.
@@ -161,6 +187,10 @@ pub enum TerminalOutcome {
     WrongInstance,
     /// The relay consumer is gone; the entry is removed.
     ReceiverGone,
+    /// The relay queue stayed full for
+    /// [`RELAY_OFFER_DEADLINE`]; the entry is removed and
+    /// its queue closes after the buffered events (#547).
+    ReceiverStalled,
 }
 
 /// Session a download relay was admitted under, so
@@ -173,6 +203,13 @@ pub struct RelaySession {
     pub machine: String,
     /// Executor user the relay dispatched to.
     pub user: String,
+}
+
+/// Why a bounded queue-space reservation was refused
+/// (#547).
+enum ReserveRefusal {
+    ReceiverGone,
+    ReceiverStalled,
 }
 
 struct PendingTransfer {
@@ -200,6 +237,10 @@ struct TransferEntry {
 #[derive(Default)]
 pub struct PendingTransfers {
     entries: Mutex<HashMap<String, TransferEntry>>,
+    /// Transfers whose relay was cancelled as stalled, so
+    /// the consumer ending the client body can name
+    /// `relay_stalled` (#547). Taken by that consumer.
+    stalled: Mutex<HashSet<String>>,
 }
 
 impl PendingTransfers {
@@ -377,6 +418,26 @@ impl PendingTransfers {
         true
     }
 
+    /// Whether `transfer_id`'s relay was cancelled as
+    /// stalled, clearing the mark (#547).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stalled lock is poisoned.
+    pub fn take_stalled(&self, transfer_id: &str) -> bool {
+        self.stalled
+            .lock()
+            .expect("pending transfers poisoned")
+            .remove(transfer_id)
+    }
+
+    fn mark_stalled(&self, transfer_id: &str) {
+        self.stalled
+            .lock()
+            .expect("pending transfers poisoned")
+            .insert(transfer_id.to_owned());
+    }
+
     fn entry(
         &self,
         transfer_id: &str,
@@ -410,6 +471,30 @@ impl PendingTransfers {
         }
     }
 
+    /// Reserve relay queue space within `deadline`,
+    /// cancelling the relay as stalled when the queue stays
+    /// full (#547).
+    async fn reserve_bounded(
+        &self,
+        transfer_id: &str,
+        entry: &Arc<tokio::sync::Mutex<PendingTransfer>>,
+        sender: mpsc::Sender<TransferEvent>,
+        deadline: Duration,
+    ) -> Result<mpsc::OwnedPermit<TransferEvent>, ReserveRefusal> {
+        match tokio::time::timeout(deadline, sender.reserve_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => {
+                self.remove_if_same(transfer_id, entry);
+                Err(ReserveRefusal::ReceiverGone)
+            }
+            Err(_elapsed) => {
+                self.remove_if_same(transfer_id, entry);
+                self.mark_stalled(transfer_id);
+                Err(ReserveRefusal::ReceiverStalled)
+            }
+        }
+    }
+
     /// Offer one download chunk from the executor. Only the
     /// next expected chunk is queued; queueing suspends
     /// while the bounded relay queue is full, and the
@@ -417,6 +502,16 @@ impl PendingTransfers {
     /// reserved, so a consumer disappearing mid-wait does
     /// not acknowledge bytes nobody received.
     pub async fn offer_chunk(&self, source: &FrameSource, chunk: TransferChunk) -> ChunkOutcome {
+        self.offer_chunk_with_deadline(source, chunk, RELAY_OFFER_DEADLINE)
+            .await
+    }
+
+    async fn offer_chunk_with_deadline(
+        &self,
+        source: &FrameSource,
+        chunk: TransferChunk,
+        deadline: Duration,
+    ) -> ChunkOutcome {
         let transfer_id = chunk.transfer_id.clone();
         let Some((session, entry)) = self.entry(&transfer_id) else {
             return ChunkOutcome::UnknownTransfer;
@@ -444,10 +539,19 @@ impl PendingTransfers {
         // Clone the sender so the permit does not borrow
         // `pending` while the receiver state advances.
         let sender = pending.sender.clone();
-        let Ok(permit) = sender.reserve().await else {
-            drop(pending);
-            self.remove_if_same(&transfer_id, &entry);
-            return ChunkOutcome::ReceiverGone;
+        let permit = match self
+            .reserve_bounded(&transfer_id, &entry, sender, deadline)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(ReserveRefusal::ReceiverGone) => {
+                drop(pending);
+                return ChunkOutcome::ReceiverGone;
+            }
+            Err(ReserveRefusal::ReceiverStalled) => {
+                drop(pending);
+                return ChunkOutcome::ReceiverStalled;
+            }
         };
         pending.next_chunk_offset = next_offset;
         permit.send(TransferEvent::Chunk(chunk));
@@ -463,6 +567,16 @@ impl PendingTransfers {
     /// the relayed offset advances only once queue space is
     /// reserved.
     pub async fn offer_ack(&self, source: &FrameSource, ack: TransferAck) -> AckOutcome {
+        self.offer_ack_with_deadline(source, ack, RELAY_OFFER_DEADLINE)
+            .await
+    }
+
+    async fn offer_ack_with_deadline(
+        &self,
+        source: &FrameSource,
+        ack: TransferAck,
+        deadline: Duration,
+    ) -> AckOutcome {
         let transfer_id = ack.transfer_id.clone();
         let Some((session, entry)) = self.entry(&transfer_id) else {
             return AckOutcome::UnknownTransfer;
@@ -475,10 +589,19 @@ impl PendingTransfers {
             return AckOutcome::Duplicate;
         }
         let sender = pending.sender.clone();
-        let Ok(permit) = sender.reserve().await else {
-            drop(pending);
-            self.remove_if_same(&transfer_id, &entry);
-            return AckOutcome::ReceiverGone;
+        let permit = match self
+            .reserve_bounded(&transfer_id, &entry, sender, deadline)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(ReserveRefusal::ReceiverGone) => {
+                drop(pending);
+                return AckOutcome::ReceiverGone;
+            }
+            Err(ReserveRefusal::ReceiverStalled) => {
+                drop(pending);
+                return AckOutcome::ReceiverStalled;
+            }
         };
         pending.acked_offset = pending.acked_offset.max(ack.next_offset);
         pending.relay_next_ack = false;
@@ -541,11 +664,32 @@ impl PendingTransfers {
         entry: &Arc<tokio::sync::Mutex<PendingTransfer>>,
         event: TransferEvent,
     ) -> TerminalOutcome {
+        self.offer_terminal_with_deadline(transfer_id, entry, event, RELAY_OFFER_DEADLINE)
+            .await
+    }
+
+    async fn offer_terminal_with_deadline(
+        &self,
+        transfer_id: &str,
+        entry: &Arc<tokio::sync::Mutex<PendingTransfer>>,
+        event: TransferEvent,
+        deadline: Duration,
+    ) -> TerminalOutcome {
         let pending = entry.lock().await;
-        let Ok(permit) = pending.sender.reserve().await else {
-            drop(pending);
-            self.remove_if_same(transfer_id, entry);
-            return TerminalOutcome::ReceiverGone;
+        let sender = pending.sender.clone();
+        let permit = match self
+            .reserve_bounded(transfer_id, entry, sender, deadline)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(ReserveRefusal::ReceiverGone) => {
+                drop(pending);
+                return TerminalOutcome::ReceiverGone;
+            }
+            Err(ReserveRefusal::ReceiverStalled) => {
+                drop(pending);
+                return TerminalOutcome::ReceiverStalled;
+            }
         };
         permit.send(event);
         drop(pending);
@@ -814,6 +958,73 @@ mod tests {
         assert!(pending.cancel("t3"));
         assert!(!pending.cancel("t3"));
         assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_relay_is_cancelled_and_others_unaffected() {
+        // #547: a flood of advancing acknowledgements fills
+        // the relay queue; the next offer must time out and
+        // cancel only that relay instead of suspending the
+        // channel pump behind it, while a concurrent
+        // transfer still relays.
+        let pending = PendingTransfers::default();
+        let ack = |transfer_id: &str, next_offset: u64| TransferAck {
+            transfer_id: transfer_id.to_owned(),
+            next_offset,
+        };
+        let short = std::time::Duration::from_millis(50);
+        let mut ack_events = pending.register_with_capacity("t1", 1).unwrap();
+        assert_eq!(
+            pending.offer_ack(&source(), ack("t1", 5)).await,
+            AckOutcome::Queued
+        );
+        assert_eq!(
+            pending
+                .offer_ack_with_deadline(&source(), ack("t1", 9), short)
+                .await,
+            AckOutcome::ReceiverStalled
+        );
+        assert!(pending.take_stalled("t1"));
+        assert!(matches!(
+            ack_events.recv().await,
+            Some(TransferEvent::Ack(_))
+        ));
+        assert!(ack_events.recv().await.is_none());
+        assert_eq!(
+            pending.offer_ack(&source(), ack("t1", 9)).await,
+            AckOutcome::UnknownTransfer
+        );
+        // A download chunk offered to a full queue stalls
+        // the same way.
+        let mut chunk_events = pending.register_with_capacity("t2", 1).unwrap();
+        pending
+            .offer_chunk(&source(), TransferChunk::new("t2".to_owned(), 0, b"a"))
+            .await;
+        assert_eq!(
+            pending
+                .offer_chunk_with_deadline(
+                    &source(),
+                    TransferChunk::new("t2".to_owned(), 1, b"b"),
+                    short,
+                )
+                .await,
+            ChunkOutcome::ReceiverStalled
+        );
+        assert!(matches!(
+            chunk_events.recv().await,
+            Some(TransferEvent::Chunk(_))
+        ));
+        assert!(chunk_events.recv().await.is_none());
+        // A concurrent transfer relays normally.
+        let mut other_events = pending.register("t3").unwrap();
+        assert_eq!(
+            pending.offer_ack(&source(), ack("t3", 0)).await,
+            AckOutcome::Queued
+        );
+        assert!(matches!(
+            other_events.recv().await,
+            Some(TransferEvent::Ack(_))
+        ));
     }
 
     #[test]

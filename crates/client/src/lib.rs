@@ -560,6 +560,44 @@ mod tests {
     }
 
     #[test]
+    fn silent_coordinator_times_out_with_phase_and_call_named() {
+        // #547: a coordinator that accepts the connection
+        // then never answers must fail at the read bound
+        // with the call and timeout phase named, not hang
+        // the agent. A short profile keeps the test fast;
+        // the shipped profiles carry the same shape.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        let transport = Transport {
+            base_url: format!("http://{addr}"),
+            bearer_token: "test".to_owned(),
+        };
+        let short = HttpTimeouts {
+            global: Some(std::time::Duration::from_millis(300)),
+            per_read: std::time::Duration::from_millis(100),
+        };
+        let started = std::time::Instant::now();
+        let error = transport
+            .post_ndjson::<()>(
+                "download transfer t-test",
+                short,
+                "/v1/transfers",
+                b"{}",
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let message = error.to_string();
+        assert!(message.contains("download transfer t-test"), "{message}");
+        assert!(message.contains("timeout"), "{message}");
+        drop(server);
+    }
+
+    #[test]
     fn curl_command_refuses_plaintext_remote_base_url() {
         let session = Session::from_seeds("request-4".to_owned(), [7_u8; 32], [8_u8; 32]);
         let command = serde_json::json!({"argv": ["true"]});
@@ -1913,6 +1951,74 @@ pub fn stream_command_lines_plain(
     ))
 }
 
+/// HTTP timeout profile for one coordinator call (#547).
+/// Every call bounds connection setup and each transport
+/// read, so a wedged or silent coordinator fails with a
+/// phase-named error instead of hanging the agent with
+/// ambiguous state; calls with a bounded legitimate
+/// duration also bound the total. A download's total is
+/// deliberately unbounded (its size is unknown at start),
+/// with the per-read idle bound as the operative limit.
+#[derive(Clone, Copy)]
+struct HttpTimeouts {
+    /// End-to-end cap, when the call has one.
+    global: Option<std::time::Duration>,
+    /// Cap on each transport read (idle bound while
+    /// streaming).
+    per_read: std::time::Duration,
+}
+
+/// Session-request create/poll: small JSON both ways.
+const JSON_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: Some(std::time::Duration::from_secs(45)),
+    per_read: std::time::Duration::from_secs(30),
+};
+
+/// Command relay: the coordinator deadline is 130 seconds
+/// and a silent command may legitimately produce nothing
+/// for its whole 120-second timeout, so the idle bound
+/// sits above that and the total above the relay deadline
+/// plus connection setup.
+const COMMAND_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: Some(std::time::Duration::from_secs(200)),
+    per_read: std::time::Duration::from_secs(150),
+};
+
+/// Upload start: one acknowledgement record, itself
+/// bounded server-side at 30 seconds.
+const UPLOAD_START_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: Some(std::time::Duration::from_secs(90)),
+    per_read: std::time::Duration::from_secs(60),
+};
+
+/// One upload chunk batch: at most 32 acknowledgements,
+/// each bounded server-side at 30 seconds.
+const UPLOAD_BATCH_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: Some(std::time::Duration::from_mins(20)),
+    per_read: std::time::Duration::from_secs(90),
+};
+
+/// Download stream: size unknown at start, so no total
+/// cap; chunks flow steadily and a 60-second idle gap is
+/// a wedged peer, not a slow file.
+const DOWNLOAD_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: None,
+    per_read: std::time::Duration::from_secs(60),
+};
+
+/// Name the call and the timeout phase in a transport
+/// error (#547), so the operator can tell a connect stall
+/// from a silent response body and knows which transfer
+/// was in flight.
+fn transport_error(what: &str, error: &ureq::Error) -> ClientError {
+    match error {
+        ureq::Error::Timeout(phase) => {
+            ClientError::Transport(format!("{what}: coordinator timeout during {phase}"))
+        }
+        other => ClientError::Transport(format!("{what}: {other}")),
+    }
+}
+
 impl Transport {
     /// Root certificates for TLS: the webpki (Mozilla) roots,
     /// plus every PEM certificate in the file named by
@@ -1968,10 +2074,20 @@ impl Transport {
         Ok(certs)
     }
 
-    fn agent() -> Result<ureq::Agent, ClientError> {
+    fn agent(timeouts: HttpTimeouts) -> Result<ureq::Agent, ClientError> {
         Ok(ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
+            // Bounded phases on every call (#547): DNS,
+            // connect (proxy and TLS included), request
+            // send, response headers, and each transport
+            // read, plus the profile's total where bounded.
+            .timeout_resolve(Some(std::time::Duration::from_secs(10)))
+            .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_send_request(Some(std::time::Duration::from_secs(15)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_per_read(Some(timeouts.per_read))
+            .timeout_global(timeouts.global)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .root_certs(Self::root_certs()?)
@@ -1987,19 +2103,20 @@ impl Transport {
     /// distinguishable from a TLS or connection failure.
     fn post_json<T: serde::de::DeserializeOwned>(
         &self,
+        what: &str,
         path: &str,
         bearer: bool,
         body: &serde_json::Value,
     ) -> Result<T, ClientError> {
         validate_base_url(&self.base_url)?;
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
-        let mut request = Self::agent()?.post(&url);
+        let mut request = Self::agent(JSON_TIMEOUTS)?.post(&url);
         if bearer {
             request = request.header("Authorization", &format!("Bearer {}", self.bearer_token));
         }
         let mut response = request
             .send_json(body)
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| transport_error(what, &e))?;
         let status = response.status();
         if !status.is_success() {
             let text = error_body_text(response.body_mut().as_reader());
@@ -2024,7 +2141,12 @@ impl Transport {
         request: &SessionRequest,
     ) -> Result<serde_json::Value, ClientError> {
         let body = serde_json::to_value(request).map_err(|_| ClientError::Serialize)?;
-        self.post_json("/v1/session-requests", true, &body)
+        self.post_json(
+            "session request create",
+            "/v1/session-requests",
+            true,
+            &body,
+        )
     }
 
     /// Poll a session request for approval and the minted token.
@@ -2041,6 +2163,7 @@ impl Transport {
     ) -> Result<PollOutcome, ClientError> {
         let proof = build_poll_proof(session, purpose, now)?;
         self.post_json(
+            "session request poll",
             &format!("/v1/session-requests/{}/poll", session.request_id),
             true,
             &serde_json::json!({ "proof": proof }),
@@ -2130,7 +2253,7 @@ impl Transport {
     ) -> Result<T, ClientError> {
         let body = command_request_body(session, token, jti, command, purpose, now, elevate)?;
         let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
-        self.post_ndjson("/v1/commands", &body, consume)
+        self.post_ndjson("command", COMMAND_TIMEOUTS, "/v1/commands", &body, consume)
     }
 
     /// POST a JSON body and stream the NDJSON response
@@ -2142,17 +2265,19 @@ impl Transport {
     /// response body, as in `post_json`.
     fn post_ndjson<T>(
         &self,
+        what: &str,
+        timeouts: HttpTimeouts,
         path: &str,
         body: &[u8],
         consume: impl FnOnce(&mut dyn std::io::BufRead) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
         validate_base_url(&self.base_url)?;
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
-        let mut response = Self::agent()?
+        let mut response = Self::agent(timeouts)?
             .post(&url)
             .header("Content-Type", "application/json")
             .send(body)
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| transport_error(what, &e))?;
         let status = response.status();
         if !status.is_success() {
             let text = error_body_text(response.body_mut().as_reader());
@@ -2163,7 +2288,13 @@ impl Transport {
             }));
         }
         let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
-        consume(&mut reader)
+        // Name the call on streaming failures too (#547): a
+        // body-read timeout surfaces through the reader as
+        // an I/O error carrying ureq's phase message.
+        consume(&mut reader).map_err(|error| match error {
+            ClientError::Transport(cause) => ClientError::Transport(format!("{what}: {cause}")),
+            other => other,
+        })
     }
 
     /// Download one prepared file over
@@ -2191,9 +2322,13 @@ impl Transport {
     > {
         let body = transfer::transfer_start_body(prepared.request(), prepared.received());
         let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
-        self.post_ndjson("/v1/transfers", &body, |reader| {
-            transfer::receive_download(prepared, reader)
-        })
+        self.post_ndjson(
+            &format!("download transfer {}", prepared.transfer_id()),
+            DOWNLOAD_TIMEOUTS,
+            "/v1/transfers",
+            &body,
+            |reader| transfer::receive_download(prepared, reader),
+        )
     }
 
     /// Upload one prepared file (#58): start at
@@ -2220,9 +2355,13 @@ impl Transport {
     ) -> Result<musecutor_protocol::transfer::TransferTrailer, ClientError> {
         let body = transfer::transfer_start_body(prepared.request(), 0);
         let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
-        let initial_offset = self.post_ndjson("/v1/transfers", &body, |reader| {
-            transfer::consume_upload_start(reader, prepared)
-        })?;
+        let initial_offset = self.post_ndjson(
+            &format!("upload transfer {} start", prepared.transfer_id()),
+            UPLOAD_START_TIMEOUTS,
+            "/v1/transfers",
+            &body,
+            |reader| transfer::consume_upload_start(reader, prepared),
+        )?;
         let chunks_path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
         transfer::drive_upload(
             session,
@@ -2230,7 +2369,15 @@ impl Transport {
             prepared,
             initial_offset,
             system_now_secs,
-            |envelope, consume| self.post_ndjson(&chunks_path, envelope, consume),
+            |envelope, consume| {
+                self.post_ndjson(
+                    &format!("upload transfer {} batch", prepared.transfer_id()),
+                    UPLOAD_BATCH_TIMEOUTS,
+                    &chunks_path,
+                    envelope,
+                    consume,
+                )
+            },
         )
     }
 }
