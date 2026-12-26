@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
 use musecutor_protocol::pop::{NonceStore, ProofOfPossession, SessionVerifyingKey, verify_pop};
 use musecutor_protocol::transfer::{
-    SignedTransferManifest, TransferManifestError, verify_transfer_manifest,
+    DownloadRequest, SignedTransferManifest, TRANSFER_START_PATH, TransferManifestError,
+    validate_download_start, verify_transfer_manifest,
 };
 use musecutor_protocol::types::Claims;
 
@@ -240,6 +241,65 @@ pub fn verify_transfer(
         TransferManifestError::Signature => ServerError::Unauthorized,
         TransferManifestError::ScopeMismatch => ServerError::Policy,
     })?;
+    Ok((claims, record))
+}
+
+/// Verify one download start at the coordinator (#549).
+///
+/// Command-shaped: both issuer signatures, expiry, an active
+/// registry record matching the claims exactly, the
+/// session-key binding, the root refusal from the claims, a
+/// structurally valid `{transfer_id, path, offset}` body, and
+/// the dual-signed proof of possession bound to the claims
+/// `jti`, `POST`, and the transfer start route, elevation
+/// refused, with freshness and replay-checked nonce. The
+/// executor repeats every check independently before opening
+/// anything; verifying here keeps an unverified download from
+/// occupying a relay registration or reaching an executor.
+/// Replaying a captured start body refuses on the nonce.
+///
+/// Error mapping: a malformed body is
+/// [`ServerError::Malformed`], a `root` download is
+/// `root_refused`, and every token, binding, or
+/// proof failure is [`ServerError::Unauthorized`].
+///
+/// # Errors
+///
+/// Returns [`ServerError`] on any failed check.
+pub fn verify_download(
+    store: &mut Store,
+    issuer: &IssuerVerifyingKey,
+    request: &DownloadRequest,
+    now: i64,
+) -> Result<(Claims, RegistryRecord), ServerError> {
+    let mut timing = CommandTiming::default();
+    let (claims, record, session_key) =
+        verify_token_and_registry(store, issuer, &request.token, now, &mut timing)?;
+    if claims.scope.user == "root" {
+        return Err(ServerError::Coded("root_refused"));
+    }
+    validate_download_start(&request.body).map_err(|_| ServerError::Malformed)?;
+    if request.proof.payload.jti != claims.jti
+        || request.proof.payload.method != "POST"
+        || request.proof.payload.path != TRANSFER_START_PATH
+        || request.proof.payload.elevate
+    {
+        return Err(ServerError::Unauthorized);
+    }
+    let canonical = request
+        .body
+        .canonical_bytes()
+        .map_err(|_| ServerError::Malformed)?;
+    let mut nonce_store = crate::StoreNonceStore { store };
+    verify_pop(
+        &session_key,
+        &request.proof,
+        &canonical,
+        now,
+        POP_MAX_AGE_SECS,
+        &mut nonce_store,
+    )
+    .map_err(|_| ServerError::Unauthorized)?;
     Ok((claims, record))
 }
 
@@ -674,19 +734,83 @@ mod tests {
     }
 
     #[test]
-    fn verified_transfer_both_directions() {
+    fn verified_upload_transfer() {
         use musecutor_protocol::transfer::{TransferDirection, sign_transfer_manifest};
 
         let (mut store, _jti, token) = approved();
-        for direction in [TransferDirection::Upload, TransferDirection::Download] {
-            let signed = sign_transfer_manifest(&session(), &manifest(direction)).unwrap();
-            let (claims, record) =
-                verify_transfer(&mut store, &issuer().verifying_key(), &token, &signed, NOW)
-                    .unwrap();
-            assert_eq!(claims.scope.machine, "host-b");
-            assert_eq!(record.user, "carol");
-            assert_eq!(signed.manifest.direction, direction);
-        }
+        let signed =
+            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
+        let (claims, record) =
+            verify_transfer(&mut store, &issuer().verifying_key(), &token, &signed, NOW).unwrap();
+        assert_eq!(claims.scope.machine, "host-b");
+        assert_eq!(record.user, "carol");
+    }
+
+    #[test]
+    fn verified_download_and_replay_rejection() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        use musecutor_protocol::transfer::{DownloadRequest, DownloadStart};
+
+        let (mut store, jti, token) = approved();
+        let public = session().verifying_key().public_key();
+        let body = DownloadStart {
+            transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
+            path: "/home/carol/report.txt".to_owned(),
+            offset: 5,
+        };
+        let proof = sign_pop(
+            &session(),
+            &jti,
+            "POST",
+            TRANSFER_START_PATH,
+            &body.canonical_bytes().unwrap(),
+            NOW,
+            &[95; 16],
+            "Download the report to compare locally.",
+        )
+        .unwrap();
+        let request = DownloadRequest {
+            token: token.clone(),
+            proof,
+            body: body.clone(),
+            session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
+            session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
+        };
+        let (claims, record) =
+            verify_download(&mut store, &issuer().verifying_key(), &request, NOW).unwrap();
+        assert_eq!(claims.scope.machine, "host-b");
+        assert_eq!(record.user, "carol");
+        // Replaying the captured start refuses on the nonce.
+        assert_eq!(
+            verify_download(&mut store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
+            Err(crate::ServerError::Unauthorized)
+        );
+        // A proof over another offset does not authorize this
+        // body, and the failed attempt burns no nonce.
+        let mut tampered = request.clone();
+        tampered.body.offset = 6;
+        assert_eq!(
+            verify_download(&mut store, &issuer().verifying_key(), &tampered, NOW).map(|_| ()),
+            Err(crate::ServerError::Unauthorized)
+        );
+        // Revocation blocks downloads like commands.
+        let proof = sign_pop(
+            &session(),
+            &jti,
+            "POST",
+            TRANSFER_START_PATH,
+            &body.canonical_bytes().unwrap(),
+            NOW,
+            &[96; 16],
+            "Download the report to compare locally.",
+        )
+        .unwrap();
+        store.revoke(&jti).unwrap();
+        let request = DownloadRequest { proof, ..request };
+        assert_eq!(
+            verify_download(&mut store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
+            Err(crate::ServerError::Unauthorized)
+        );
     }
 
     #[test]
@@ -703,7 +827,7 @@ mod tests {
         forged_claims.jti = "unapproved-jti".to_owned();
         let forged = sign_claims(&issuer(), &forged_claims).unwrap();
         let signed =
-            sign_transfer_manifest(&session(), &manifest(TransferDirection::Download)).unwrap();
+            sign_transfer_manifest(&session(), &manifest(TransferDirection::Upload)).unwrap();
         assert_eq!(
             verify_transfer(&mut store, &issuer().verifying_key(), &forged, &signed, NOW)
                 .map(|_| ()),

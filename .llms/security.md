@@ -207,14 +207,15 @@
   - Negative tests cover nonce replay under the same `jti` and nonce reuse under a different `jti`
   - Negative tests cover malformed signature encodings (empty, padded, invalid base64url, truncated, extended) on either proof half, swapped halves, and either half transplanted from another session key, all as the same signature error and none burning the nonce (#345)
   - Proof maximum age is 60 seconds plus 60 seconds future clock-skew allowance
-- File-transfer manifest strictness (#58)
+- File-transfer start strictness (#58, #549)
   - Every manifest field is inside both signatures, not beside them
   - Tampering with transfer ID, direction, machine, user, path, size, SHA-384, mode, overwrite, or purpose invalidates the manifest
   - A manifest for another machine or user than the session scope is rejected
-  - A manifest naming `root` is rejected even when validly signed; the root helper never receives file chunks
+  - A manifest naming `root` and a download whose claims name `root` are rejected even when validly signed; the root helper never receives file chunks
   - Either hybrid session-key half swapped is rejected; both halves are always evaluated
+  - A download start is a command-shaped proof over `{transfer_id, path, offset}` bound to the session `jti`, `POST`, `/v1/transfers`, and purpose, elevation refused, freshness- and nonce-checked at coordinator and executor, so a captured start body cannot be replayed to re-download the file without the session seeds (#549)
   - Negative tests cover malformed signature encodings (empty, padded, invalid base64url, truncated, extended) on either manifest half, swapped halves, and either half transplanted from another session key over the same manifest, all as the same signature error (#345)
-  - Implemented behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename on both the executor upload receiver and the client download receiver, so a tampering coordinator cannot land a wrong file
+  - Implemented behaviour: chunks carry only transfer ID and offset inside the Noise channel, and the whole-file SHA-384 is verified before rename on the executor upload receiver, so a tampering coordinator cannot land a wrong upload; download integrity is coordinator-trusted: the trailer size and hash come from the executor through the coordinator relay with no executor signature over them, so a tampering coordinator can alter download chunks and trailer together and the client verifies only their consistency, which is the stated trust boundary until an executor-signed trailer lands
 - Accepted risk: memory-only executor and helper nonce stores (#203, decided 2026-12-24)
   - Executor and root helper nonce stores are memory-only; a restart forgets seen nonces
   - Memory nonce store entries are timestamped and pruned once no proof carrying them can still be fresh (recorded before `now - max_age - skew`, mirroring the coordinator SQLite prune), and the store refuses new entries at a hard cap of 8192 instead of evicting a live entry and reopening its replay, so executor and helper memory cannot grow without bound (#551)

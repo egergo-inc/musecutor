@@ -1501,6 +1501,27 @@ async fn channel_loop(
                                 .await?;
                         }
                     }
+                    ChannelFrame::DownloadStart { request } => {
+                        // Downloads answer no frame here; their
+                        // task streams chunks and trailer
+                        // through the stream queue.
+                        if let Some(frame) = transfers
+                            .handle_download_start(
+                                &config.policy,
+                                &config.issuer,
+                                &config.audit_log,
+                                config.transfer_policy.as_ref(),
+                                &request,
+                                nonces,
+                                stream_tx,
+                                now_unix(),
+                            )
+                            .await
+                        {
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                                .await?;
+                        }
+                    }
                     ChannelFrame::TransferAck { ack } => {
                         transfers.handle_ack(&ack, now_unix());
                     }

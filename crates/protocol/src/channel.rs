@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::pop::ProofOfPossession;
 use crate::stream::{StreamAck, StreamChunk, StreamFinal};
 use crate::transfer::{
-    TransferAbortReason, TransferAck, TransferChunk, TransferRequest, TransferTrailer,
+    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferRequest,
+    TransferTrailer,
 };
 
 /// One command forwarded from the server to an executor.
@@ -123,20 +124,27 @@ pub enum ChannelFrame {
         /// Acknowledged stream and next offset.
         ack: StreamAck,
     },
-    /// Coordinator starts one file transfer: capability token,
+    /// Coordinator starts one upload: capability token,
     /// dual-signed manifest, and session public keys. The
     /// executor verifies all three before opening anything (#58).
     TransferStart {
         /// The forwarded transfer request.
         request: Box<TransferRequest>,
-        /// Receiver's durably received byte count for a
-        /// download resume: the executor opens the sender
-        /// there and streams only the unacknowledged tail
-        /// (#181). Zero for a fresh transfer and for
-        /// uploads, where the executor's retained temp file
-        /// is the authoritative resume state and a nonzero
-        /// value is refused.
+        /// Always zero for uploads, where the executor's
+        /// retained temp file is the authoritative resume
+        /// state; a nonzero value is refused. (Downloads
+        /// carry their offset inside the proof-bound body,
+        /// #549.)
         resume_offset: u64,
+    },
+    /// Coordinator starts one download (#549): capability
+    /// token, dual-signed proof of possession over the
+    /// `{transfer_id, path, offset}` body, and session public
+    /// keys. The executor verifies all three, including proof
+    /// freshness and nonce replay, before opening anything.
+    DownloadStart {
+        /// The forwarded download request.
+        request: Box<DownloadRequest>,
     },
     /// One file-transfer chunk in either direction, tagged by
     /// transfer ID and byte offset inside the chunk (#58).

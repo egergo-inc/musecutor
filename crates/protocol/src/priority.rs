@@ -29,7 +29,9 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Pong { .. } => 0,
         ChannelFrame::Stream { .. } => 1,
         ChannelFrame::StreamFinal { .. } => 2,
-        ChannelFrame::Dispatch { .. } | ChannelFrame::TransferStart { .. } => 3,
+        ChannelFrame::Dispatch { .. }
+        | ChannelFrame::TransferStart { .. }
+        | ChannelFrame::DownloadStart { .. } => 3,
         ChannelFrame::TransferChunk { .. } => 4,
         // Below the chunks it terminates: a trailer queued
         // behind a download backlog must never overtake them

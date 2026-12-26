@@ -1,6 +1,6 @@
 //! Executor-side download sender (issue #58).
 //!
-//! A download manifest cannot assert size or hash up front: the
+//! A download start cannot assert size or hash up front: the
 //! executor reads the file, streams offset-tagged chunks, and
 //! reports the actual size and whole-file SHA-384 in a trailer the
 //! client verifies before renaming. This module is that reading
