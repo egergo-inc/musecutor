@@ -34,6 +34,25 @@ pub struct AuthRequest {
 
 /// Client type `CoreClient::from_provider_metadata` returns, with
 /// the authorization endpoint set by discovery.
+/// Overall bound for one provider HTTP request (discovery,
+/// token exchange, or JWKS): long enough for a slow provider,
+/// short enough that a silent endpoint cannot hold the blocking
+/// login or callback task indefinitely.
+pub const PROVIDER_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Provider HTTP client: redirects never followed, every request
+/// bounded by [`PROVIDER_HTTP_TIMEOUT`] overall.
+fn provider_http_client() -> openidconnect::ureq::Agent {
+    provider_http_client_with_timeout(PROVIDER_HTTP_TIMEOUT)
+}
+
+fn provider_http_client_with_timeout(timeout: std::time::Duration) -> openidconnect::ureq::Agent {
+    openidconnect::ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(timeout)
+        .build()
+}
+
 type AuthorizeClient = openidconnect::core::CoreClient<
     openidconnect::EndpointSet,
     openidconnect::EndpointNotSet,
@@ -64,9 +83,7 @@ pub fn begin_auth(
     use openidconnect::core::{CoreClient, CoreProviderMetadata};
     use openidconnect::{ClientId, ClientSecret, IssuerUrl, RedirectUrl};
 
-    let http_client = openidconnect::ureq::AgentBuilder::new()
-        .redirects(0)
-        .build();
+    let http_client = provider_http_client();
     let metadata = CoreProviderMetadata::discover(
         &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
         &http_client,
@@ -238,9 +255,7 @@ pub fn exchange_code(
         openidconnect::EndpointMaybeSet,
     >;
 
-    let http_client = openidconnect::ureq::AgentBuilder::new()
-        .redirects(0)
-        .build();
+    let http_client = provider_http_client();
     let metadata = CoreProviderMetadata::discover(
         &IssuerUrl::new(config.issuer.clone()).map_err(|err| err.to_string())?,
         &http_client,
@@ -431,6 +446,25 @@ mod tests {
             code_verifier: format!("verifier-{state}"),
             authorize_url: format!("https://idp.example/authorize?state={state}"),
         }
+    }
+
+    #[test]
+    fn provider_http_client_times_out_on_a_silent_endpoint() {
+        assert_eq!(PROVIDER_HTTP_TIMEOUT, std::time::Duration::from_secs(10));
+        // A listener that accepts and never answers: the request
+        // must fail at the bound instead of blocking forever.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        let client = provider_http_client_with_timeout(std::time::Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let result = client.get(&format!("http://{addr}/")).call();
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(held);
     }
 
     #[test]
