@@ -88,7 +88,8 @@
   - Sudo approval checks fresh `auth_time`, bounded on both sides so a far-future `auth_time` fails closed (#423)
   - Sudo approval checks second-factor `amr` claims
   - Sudo approval checks the asserted `acr` equals the configured two-factor `acr` when one is configured; requesting `acr_values` alone is not enforcement (#423)
-  - Intended: stale sudo authentication re-authenticates through the OIDC provider; implemented behaviour refuses the approval and no route starts the fresh login yet (#430)
+  - Stale sudo authentication re-authenticates through the OIDC provider: the sudo approval page links to a fresh login, a stale-sudo approval POST redirects there instead of a dead-end refusal, and the callback returns to the same pending request (#430)
+  - Post-login return paths are validated to internal `/ui/` paths only; external, scheme, authority, backslash, query, and fragment forms are dropped, so the login route cannot open-redirect (#430)
   - Normal approval uses the authenticated UI session alone
 - Storage
   - SQLite store local to the coordinator server

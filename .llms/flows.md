@@ -42,6 +42,7 @@
   - Gergo can deny
   - Widening scope requires a new request
   - Sudo approval requires fresh second factor
+  - Stale sudo second factor redirects the approver through a fresh provider login (`prompt=login`, configured `acr_values`, `max_age=300`) and back to the same pending request; the return path is validated as an internal UI path only (#430)
   - Approval generates `jti` on the server
   - Approval writes the approved-session registry record
   - Approval mints the dual-signed JWT
