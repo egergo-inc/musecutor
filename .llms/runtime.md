@@ -49,6 +49,7 @@
   - `MUSECUTOR_HELPER_SOCKET` defaults to `/run/musecutor/helper.sock`; the socket's parent directory must exist and be writable by the helper before it starts
   - `MUSECUTOR_HELPER_SOCKET_GROUP` names the group granted connect access (socket mode `0660`); the executor user must be in that group when the helper runs as root, and without a group the socket is owner-only `0600`
   - The helper audit log path is distinct from every executor audit path, so root-owned and user-owned records never share a file
+  - A second helper on the same socket path refuses to start while the first is live; a stale socket file left by a dead helper is cleaned up and rebound, and a non-socket file at the socket path refuses startup without being removed (#503)
   - The helper must be running before an elevate-flagged command arrives; the executor connects per command, so a helper restart needs no executor restart
 - Client configuration
   - The client needs a coordinator base URL (`--base-url` or `MUSECUTOR_BASE_URL`), `https://` except plaintext `http://` to loopback, and the environment-only `MUSECUTOR_BEARER_TOKEN`
