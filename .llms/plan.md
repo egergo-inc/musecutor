@@ -24,10 +24,14 @@
   - #416 test revocation live before a second host; first-host rollout itself is external
   - #432 decision: accepted second-factor `amr` vocabulary for sudo approval
   - #433 decision: approver subject allowlist in addition to the admins group
-  - #482 client: reuse one coordinator connection across commands (batch mode)
   - #483 server: record command nonces in one transaction (WAL)
   - #484 executor: emit a per-command timing line splitting verify, audit, and spawn
   - #485 protocol: measure and reduce large-output streaming cost
+  - #487 client: poll for approval faster at first instead of fixed five seconds
+  - #493 server: cap session-request identity string lengths
+  - #498 ci: upload e2e logs as artifacts on failure
+  - #501 channel: deadline for executor keepalive pong
+  - #503 helper: refuse or clean stale helper socket file at startup
   - #427 security review: final re-review gate before production and after #58
 - Parents
   - #15 channel parent, covered by #147 #148 #149 #150 #158 #209
