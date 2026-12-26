@@ -299,6 +299,13 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Whether a session token expiry has passed at `now`, using
+/// the coordinator's boundary: a session is expired at or
+/// past its `exp`, not only after it.
+fn session_expired(expiry: i64, now: i64) -> bool {
+    now >= expiry
+}
+
 fn load_session(
     session_file_path: &std::path::Path,
 ) -> Result<(musecutor_client::Session, String, SessionMetadata), ExitCode> {
@@ -317,6 +324,20 @@ fn load_session(
         eprintln!("cannot read token metadata");
         return Err(ExitCode::FAILURE);
     };
+    // Fail fast on an expired session instead of sending a
+    // proof the coordinator can only answer with an opaque
+    // 401, indistinguishable from revocation. The expiry is
+    // unverified metadata and the check assumes the
+    // synchronized clocks the runtime already requires;
+    // coordinator and executor verification stays
+    // authoritative for every session this lets through.
+    if session_expired(metadata.expiry, now()) {
+        eprintln!(
+            "session expired at {} (unix seconds); start a new session",
+            metadata.expiry
+        );
+        return Err(ExitCode::FAILURE);
+    }
     let token = session_file.token.clone();
     let Ok(session) = session_file.session() else {
         eprintln!("session file seeds are invalid");
@@ -799,7 +820,7 @@ mod tests {
 
     use super::{
         Args, Command, command_exit_code, parse_args_from, parse_octal_mode,
-        require_start_session_config,
+        require_start_session_config, session_expired,
     };
 
     #[test]
@@ -1191,6 +1212,13 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn session_expiry_boundary_matches_coordinator() {
+        assert!(!session_expired(1_800_000_000, 1_799_999_999));
+        assert!(session_expired(1_800_000_000, 1_800_000_000));
+        assert!(session_expired(1_800_000_000, 1_800_000_001));
     }
 
     #[test]
