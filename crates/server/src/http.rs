@@ -14,6 +14,7 @@ use musecutor_protocol::pop::ProofOfPossession;
 use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use serde::{Deserialize, Serialize};
 
+use crate::channel_registry::FrameSource;
 use crate::{Config, PollOutcome, ServerError, SessionRequest, Store};
 
 /// Shared HTTP state.
@@ -1912,16 +1913,31 @@ fn drain_dispatch(
 /// drops duplicates and resumes from the gap after a channel
 /// drop. An unknown command is never acknowledged. A relay
 /// consumer that is gone (client disconnect) answers with the
-/// highest-priority cancel frame. The final frame records the
-/// audit report (deduped by `command_id`, like results) and
-/// is answered with the result ack so the executor may drop
-/// its buffer, whether or not a relay was still registered.
-async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<ChannelFrame> {
+/// highest-priority cancel frame. Frames are bound to the
+/// authenticated instance that sent them (#542): a relay
+/// admitted for another instance refuses the frame, which is
+/// dropped unacknowledged and logged. The final frame records
+/// the audit report (deduped by `command_id`, like results)
+/// only when it completes a relay admitted for the sending
+/// instance and session; an unknown-command final records no
+/// audit row, so forged finals cannot grow or falsify the
+/// coordinator audit trail, but is still acked so a resent
+/// final whose relay already completed drops from the
+/// executor buffer.
+async fn handle_stream_frame(
+    state: &AppState,
+    source: &FrameSource,
+    frame: ChannelFrame,
+) -> Option<ChannelFrame> {
     use crate::pending_streams::{FinalOutcome, RelayOutcome};
 
     match frame {
         ChannelFrame::Stream { command_id, chunk } => {
-            match state.pending_streams.offer_chunk(&command_id, chunk).await {
+            match state
+                .pending_streams
+                .offer_chunk(source, &command_id, chunk)
+                .await
+            {
                 RelayOutcome::Queued { ack }
                 | RelayOutcome::Duplicate { ack }
                 | RelayOutcome::Gap { ack }
@@ -1929,6 +1945,13 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
                     Some(ChannelFrame::StreamAck { command_id, ack })
                 }
                 RelayOutcome::UnknownCommand => None,
+                RelayOutcome::WrongInstance => {
+                    eprintln!(
+                        "musecutor-server: stream chunk for {command_id} from wrong instance {}/{} dropped",
+                        source.machine, source.user
+                    );
+                    None
+                }
                 RelayOutcome::ReceiverGone => Some(ChannelFrame::Cancel { command_id }),
             }
         }
@@ -1939,9 +1962,21 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
         } => {
             let outcome: FinalOutcome = state
                 .pending_streams
-                .offer_final(&command_id, stream_final.clone(), audit.clone())
+                .offer_final(source, &command_id, stream_final.clone(), audit.clone())
                 .await;
-            if let Ok(mut store) = state.store.lock() {
+            if matches!(outcome, FinalOutcome::WrongInstance) {
+                eprintln!(
+                    "musecutor-server: stream final for {command_id} from wrong instance {}/{} dropped",
+                    source.machine, source.user
+                );
+                return None;
+            }
+            // Audit only an identity-verified final that
+            // completed (or outlived) its relay; an unknown
+            // command records nothing (#542).
+            if !matches!(outcome, FinalOutcome::UnknownCommand)
+                && let Ok(mut store) = state.store.lock()
+            {
                 // The final frame's completion metadata (exit
                 // state, byte counts, output hashes) plus the
                 // recorded output prefixes accumulated from
@@ -1985,16 +2020,24 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
 /// A relay consumer that is gone (client disconnect) answers
 /// with a cancelled transfer abort. Upload acknowledgements,
 /// completion trailers, and aborts relay toward the client
-/// and need no reply.
-async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<ChannelFrame> {
+/// and need no reply. Frames are bound to the authenticated
+/// instance that sent them (#542): a relay admitted for
+/// another instance refuses the frame, which is dropped
+/// unacknowledged and logged, so a forged acknowledgement
+/// cannot confirm a landing that never happened.
+async fn handle_transfer_frame(
+    state: &AppState,
+    source: &FrameSource,
+    frame: ChannelFrame,
+) -> Option<ChannelFrame> {
     use musecutor_protocol::transfer::{TransferAbortReason, TransferAck};
 
-    use crate::pending_transfers::ChunkOutcome;
+    use crate::pending_transfers::{AckOutcome, ChunkOutcome, TerminalOutcome};
 
     match frame {
         ChannelFrame::TransferChunk { chunk } => {
             let transfer_id = chunk.transfer_id.clone();
-            match state.pending_transfers.offer_chunk(chunk).await {
+            match state.pending_transfers.offer_chunk(source, chunk).await {
                 ChunkOutcome::Queued { ack }
                 | ChunkOutcome::Duplicate { ack }
                 | ChunkOutcome::Gap { ack }
@@ -2005,6 +2048,13 @@ async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<
                     },
                 }),
                 ChunkOutcome::UnknownTransfer => None,
+                ChunkOutcome::WrongInstance => {
+                    eprintln!(
+                        "musecutor-server: transfer chunk for {transfer_id} from wrong instance {}/{} dropped",
+                        source.machine, source.user
+                    );
+                    None
+                }
                 ChunkOutcome::ReceiverGone => Some(ChannelFrame::TransferAbort {
                     transfer_id,
                     reason: TransferAbortReason::Cancelled,
@@ -2012,21 +2062,43 @@ async fn handle_transfer_frame(state: &AppState, frame: ChannelFrame) -> Option<
             }
         }
         ChannelFrame::TransferAck { ack } => {
-            let _outcome = state.pending_transfers.offer_ack(ack).await;
+            if state.pending_transfers.offer_ack(source, ack).await == AckOutcome::WrongInstance {
+                eprintln!(
+                    "musecutor-server: transfer ack from wrong instance {}/{} dropped",
+                    source.machine, source.user
+                );
+            }
             None
         }
         ChannelFrame::TransferComplete { trailer } => {
-            let _outcome = state.pending_transfers.offer_complete(trailer).await;
+            if state
+                .pending_transfers
+                .offer_complete(source, trailer)
+                .await
+                == TerminalOutcome::WrongInstance
+            {
+                eprintln!(
+                    "musecutor-server: transfer complete from wrong instance {}/{} dropped",
+                    source.machine, source.user
+                );
+            }
             None
         }
         ChannelFrame::TransferAbort {
             transfer_id,
             reason,
         } => {
-            let _outcome = state
+            if state
                 .pending_transfers
-                .offer_abort(&transfer_id, reason)
-                .await;
+                .offer_abort(source, &transfer_id, reason)
+                .await
+                == TerminalOutcome::WrongInstance
+            {
+                eprintln!(
+                    "musecutor-server: transfer abort for {transfer_id} from wrong instance {}/{} dropped",
+                    source.machine, source.user
+                );
+            }
             None
         }
         _ => None,
@@ -2162,7 +2234,7 @@ async fn handle_channel_socket(
     };
     let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
     let notify = Arc::new(tokio::sync::Notify::new());
-    let (generation, superseded) = match state.channel_registry.lock() {
+    let (generation, close, superseded) = match state.channel_registry.lock() {
         Ok(mut registry) => registry.register(
             &machine,
             &user,
@@ -2171,7 +2243,19 @@ async fn handle_channel_socket(
             sender,
             Arc::clone(&notify),
         ),
-        Err(_) => (0, None),
+        Err(_) => (0, Arc::new(tokio::sync::Notify::new()), None),
+    };
+    // Terminate the superseded connection actively (#542):
+    // its pump exits on the close signal instead of lingering
+    // able to inject frames. `notify_one` stores a permit if
+    // that pump is between waits, so the signal is not lost.
+    if let Some(superseded_close) = &superseded {
+        superseded_close.notify_one();
+    }
+    let source = FrameSource {
+        machine: machine.clone(),
+        user: user.clone(),
+        generation,
     };
     // Registered: the connection is now bounded by its
     // allowlist identity, so the handshake slot frees for the
@@ -2233,6 +2317,7 @@ async fn handle_channel_socket(
             drain_dispatch(&mut outbound, &receiver);
         }
         let message = tokio::select! {
+            () = close.notified() => break 'pump,
             () = notify.notified() => continue 'pump,
             message = socket.recv() => message,
         };
@@ -2253,7 +2338,17 @@ async fn handle_channel_socket(
                         outbound.push(frame_priority(&pong), pong);
                     }
                     frame @ (ChannelFrame::Stream { .. } | ChannelFrame::StreamFinal { .. }) => {
-                        if let Some(reply) = handle_stream_frame(&state, frame).await {
+                        // A superseded generation injects
+                        // nothing, even before its close signal
+                        // is observed (#542).
+                        if !state
+                            .channel_registry
+                            .lock()
+                            .is_ok_and(|registry| registry.is_current(&machine, &user, generation))
+                        {
+                            break;
+                        }
+                        if let Some(reply) = handle_stream_frame(&state, &source, frame).await {
                             outbound.push(frame_priority(&reply), reply);
                         }
                     }
@@ -2261,7 +2356,14 @@ async fn handle_channel_socket(
                     | ChannelFrame::TransferAck { .. }
                     | ChannelFrame::TransferComplete { .. }
                     | ChannelFrame::TransferAbort { .. }) => {
-                        if let Some(reply) = handle_transfer_frame(&state, frame).await {
+                        if !state
+                            .channel_registry
+                            .lock()
+                            .is_ok_and(|registry| registry.is_current(&machine, &user, generation))
+                        {
+                            break;
+                        }
+                        if let Some(reply) = handle_transfer_frame(&state, &source, frame).await {
                             outbound.push(frame_priority(&reply), reply);
                         }
                     }
@@ -2464,6 +2566,23 @@ pub(crate) mod tests {
     use super::*;
     use crate::tests::{TOKEN, config, request};
 
+    fn frame_source() -> FrameSource {
+        FrameSource {
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        }
+    }
+
+    /// Source matching `approved_transfer_state`'s scope.
+    fn transfer_frame_source() -> FrameSource {
+        FrameSource {
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        }
+    }
+
     #[test]
     fn concurrent_command_ids_in_one_session_are_unique() {
         // Same session, minted concurrently (the same-second
@@ -2553,7 +2672,7 @@ pub(crate) mod tests {
         // acknowledged at the advanced offset; only one event
         // is relayed.
         for _ in 0..2 {
-            let reply = handle_stream_frame(&state, chunk()).await;
+            let reply = handle_stream_frame(&state, &frame_source(), chunk()).await;
             let Some(ChannelFrame::StreamAck { command_id, ack }) = reply else {
                 panic!("stream ack expected");
             };
@@ -2569,10 +2688,15 @@ pub(crate) mod tests {
             command_id: "nope".to_owned(),
             chunk: StreamChunk::new(OutputStream::Stdout, 0, b"x"),
         };
-        assert!(handle_stream_frame(&state, unknown).await.is_none());
+        assert!(
+            handle_stream_frame(&state, &frame_source(), unknown)
+                .await
+                .is_none()
+        );
         // The final frame relays, records audit, and is acked.
         let reply = handle_stream_frame(
             &state,
+            &frame_source(),
             ChannelFrame::StreamFinal {
                 command_id: "c1".to_owned(),
                 stream_final: StreamFinal {
@@ -2617,6 +2741,99 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_and_cross_instance_finals_record_no_audit() {
+        // #542: forged finals with unique command IDs create
+        // no coordinator audit rows, and a final from another
+        // instance for a live relay is dropped unacknowledged
+        // with no audit row; the admitted instance's final
+        // still records exactly one.
+        use musecutor_protocol::channel::AuditReport;
+        use musecutor_protocol::stream::StreamFinal;
+
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let final_frame = |command_id: &str, machine: &str| ChannelFrame::StreamFinal {
+            command_id: command_id.to_owned(),
+            stream_final: StreamFinal {
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                stdout_sha384_hex: "ab".repeat(48),
+                stderr_sha384_hex: "cd".repeat(48),
+            },
+            audit: AuditReport {
+                jti: "j".to_owned(),
+                machine: machine.to_owned(),
+                user: "carol".to_owned(),
+                sudo: false,
+                purpose: "Forged.".to_owned(),
+                command: "true".to_owned(),
+                at: 0,
+                rejection_reason: None,
+            },
+        };
+        for index in 0..16 {
+            let reply = handle_stream_frame(
+                &state,
+                &frame_source(),
+                final_frame(&format!("forged-{index}"), "host-a"),
+            )
+            .await;
+            // Acked so a legitimate resent final drops from
+            // the executor buffer, but nothing is recorded.
+            assert!(matches!(reply, Some(ChannelFrame::Ack { .. })));
+        }
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .recent_audit(100)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut events = state
+            .pending_streams
+            .register_for_session(
+                "c1",
+                crate::pending_streams::RelaySession {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+            )
+            .unwrap();
+        let intruder = FrameSource {
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        };
+        assert!(
+            handle_stream_frame(&state, &intruder, final_frame("c1", "host-b"))
+                .await
+                .is_none()
+        );
+        assert!(events.try_recv().is_err());
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .recent_audit(100)
+                .unwrap()
+                .is_empty()
+        );
+        let reply = handle_stream_frame(&state, &frame_source(), final_frame("c1", "host-a")).await;
+        assert!(matches!(reply, Some(ChannelFrame::Ack { .. })));
+        assert_eq!(
+            state.store.lock().unwrap().recent_audit(100).unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn transfer_frames_relay_ack_and_terminal() {
         use musecutor_protocol::transfer::{
             TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
@@ -2631,7 +2848,7 @@ pub(crate) mod tests {
         // acknowledged at the advanced offset; only one event
         // is relayed.
         for _ in 0..2 {
-            let reply = handle_transfer_frame(&state, chunk()).await;
+            let reply = handle_transfer_frame(&state, &frame_source(), chunk()).await;
             let Some(ChannelFrame::TransferAck { ack }) = reply else {
                 panic!("transfer ack expected");
             };
@@ -2646,12 +2863,17 @@ pub(crate) mod tests {
         let unknown = ChannelFrame::TransferChunk {
             chunk: TransferChunk::new("nope".to_owned(), 0, b"x"),
         };
-        assert!(handle_transfer_frame(&state, unknown).await.is_none());
+        assert!(
+            handle_transfer_frame(&state, &frame_source(), unknown)
+                .await
+                .is_none()
+        );
         // Upload acks and the completion trailer relay toward
         // the client with no reply frame.
         assert!(
             handle_transfer_frame(
                 &state,
+                &frame_source(),
                 ChannelFrame::TransferAck {
                     ack: TransferAck {
                         transfer_id: "t1".to_owned(),
@@ -2665,6 +2887,7 @@ pub(crate) mod tests {
         assert!(
             handle_transfer_frame(
                 &state,
+                &frame_source(),
                 ChannelFrame::TransferComplete {
                     trailer: TransferTrailer {
                         transfer_id: "t1".to_owned(),
@@ -2690,6 +2913,7 @@ pub(crate) mod tests {
         drop(gone);
         let reply = handle_transfer_frame(
             &state,
+            &frame_source(),
             ChannelFrame::TransferChunk {
                 chunk: TransferChunk::new("t2".to_owned(), 0, b"x"),
             },
@@ -3719,10 +3943,13 @@ pub(crate) mod tests {
         assert_eq!(request.signed_manifest, signed);
         assert_eq!(resume_offset, 0);
         pending
-            .offer_ack(TransferAck {
-                transfer_id: transfer_id.clone(),
-                next_offset: 0,
-            })
+            .offer_ack(
+                &transfer_frame_source(),
+                TransferAck {
+                    transfer_id: transfer_id.clone(),
+                    next_offset: 0,
+                },
+            )
             .await;
         let response = start.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3786,10 +4013,13 @@ pub(crate) mod tests {
             ChannelFrame::TransferChunk { .. }
         ));
         pending
-            .offer_ack(TransferAck {
-                transfer_id: transfer_id.clone(),
-                next_offset: 0,
-            })
+            .offer_ack(
+                &transfer_frame_source(),
+                TransferAck {
+                    transfer_id: transfer_id.clone(),
+                    next_offset: 0,
+                },
+            )
             .await;
         let lines = response_lines(batch.await.unwrap()).await;
         assert_eq!(lines.len(), 1);
@@ -3816,20 +4046,26 @@ pub(crate) mod tests {
             ChannelFrame::TransferChunk { .. }
         ));
         pending
-            .offer_ack(TransferAck {
-                transfer_id: transfer_id.clone(),
-                next_offset: 5,
-            })
+            .offer_ack(
+                &transfer_frame_source(),
+                TransferAck {
+                    transfer_id: transfer_id.clone(),
+                    next_offset: 5,
+                },
+            )
             .await;
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
             ChannelFrame::TransferComplete { .. }
         ));
         pending
-            .offer_ack(TransferAck {
-                transfer_id: transfer_id.clone(),
-                next_offset: 5,
-            })
+            .offer_ack(
+                &transfer_frame_source(),
+                TransferAck {
+                    transfer_id: transfer_id.clone(),
+                    next_offset: 5,
+                },
+            )
             .await;
         let lines = response_lines(batch.await.unwrap()).await;
         assert_eq!(lines.len(), 3);
@@ -3885,10 +4121,13 @@ pub(crate) mod tests {
                 ChannelFrame::TransferStart { .. }
             ));
             pending
-                .offer_ack(TransferAck {
-                    transfer_id: transfer_id.clone(),
-                    next_offset: retained,
-                })
+                .offer_ack(
+                    &transfer_frame_source(),
+                    TransferAck {
+                        transfer_id: transfer_id.clone(),
+                        next_offset: retained,
+                    },
+                )
                 .await;
             let lines = response_lines(start.await.unwrap()).await;
             assert_eq!(lines.len(), 1);
@@ -3928,19 +4167,28 @@ pub(crate) mod tests {
         // dedups in the relay; only the next chunk streams.
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new(transfer_id.clone(), 0, b"he"))
+                .offer_chunk(
+                    &transfer_frame_source(),
+                    TransferChunk::new(transfer_id.clone(), 0, b"he")
+                )
                 .await,
             crate::pending_transfers::ChunkOutcome::Duplicate { ack: 2 }
         );
         pending
-            .offer_chunk(TransferChunk::new(transfer_id.clone(), 2, b"llo"))
+            .offer_chunk(
+                &transfer_frame_source(),
+                TransferChunk::new(transfer_id.clone(), 2, b"llo"),
+            )
             .await;
         pending
-            .offer_complete(TransferTrailer {
-                transfer_id,
-                size: 5,
-                sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
-            })
+            .offer_complete(
+                &transfer_frame_source(),
+                TransferTrailer {
+                    transfer_id,
+                    size: 5,
+                    sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
+                },
+            )
             .await;
         let lines = response_lines(response).await;
         assert_eq!(lines.len(), 2);

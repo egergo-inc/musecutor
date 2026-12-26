@@ -44,7 +44,8 @@
   - Noise runs end to end through the proxy; outer TLS is an external transport and PQ-confidentiality layer only
   - Channel is identity only, never authorization
   - Executor re-verifies JWT, proof of possession, nonce, and expiry on every command
-  - One live connection per `(machine, user)` instance; reconnect supersedes only that instance and is audit-logged
+  - One live connection per `(machine, user)` instance; reconnect supersedes only that instance, is audit-logged, and actively terminates the superseded connection (#542)
+  - Inbound stream and transfer frames are bound to the authenticated `(machine, user)` instance and current connection generation: a relay admitted for another instance refuses the frame unacknowledged, and a superseded generation injects nothing (#542)
   - Hello advertises machine, user, and elevation availability (root helper configured) for the instance
   - Command dispatch routes by `(claims.machine, claims.user)` and fails fast when no matching instance is connected
   - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability

@@ -36,6 +36,8 @@ use musecutor_protocol::transfer::{
 };
 use tokio::sync::mpsc;
 
+use crate::channel_registry::FrameSource;
+
 /// Relay queue capacity in events per transfer. At the
 /// protocol chunk size of 18 KiB raw this bounds queued
 /// download data near 144 KiB per transfer while absorbing
@@ -113,6 +115,10 @@ pub enum ChunkOutcome {
     /// No relay is registered for this transfer; nothing
     /// was queued and nothing may be acknowledged.
     UnknownTransfer,
+    /// The frame's authenticated instance is not the instance
+    /// the relay was admitted for; dropped, never
+    /// acknowledged, relay untouched (#542).
+    WrongInstance,
     /// The relay consumer is gone (client disconnect); the
     /// entry is removed and the caller should abort the
     /// transfer on the executor.
@@ -131,6 +137,10 @@ pub enum AckOutcome {
     Duplicate,
     /// No relay is registered for this transfer.
     UnknownTransfer,
+    /// The frame's authenticated instance is not the instance
+    /// the relay was admitted for; dropped, relay untouched
+    /// (#542).
+    WrongInstance,
     /// The relay consumer is gone; the entry is removed.
     ReceiverGone,
 }
@@ -145,6 +155,10 @@ pub enum TerminalOutcome {
     Malformed,
     /// No relay is registered for this transfer.
     UnknownTransfer,
+    /// The frame's authenticated instance is not the instance
+    /// the relay was admitted for; dropped, relay untouched
+    /// (#542).
+    WrongInstance,
     /// The relay consumer is gone; the entry is removed.
     ReceiverGone,
 }
@@ -356,19 +370,34 @@ impl PendingTransfers {
     /// the only landing confirmation. Returns whether a
     /// relay is registered for the transfer.
     pub async fn expect_ack(&self, transfer_id: &str) -> bool {
-        let Some(entry) = self.entry(transfer_id) else {
+        let Some((_, entry)) = self.entry(transfer_id) else {
             return false;
         };
         entry.lock().await.relay_next_ack = true;
         true
     }
 
-    fn entry(&self, transfer_id: &str) -> Option<Arc<tokio::sync::Mutex<PendingTransfer>>> {
+    fn entry(
+        &self,
+        transfer_id: &str,
+    ) -> Option<(
+        Option<RelaySession>,
+        Arc<tokio::sync::Mutex<PendingTransfer>>,
+    )> {
         self.entries
             .lock()
             .expect("pending transfers poisoned")
             .get(transfer_id)
-            .map(|entry| Arc::clone(&entry.pending))
+            .map(|entry| (entry.session.clone(), Arc::clone(&entry.pending)))
+    }
+
+    /// Whether `source` may feed a relay admitted under
+    /// `session`. Production relays always carry a session;
+    /// a sessionless relay exists only in tests and is
+    /// unbound.
+    fn source_admitted(session: Option<&RelaySession>, source: &FrameSource) -> bool {
+        session
+            .is_none_or(|session| session.machine == source.machine && session.user == source.user)
     }
 
     fn remove_if_same(&self, transfer_id: &str, entry: &Arc<tokio::sync::Mutex<PendingTransfer>>) {
@@ -387,11 +416,14 @@ impl PendingTransfers {
     /// receiver state advances only once queue space is
     /// reserved, so a consumer disappearing mid-wait does
     /// not acknowledge bytes nobody received.
-    pub async fn offer_chunk(&self, chunk: TransferChunk) -> ChunkOutcome {
+    pub async fn offer_chunk(&self, source: &FrameSource, chunk: TransferChunk) -> ChunkOutcome {
         let transfer_id = chunk.transfer_id.clone();
-        let Some(entry) = self.entry(&transfer_id) else {
+        let Some((session, entry)) = self.entry(&transfer_id) else {
             return ChunkOutcome::UnknownTransfer;
         };
+        if !Self::source_admitted(session.as_ref(), source) {
+            return ChunkOutcome::WrongInstance;
+        }
         let mut pending = entry.lock().await;
         let ack = pending.next_chunk_offset;
         let Some(next_offset) = chunk.next_offset() else {
@@ -430,11 +462,14 @@ impl PendingTransfers {
     /// suspends while the bounded relay queue is full, and
     /// the relayed offset advances only once queue space is
     /// reserved.
-    pub async fn offer_ack(&self, ack: TransferAck) -> AckOutcome {
+    pub async fn offer_ack(&self, source: &FrameSource, ack: TransferAck) -> AckOutcome {
         let transfer_id = ack.transfer_id.clone();
-        let Some(entry) = self.entry(&transfer_id) else {
+        let Some((session, entry)) = self.entry(&transfer_id) else {
             return AckOutcome::UnknownTransfer;
         };
+        if !Self::source_admitted(session.as_ref(), source) {
+            return AckOutcome::WrongInstance;
+        }
         let mut pending = entry.lock().await;
         if ack.next_offset <= pending.acked_offset && !pending.relay_next_ack {
             return AckOutcome::Duplicate;
@@ -455,11 +490,18 @@ impl PendingTransfers {
     /// hash is refused without queueing or removing the
     /// entry. A queued completion is terminal: it follows
     /// every accepted chunk and the entry is removed.
-    pub async fn offer_complete(&self, trailer: TransferTrailer) -> TerminalOutcome {
+    pub async fn offer_complete(
+        &self,
+        source: &FrameSource,
+        trailer: TransferTrailer,
+    ) -> TerminalOutcome {
         let transfer_id = trailer.transfer_id.clone();
-        let Some(entry) = self.entry(&transfer_id) else {
+        let Some((session, entry)) = self.entry(&transfer_id) else {
             return TerminalOutcome::UnknownTransfer;
         };
+        if !Self::source_admitted(session.as_ref(), source) {
+            return TerminalOutcome::WrongInstance;
+        }
         if !trailer.sha384_well_formed() {
             return TerminalOutcome::Malformed;
         }
@@ -472,12 +514,16 @@ impl PendingTransfers {
     /// removed.
     pub async fn offer_abort(
         &self,
+        source: &FrameSource,
         transfer_id: &str,
         reason: TransferAbortReason,
     ) -> TerminalOutcome {
-        let Some(entry) = self.entry(transfer_id) else {
+        let Some((session, entry)) = self.entry(transfer_id) else {
             return TerminalOutcome::UnknownTransfer;
         };
+        if !Self::source_admitted(session.as_ref(), source) {
+            return TerminalOutcome::WrongInstance;
+        }
         self.offer_terminal(
             transfer_id,
             &entry,
@@ -514,10 +560,20 @@ mod tests {
         TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
     };
 
+    use crate::channel_registry::FrameSource;
+
     use super::{
         AckOutcome, ChunkOutcome, MAX_PENDING_TRANSFERS, PendingTransfers, RegisterError,
-        TerminalOutcome, TransferEvent,
+        RelaySession, TerminalOutcome, TransferEvent,
     };
+
+    fn source() -> FrameSource {
+        FrameSource {
+            machine: "host-a".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        }
+    }
 
     fn trailer(transfer_id: &str) -> TransferTrailer {
         TransferTrailer {
@@ -536,35 +592,35 @@ mod tests {
 
         let first = TransferChunk::new("t1".to_owned(), 0, b"hello");
         assert_eq!(
-            pending.offer_chunk(first.clone()).await,
+            pending.offer_chunk(&source(), first.clone()).await,
             ChunkOutcome::Queued { ack: 5 }
         );
         // Resend after reconnect: dropped, re-acknowledged.
         assert_eq!(
-            pending.offer_chunk(first).await,
+            pending.offer_chunk(&source(), first).await,
             ChunkOutcome::Duplicate { ack: 5 }
         );
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new("t1".to_owned(), 10, b"world"))
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 10, b"world"))
                 .await,
             ChunkOutcome::Gap { ack: 5 }
         );
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new("t1".to_owned(), 3, b"lo wo"))
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 3, b"lo wo"))
                 .await,
             ChunkOutcome::Malformed { ack: 5 }
         );
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new("t1".to_owned(), 5, b""))
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 5, b""))
                 .await,
             ChunkOutcome::Malformed { ack: 5 }
         );
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new("nope".to_owned(), 0, b"x"))
+                .offer_chunk(&source(), TransferChunk::new("nope".to_owned(), 0, b"x"))
                 .await,
             ChunkOutcome::UnknownTransfer
         );
@@ -582,16 +638,31 @@ mod tests {
             transfer_id: "t1".to_owned(),
             next_offset,
         };
-        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Queued);
-        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Duplicate);
-        assert_eq!(pending.offer_ack(ack(3)).await, AckOutcome::Duplicate);
-        assert_eq!(pending.offer_ack(ack(9)).await, AckOutcome::Queued);
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Queued
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Duplicate
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(3)).await,
+            AckOutcome::Duplicate
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(9)).await,
+            AckOutcome::Queued
+        );
         assert_eq!(
             pending
-                .offer_ack(TransferAck {
-                    transfer_id: "nope".to_owned(),
-                    next_offset: 1,
-                })
+                .offer_ack(
+                    &source(),
+                    TransferAck {
+                        transfer_id: "nope".to_owned(),
+                        next_offset: 1,
+                    }
+                )
                 .await,
             AckOutcome::UnknownTransfer
         );
@@ -616,17 +687,35 @@ mod tests {
         };
         // The start acknowledgement at zero is the admission
         // signal and relays even though nothing advanced.
-        assert_eq!(pending.offer_ack(ack(0)).await, AckOutcome::Queued);
-        assert_eq!(pending.offer_ack(ack(0)).await, AckOutcome::Duplicate);
-        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Queued);
-        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Duplicate);
+        assert_eq!(
+            pending.offer_ack(&source(), ack(0)).await,
+            AckOutcome::Queued
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(0)).await,
+            AckOutcome::Duplicate
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Queued
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Duplicate
+        );
         // The completion acknowledgement repeats the full
         // size; expected, it relays once as the landing
         // confirmation, then duplicates drop again.
         assert!(pending.expect_ack("t1").await);
         assert!(!pending.expect_ack("nope").await);
-        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Queued);
-        assert_eq!(pending.offer_ack(ack(5)).await, AckOutcome::Duplicate);
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Queued
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Duplicate
+        );
         let mut offsets = Vec::new();
         while let Ok(event) = events.try_recv() {
             let TransferEvent::Ack(ack) = event else {
@@ -644,11 +733,11 @@ mod tests {
         let mut bad = trailer("t1");
         bad.sha384 = "not-a-hash".to_owned();
         assert_eq!(
-            pending.offer_complete(bad).await,
+            pending.offer_complete(&source(), bad).await,
             TerminalOutcome::Malformed
         );
         assert_eq!(
-            pending.offer_complete(trailer("t1")).await,
+            pending.offer_complete(&source(), trailer("t1")).await,
             TerminalOutcome::Queued
         );
         assert!(matches!(
@@ -659,7 +748,7 @@ mod tests {
         // and the queue closes after the terminal event.
         assert_eq!(
             pending
-                .offer_abort("t1", TransferAbortReason::Cancelled)
+                .offer_abort(&source(), "t1", TransferAbortReason::Cancelled)
                 .await,
             TerminalOutcome::UnknownTransfer
         );
@@ -667,7 +756,9 @@ mod tests {
 
         let mut events = pending.register("t2").unwrap();
         assert_eq!(
-            pending.offer_abort("t2", TransferAbortReason::Policy).await,
+            pending
+                .offer_abort(&source(), "t2", TransferAbortReason::Policy)
+                .await,
             TerminalOutcome::Queued
         );
         assert!(matches!(
@@ -684,12 +775,12 @@ mod tests {
         let pending = std::sync::Arc::new(PendingTransfers::default());
         let mut events = pending.register_with_capacity("t1", 1).unwrap();
         pending
-            .offer_chunk(TransferChunk::new("t1".to_owned(), 0, b"a"))
+            .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 0, b"a"))
             .await;
         // A duplicate is answered without queue space.
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new("t1".to_owned(), 0, b"a"))
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 0, b"a"))
                 .await,
             ChunkOutcome::Duplicate { ack: 1 }
         );
@@ -697,7 +788,7 @@ mod tests {
             let pending = std::sync::Arc::clone(&pending);
             tokio::spawn(async move {
                 pending
-                    .offer_chunk(TransferChunk::new("t1".to_owned(), 1, b"b"))
+                    .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 1, b"b"))
                     .await
             })
         };
@@ -710,12 +801,12 @@ mod tests {
         drop(events);
         assert_eq!(
             pending
-                .offer_chunk(TransferChunk::new("t2".to_owned(), 0, b"x"))
+                .offer_chunk(&source(), TransferChunk::new("t2".to_owned(), 0, b"x"))
                 .await,
             ChunkOutcome::ReceiverGone
         );
         assert_eq!(
-            pending.offer_complete(trailer("t2")).await,
+            pending.offer_complete(&source(), trailer("t2")).await,
             TerminalOutcome::UnknownTransfer
         );
 
@@ -739,5 +830,70 @@ mod tests {
         assert_eq!(pending.register("t0").err(), Some(RegisterError::Duplicate));
         assert!(pending.cancel("t0"));
         held.push(pending.register("one-too-many").unwrap());
+    }
+
+    #[tokio::test]
+    async fn cross_instance_frames_are_refused_and_relay_untouched() {
+        // #542: download chunks, upload acks, completion, and
+        // abort from another allowlisted instance never reach
+        // a relay admitted for host-a/carol; in particular a
+        // forged full-size ack cannot confirm a landing.
+        let pending = PendingTransfers::default();
+        let mut events = pending
+            .register_at_for_session(
+                "t1",
+                0,
+                RelaySession {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+            )
+            .unwrap();
+        let intruder = FrameSource {
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        };
+        assert_eq!(
+            pending
+                .offer_chunk(&intruder, TransferChunk::new("t1".to_owned(), 0, b"evil"),)
+                .await,
+            ChunkOutcome::WrongInstance
+        );
+        assert_eq!(
+            pending
+                .offer_ack(
+                    &intruder,
+                    TransferAck {
+                        transfer_id: "t1".to_owned(),
+                        next_offset: 5,
+                    },
+                )
+                .await,
+            AckOutcome::WrongInstance
+        );
+        assert_eq!(
+            pending.offer_complete(&intruder, trailer("t1")).await,
+            TerminalOutcome::WrongInstance
+        );
+        assert_eq!(
+            pending
+                .offer_abort(&intruder, "t1", TransferAbortReason::Cancelled)
+                .await,
+            TerminalOutcome::WrongInstance
+        );
+        assert!(events.try_recv().is_err());
+        // The admitted instance still completes the transfer.
+        assert_eq!(
+            pending
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 0, b"hello"),)
+                .await,
+            ChunkOutcome::Queued { ack: 5 }
+        );
+        assert_eq!(
+            pending.offer_complete(&source(), trailer("t1")).await,
+            TerminalOutcome::Queued
+        );
     }
 }
