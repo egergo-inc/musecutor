@@ -361,7 +361,14 @@ fn stored_token_is_cleared_on_revoke_and_expiry() {
     // The token spans overflow pages, so it is never contiguous
     // in the file; probe several slices of it instead.
     let slices_present = |token: &str| {
-        let bytes = std::fs::read(&path).unwrap();
+        // Database plus WAL sidecar (#483): under WAL the live
+        // token sits in `-wal` frames, and the cleared token
+        // must be absent from both files, not just the main
+        // database file.
+        let mut bytes = std::fs::read(&path).unwrap();
+        if let Ok(wal) = std::fs::read(path.with_extension("sqlite3-wal")) {
+            bytes.extend_from_slice(&wal);
+        }
         [0, 1000, 2000, 3000, 4000]
             .iter()
             .filter(|offset| {
