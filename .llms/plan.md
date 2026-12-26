@@ -15,8 +15,6 @@
   - #406 decide whether the 64 KiB per-stream audit cap should change
   - #407 verify an executor channel connection through TLS-intercepting egress where the intercept is transparent to TCP
   - #408 verify provider second-factor enrollment and record the enrolled factor and enforcement
-  - #409 check channel proxy timeout and rate-limit requirements live
-  - #410 verify channel X25519MLKEM768 negotiation live
   - #412 production key generation, only on explicit go-ahead
   - #413 commit issuer public keys with SHA-384 fingerprints
   - #414 generate the coordinator Noise backup keypair and pin its public key on every executor in deployment
