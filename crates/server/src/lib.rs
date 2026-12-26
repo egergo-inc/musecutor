@@ -294,12 +294,11 @@ impl RegistryRecord {
 
 /// Completion metadata for one server-side audit entry, taken
 /// from the streamed final frame (#367): how the command ended
-/// and how much it produced, with per-stream SHA-384 identity.
-/// Output content itself is never carried here; whether the
-/// coordinator/UI audit should also carry it remains the open
-/// #297 decision, and the executor-local log is the ground
-/// truth either way.
+/// and how much it produced, with per-stream SHA-384 identity
+/// and capped recorded output content accumulated from
+/// relayed chunks (#405).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AuditCompletion {
     /// Process exit code, or `None` when killed by a signal,
     /// timeout, or cancellation.
@@ -318,6 +317,15 @@ pub struct AuditCompletion {
     /// SHA-384 hex of all stderr bytes, when the executor
     /// reported a well-formed hash.
     pub stderr_sha384_hex: Option<String>,
+    /// Recorded stdout prefix, unpadded base64url capped at
+    /// 64 KiB decoded, accumulated from relayed chunks.
+    pub stdout_base64url: Option<String>,
+    /// Recorded stderr prefix, as stdout.
+    pub stderr_base64url: Option<String>,
+    /// Whether recorded stdout is shorter than the total.
+    pub stdout_truncated: bool,
+    /// Whether recorded stderr is shorter than the total.
+    pub stderr_truncated: bool,
 }
 
 impl From<&musecutor_protocol::stream::StreamFinal> for AuditCompletion {
@@ -330,7 +338,29 @@ impl From<&musecutor_protocol::stream::StreamFinal> for AuditCompletion {
             stderr_bytes: stream_final.stderr_bytes,
             stdout_sha384_hex: well_formed_sha384_hex(&stream_final.stdout_sha384_hex),
             stderr_sha384_hex: well_formed_sha384_hex(&stream_final.stderr_sha384_hex),
+            stdout_base64url: None,
+            stderr_base64url: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
         }
+    }
+}
+
+impl AuditCompletion {
+    /// Attach recorded output prefixes the coordinator
+    /// accumulated from relayed chunks (#405), capped at
+    /// 64 KiB per stream by the relay. Content rides the
+    /// chunks the coordinator already receives, never the
+    /// final frame, whose 32 KiB channel cap cannot carry
+    /// 64 KiB prefixes. Empty prefixes store as absent;
+    /// truncated marks recorded shorter than the total.
+    pub fn attach_recorded_output(&mut self, stdout: &[u8], stderr: &[u8]) {
+        let encode =
+            |bytes: &[u8]| (!bytes.is_empty()).then(|| Base64UrlUnpadded::encode_string(bytes));
+        self.stdout_truncated = u64::try_from(stdout.len()).unwrap_or(u64::MAX) < self.stdout_bytes;
+        self.stderr_truncated = u64::try_from(stderr.len()).unwrap_or(u64::MAX) < self.stderr_bytes;
+        self.stdout_base64url = encode(stdout);
+        self.stderr_base64url = encode(stderr);
     }
 }
 
@@ -473,6 +503,13 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE approved_sessions ADD COLUMN approver_auth_time INTEGER;
      ALTER TABLE approved_sessions ADD COLUMN approver_amr TEXT;
      ALTER TABLE approved_sessions ADD COLUMN approver_acr TEXT;",
+    // v10: recorded command output content on coordinator
+    // audit entries (#405): capped base64url prefixes plus
+    // truncated flags, nullable like the v6 metadata.
+    "ALTER TABLE audit_entries ADD COLUMN stdout_base64url TEXT;
+     ALTER TABLE audit_entries ADD COLUMN stderr_base64url TEXT;
+     ALTER TABLE audit_entries ADD COLUMN stdout_truncated INTEGER;
+     ALTER TABLE audit_entries ADD COLUMN stderr_truncated INTEGER;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1330,9 +1367,12 @@ impl Store {
                 "INSERT OR IGNORE INTO audit_entries
                  (command_id, jti, machine, user, sudo, purpose, command, at,
                   exit_code, timed_out, cancelled, stdout_bytes, stderr_bytes,
-                  stdout_sha384_hex, stderr_sha384_hex, rejection_reason)
+                  stdout_sha384_hex, stderr_sha384_hex, rejection_reason,
+                  stdout_base64url, stderr_base64url,
+                  stdout_truncated, stderr_truncated)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                         ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                         ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                         ?17, ?18, ?19, ?20)",
                 params![
                     command_id,
                     jti,
@@ -1353,6 +1393,10 @@ impl Store {
                     // a hostile or broken executor cannot bloat
                     // the audit table through this column.
                     rejection_reason.map(|reason| { reason.chars().take(512).collect::<String>() }),
+                    completion.and_then(|completion| completion.stdout_base64url.as_deref()),
+                    completion.and_then(|completion| completion.stderr_base64url.as_deref()),
+                    completion.map(|completion| i64::from(completion.stdout_truncated)),
+                    completion.map(|completion| i64::from(completion.stderr_truncated)),
                 ],
             )
             .map_err(|_| ServerError::Store)?;
@@ -1371,7 +1415,8 @@ impl Store {
                 "SELECT jti, machine, user, sudo, purpose, command, at,
                         exit_code, timed_out, cancelled, stdout_bytes,
                         stderr_bytes, stdout_sha384_hex, stderr_sha384_hex,
-                        rejection_reason
+                        rejection_reason, stdout_base64url, stderr_base64url,
+                        stdout_truncated, stderr_truncated
                  FROM audit_entries ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|_| ServerError::Store)?;
@@ -1391,6 +1436,14 @@ impl Store {
                         stderr_bytes: u64::try_from(stderr_bytes).unwrap_or(0),
                         stdout_sha384_hex: row.get(12)?,
                         stderr_sha384_hex: row.get(13)?,
+                        stdout_base64url: row.get(15)?,
+                        stderr_base64url: row.get(16)?,
+                        stdout_truncated: row
+                            .get::<_, Option<i64>>(17)?
+                            .is_some_and(|flag| flag != 0),
+                        stderr_truncated: row
+                            .get::<_, Option<i64>>(18)?
+                            .is_some_and(|flag| flag != 0),
                     }),
                     _ => None,
                 };
@@ -1762,6 +1815,11 @@ pub(crate) mod tests {
             // dropped, never persisted for the UI to render.
             stderr_sha384_hex: "<script>alert(1)</script>".to_owned(),
         });
+        let mut completion = completion;
+        completion.attach_recorded_output(b"hello", b"");
+        assert_eq!(completion.stdout_base64url.as_deref(), Some("aGVsbG8"));
+        assert_eq!(completion.stderr_base64url, None);
+        assert!(!completion.stdout_truncated);
         assert_eq!(
             completion.stdout_sha384_hex.as_deref(),
             Some(stdout_hash.as_str())

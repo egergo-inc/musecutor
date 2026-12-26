@@ -7,7 +7,7 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     // v7 indexes seen_nonces by seen_at for the prune scan (#397).
     let nonce_index: i64 = conn
         .query_row(
@@ -30,6 +30,17 @@ fn migrations_apply_and_are_idempotent() {
         )
         .unwrap();
     assert_eq!(completion_columns, 7);
+    // v10 adds the nullable recorded-output columns (#405).
+    let output_columns: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('audit_entries')
+             WHERE name IN ('stdout_base64url', 'stderr_base64url',
+                            'stdout_truncated', 'stderr_truncated')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(output_columns, 4);
     // Reopening an up-to-date database is a no-op.
     migrate(&mut conn).unwrap();
     let tables: i64 = conn

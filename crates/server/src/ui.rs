@@ -223,8 +223,8 @@ const AUDIT_TEMPLATE: &str = r"<!doctype html>
 <title>musecutor audit</title>
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
-<tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th><th>Outcome</th><th>Stdout</th><th>Stderr</th></tr>
-{% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td><td>{{ entry.outcome }}</td><td>{{ entry.stdout }}</td><td>{{ entry.stderr }}</td></tr>
+<tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th><th>Outcome</th><th>Stdout</th><th>Stderr</th><th>Output</th></tr>
+{% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td><td>{{ entry.outcome }}</td><td>{{ entry.stdout }}</td><td>{{ entry.stderr }}</td><td>{% if entry.has_output %}<details><summary>show</summary>{% if entry.stdout_output %}<p>stdout{% if entry.stdout_truncated %} (truncated at 64 KiB){% endif %}</p><pre>{{ entry.stdout_output }}</pre>{% endif %}{% if entry.stderr_output %}<p>stderr{% if entry.stderr_truncated %} (truncated at 64 KiB){% endif %}</p><pre>{{ entry.stderr_output }}</pre>{% endif %}</details>{% else %}—{% endif %}</td></tr>
 {% endfor %}</table>
 ";
 
@@ -251,6 +251,38 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
                 (
                     "stderr",
                     minijinja::Value::from(audit_stream_summary(entry, false)),
+                ),
+                (
+                    "has_output",
+                    minijinja::Value::from(
+                        audit_output(entry, true).is_some() || audit_output(entry, false).is_some(),
+                    ),
+                ),
+                (
+                    "stdout_output",
+                    minijinja::Value::from(audit_output(entry, true).unwrap_or_default()),
+                ),
+                (
+                    "stderr_output",
+                    minijinja::Value::from(audit_output(entry, false).unwrap_or_default()),
+                ),
+                (
+                    "stdout_truncated",
+                    minijinja::Value::from(
+                        entry
+                            .completion
+                            .as_ref()
+                            .is_some_and(|c| c.stdout_truncated),
+                    ),
+                ),
+                (
+                    "stderr_truncated",
+                    minijinja::Value::from(
+                        entry
+                            .completion
+                            .as_ref()
+                            .is_some_and(|c| c.stderr_truncated),
+                    ),
                 ),
             ])
         })
@@ -285,8 +317,24 @@ fn audit_outcome(entry: &AuditRecord) -> String {
     outcome
 }
 
+/// Recorded output content for one stream (#405), decoded
+/// lossy for display; the template HTML-escapes it. Binary
+/// output renders with replacement characters; the stored
+/// base64url and stream hash remain the exact record.
+fn audit_output(entry: &AuditRecord, stdout: bool) -> Option<String> {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    let completion = entry.completion.as_ref()?;
+    let encoded = if stdout {
+        completion.stdout_base64url.as_ref()?
+    } else {
+        completion.stderr_base64url.as_ref()?
+    };
+    let decoded = Base64UrlUnpadded::decode_vec(encoded).ok()?;
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
 /// Per-stream cell for one audit entry (#367): byte count and
-/// SHA-384 identity, never output content. An em dash when the
+/// SHA-384 identity. An em dash when the
 /// entry carries no completion metadata, and no hash suffix
 /// when the executor's reported hash was dropped as malformed.
 fn audit_stream_summary(entry: &AuditRecord, stdout: bool) -> String {
@@ -674,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_page_shows_completion_metadata_without_content() {
+    fn audit_page_shows_completion_metadata_and_output() {
         let hash = "ab".repeat(48);
         let audit = render_audit(
             &[AuditRecord {
@@ -694,6 +742,10 @@ mod tests {
                     stderr_bytes: 0,
                     stdout_sha384_hex: Some(hash.clone()),
                     stderr_sha384_hex: None,
+                    stdout_base64url: Some("aGVsbG8".to_owned()),
+                    stderr_base64url: None,
+                    stdout_truncated: true,
+                    stderr_truncated: false,
                 }),
             }],
             "tok123",
@@ -705,6 +757,8 @@ mod tests {
             "{audit}"
         );
         assert!(audit.contains("<td>0 bytes</td>"), "{audit}");
+        assert!(audit.contains("<pre>hello</pre>"), "{audit}");
+        assert!(audit.contains("truncated at 64 KiB"), "{audit}");
     }
 
     #[test]

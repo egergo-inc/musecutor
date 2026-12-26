@@ -757,6 +757,11 @@ def main():
                 "E2E echo check." in audit,
                 "executor audit log records command purpose",
             )
+            status, _, page = browser.request("GET", f"{base}/ui/audit")
+            check(
+                status == 200 and "<pre>e2e-hello" in page,
+                "coordinator audit UI shows recorded command output",
+            )
 
             # --- large streamed output, both streams ---
             # Well over the 32 KiB channel frame cap on stdout

@@ -1869,16 +1869,25 @@ async fn handle_stream_frame(state: &AppState, frame: ChannelFrame) -> Option<Ch
             stream_final,
             audit,
         } => {
-            let _outcome: FinalOutcome = state
+            let outcome: FinalOutcome = state
                 .pending_streams
                 .offer_final(&command_id, stream_final.clone(), audit.clone())
                 .await;
             if let Ok(mut store) = state.store.lock() {
                 // The final frame's completion metadata (exit
-                // state, byte counts, output hashes, never
-                // content) lands in the coordinator audit entry
-                // beside the executor's report (#367).
-                let completion = crate::AuditCompletion::from(&stream_final);
+                // state, byte counts, output hashes) plus the
+                // recorded output prefixes accumulated from
+                // relayed chunks (#405) land in the coordinator
+                // audit entry beside the executor's report.
+                let mut completion = crate::AuditCompletion::from(&stream_final);
+                if let FinalOutcome::Queued {
+                    recorded_stdout,
+                    recorded_stderr,
+                    ..
+                } = &outcome
+                {
+                    completion.attach_recorded_output(recorded_stdout, recorded_stderr);
+                }
                 let _ = store.record_audit(
                     &command_id,
                     &audit.jti,
