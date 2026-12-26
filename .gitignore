@@ -1,1 +1,22 @@
 /target
+# Packaged release binaries and end-to-end harness output
+/dist/
+/e2e-logs/
+/e2e-logs-release/
+# Local coordinator/executor state: databases and audit logs
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*audit*.log
+# Session files and key material must never be committed by a
+# stray `git add -A` after local runs
+*session*.json
+*.session
+master-token
+*.seed
+channel-private.key

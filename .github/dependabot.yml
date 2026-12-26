@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Exact crypto pins block silent security fixes, so dependency
+  # updates must arrive as reviewable pull requests instead.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  # Actions are SHA-pinned in the workflows; Dependabot bumps the
+  # pins (keeping the version comments) as pull requests.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
