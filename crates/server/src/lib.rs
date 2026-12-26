@@ -41,6 +41,18 @@ pub const MAX_REQUEST_ID_LEN: usize = 64;
 /// Maximum proof-of-possession age for session requests; the
 /// protocol-wide freshness window, same at every verifier.
 pub const POP_MAX_AGE_SECS: i64 = MAX_PROOF_AGE_SECS;
+/// Maximum rows a session or audit list query returns. The UI
+/// asks for 200; the cap leaves headroom while bounding how
+/// much of a table any caller can pull into a page.
+pub const MAX_LIST_LIMIT: i64 = 1_000;
+
+/// Clamp a list-query limit to `0..=MAX_LIST_LIMIT`. SQLite
+/// treats a negative `LIMIT` as unlimited, so negative and
+/// zero limits explicitly return no rows instead of the whole
+/// table.
+fn clamp_list_limit(limit: i64) -> i64 {
+    limit.clamp(0, MAX_LIST_LIMIT)
+}
 
 /// Server configuration. The master token itself is never stored; only
 /// its SHA-384 hash.
@@ -1126,7 +1138,9 @@ impl Store {
             .map_err(|_| ServerError::Store)
     }
 
-    /// List approved sessions, newest first.
+    /// List approved sessions, newest first. The limit is
+    /// clamped to `0..=MAX_LIST_LIMIT`; a negative or zero
+    /// limit returns no rows.
     ///
     /// # Errors
     ///
@@ -1149,7 +1163,7 @@ impl Store {
             )
             .map_err(|_| ServerError::Store)?;
         let rows = stmt
-            .query_map(params![limit], |row| {
+            .query_map(params![clamp_list_limit(limit)], |row| {
                 Ok(RegistryRecord {
                     jti: row.get(0)?,
                     request_id: row.get(1)?,
@@ -1262,7 +1276,9 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// List recent audit entries, newest first.
+    /// List recent audit entries, newest first. The limit is
+    /// clamped to `0..=MAX_LIST_LIMIT`; a negative or zero
+    /// limit returns no rows.
     ///
     /// # Errors
     ///
@@ -1279,7 +1295,7 @@ impl Store {
             )
             .map_err(|_| ServerError::Store)?;
         let rows = stmt
-            .query_map(params![limit], |row| {
+            .query_map(params![clamp_list_limit(limit)], |row| {
                 // Completion metadata is present exactly when
                 // the byte counts are: they are written together
                 // from one stream final, or not at all.
@@ -1575,6 +1591,46 @@ pub(crate) mod tests {
                 .iter()
                 .all(|entry| entry.completion.is_none())
         );
+    }
+
+    #[test]
+    fn list_limits_are_clamped() {
+        assert_eq!(clamp_list_limit(-1), 0);
+        assert_eq!(clamp_list_limit(0), 0);
+        assert_eq!(clamp_list_limit(10), 10);
+        assert_eq!(clamp_list_limit(MAX_LIST_LIMIT), MAX_LIST_LIMIT);
+        assert_eq!(clamp_list_limit(i64::MAX), MAX_LIST_LIMIT);
+
+        let mut store = Store::in_memory().unwrap();
+        for index in 0..(MAX_LIST_LIMIT + 5) {
+            assert!(
+                store
+                    .record_audit(
+                        &format!("cmd-{index}"),
+                        "jti-1",
+                        "host-a",
+                        "alice",
+                        false,
+                        "Check uptime.",
+                        "uptime",
+                        NOW,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+            );
+        }
+        // A negative limit is unlimited in SQLite; here it and
+        // zero return nothing, and an over-cap limit stops at
+        // the stated maximum.
+        assert_eq!(store.recent_audit(-1).unwrap().len(), 0);
+        assert_eq!(store.recent_audit(0).unwrap().len(), 0);
+        assert_eq!(
+            store.recent_audit(i64::MAX).unwrap().len(),
+            usize::try_from(MAX_LIST_LIMIT).unwrap()
+        );
+        assert_eq!(store.list_sessions(-1).unwrap().len(), 0);
+        assert_eq!(store.list_sessions(0).unwrap().len(), 0);
     }
 
     #[test]

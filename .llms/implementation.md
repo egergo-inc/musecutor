@@ -238,6 +238,8 @@
   - UI navigation on pending, sessions, audit, and executors pages links all four pages
   - Registry records carry the approved request's purpose, joined from `session_requests` on `request_id` with an empty purpose when the request row is absent; no schema migration
   - Sessions-page test verifies the purpose column renders HTML-escaped, and the registry test verifies `list_sessions` returns the request purpose
+  - Session and audit list queries clamp their limit to `0..=1000` (`MAX_LIST_LIMIT`, `clamp_list_limit`) in the store, so a negative limit (unlimited in SQLite) or zero returns no rows and no caller can pull a whole table into the UI; the UI asks for 200 and is unchanged (#499)
+  - Store test verifies limit clamping at the helper and through `recent_audit`/`list_sessions`, including an over-cap limit returning exactly 1000 of 1005 audit rows (#499)
   - UI pages (pending, sessions, audit, executors) render stored Unix-second timestamps human-readable in UTC (`format_unix_utc`, e.g. `2026-12-25 07:45:43 UTC`) via the existing `time` dependency; stored values and expiry/status derivation stay Unix seconds, and an out-of-range timestamp renders raw rather than failing the page (#319)
   - UI timestamp test verifies the UTC formatting and that sessions/audit pages show formatted times with no raw epoch value
   - Executor binary reverse-connects to the coordinator; it serves no `POST /command` listener
