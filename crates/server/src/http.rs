@@ -2155,7 +2155,7 @@ async fn ui_approve(
         return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf) {
-        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
     }
     match approve_core(
         &state,
@@ -2245,7 +2245,7 @@ async fn ui_deny(
         return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf) {
-        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
     }
     match deny_core(&state, &request_id) {
         Ok(true) => (StatusCode::OK, "denied").into_response(),
@@ -2365,7 +2365,7 @@ async fn ui_logout(
         return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf) {
-        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
     }
     // Flush deletes the record from the store; the layer then
     // removes the cookie.
@@ -2459,7 +2459,7 @@ async fn ui_revoke(
         return login_redirect();
     };
     if !csrf_ok(&csrf, &form.csrf_token) {
-        return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
+        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
     }
     match revoke_core(&state, &jti) {
         Ok(()) => axum::response::Redirect::to("/ui/sessions?legacy=1").into_response(),
@@ -2474,8 +2474,9 @@ async fn ui_revoke(
 /// because `fetch()` posts no form. Unlike the form surface,
 /// failures are JSON with a stable machine-readable `error`
 /// code and never a redirect the client cannot act on:
-/// unauthenticated is 401 `unauthorized`, a bad token is 401
-/// `csrf`, and stale second factor on a sudo approval is 428
+/// unauthenticated is 401 `unauthorized`, a bad token is 403
+/// `csrf` (authenticated but forbidden, #785), and stale
+/// second factor on a sudo approval is 428
 /// `fresh_auth_required` carrying the fresh-login `redirect`
 /// (returning to the next UI's request page) for the client
 /// to navigate to. Fresh authentication is an expected step
@@ -2483,6 +2484,9 @@ async fn ui_revoke(
 /// so it must not answer 401: a fronting layer counting
 /// unauthorized responses toward bans would otherwise count
 /// the approver's own fresh-auth step against them (#778).
+/// The same counting argument applies to CSRF failures: an
+/// authenticated tab with a stale token is forbidden, not
+/// unauthenticated, so it answers 403 (#785).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveJson {
@@ -2528,7 +2532,7 @@ async fn ui_next_approve(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !csrf_ok(&csrf, &body.csrf) {
-        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+        return json_error(StatusCode::FORBIDDEN, "csrf");
     }
     match approve_core(&state, &session, &request_id, body.ttl_secs, body.sudo) {
         Ok(()) => json_status("approved"),
@@ -2555,7 +2559,7 @@ async fn ui_next_deny(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !csrf_ok(&csrf, &body.csrf) {
-        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+        return json_error(StatusCode::FORBIDDEN, "csrf");
     }
     match deny_core(&state, &request_id) {
         Ok(true) => json_status("denied"),
@@ -2575,7 +2579,7 @@ async fn ui_next_revoke(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !csrf_ok(&csrf, &body.csrf) {
-        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+        return json_error(StatusCode::FORBIDDEN, "csrf");
     }
     match revoke_core(&state, &jti) {
         Ok(()) => json_status("revoked"),
@@ -2594,7 +2598,7 @@ async fn ui_next_logout(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !csrf_ok(&csrf, &body.csrf) {
-        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+        return json_error(StatusCode::FORBIDDEN, "csrf");
     }
     // Flush deletes the record from the store; the layer then
     // removes the cookie.
@@ -2666,7 +2670,7 @@ async fn ui_next_push_subscribe(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !csrf_ok(&csrf, &body.csrf) {
-        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+        return json_error(StatusCode::FORBIDDEN, "csrf");
     }
     if state.vapid.is_none() {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "push_not_configured");
@@ -2696,7 +2700,7 @@ async fn ui_next_push_unsubscribe(
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     if !csrf_ok(&csrf, &body.csrf) {
-        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+        return json_error(StatusCode::FORBIDDEN, "csrf");
     }
     match lock_unpoisoned(&state.store).delete_push_subscription(&body.endpoint) {
         Ok(_) => json_status("unsubscribed"),
@@ -5597,14 +5601,16 @@ pub(crate) mod tests {
                 .status()
             }
         };
-        // Bad token rejected even with both cookies.
+        // Bad token rejected even with both cookies: 403, the
+        // session is authenticated but the request is forbidden
+        // (#785).
         assert_eq!(
             logout(
                 format!("{session_header}; {csrf_cookie}"),
                 "csrf=wrong".to_owned()
             )
             .await,
-            StatusCode::UNAUTHORIZED
+            StatusCode::FORBIDDEN
         );
         // Matching double-submit token logs out.
         assert_eq!(
@@ -5896,7 +5902,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn next_ui_deny_csrf_and_auth() {
         let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
-        // Bad CSRF token: JSON 401, request untouched.
+        // Bad CSRF token: JSON 403 `csrf` (#785), request untouched.
         let (status, body) = post_json(
             &app,
             "/ui/next/api/requests/req-1/deny",
@@ -5904,7 +5910,7 @@ pub(crate) mod tests {
             serde_json::json!({"csrf": "wrong"}),
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body, serde_json::json!({"error": "csrf"}));
         // No session cookie: JSON 401, never a login redirect.
         let (status, body) = post_json(
@@ -5965,7 +5971,8 @@ pub(crate) mod tests {
                 "keys": {"p256dh": p256dh, "auth": auth},
             })
         };
-        // Bad CSRF and no session are JSON 401s, nothing stored.
+        // Bad CSRF is JSON 403 `csrf` (#785) and no session is
+        // JSON 401 `unauthorized`; nothing stored either way.
         let (status, body) = post_json(
             &app,
             "/ui/next/api/push/subscribe",
@@ -5973,7 +5980,7 @@ pub(crate) mod tests {
             subscribe("wrong".to_owned(), "https://push.example.test/send/abc"),
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body, serde_json::json!({"error": "csrf"}));
         let (status, body) = post_json(
             &app,
