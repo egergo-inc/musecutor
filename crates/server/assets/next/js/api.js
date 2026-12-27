@@ -628,7 +628,9 @@ export function pushUnsubscribe(endpoint) {
  * that is already open when the tab hides is kept passively open
  * rather than closed: it costs no client-initiated traffic without
  * pings, invalidation frames arriving meanwhile fetch nothing
- * (the caller defers the snapshot refetch while hidden),
+ * (the caller records them and refetches only the affected kinds
+ * on return, or nothing when none arrived over a socket that
+ * stayed connected, #770),
  * and if the fronting layer drops the idle socket the close is
  * noticed and reconnecting is deferred until the tab is visible
  * again. Closing on hide would instead force a fresh handshake
