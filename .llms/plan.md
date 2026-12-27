@@ -11,8 +11,6 @@
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
   - #679 docs: regenerate screenshots from sanitised fixtures
-  - #670 executor: detached job registry core with capped log, status, output, and kill
-  - #673 server: web-push subscription store with validation and pruning
   - #676 server: cut approval links over to the next UI
   - #677 server: delete the server-rendered UI after next-UI cutover
   - #771 server: close web-push notifications when the request resolves
