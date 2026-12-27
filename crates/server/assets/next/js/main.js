@@ -222,9 +222,18 @@ function render(force = false) {
   }
   const brand = $("#brandMascot");
   if (brand) {
-    brand.replaceChildren(
-      mascot(!connected ? "droopy" : data.pending.length ? "wave" : "idle"),
+    const node = mascot(
+      !connected ? "droopy" : data.pending.length ? "wave" : "idle",
+      undefined,
+      "brand",
     );
+    // Only swap on a state change: replacing the node restarts its
+    // animation, and render() runs every second for countdowns.
+    if (brand.firstChild !== node) {
+      const phase = mascotPhase(brand);
+      brand.replaceChildren(node);
+      restoreMascotPhase(brand, phase);
+    }
   }
   const dot = $("#liveDot");
   if (dot) dot.className = `dot${connected ? " on" : ""}`;
@@ -269,12 +278,13 @@ function render(force = false) {
 
   const app = $("#app");
   if (!app) return;
+  const phase = mascotPhase(app);
   if (!loadedKinds.has(routeKind(route)) && !loadError) {
     app.replaceChildren(
       h(
         "div",
         { class: "card empty" },
-        mascot("idle"),
+        mascot("idle", undefined, "loading"),
         h("h2", {}, "Waking the dragon…"),
         h("p", {}, "Loading this screen."),
       ),
@@ -284,7 +294,7 @@ function render(force = false) {
       h(
         "div",
         { class: "card empty error-card" },
-        mascot("droopy", "Droopy Pip"),
+        mascot("droopy", "Droopy Pip", "error"),
         h("h2", {}, "Could not load the snapshot"),
         h("p", {}, loadError),
         h(
@@ -311,6 +321,7 @@ function render(force = false) {
               : screenExecutors(ctx);
     app.replaceChildren(...nodes);
   }
+  restoreMascotPhase(app, phase);
   tickCountdowns();
   window.scrollTo(0, scrollY);
   if (activeId) {
@@ -322,6 +333,48 @@ function render(force = false) {
       }
     }
   }
+}
+
+/**
+ * Animation phase of every mascot under root, by animation name.
+ * Rebuilding #app removes and reinserts the (cached) mascot node,
+ * which restarts its CSS animations; carrying currentTime across
+ * the rebuild keeps bob/blink/wave continuous.
+ * @param {ParentNode} root
+ * @returns {Map<string, number>}
+ */
+function mascotPhase(root) {
+  const phase = new Map();
+  root.querySelectorAll(".mascot").forEach((m) => {
+    m.querySelectorAll("*").forEach((el) => {
+      if (el instanceof Element) {
+        el.getAnimations().forEach((a) => {
+          if (a instanceof CSSAnimation && typeof a.currentTime === "number") {
+            phase.set(a.animationName, a.currentTime);
+          }
+        });
+      }
+    });
+  });
+  return phase;
+}
+
+/**
+ * @param {ParentNode} root
+ * @param {Map<string, number>} phase
+ */
+function restoreMascotPhase(root, phase) {
+  if (!phase.size) return;
+  root.querySelectorAll(".mascot").forEach((m) => {
+    m.querySelectorAll("*").forEach((el) => {
+      if (el instanceof Element) {
+        el.getAnimations().forEach((a) => {
+          const t = a instanceof CSSAnimation ? phase.get(a.animationName) : undefined;
+          if (t !== undefined) a.currentTime = t;
+        });
+      }
+    });
+  });
 }
 
 function tickCountdowns() {
