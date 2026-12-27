@@ -670,7 +670,7 @@ async function loadMoreAudit() {
  * Shared action wrapper: busy state, fresh-auth redirect, error toast,
  * snapshot refetch afterwards either way.
  * @param {() => Promise<unknown>} action
- * @param {string} doneMsg
+ * @param {string | ((result: unknown) => string)} doneMsg
  * @param {string} [doneKind]
  * @param {string} [nextPath]
  * @param {Kind[]} [refreshKinds]  kinds the action changes
@@ -686,8 +686,8 @@ async function runAction(action, doneMsg, doneKind = "", nextPath = "", refreshK
   ui.busy = true;
   render(true);
   try {
-    await action();
-    toast(doneMsg, doneKind);
+    const result = await action();
+    toast(typeof doneMsg === "function" ? doneMsg(result) : doneMsg, doneKind);
     if (nextPath && location.pathname !== nextPath) {
       // The finally-refetch below covers the destination screen.
       suppressNavFetch = true;
@@ -732,7 +732,10 @@ function doApprove(req, ttl, sudo) {
 function doDeny(req) {
   return runAction(
     () => deny(req.id),
-    `Denied the ${req.machine} / ${req.user} request. Nothing was granted.`,
+    (result) =>
+      result && typeof result === "object" && "status" in result && result.status === "not_pending"
+        ? `That ${req.machine} / ${req.user} request was no longer pending; nothing was denied.`
+        : `Denied the ${req.machine} / ${req.user} request. Nothing was granted.`,
     "bad",
     "/ui/next/pending",
     ["pending"],

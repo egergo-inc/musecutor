@@ -2036,11 +2036,19 @@ fn notify_mint(state: &AppState, jti: &str, request: &crate::StoredRequest) {
 }
 
 /// Shared deny core for the form and JSON action endpoints
-/// (#611), including the Discord status edit.
-fn deny_core(state: &AppState, request_id: &str) -> Result<(), ServerError> {
+/// (#611), including the Discord status edit. Returns
+/// whether a pending request actually transitioned to
+/// denied (#687): denying a non-pending request changes
+/// nothing, bumps nothing, and edits no Discord message,
+/// so callers report the real outcome instead of claiming
+/// a denial while an approved session is live.
+fn deny_core(state: &AppState, request_id: &str) -> Result<bool, ServerError> {
     let mut store = lock_unpoisoned(&state.store);
     let request = store.get_request(request_id, now()).ok().flatten();
-    crate::ui::deny(&mut store, request_id, now())?;
+    let denied = crate::ui::deny(&mut store, request_id, now())?;
+    if !denied {
+        return Ok(false);
+    }
     state
         .ui_events
         .bump(&[crate::ui_events::UiEventKind::Pending]);
@@ -2054,7 +2062,7 @@ fn deny_core(state: &AppState, request_id: &str) -> Result<(), ServerError> {
             let _ = notifier.edit(&message_id, &message);
         });
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn ui_deny(
@@ -2071,7 +2079,8 @@ async fn ui_deny(
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
     match deny_core(&state, &request_id) {
-        Ok(()) => (StatusCode::OK, "denied").into_response(),
+        Ok(true) => (StatusCode::OK, "denied").into_response(),
+        Ok(false) => (StatusCode::OK, "not pending; nothing denied").into_response(),
         Err(err) => error_response(err),
     }
 }
@@ -2368,7 +2377,8 @@ async fn ui_next_deny(
         return json_error(StatusCode::UNAUTHORIZED, "csrf");
     }
     match deny_core(&state, &request_id) {
-        Ok(()) => json_status("denied"),
+        Ok(true) => json_status("denied"),
+        Ok(false) => json_status("not_pending"),
         Err(err) => error_response(err),
     }
 }
@@ -3782,11 +3792,51 @@ pub fn router(state: AppState) -> Router {
 }
 
 #[cfg(test)]
+/// The lib test request builder, re-signed at wall time so
+/// the HTTP handlers' `now()` accepts it.
+pub(crate) fn request_at_wall_now(sudo: bool) -> SessionRequest {
+    use musecutor_protocol::pop::{SessionSigningKey, sign_pop};
+    let key = SessionSigningKey {
+        ed25519: ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
+        ml_dsa_65: ml_dsa::SigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(
+            &ml_dsa::Seed::from([4; 32]),
+        ),
+    };
+    let verifying = key.verifying_key();
+    let body = crate::SessionRequestBody {
+        request_id: "req-1".to_owned(),
+        machine: "host-b".to_owned(),
+        user: "carol".to_owned(),
+        sudo,
+        ttl_secs: Some(if sudo { 1800 } else { 3600 }),
+        purpose: "Check host-b uptime before deciding on a reboot.".to_owned(),
+        ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
+        ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
+            verifying.ml_dsa_65.encode().as_slice(),
+        ),
+    };
+    let body_json = serde_json::to_vec(&body).unwrap();
+    let proof = sign_pop(
+        &key,
+        &body.request_id,
+        "POST",
+        "/v1/session-requests",
+        &body_json,
+        now(),
+        &[5; 16],
+        &body.purpose,
+    )
+    .unwrap();
+    SessionRequest { body, proof }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
 
+    #[cfg(test)]
     use super::*;
     use crate::tests::{TOKEN, config, request};
 
@@ -4923,44 +4973,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// The lib test request builder, re-signed at wall time so
-    /// the HTTP handlers' `now()` accepts it.
-    fn request_at_wall_now(sudo: bool) -> SessionRequest {
-        use musecutor_protocol::pop::{SessionSigningKey, sign_pop};
-        let key = SessionSigningKey {
-            ed25519: ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
-            ml_dsa_65: ml_dsa::SigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(
-                &ml_dsa::Seed::from([4; 32]),
-            ),
-        };
-        let verifying = key.verifying_key();
-        let body = crate::SessionRequestBody {
-            request_id: "req-1".to_owned(),
-            machine: "host-b".to_owned(),
-            user: "carol".to_owned(),
-            sudo,
-            ttl_secs: Some(if sudo { 1800 } else { 3600 }),
-            purpose: "Check host-b uptime before deciding on a reboot.".to_owned(),
-            ed25519_public_key: Base64UrlUnpadded::encode_string(&verifying.ed25519.to_bytes()),
-            ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(
-                verifying.ml_dsa_65.encode().as_slice(),
-            ),
-        };
-        let body_json = serde_json::to_vec(&body).unwrap();
-        let proof = sign_pop(
-            &key,
-            &body.request_id,
-            "POST",
-            "/v1/session-requests",
-            &body_json,
-            now(),
-            &[5; 16],
-            &body.purpose,
-        )
-        .unwrap();
-        SessionRequest { body, proof }
-    }
-
     async fn post_json(
         app: &Router,
         path: &str,
@@ -5154,6 +5166,17 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({"status": "denied"}));
         assert_eq!(store.lock().unwrap().list_pending(now()).unwrap().len(), 0);
+        // Double deny: nothing transitions, and the answer
+        // says so instead of reporting a second denial (#687).
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/deny",
+            &cookie,
+            serde_json::json!({"csrf": csrf}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "not_pending"}));
         // Logout answers JSON too.
         let (status, body) = post_json(
             &app,
@@ -5777,6 +5800,67 @@ pub(crate) mod tests {
                 .push((message_id.to_owned(), message.to_owned()));
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn deny_after_approve_reports_not_pending_and_edits_nothing() {
+        // #687: denying an already-approved request must not
+        // report denial, must not edit the Discord message to
+        // denied, and must leave the live session alone.
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, true).await;
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/approve",
+            &cookie,
+            serde_json::json!({"csrf": csrf, "ttl_secs": 900, "sudo": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "approved"}));
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/requests/req-1/deny",
+            &cookie,
+            serde_json::json!({"csrf": csrf}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "not_pending"}));
+        assert_eq!(store.lock().unwrap().list_sessions(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deny_core_edits_discord_only_on_real_transition() {
+        // #687: the Discord status edit matches real
+        // transitions only; a second deny edits nothing.
+        let notifier = Arc::new(RecordingNotifier::default());
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        state.notifier = Some(Arc::clone(&notifier) as Arc<dyn crate::notify::Notifier>);
+        {
+            let mut store = state.store.lock().unwrap();
+            store
+                .create_request(
+                    &config(),
+                    TOKEN,
+                    &request_at_wall_now(false),
+                    None,
+                    None,
+                    now(),
+                )
+                .unwrap();
+            store.set_discord_message_id("req-1", "msg-1").unwrap();
+        }
+        assert!(deny_core(&state, "req-1").unwrap());
+        for _ in 0..100 {
+            if !notifier.edits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(notifier.edits.lock().unwrap().len(), 1);
+        assert!(!deny_core(&state, "req-1").unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(notifier.edits.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
