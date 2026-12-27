@@ -123,10 +123,20 @@ fn handle_request(
                         });
                     }
                 }
-                Err(_) => {
-                    connection.send(&HelperReply::Rejected {
-                        reason: musecutor_protocol::helper::HelperRejectionReason::Rejected,
-                    });
+                Err(err) => {
+                    // Spawn failure after the audit start entry
+                    // (and its failure completion record) is
+                    // its own coarse reason (#685); every other
+                    // refusal stays undifferentiated. Errors
+                    // here precede any chunk: post-spawn core
+                    // failures end with a stream final instead.
+                    let reason = if matches!(err, musecutor_executor::ExecutorError::SpawnFailed(_))
+                    {
+                        musecutor_protocol::helper::HelperRejectionReason::SpawnFailed
+                    } else {
+                        musecutor_protocol::helper::HelperRejectionReason::Rejected
+                    };
+                    connection.send(&HelperReply::Rejected { reason });
                 }
             }
         }

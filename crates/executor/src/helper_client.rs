@@ -13,17 +13,31 @@ use musecutor_protocol::stream::{
 /// Why forwarding an elevated command to the root helper did
 /// not produce an execution result. The classes stay coarse:
 /// the helper reply reason is deliberately not propagated, so
-/// the client learns that nothing executed, not which check
-/// failed.
+/// the client learns the failure class, not which check
+/// failed. Failures after chunks were forwarded are reported
+/// as partial execution, never as not executed (#685).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelperForwardError {
-    /// Helper unreachable or its reply unreadable: connect,
-    /// write, read, or decode failure, or a streaming reply
-    /// sequence that violates offset order or final totals.
+    /// Helper unreachable or its reply unreadable before any
+    /// chunk: connect, write, read, or decode failure, or a
+    /// streaming reply sequence that violates offset order or
+    /// final totals.
     Unavailable,
-    /// Helper answered `Rejected`: verification or policy
-    /// refused the command and nothing executed.
+    /// Helper failed mid-stream after chunks were forwarded:
+    /// the command partially executed and the output already
+    /// sent may be incomplete.
+    PartialUnavailable,
+    /// Helper answered `Rejected` before any chunk:
+    /// verification or policy refused the command and nothing
+    /// executed.
     Rejected,
+    /// Helper answered `Rejected` after chunks, violating the
+    /// protocol (`rejected` is valid only before any chunk):
+    /// the command partially executed.
+    PartialRejected,
+    /// Helper verified and audited the command but could not
+    /// spawn it; nothing executed.
+    SpawnFailed,
     /// The chunk consumer went away mid-stream; the helper
     /// connection was dropped, which is the cancellation
     /// signal to the helper.
@@ -40,8 +54,17 @@ impl HelperForwardError {
             Self::Unavailable => {
                 "[musecutor: root helper unavailable; elevated command not executed]"
             }
+            Self::PartialUnavailable => {
+                "[musecutor: root helper failed mid-stream; elevated command partially executed and output may be incomplete]"
+            }
             Self::Rejected => {
                 "[musecutor: root helper rejected the elevated command; not executed]"
+            }
+            Self::PartialRejected => {
+                "[musecutor: root helper rejected after partial output; elevated command partially executed and output may be incomplete]"
+            }
+            Self::SpawnFailed => {
+                "[musecutor: root helper could not spawn the elevated command; not executed]"
             }
             Self::Cancelled => "[musecutor: elevated command cancelled; output consumer went away]",
         }
@@ -206,7 +229,11 @@ fn forward_elevated_streaming_with_grace(
     let was_cancelled = *cancel.borrow();
     drop(cancel);
     match result {
-        Err(HelperForwardError::Unavailable) if was_cancelled => Err(HelperForwardError::Cancelled),
+        Err(HelperForwardError::Unavailable | HelperForwardError::PartialUnavailable)
+            if was_cancelled =>
+        {
+            Err(HelperForwardError::Cancelled)
+        }
         other => other,
     }
 }
@@ -217,6 +244,15 @@ fn read_streaming_replies(
 ) -> Result<(StreamFinal, AuditReport), HelperForwardError> {
     let mut receiver = StreamReceiver::default();
     let mut saw_chunk = false;
+    // A failure after forwarded chunks is partial execution,
+    // never "not executed" (#685).
+    let unavailable = |saw_chunk: bool| {
+        if saw_chunk {
+            HelperForwardError::PartialUnavailable
+        } else {
+            HelperForwardError::Unavailable
+        }
+    };
     loop {
         let mut line = String::new();
         // Capped read (#555): one reply line past the cap
@@ -225,18 +261,18 @@ fn read_streaming_replies(
             .by_ref()
             .take(MAX_HELPER_REPLY_BYTES + 1)
             .read_line(&mut line)
-            .map_err(|_| HelperForwardError::Unavailable)?;
+            .map_err(|_| unavailable(saw_chunk))?;
         if u64::try_from(read).unwrap_or(u64::MAX) > MAX_HELPER_REPLY_BYTES {
-            return Err(HelperForwardError::Unavailable);
+            return Err(unavailable(saw_chunk));
         }
         if read == 0 {
             // EOF before the final reply: output may be lost.
-            return Err(HelperForwardError::Unavailable);
+            return Err(unavailable(saw_chunk));
         }
         match serde_json::from_str::<HelperReply>(&line) {
             Ok(HelperReply::StreamChunk { chunk }) => {
                 if receiver.accept(&chunk) != ChunkOutcome::Accepted {
-                    return Err(HelperForwardError::Unavailable);
+                    return Err(unavailable(saw_chunk));
                 }
                 saw_chunk = true;
                 if !on_chunk(chunk) {
@@ -252,14 +288,23 @@ fn read_streaming_replies(
                     || stream_final.total_bytes(OutputStream::Stderr)
                         != receiver.next_offset(OutputStream::Stderr)
                 {
-                    return Err(HelperForwardError::Unavailable);
+                    return Err(unavailable(saw_chunk));
                 }
                 return Ok((stream_final, *audit));
             }
-            Ok(HelperReply::Rejected { .. }) if !saw_chunk => {
-                return Err(HelperForwardError::Rejected);
+            Ok(HelperReply::Rejected { reason }) if !saw_chunk => {
+                return Err(
+                    if reason == musecutor_protocol::helper::HelperRejectionReason::SpawnFailed {
+                        HelperForwardError::SpawnFailed
+                    } else {
+                        HelperForwardError::Rejected
+                    },
+                );
             }
-            _ => return Err(HelperForwardError::Unavailable),
+            Ok(HelperReply::Rejected { .. }) => {
+                return Err(HelperForwardError::PartialRejected);
+            }
+            _ => return Err(unavailable(saw_chunk)),
         }
     }
 }
@@ -359,15 +404,16 @@ mod tests {
         ]);
         assert!(matches!(
             read_streaming_replies(reader, &mut |_| true),
-            Err(HelperForwardError::Unavailable)
+            Err(HelperForwardError::PartialUnavailable)
         ));
-        // EOF before the final reply.
+        // EOF before the final reply, after a chunk: partial
+        // execution, never "not executed" (#685).
         let reader = lines(&[HelperReply::StreamChunk {
             chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hi"),
         }]);
         assert!(matches!(
             read_streaming_replies(reader, &mut |_| true),
-            Err(HelperForwardError::Unavailable)
+            Err(HelperForwardError::PartialUnavailable)
         ));
         // A non-streaming reply is not a streaming sequence.
         let reader = lines(&[HelperReply::Pong]);
@@ -395,6 +441,28 @@ mod tests {
         assert!(matches!(
             read_streaming_replies(reader, &mut |_| false),
             Err(HelperForwardError::Cancelled)
+        ));
+        // Rejected after chunks violates the protocol and is
+        // partial execution (#685).
+        let reader = lines(&[
+            HelperReply::StreamChunk {
+                chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hi"),
+            },
+            HelperReply::Rejected {
+                reason: musecutor_protocol::helper::HelperRejectionReason::Rejected,
+            },
+        ]);
+        assert!(matches!(
+            read_streaming_replies(reader, &mut |_| true),
+            Err(HelperForwardError::PartialRejected)
+        ));
+        // A spawn failure is its own class (#685).
+        let reader = lines(&[HelperReply::Rejected {
+            reason: musecutor_protocol::helper::HelperRejectionReason::SpawnFailed,
+        }]);
+        assert!(matches!(
+            read_streaming_replies(reader, &mut |_| true),
+            Err(HelperForwardError::SpawnFailed)
         ));
     }
 
@@ -440,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_after_chunks_fails_closed() {
+    fn rejected_after_chunks_reports_partial() {
         let reader = lines(&[
             HelperReply::StreamChunk {
                 chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hi"),
@@ -451,7 +519,7 @@ mod tests {
         ]);
         assert!(matches!(
             read_streaming_replies(reader, &mut |_| true),
-            Err(HelperForwardError::Unavailable)
+            Err(HelperForwardError::PartialRejected)
         ));
     }
 

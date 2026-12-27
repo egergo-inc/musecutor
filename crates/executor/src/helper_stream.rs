@@ -143,9 +143,11 @@ fn read_pipe<R: Read>(pipe: &mut Option<R>, events: Option<PollFlags>) -> Option
 /// # Errors
 ///
 /// Returns [`ExecutorError::Policy`] for an empty argv or a
-/// timeout above the cap, and [`ExecutorError::Unauthorized`]
-/// when spawning or polling fails. Nothing is written on
-/// error before spawn.
+/// timeout above the cap, and [`ExecutorError::SpawnFailed`]
+/// when spawning or pipe setup fails. Nothing is written on
+/// error before spawn; failures after spawn end with a final
+/// frame over the partial output instead of an error (#685),
+/// so the helper never rejects after chunks.
 #[allow(clippy::too_many_lines)]
 pub fn execute_streaming_sync(
     spec: &CommandSpec,
@@ -174,7 +176,9 @@ pub fn execute_streaming_sync(
     if setup.is_err() || stdout_pipe.is_none() || stderr_pipe.is_none() {
         kill_process_group(&mut child);
         let _ = child.wait();
-        return Err(ExecutorError::Unauthorized);
+        return Err(ExecutorError::SpawnFailed(
+            "output pipe setup failed after spawn".into(),
+        ));
     }
 
     let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
@@ -226,9 +230,11 @@ pub fn execute_streaming_sync(
                     grace_deadline = Some(Instant::now() + EXIT_DRAIN_GRACE);
                 }
             } else {
+                // Wait failure after possible partial output:
+                // end with a final over the bytes read (#685).
                 kill_process_group(&mut child);
-                let _ = child.wait();
-                return Err(ExecutorError::Unauthorized);
+                status = child.wait().ok();
+                break;
             }
         }
         if status.is_none() && Instant::now() >= deadline {
@@ -279,9 +285,9 @@ pub fn execute_streaming_sync(
             Err(_) => {
                 if status.is_none() {
                     kill_process_group(&mut child);
-                    let _ = child.wait();
+                    status = child.wait().ok();
                 }
-                return Err(ExecutorError::Unauthorized);
+                break;
             }
         };
         let revents: Vec<PollFlags> = poll_fds
@@ -379,9 +385,9 @@ pub fn execute_streaming_sync(
             let Ok(mut bytes) = serde_json::to_vec(&reply) else {
                 if status.is_none() {
                     kill_process_group(&mut child);
-                    let _ = child.wait();
+                    status = child.wait().ok();
                 }
-                return Err(ExecutorError::Unauthorized);
+                break;
             };
             bytes.push(b'\n');
             pending = Some(PendingFrame {
