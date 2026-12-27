@@ -17,6 +17,8 @@ use axum_csrf::CsrfToken;
 
 const INDEX_HTML: &str = include_str!("../assets/next/index.html");
 const APP_CSS: &str = include_str!("../assets/next/app.css");
+/// Pip head mark, simplified from the mascot for favicon sizes.
+const FAVICON_SVG: &str = include_str!("../assets/next/favicon.svg");
 const JS_MAIN: &str = include_str!("../assets/next/js/main.js");
 const JS_API: &str = include_str!("../assets/next/js/api.js");
 const JS_DOM: &str = include_str!("../assets/next/js/dom.js");
@@ -64,6 +66,12 @@ pub async fn next_ui_index(ui_session: tower_sessions::Session, csrf: CsrfToken)
 /// route prefix so the strict CSP applies.
 pub async fn next_ui_css() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS).into_response()
+}
+
+/// Favicon: Pip head mark. No session data; also served at
+/// `/favicon.ico` so old-UI pages and bare browser requests get it.
+pub async fn next_ui_favicon() -> Response {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG).into_response()
 }
 
 /// Static JS modules by file name. Unknown names are a plain 404;
@@ -120,6 +128,13 @@ mod tests {
                 "{name} uses document.write"
             );
         }
+    }
+
+    #[test]
+    fn index_links_favicon_and_asset_is_svg() {
+        assert!(INDEX_HTML.contains(r#"<link rel="icon" href="/ui/next/favicon.svg""#));
+        assert!(FAVICON_SVG.starts_with("<svg "));
+        assert!(FAVICON_SVG.contains("#4f83d1"));
     }
 
     #[test]
