@@ -44,5 +44,4 @@
   - #714 docs: delete stale implementation spec blocks
   - #715 docs: scrub remaining deployment specifics from .llms spec
   - #716 docs: disclose ignored RUSTSEC-2023-0071 advisory
-  - #717 ci: include LICENSE in release assets and check before attesting
   - #718 docs: record provider second-factor requirement or acceptance

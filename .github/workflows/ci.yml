@@ -102,7 +102,8 @@ jobs:
         run: |
           mkdir dist
           cp target/release/musecutor-server target/release/musecutor-executor target/release/musecutor-client target/release/musecutor-keygen target/release/musecutor-channel-keygen target/release/musecutor-root-helper dist/
-          cd dist && sha256sum musecutor-* > SHA256SUMS
+          cp LICENSE dist/
+          cd dist && sha256sum musecutor-* LICENSE > SHA256SUMS
       - name: Smoke-test packaged binaries
         env:
           MUSECUTOR_VERSION_LABEL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
@@ -138,10 +139,6 @@ jobs:
           path: e2e-logs-release/
           if-no-files-found: ignore
           retention-days: 7
-      - name: Attest release binaries
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/musecutor-*
       - name: Check glibc floor of release binaries
         run: |
           floor=2.35
@@ -155,6 +152,45 @@ jobs:
             fi
           done
           exit "$fail"
+      # Package contents are verified present and intact before
+      # anything is attested or uploaded (#717): exactly the six
+      # binaries, LICENSE, and SHA256SUMS, with every checksum
+      # matching the packaged file.
+      - name: Verify release package contents
+        run: |
+          expected=$(printf '%s\n' LICENSE SHA256SUMS musecutor-channel-keygen musecutor-client musecutor-executor musecutor-keygen musecutor-root-helper musecutor-server | sort)
+          actual=$(ls dist | sort)
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::dist contents differ from the expected release set"
+            echo "expected:"; echo "$expected"
+            echo "actual:"; echo "$actual"
+            exit 1
+          fi
+          cd dist && sha256sum -c SHA256SUMS
+      # Head check before attestation (#717): a main build that a
+      # newer commit has superseded is not attested at all, so no
+      # attestation exists for an artifact that fails the head
+      # check. The publish step re-checks head again below,
+      # because main can still move between attestation and
+      # publishing.
+      - name: Check commit is still latest main before attesting
+        if: github.ref == 'refs/heads/main'
+        id: latest-main-pre-attest
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main has moved to $head; not attesting $GITHUB_SHA"
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest release binaries
+        if: startsWith(github.ref, 'refs/tags/v') || steps.latest-main-pre-attest.outputs.is_latest == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/musecutor-*
+            dist/LICENSE
       - name: Upload per-commit release binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
