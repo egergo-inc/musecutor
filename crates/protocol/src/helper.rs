@@ -6,10 +6,16 @@
 //! authoritative audit log, and executes as root. Messages are
 //! newline-delimited JSON, one request per connection. An
 //! execution (#68) answers zero or more chunk replies in
-//! offset order per stream, then exactly one stream-final
-//! reply; streaming is the only output mode. Closing the
-//! connection before the final reply is the executor's
-//! cancellation signal to the helper. The request tag stays
+//! offset order per stream, then exactly one terminal reply:
+//! `stream_final` after the chunks, or `rejected` before any
+//! chunk when verification or policy refuses (a `rejected`
+//! after chunks is a protocol violation the executor fails
+//! closed on). Closing the connection before the final reply
+//! is the executor's cancellation signal to the helper, and
+//! the helper then sends no final; an executor that sees the
+//! connection close before a terminal reply treats the
+//! command as not completed. Streaming is the only output
+//! mode. The request tag stays
 //! `execute_streaming`, so a helper that predates streaming
 //! refuses it as unknown instead of answering in a shape the
 //! consumer does not expect.
@@ -36,6 +42,20 @@ pub enum HelperRequest {
     Ping,
 }
 
+/// Why the helper rejected a request: the closed set of
+/// coarse reasons, typed so no other string can be sent or
+/// accepted (#706).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperRejectionReason {
+    /// Verification or policy refused; nothing executed.
+    Rejected,
+    /// Request line past the size cap.
+    Oversized,
+    /// Request line is not a well-formed helper request.
+    Malformed,
+}
+
 /// Reply from root helper to executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -58,9 +78,10 @@ pub enum HelperReply {
         audit: Box<AuditReport>,
     },
     /// Verification or policy rejection; nothing executed.
+    /// Terminal, and valid only before any chunk reply.
     Rejected {
-        /// Coarse reason, no oracle detail.
-        reason: String,
+        /// Coarse reason from the closed set, no oracle detail.
+        reason: HelperRejectionReason,
     },
     /// Liveness reply.
     Pong,
@@ -68,7 +89,7 @@ pub enum HelperReply {
 
 #[cfg(test)]
 mod tests {
-    use super::{HelperReply, HelperRequest};
+    use super::{HelperRejectionReason, HelperReply, HelperRequest};
     use crate::channel::AuditReport;
     use crate::stream::{OutputStream, StreamChunk, StreamFinal};
 
@@ -92,6 +113,19 @@ mod tests {
             serde_json::to_string(&streaming)
                 .unwrap()
                 .contains(r#""type":"execute_streaming""#)
+        );
+        // Rejection reasons are the closed typed set: an
+        // unknown reason does not deserialize.
+        assert!(matches!(
+            serde_json::from_str::<HelperReply>(r#"{"type":"rejected","reason":"oversized"}"#)
+                .unwrap(),
+            HelperReply::Rejected {
+                reason: HelperRejectionReason::Oversized
+            }
+        ));
+        assert!(
+            serde_json::from_str::<HelperReply>(r#"{"type":"rejected","reason":"because"}"#)
+                .is_err()
         );
         let json = serde_json::to_string(&HelperReply::Pong).unwrap();
         assert!(matches!(

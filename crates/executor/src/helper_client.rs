@@ -54,6 +54,28 @@ impl HelperForwardError {
 /// headroom that still bounds a fake or broken helper.
 const MAX_HELPER_REPLY_BYTES: u64 = 1024 * 1024;
 
+/// Grace past the command timeout before a silent helper is
+/// declared stalled: the final reply and audit append after
+/// the command's own deadline.
+const HELPER_STALL_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Absolute stall deadline for one elevated command (#706):
+/// the command timeout, clamped to the 120 s cap every
+/// verifier enforces, plus grace. An absent or out-of-range
+/// timeout (refused at intake) still bounds at the cap.
+fn helper_stall_deadline(
+    request: &CommandRequest,
+    grace: std::time::Duration,
+) -> std::time::Duration {
+    let timeout_secs = request
+        .command
+        .get("timeout_secs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS)
+        .clamp(1, musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS);
+    std::time::Duration::from_secs(timeout_secs) + grace
+}
+
 fn send_execute(
     socket_path: &std::path::Path,
     request: &CommandRequest,
@@ -74,18 +96,17 @@ fn send_execute(
     if peer_uid != expected_helper_uid {
         return Err(HelperForwardError::Unavailable);
     }
-    // Stall bound (#555): a helper that stops answering
-    // must not hang the executor task forever. Silence is
-    // legitimate for the command's whole timeout, so the
-    // per-read deadline is that timeout plus grace.
-    let timeout_secs = request
-        .command
-        .get("timeout_secs")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(3600)
-        .clamp(1, 3600);
+    // Stall bound (#555, #706): a helper that stops
+    // answering must not hang the executor task forever.
+    // Silence is legitimate for the command's whole timeout,
+    // so the deadline is that timeout plus grace, clamped
+    // to the 120 s command cap: a partitioned helper
+    // releases the elevated slot within 150 s, not an hour.
+    // The per-read timeout is only the backstop; the caller
+    // enforces the same bound as an absolute deadline, so a
+    // trickle of bytes cannot reset it.
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs + 30)))
+        .set_read_timeout(Some(helper_stall_deadline(request, HELPER_STALL_GRACE)))
         .map_err(|_| HelperForwardError::Unavailable)?;
     let helper_request = HelperRequest::ExecuteStreaming {
         request: Box::new(request.clone()),
@@ -129,10 +150,33 @@ pub fn forward_elevated_streaming(
     cancel: tokio::sync::watch::Receiver<bool>,
     on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
 ) -> Result<(StreamFinal, AuditReport), HelperForwardError> {
+    forward_elevated_streaming_with_grace(
+        socket_path,
+        request,
+        expected_helper_uid,
+        cancel,
+        on_chunk,
+        HELPER_STALL_GRACE,
+    )
+}
+
+fn forward_elevated_streaming_with_grace(
+    socket_path: &std::path::Path,
+    request: &CommandRequest,
+    expected_helper_uid: u32,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    on_chunk: &mut dyn FnMut(StreamChunk) -> bool,
+    grace: std::time::Duration,
+) -> Result<(StreamFinal, AuditReport), HelperForwardError> {
+    let deadline = std::time::Instant::now() + helper_stall_deadline(request, grace);
     let reader = send_execute(socket_path, request, expected_helper_uid)?;
-    // Watcher thread: on cancel, shut the socket down so the
-    // blocking reply read ends at once and the helper sees
-    // the connection close that cancels the command (#546).
+    // Watcher thread: on cancel or the absolute stall
+    // deadline (#706), shut the socket down so the blocking
+    // reply read ends at once and the helper sees the
+    // connection close that cancels the command (#546). The
+    // deadline is absolute from send, so a trickle of reply
+    // bytes cannot extend it the way a per-read timeout
+    // would.
     // Detached: it ends when the cancel sender drops at
     // command cleanup, and joining it here would wait for
     // exactly that sender.
@@ -143,7 +187,7 @@ pub fn forward_elevated_streaming(
     let watcher_cancel = cancel.clone();
     std::thread::spawn(move || {
         loop {
-            if *watcher_cancel.borrow() {
+            if *watcher_cancel.borrow() || std::time::Instant::now() >= deadline {
                 let _ = watcher_stream.shutdown(Shutdown::Both);
                 return;
             }
@@ -336,7 +380,7 @@ mod tests {
     #[test]
     fn streaming_replies_rejection_and_consumer_cancel() {
         let reader = lines(&[HelperReply::Rejected {
-            reason: "policy".to_owned(),
+            reason: musecutor_protocol::helper::HelperRejectionReason::Rejected,
         }]);
         assert!(matches!(
             read_streaming_replies(reader, &mut |_| true),
@@ -352,6 +396,125 @@ mod tests {
             read_streaming_replies(reader, &mut |_| false),
             Err(HelperForwardError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn stall_deadline_clamps_to_command_cap() {
+        let request = |timeout: Option<u64>| {
+            let mut command = serde_json::json!({"argv": ["true"]});
+            if let Some(timeout) = timeout {
+                command["timeout_secs"] = serde_json::json!(timeout);
+            }
+            serde_json::from_value::<CommandRequest>(serde_json::json!({
+                "token": "t",
+                "session_ed25519_public_key": "AA",
+                "session_ml_dsa_65_public_key": "AA",
+                "proof": {
+                    "payload": {
+                        "jti": "j1", "method": "POST", "path": "/v1/commands",
+                        "body_sha384": "AA", "iat": 0, "nonce": "AA",
+                        "purpose": "Test.", "elevate": true
+                    },
+                    "ed25519_signature": "AA",
+                    "ml_dsa_65_signature": "AA"
+                },
+                "command": command
+            }))
+            .unwrap()
+        };
+        let grace = std::time::Duration::from_secs(30);
+        assert_eq!(
+            helper_stall_deadline(&request(Some(5)), grace),
+            std::time::Duration::from_secs(35)
+        );
+        // The pre-cap hour is gone: anything past the cap, and
+        // an absent timeout, bounds at cap plus grace.
+        assert_eq!(
+            helper_stall_deadline(&request(Some(3600)), grace),
+            std::time::Duration::from_secs(150)
+        );
+        assert_eq!(
+            helper_stall_deadline(&request(None), grace),
+            std::time::Duration::from_secs(150)
+        );
+    }
+
+    #[test]
+    fn rejected_after_chunks_fails_closed() {
+        let reader = lines(&[
+            HelperReply::StreamChunk {
+                chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hi"),
+            },
+            HelperReply::Rejected {
+                reason: musecutor_protocol::helper::HelperRejectionReason::Rejected,
+            },
+        ]);
+        assert!(matches!(
+            read_streaming_replies(reader, &mut |_| true),
+            Err(HelperForwardError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn stalled_helper_releases_slot_at_absolute_deadline() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-stalled-helper-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            // Read the request, then trickle nothing: hold the
+            // connection open well past the deadline.
+            let mut byte = [0_u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {
+                received.push(byte[0]);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            received.len()
+        });
+        let request: CommandRequest = serde_json::from_value(serde_json::json!({
+            "token": "t",
+            "session_ed25519_public_key": "AA",
+            "session_ml_dsa_65_public_key": "AA",
+            "proof": {
+                "payload": {
+                    "jti": "j1", "method": "POST", "path": "/v1/commands",
+                    "body_sha384": "AA", "iat": 0, "nonce": "AA",
+                    "purpose": "Test.", "elevate": true
+                },
+                "ed25519_signature": "AA",
+                "ml_dsa_65_signature": "AA"
+            },
+            "command": {"argv": ["true"], "timeout_secs": 1}
+        }))
+        .unwrap();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let result = forward_elevated_streaming_with_grace(
+            &path,
+            &request,
+            nix::unistd::getuid().as_raw(),
+            cancel_rx,
+            &mut |_| true,
+            std::time::Duration::ZERO,
+        );
+        assert!(matches!(result, Err(HelperForwardError::Unavailable)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "stall bound took {:?}",
+            started.elapsed()
+        );
+        drop(server);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

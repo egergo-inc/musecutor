@@ -25,7 +25,6 @@
   - #700 client: align resume and error reporting with executor behaviour
   - #704 protocol: bound transfer identifier and path lengths
   - #705 executor: define and enforce download resume identity
-  - #706 helper: bound helper stall and enforce request deadline
   - #707 server: bound coordinator dispatch queue
   - #708 protocol: enforce chunk size before decode
   - #709 channel: bound channel pump sends and reconnect drain

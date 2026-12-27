@@ -8,7 +8,10 @@
 //! other clients' requests from being read, and every pending
 //! request is bounded in count, size, and time. Execution
 //! itself remains sequential: at most one elevated command
-//! runs at a time. The handler answers on the connection
+//! runs at a time, on a worker thread holding the handler
+//! lock, so the poll loop keeps accepting and expiring
+//! pending requests at their deadline while a command runs
+//! (#706). The handler answers on the connection
 //! itself, so a streaming execution writes chunk replies as
 //! output is produced instead of returning one reply at the
 //! end (#68).
@@ -16,9 +19,11 @@
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use musecutor_protocol::helper::{HelperReply, HelperRequest};
+use musecutor_protocol::helper::{HelperRejectionReason, HelperReply, HelperRequest};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 /// Bounds for pending helper requests.
@@ -119,16 +124,26 @@ impl HelperConnection {
 }
 
 /// Synchronous poll loop over the helper listener and clients.
+///
+/// Completed requests run on worker threads serialized by
+/// the handler lock: execution stays one-at-a-time, but the
+/// loop itself never blocks on a running command, so pending
+/// requests still expire at the request deadline while the
+/// helper is busy (#706). At most `max_pending` completed
+/// requests may be queued or running; excess completed
+/// requests are dropped unanswered rather than queued
+/// without bound.
 pub struct HelperLoop<F> {
     listener: UnixListener,
     pending: Vec<Pending>,
     config: HelperLoopConfig,
-    handler: F,
+    handler: Arc<Mutex<F>>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl<F> HelperLoop<F>
 where
-    F: FnMut(HelperRequest, &mut HelperConnection),
+    F: FnMut(HelperRequest, &mut HelperConnection) + Send + 'static,
 {
     /// Take over `listener`, switching it to nonblocking.
     ///
@@ -146,7 +161,8 @@ where
             listener,
             pending: Vec::new(),
             config,
-            handler,
+            handler: Arc::new(Mutex::new(handler)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -298,25 +314,45 @@ where
     }
 
     fn reply(&mut self, stream: UnixStream, completed: Completed) {
-        let mut connection = HelperConnection {
-            stream,
-            reply_timeout: self.config.reply_timeout,
-        };
-        match completed {
-            Completed::Oversized => {
-                connection.send(&HelperReply::Rejected {
-                    reason: "oversized".to_owned(),
-                });
-            }
-            Completed::Line(line) => match serde_json::from_slice::<HelperRequest>(&line) {
-                Ok(request) => (self.handler)(request, &mut connection),
-                Err(_) => {
+        // Bounded queue (#706): a completed request past the
+        // in-flight cap is dropped, never queued without
+        // bound behind a running command.
+        if self.in_flight.load(Ordering::Relaxed) >= self.config.max_pending {
+            return;
+        }
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let handler = Arc::clone(&self.handler);
+        let in_flight = Arc::clone(&self.in_flight);
+        let reply_timeout = self.config.reply_timeout;
+        std::thread::spawn(move || {
+            let mut connection = HelperConnection {
+                stream,
+                reply_timeout,
+            };
+            match completed {
+                Completed::Oversized => {
                     connection.send(&HelperReply::Rejected {
-                        reason: "malformed".to_owned(),
+                        reason: HelperRejectionReason::Oversized,
                     });
                 }
-            },
-        }
+                Completed::Line(line) => match serde_json::from_slice::<HelperRequest>(&line) {
+                    Ok(request) => {
+                        // Serialized: one elevated command at
+                        // a time, in handler-lock order.
+                        let mut handler = handler
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        handler(request, &mut connection);
+                    }
+                    Err(_) => {
+                        connection.send(&HelperReply::Rejected {
+                            reason: HelperRejectionReason::Malformed,
+                        });
+                    }
+                },
+            }
+            in_flight.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 }
 
@@ -333,7 +369,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use musecutor_protocol::helper::{HelperReply, HelperRequest};
+    use musecutor_protocol::helper::{HelperRejectionReason, HelperReply, HelperRequest};
 
     use super::{HelperLoop, HelperLoopConfig};
 
@@ -363,7 +399,7 @@ mod tests {
                     }
                     HelperRequest::ExecuteStreaming { .. } => {
                         connection.send(&HelperReply::Rejected {
-                            reason: "rejected".to_owned(),
+                            reason: HelperRejectionReason::Rejected,
                         });
                     }
                 })
@@ -489,6 +525,79 @@ mod tests {
         assert!(second.contains(r#""offset":3"#), "{second}");
         let third = lines.next().unwrap().unwrap();
         assert!(third.contains(r#""type":"stream_final""#), "{third}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn request_deadline_enforced_while_handler_busy() {
+        // #706: while one elevated command runs on the worker
+        // thread, the loop keeps stepping, so an incomplete
+        // request expires at its deadline instead of waiting
+        // out the command.
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-helper-loop-{}-busy.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let release = std::sync::Arc::new(AtomicBool::new(false));
+        let handler_release = release.clone();
+        std::thread::spawn(move || {
+            let mut config = config();
+            config.max_request_bytes = 4096;
+            let mut helper =
+                HelperLoop::new(listener, config, move |request, connection| match request {
+                    HelperRequest::Ping => {
+                        connection.send(&HelperReply::Pong);
+                    }
+                    HelperRequest::ExecuteStreaming { .. } => {
+                        while !handler_release.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        connection.send(&HelperReply::Rejected {
+                            reason: HelperRejectionReason::Rejected,
+                        });
+                    }
+                })
+                .unwrap();
+            while !thread_stop.load(Ordering::Relaxed) {
+                helper.step(Duration::from_millis(10)).unwrap();
+            }
+        });
+        // Occupy the handler with an execute request.
+        let mut busy = UnixStream::connect(&path).unwrap();
+        busy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        busy.write_all(
+            r#"{"type":"execute_streaming","request":{"token":"t","session_ed25519_public_key":"AA","session_ml_dsa_65_public_key":"AA","proof":{"payload":{"jti":"j","method":"POST","path":"/v1/commands","body_sha384":"AA","iat":0,"nonce":"AA","purpose":"p","elevate":true},"ed25519_signature":"AA","ml_dsa_65_signature":"AA"},"command":{"argv":["true"]}}}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        busy.write_all(b"\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        // An incomplete request arriving while busy is closed
+        // at the 300 ms deadline, long before release.
+        let mut partial = UnixStream::connect(&path).unwrap();
+        partial
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(partial, "{{\"type\":\"pin").unwrap();
+        let started = std::time::Instant::now();
+        let mut reply = String::new();
+        let read = BufReader::new(&partial).read_line(&mut reply);
+        assert!(matches!(read, Ok(0)), "{read:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "deadline took {:?}",
+            started.elapsed()
+        );
+        // Release the handler; the busy request then answers.
+        release.store(true, Ordering::Relaxed);
+        let mut reply = String::new();
+        BufReader::new(&busy).read_line(&mut reply).unwrap();
+        assert!(reply.contains("rejected"), "{reply}");
         stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(path);
     }
