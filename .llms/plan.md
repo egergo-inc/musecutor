@@ -12,7 +12,6 @@
   - Filing the PR releases the claim; the open PR then holds the task
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
-  - #686 executor: close download filesystem races
   - #696 protocol: define AuditReport sudo field semantics
   - #704 protocol: bound transfer identifier and path lengths
   - #705 executor: define and enforce download resume identity

@@ -1212,8 +1212,9 @@ frame variant, never by a signed field.
    record whose trailer must exactly match the start body.
 4. The executor writes chunks only at the exact received
    offset into a same-directory temp file
-   `.{parent}/.musecutor-upload-{transfer_id}.part`, mode
-   `0600` while bytes land, flushing before each ack.
+   `.{parent}/.musecutor-upload-{transfer_id}.part`, created
+   mode `0600` from the start (no group/other-readable
+   window) while bytes land, flushing before each ack.
    Exact duplicates are byte-compared against stored bytes
    and acked without writing; gaps are acked at the expected
    offset; partial overlaps and over-size appends abort.
@@ -1240,13 +1241,17 @@ checked at open and again at finish.
 
 1. The client prepares a local temp
    `{parent}/.musecutor-download-{transfer_id}.part`
-   (mode `0600` while receiving; destination parent must
+   (created mode `0600` from the start, no
+   group/other-readable window, while receiving; destination parent must
    exist, existing destination requires `--overwrite`,
    existing non-regular destination is refused outright).
    A retained temp is rehashed and its length becomes the
    start body's `offset`.
-2. The executor opens the source refusing symlinks and
-   non-regular files, requires `offset <= size`, hashes the
+2. The executor opens the source with `O_NOFOLLOW` refusing
+   symlinks and non-regular files, verifies the opened
+   handle's device/inode identity against the checked
+   metadata (a symlink or file swapped in between is
+   refused, never sent), requires `offset <= size`, hashes the
    prefix before `offset` without emitting it (the trailer
    hash covers the whole file), then streams contiguous
    chunks of at most 18432 raw bytes. Size and mtime must be

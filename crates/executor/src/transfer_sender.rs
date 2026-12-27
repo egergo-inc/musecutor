@@ -120,6 +120,8 @@ impl DownloadSender {
     /// regular file, the offset is past the end, the file changes
     /// during the prefix read, or opening/reading fails.
     pub async fn open(path: &Path, resume_offset: u64) -> Result<Self, DownloadError> {
+        use std::os::unix::fs::MetadataExt as _;
+
         let link_metadata = tokio::fs::symlink_metadata(path).await?;
         if link_metadata.file_type().is_symlink() {
             return Err(DownloadError::Symlink);
@@ -127,10 +129,29 @@ impl DownloadSender {
         if !link_metadata.is_file() {
             return Err(DownloadError::NotRegularFile);
         }
-        let mut file = tokio::fs::File::open(path).await?;
+        // O_NOFOLLOW | O_NONBLOCK plus device/inode identity
+        // (#686): a symlink swapped in after the metadata
+        // check is refused at open, and a different regular
+        // file swapped in is caught by identity, not size
+        // alone, so the file checked is the file sent.
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+            .await
+            .map_err(|error| {
+                if error.raw_os_error() == Some(nix::libc::ELOOP) {
+                    DownloadError::Symlink
+                } else {
+                    DownloadError::Io(error)
+                }
+            })?;
         let metadata = file.metadata().await?;
         if !metadata.is_file() {
             return Err(DownloadError::NotRegularFile);
+        }
+        if metadata.dev() != link_metadata.dev() || metadata.ino() != link_metadata.ino() {
+            return Err(DownloadError::ChangedDuringRead);
         }
         let size = metadata.len();
         if size != link_metadata.len() {
