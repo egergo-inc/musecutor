@@ -1,7 +1,8 @@
-//! Executor-local detached job registry (#670, split from #591).
+//! Detached job registry (#670 core, #671 wire surface).
 //!
-//! This module is the foundation only: no wire, coordinator, or
-//! client surface reaches it yet. A job is spawned in its own
+//! The command-shaped job operations in
+//! `musecutor_protocol::job` reach this registry through the
+//! executor (and, for elevated jobs, the root helper). A job is spawned in its own
 //! process group with stdin closed and stdout/stderr redirected
 //! to one capped on-disk log; a persisted record beside the log
 //! carries the identity, scope, and terminal state, so a later
@@ -85,7 +86,15 @@ pub struct JobSpec {
     pub purpose: String,
     /// Session identifier that started the job.
     pub session_id: String,
-    /// Whether the starting session held the sudo flag.
+    /// Unix user the job runs as; polling operations must
+    /// present the same user, which is what keeps one user's
+    /// jobs unreachable from another user's session on a
+    /// multi-user registry (the root helper's).
+    pub user: String,
+    /// Whether the job runs elevated through the root
+    /// helper; polling operations must present the same
+    /// elevation, so a non-sudo session cannot reach an
+    /// elevated job's record, output, or kill.
     pub sudo: bool,
 }
 
@@ -134,7 +143,13 @@ pub struct JobRecord {
     pub purpose: String,
     /// Session identifier that started the job.
     pub session_id: String,
-    /// Whether the starting session held the sudo flag.
+    /// Unix user the job runs as. Defaults to empty for
+    /// records persisted before this field existed; an empty
+    /// owner matches only the single-user executor registry,
+    /// never the helper's.
+    #[serde(default)]
+    pub user: String,
+    /// Whether the job runs elevated through the root helper.
     pub sudo: bool,
     /// Start time, Unix seconds.
     pub started_at: i64,
@@ -263,7 +278,15 @@ struct Inner {
     /// Jobs this process spawned and monitors; every other
     /// running record is adopted and refreshed by pid matching.
     owned: Mutex<HashSet<String>>,
+    /// Called with the terminal record when an owned job's
+    /// exit is observed, for the audit log's job-exited
+    /// record. Adopted jobs have no observer, so their end
+    /// is reported `unknown`, never through this hook.
+    on_exit: Mutex<Option<ExitHook>>,
 }
+
+/// Terminal-record callback; see [`JobRegistry::set_exit_hook`].
+pub type ExitHook = Arc<dyn Fn(&JobRecord) + Send + Sync>;
 
 impl Inner {
     fn record_path(&self, id: &str) -> PathBuf {
@@ -437,10 +460,24 @@ impl JobRegistry {
                 config,
                 records: Mutex::new(records),
                 owned: Mutex::new(HashSet::new()),
+                on_exit: Mutex::new(None),
             }),
         };
         registry.prune();
         Ok(registry)
+    }
+
+    /// Install the callback invoked with the terminal record
+    /// when a job this process spawned is observed to exit.
+    /// The executor and helper use it for the audit log's
+    /// job-exited record; replacing the hook affects only
+    /// exits observed afterwards.
+    pub fn set_exit_hook(&self, hook: ExitHook) {
+        *self
+            .inner
+            .on_exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Spawn `spec` detached and return its record immediately.
@@ -524,6 +561,7 @@ impl JobRegistry {
             cwd: spec.cwd.clone(),
             purpose: spec.purpose.clone(),
             session_id: spec.session_id.clone(),
+            user: spec.user.clone(),
             sudo: spec.sudo,
             started_at: now_secs(),
             finished_at: None,
@@ -709,7 +747,7 @@ fn monitor(inner: &Arc<Inner>, id: &str, mut child: std::process::Child) {
     }
     let (byte_total, log_sha384_hex) = hash_log(&log_path);
     let mut records = inner.lock_records();
-    if let Some(record) = records.get_mut(id) {
+    let terminal = if let Some(record) = records.get_mut(id) {
         record.finished_at = Some(now_secs());
         record.byte_total = byte_total;
         record.log_sha384_hex = log_sha384_hex;
@@ -728,6 +766,19 @@ fn monitor(inner: &Arc<Inner>, id: &str, mut child: std::process::Child) {
         }
         let snapshot = record.clone();
         let _ = inner.persist(&snapshot);
+        Some(snapshot)
+    } else {
+        None
+    };
+    if let Some(record) = terminal {
+        let hook = inner
+            .on_exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&record);
+        }
     }
     inner
         .owned
@@ -787,6 +838,7 @@ mod tests {
             env: Vec::new(),
             purpose: "Test detached job.".to_owned(),
             session_id: "session-1".to_owned(),
+            user: "carol".to_owned(),
             sudo: false,
         }
     }
@@ -963,6 +1015,7 @@ mod tests {
             cwd: None,
             purpose: "Ghost job.".to_owned(),
             session_id: "session-1".to_owned(),
+            user: "carol".to_owned(),
             sudo: false,
             started_at: now_secs(),
             finished_at: None,

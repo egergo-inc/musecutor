@@ -43,6 +43,7 @@
   - Intended deployment starts each executor with the full supplementary group set of its user; group initialization is the external supervisor's job
   - `MUSECUTOR_CHANNEL_URL` is `wss://` to the coordinator channel endpoint, with plaintext `ws://` accepted only to a loopback host
   - `MUSECUTOR_AUDIT_LOG` defaults to `musecutor-audit.jsonl`; each instance needs its own audit path in a directory its user can write
+  - `MUSECUTOR_JOB_DIR` defaults to `musecutor-jobs`; each executor instance needs its own owner-only detached-job registry directory (#671) in a directory its user can write, holding one capped log and record per job across restarts, and startup fails when the registry cannot be opened
   - `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` is optional (64 hex digits); when set, the executor tries the primary pin first and then the backup pin, each with a fresh connection and handshake, so coordinator key failover needs no executor reconfiguration, and a backup pin equal to the primary refuses startup; the backup private key never lives in this repo or on executors
   - `MUSECUTOR_HELPER_SOCKET` is optional; configuring it advertises elevation availability and enables sudo sessions, and omitting it makes the instance refuse sudo sessions outright
   - File transfer requires both `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` and `MUSECUTOR_TRANSFER_MAX_CONCURRENT`, with no invented defaults; without both, every transfer start is refused as policy

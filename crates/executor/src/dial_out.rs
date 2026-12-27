@@ -36,6 +36,9 @@ pub struct DialOutConfig {
     /// Explicit local file-transfer limits; without them every
     /// transfer start is refused as policy, never defaulted.
     pub transfer_policy: Option<crate::transfer_policy::TransferPolicy>,
+    /// Detached-job registry for this instance (#671);
+    /// `None` refuses job operations with a named error.
+    pub jobs: Option<crate::job_registry::JobRegistry>,
 }
 
 /// Whether a dispatched request must go to the root helper:
@@ -144,7 +147,10 @@ fn rejection_outcome(
     use sha2::Digest as _;
 
     let command = serde_json::from_value::<crate::CommandSpec>(request.command.clone())
-        .map_or_else(|_| request.command.to_string(), |spec| spec.argv.join(" "));
+        .map_or_else(
+            |_| request.command.to_string(),
+            |spec| crate::command_rendering(&spec),
+        );
     let chunk = StreamChunk::new(
         OutputStream::Stderr,
         forwarded.stderr_bytes,
@@ -363,6 +369,7 @@ async fn handle_streaming_or_reject(
     policy: &crate::Policy,
     issuer: &musecutor_protocol::jws::IssuerVerifyingKey,
     audit_log: &std::path::Path,
+    jobs: Option<&crate::job_registry::JobRegistry>,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     nonces: &std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>,
@@ -386,7 +393,7 @@ async fn handle_streaming_or_reject(
         }
     });
     let handled = crate::handle_command_streaming(
-        policy, issuer, audit_log, request, now, nonces, chunk_tx, cancel,
+        policy, issuer, audit_log, jobs, request, now, nonces, chunk_tx, cancel,
     )
     .await;
     // The chunk sender is gone once the handler returns, so
@@ -853,6 +860,7 @@ fn spawn_streaming(
     policy: Arc<crate::Policy>,
     issuer: Arc<musecutor_protocol::jws::IssuerVerifyingKey>,
     audit_log: Arc<std::path::PathBuf>,
+    jobs: Option<crate::job_registry::JobRegistry>,
     request: musecutor_protocol::channel::CommandRequest,
     now: i64,
     nonces: Arc<std::sync::Mutex<Box<dyn musecutor_protocol::pop::NonceStore + Send>>>,
@@ -874,6 +882,7 @@ fn spawn_streaming(
             &policy,
             &issuer,
             &audit_log,
+            jobs.as_ref(),
             &request,
             now,
             &nonces,
@@ -1517,6 +1526,7 @@ async fn channel_loop(
                                 policy,
                                 issuer,
                                 audit_log,
+                                config.jobs.clone(),
                                 *request,
                                 now,
                                 Arc::clone(nonces),
@@ -2677,7 +2687,7 @@ mod tests {
         let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let outcome = handle_streaming_or_reject(
-            &policy, &issuer, audit_log, &request, 42, &nonces, "c1", &stream_tx, cancel_rx,
+            &policy, &issuer, audit_log, None, &request, 42, &nonces, "c1", &stream_tx, cancel_rx,
         )
         .await;
         assert_eq!(

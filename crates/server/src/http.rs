@@ -814,7 +814,7 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
                     musecutor_protocol::types::MAX_COMMAND_JSON_BYTES,
                 "max_command_timeout_secs":
                     musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS,
-                "hint": "longer work runs as a background process on the executor and is polled",
+                "hint": "longer work runs as a detached job on the executor (run-command --detach) and is polled with job-status/job-output",
             })),
         )
             .into_response();
@@ -887,16 +887,39 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // executor's rejection audit renders it).
     let running_info = crate::pending_streams::RunningCommandInfo {
         purpose: parsed.proof.payload.purpose.clone(),
-        command: parsed
-            .command
-            .get("argv")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|argv| {
-                argv.iter()
-                    .map(serde_json::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .map_or_else(|| parsed.command.to_string(), |argv| argv.join(" ")),
+        command: {
+            // A job operation names itself first, matching
+            // the executor audit rendering, so a detach start
+            // never reads as the work having finished (#671).
+            let argv = parsed
+                .command
+                .get("argv")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|argv| {
+                    argv.iter()
+                        .map(serde_json::Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                })
+                .map(|argv| argv.join(" "));
+            match (
+                parsed.command.get("job").and_then(|job| {
+                    serde_json::from_value::<musecutor_protocol::job::JobOperation>(job.clone())
+                        .ok()
+                }),
+                argv,
+            ) {
+                (Some(musecutor_protocol::job::JobOperation::Start), Some(argv)) => {
+                    format!("job-start {argv}")
+                }
+                (Some(operation), _) => format!(
+                    "{} {}",
+                    operation.name(),
+                    operation.id().unwrap_or_default()
+                ),
+                (None, Some(argv)) => argv,
+                (None, None) => parsed.command.to_string(),
+            }
+        },
         sudo: claims.scope.sudo,
         elevated: parsed.proof.payload.elevate,
         started_at: now,

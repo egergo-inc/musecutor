@@ -15,6 +15,7 @@ pub mod allowlist;
 pub mod channel;
 pub mod chunking;
 pub mod helper;
+pub mod job;
 pub mod jws;
 pub mod key_file;
 pub mod noise_channel;

@@ -122,10 +122,23 @@ enum Command {
         /// response; exit with the command's exit code.
         #[arg(long)]
         plain: bool,
+        /// Start the command as a detached job on the
+        /// executor and print its job record as JSON instead
+        /// of waiting for it: the job runs past the
+        /// 120-second command cap and past session expiry,
+        /// and `job-status`, `job-output`, and `job-kill`
+        /// reach it from any later approved session for the
+        /// same machine and user. `--timeout-secs` then
+        /// bounds only the start dispatch, never the job.
+        /// Conflicts with `--plain`: a detached start prints
+        /// the job record as JSON, there is no attached
+        /// output stream to print plainly.
+        #[arg(long, conflicts_with = "plain")]
+        detach: bool,
         /// Command timeout in seconds, at most the 120-second
-        /// protocol cap; longer work runs as a background
-        /// process on the executor and is polled. The executor
-        /// also clamps it to the session's remaining lifetime.
+        /// protocol cap; longer work runs as a detached job
+        /// (`--detach`) and is polled. The executor also
+        /// clamps it to the session's remaining lifetime.
         #[arg(
             long = "timeout-secs",
             value_name = "SECS",
@@ -192,6 +205,66 @@ enum Command {
         /// Command and arguments, after `--`.
         #[arg(last = true, required = true, num_args = 1..)]
         argv: Vec<String>,
+    },
+    /// Report one detached job's recorded state as JSON.
+    #[command(name = "job-status")]
+    JobStatus {
+        /// Reach an elevated job through the root helper;
+        /// requires a session approved with sudo capability,
+        /// exactly as `run-command --elevate`.
+        #[arg(long)]
+        elevate: bool,
+        /// Session file written by `start-session`.
+        session_file: PathBuf,
+        /// One-sentence purpose recorded in the audit log.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+        /// Job identifier printed by `run-command --detach`,
+        /// after `--`.
+        #[arg(last = true, required = true, num_args = 1)]
+        job_id: Vec<String>,
+    },
+    /// Print one detached job's stored output from a byte
+    /// offset, exactly as stored, resuming where a previous
+    /// read stopped.
+    #[command(name = "job-output")]
+    JobOutput {
+        /// Reach an elevated job through the root helper;
+        /// requires a session approved with sudo capability.
+        #[arg(long)]
+        elevate: bool,
+        /// Byte offset to resume from.
+        #[arg(long, value_name = "BYTES", default_value_t = 0)]
+        offset: u64,
+        /// Session file written by `start-session`.
+        session_file: PathBuf,
+        /// One-sentence purpose recorded in the audit log.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+        /// Job identifier printed by `run-command --detach`,
+        /// after `--`.
+        #[arg(last = true, required = true, num_args = 1)]
+        job_id: Vec<String>,
+    },
+    /// Signal one detached job's process group.
+    #[command(name = "job-kill")]
+    JobKill {
+        /// Reach an elevated job through the root helper;
+        /// requires a session approved with sudo capability.
+        #[arg(long)]
+        elevate: bool,
+        /// Send `SIGKILL` instead of `SIGTERM`.
+        #[arg(long)]
+        force: bool,
+        /// Session file written by `start-session`.
+        session_file: PathBuf,
+        /// One-sentence purpose recorded in the audit log.
+        #[arg(required = true, num_args = 1..)]
+        purpose: Vec<String>,
+        /// Job identifier printed by `run-command --detach`,
+        /// after `--`.
+        #[arg(last = true, required = true, num_args = 1)]
+        job_id: Vec<String>,
     },
     /// Upload one local file to the session's machine.
     ///
@@ -438,6 +511,25 @@ fn command_json(
     })
 }
 
+/// Command object for one detached-job operation (#671):
+/// the same command shape and proof discipline as an
+/// attached command, with the `job` field naming the
+/// operation. Polling operations carry no argv/cwd/env.
+fn job_command_json(
+    operation: &musecutor_protocol::job::JobOperation,
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+) -> serde_json::Value {
+    serde_json::json!({
+        "argv": argv,
+        "cwd": cwd,
+        "env": env,
+        "timeout_secs": musecutor_protocol::types::MAX_COMMAND_TIMEOUT_SECS,
+        "job": operation,
+    })
+}
+
 /// Refuse a command payload over the protocol intake cap
 /// locally, naming the cap, instead of signing a proof the
 /// coordinator must refuse (#545).
@@ -455,6 +547,107 @@ fn command_within_intake_cap(command: &serde_json::Value) -> bool {
     true
 }
 
+/// Dispatch one detached-job operation and print its answer
+/// (#671): the job record as JSON for start/status/kill, the
+/// stored bytes exactly for output. The dispatch itself is
+/// an ordinary command-shaped proof; a registry refusal
+/// (unknown job, wrong scope, bound reached) exits 1 with
+/// the executor's error line.
+#[allow(clippy::too_many_arguments)]
+fn run_job_operation(
+    base_url: Option<String>,
+    session_file_path: &std::path::Path,
+    purpose: &[String],
+    operation: &musecutor_protocol::job::JobOperation,
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    elevate: bool,
+) -> ExitCode {
+    use base64ct::{Base64UrlUnpadded, Encoding as _};
+    use std::io::Write as _;
+    if let Some(id) = operation.id()
+        && !musecutor_protocol::job::valid_job_id(id)
+    {
+        eprintln!("job identifier must be 32 lowercase hex characters");
+        return ExitCode::FAILURE;
+    }
+    let (session, token, metadata) = match load_session(session_file_path) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let base_url = match require_base_url(base_url) {
+        Ok(base_url) => base_url,
+        Err(code) => return code,
+    };
+    let transport = Transport {
+        base_url,
+        bearer_token: String::new(),
+    };
+    let purpose = purpose.join(" ");
+    let command = job_command_json(operation, argv, cwd, env);
+    if !command_within_intake_cap(&command) {
+        return ExitCode::FAILURE;
+    }
+    let response = match transport.command(
+        &session,
+        &token,
+        &metadata.jti,
+        &command,
+        &purpose,
+        now(),
+        elevate,
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("job operation failed: {error}");
+            return ExitCode::from(error_exit_code(&error));
+        }
+    };
+    let exit_code = response_exit_code(&response);
+    let stdout = response["response"]["stdout"].as_str().unwrap_or_default();
+    let stderr = response["response"]["stderr"].as_str().unwrap_or_default();
+    if exit_code != 0 {
+        if stderr.is_empty() {
+            eprintln!("job operation failed (exit {exit_code})");
+        } else {
+            eprint!("{stderr}");
+        }
+        return ExitCode::FAILURE;
+    }
+    let Ok(answer) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        eprintln!("job operation answer is not JSON");
+        return ExitCode::FAILURE;
+    };
+    if matches!(
+        operation,
+        musecutor_protocol::job::JobOperation::Output { .. }
+    ) {
+        let Some(data) = answer["data_base64url"]
+            .as_str()
+            .and_then(|text| Base64UrlUnpadded::decode_vec(text).ok())
+        else {
+            eprintln!("job output answer carries no data");
+            return ExitCode::FAILURE;
+        };
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        if out.write_all(&data).and_then(|()| out.flush()).is_err() {
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "job {} state={} next_offset={} log_len={}",
+            answer["job_id"].as_str().unwrap_or_default(),
+            answer["state"].as_str().unwrap_or_default(),
+            answer["next_offset"],
+            answer["log_len"]
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!("{}", answer["job"]);
+    ExitCode::SUCCESS
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_command(
     base_url: Option<String>,
@@ -463,10 +656,23 @@ fn run_command(
     argv: &[String],
     elevate: bool,
     plain: bool,
+    detach: bool,
     timeout_secs: u64,
     cwd: Option<&str>,
     env: &[(String, String)],
 ) -> ExitCode {
+    if detach {
+        return run_job_operation(
+            base_url,
+            session_file_path,
+            purpose,
+            &musecutor_protocol::job::JobOperation::Start,
+            argv,
+            cwd,
+            env,
+            elevate,
+        );
+    }
     let (session, token, metadata) = match load_session(session_file_path) {
         Ok(loaded) => loaded,
         Err(code) => return code,
@@ -734,6 +940,7 @@ fn command_exit_code(response: &serde_json::Value) -> ExitCode {
     ExitCode::from(response_exit_code(response))
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     // Both aws-lc-rs and ring rustls providers are enabled through
     // dependency feature unification, so rustls cannot pick a
@@ -746,6 +953,7 @@ fn main() -> ExitCode {
         Command::Run {
             elevate,
             plain,
+            detach,
             timeout_secs,
             cwd,
             env,
@@ -759,9 +967,65 @@ fn main() -> ExitCode {
             &argv,
             elevate,
             plain,
+            detach,
             timeout_secs,
             cwd.as_deref(),
             &env,
+        ),
+        Command::JobStatus {
+            elevate,
+            session_file,
+            purpose,
+            job_id,
+        } => run_job_operation(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &musecutor_protocol::job::JobOperation::Status {
+                id: job_id[0].clone(),
+            },
+            &[],
+            None,
+            &[],
+            elevate,
+        ),
+        Command::JobOutput {
+            elevate,
+            offset,
+            session_file,
+            purpose,
+            job_id,
+        } => run_job_operation(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &musecutor_protocol::job::JobOperation::Output {
+                id: job_id[0].clone(),
+                offset,
+            },
+            &[],
+            None,
+            &[],
+            elevate,
+        ),
+        Command::JobKill {
+            elevate,
+            force,
+            session_file,
+            purpose,
+            job_id,
+        } => run_job_operation(
+            args.base_url,
+            &session_file,
+            &purpose,
+            &musecutor_protocol::job::JobOperation::Kill {
+                id: job_id[0].clone(),
+                force,
+            },
+            &[],
+            None,
+            &[],
+            elevate,
         ),
         Command::PrintCurl {
             elevate,
@@ -1106,6 +1370,7 @@ mod tests {
         let Command::Run {
             elevate,
             plain,
+            detach,
             timeout_secs,
             cwd,
             env,
@@ -1118,6 +1383,7 @@ mod tests {
         };
         assert!(elevate);
         assert!(plain);
+        assert!(!detach);
         assert_eq!(timeout_secs, 2);
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["check", "disk"]);
