@@ -1984,17 +1984,42 @@ fn login_redirect() -> Response {
 /// route still validates the return path before storing it.
 fn stale_sudo_redirect(request_id: &str) -> Response {
     axum::response::Redirect::to(&format!(
-        "/ui/login?fresh=1&return_to=/ui/requests/{request_id}"
+        "/ui/login?fresh=1&return_to=/ui/requests/{request_id}?legacy=1"
     ))
     .into_response()
+}
+
+/// Cutover (#676): the next UI is canonical, so the old
+/// server-rendered entry points redirect to their next-UI
+/// equivalents, preserving request deep links. The old pages
+/// stay reachable for fallback and testing with an exact
+/// `?legacy=1` query; their form action endpoints are
+/// unchanged. Deleting them is #677.
+#[derive(Deserialize)]
+struct LegacyQuery {
+    legacy: Option<String>,
+}
+
+impl LegacyQuery {
+    fn is_legacy(&self) -> bool {
+        self.legacy.as_deref() == Some("1")
+    }
+}
+
+fn next_ui_redirect(path: &str) -> Response {
+    axum::response::Redirect::to(path).into_response()
 }
 
 async fn ui_request_page(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
+    Query(query): Query<LegacyQuery>,
     ui_session: tower_sessions::Session,
     csrf: CsrfToken,
 ) -> Response {
+    if !query.is_legacy() {
+        return next_ui_redirect(&format!("/ui/next/requests/{request_id}"));
+    }
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
@@ -2308,7 +2333,7 @@ async fn ui_callback(
         .return_to
         .as_deref()
         .and_then(crate::oidc::validated_return_path)
-        .unwrap_or_else(|| "/ui/audit".to_owned());
+        .unwrap_or_else(|| "/ui/next/audit".to_owned());
     let principal = tokio::task::spawn_blocking(move || {
         crate::oidc::exchange_code(&config, &secret, &metadata_cache, &pending, &code)
     })
@@ -2348,9 +2373,13 @@ async fn ui_logout(
 
 async fn ui_pending(
     State(state): State<AppState>,
+    Query(query): Query<LegacyQuery>,
     ui_session: tower_sessions::Session,
     csrf: CsrfToken,
 ) -> Response {
+    if !query.is_legacy() {
+        return next_ui_redirect("/ui/next/pending");
+    }
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
@@ -2370,9 +2399,13 @@ async fn ui_pending(
 
 async fn ui_sessions(
     State(state): State<AppState>,
+    Query(query): Query<LegacyQuery>,
     ui_session: tower_sessions::Session,
     csrf: CsrfToken,
 ) -> Response {
+    if !query.is_legacy() {
+        return next_ui_redirect("/ui/next/sessions");
+    }
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
@@ -2427,7 +2460,7 @@ async fn ui_revoke(
         return (StatusCode::UNAUTHORIZED, "bad csrf token").into_response();
     }
     match revoke_core(&state, &jti) {
-        Ok(()) => axum::response::Redirect::to("/ui/sessions").into_response(),
+        Ok(()) => axum::response::Redirect::to("/ui/sessions?legacy=1").into_response(),
         Err(err) => error_response(err),
     }
 }
@@ -2667,9 +2700,13 @@ async fn ui_next_push_unsubscribe(
 
 async fn ui_audit(
     State(state): State<AppState>,
+    Query(query): Query<LegacyQuery>,
     ui_session: tower_sessions::Session,
     csrf: CsrfToken,
 ) -> Response {
+    if !query.is_legacy() {
+        return next_ui_redirect("/ui/next/audit");
+    }
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
@@ -2690,9 +2727,13 @@ async fn ui_audit(
 
 async fn ui_executors(
     State(state): State<AppState>,
+    Query(query): Query<LegacyQuery>,
     ui_session: tower_sessions::Session,
     csrf: CsrfToken,
 ) -> Response {
+    if !query.is_legacy() {
+        return next_ui_redirect("/ui/next/executors");
+    }
     let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
         return login_redirect();
     };
@@ -5472,7 +5513,7 @@ pub(crate) mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::get("/ui/audit")
+                Request::get("/ui/audit?legacy=1")
                     .header("cookie", &session_header)
                     .body(Body::empty())
                     .unwrap(),
@@ -5617,7 +5658,7 @@ pub(crate) mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::get("/ui/audit")
+                Request::get("/ui/audit?legacy=1")
                     .header("cookie", &session_header)
                     .body(Body::empty())
                     .unwrap(),
@@ -6550,12 +6591,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unauthenticated_ui_routes_redirect_to_login() {
         let app = router(test_state(tower_sessions::MemoryStore::default()));
-        for path in [
-            "/ui/pending",
-            "/ui/sessions",
-            "/ui/audit",
-            "/ui/executors",
-            "/ui/requests/some-request",
+        // Cutover (#676): old entry points redirect to the
+        // next-UI equivalents (deep link preserved), which
+        // then handle the login redirect; the `?legacy=1`
+        // fallback pages still redirect straight to login.
+        for (path, location) in [
+            ("/ui/pending", "/ui/next/pending"),
+            ("/ui/sessions", "/ui/next/sessions"),
+            ("/ui/audit", "/ui/next/audit"),
+            ("/ui/executors", "/ui/next/executors"),
+            (
+                "/ui/requests/some-request",
+                "/ui/next/requests/some-request",
+            ),
+            ("/ui/pending?legacy=1", "/ui/login"),
+            ("/ui/sessions?legacy=1", "/ui/login"),
+            ("/ui/audit?legacy=1", "/ui/login"),
+            ("/ui/executors?legacy=1", "/ui/login"),
+            ("/ui/requests/some-request?legacy=1", "/ui/login"),
         ] {
             let response = app
                 .clone()
@@ -6565,7 +6618,7 @@ pub(crate) mod tests {
             assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
             assert_eq!(
                 response.headers().get(header::LOCATION).unwrap(),
-                "/ui/login",
+                location,
                 "{path}"
             );
         }

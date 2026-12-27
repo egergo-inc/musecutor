@@ -44,7 +44,11 @@ pub struct AuthRequest {
 /// backslash, query, and fragment forms all fail.
 #[must_use]
 pub fn validated_return_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/ui/")?;
+    // The server-rendered fallback pages are reached with an
+    // exact `?legacy=1` suffix (#676); that one query string is
+    // allowed, no other.
+    let bare = path.strip_suffix("?legacy=1").unwrap_or(path);
+    let rest = bare.strip_prefix("/ui/")?;
     if rest.is_empty()
         || !rest
             .chars()
@@ -729,6 +733,12 @@ mod tests {
             validated_return_path("/ui/pending").as_deref(),
             Some("/ui/pending")
         );
+        assert_eq!(
+            validated_return_path("/ui/requests/req-1?legacy=1").as_deref(),
+            Some("/ui/requests/req-1?legacy=1")
+        );
+        assert_eq!(validated_return_path("/ui/pending?legacy=0"), None);
+        assert_eq!(validated_return_path("/ui/pending?x=1"), None);
         for bad in [
             "https://evil.example/ui/pending",
             "//evil.example/ui/pending",

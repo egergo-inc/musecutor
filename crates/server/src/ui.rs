@@ -212,7 +212,7 @@ const APPROVAL_TEMPLATE: &str = "<!doctype html><title>Approve session</title><l
     <label>TTL seconds <input name=\"ttl_secs\" type=\"number\" value=\"{{ ttl_secs }}\"></label>\
     <label>Sudo <input name=\"sudo\" type=\"checkbox\"{% if sudo %} checked{% endif %}></label>\
     <button type=\"submit\">Approve</button></form>\
-    {% if sudo %}<p><a href=\"/ui/login?fresh=1&return_to=/ui/requests/{{ request_id }}\">Re-authenticate for sudo approval</a></p>{% endif %}\
+    {% if sudo %}<p><a href=\"/ui/login?fresh=1&return_to=/ui/requests/{{ request_id }}?legacy=1\">Re-authenticate for sudo approval</a></p>{% endif %}\
     <form method=\"post\" action=\"/ui/requests/{{ request_id }}/deny\">\
     <input type=\"hidden\" name=\"csrf\" value=\"{{ csrf_token }}\">\
     <button type=\"submit\">Deny</button></form>";
@@ -242,7 +242,7 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
 
 const AUDIT_TEMPLATE: &str = r"<!doctype html>
 <title>musecutor audit</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
+<nav><a href='/ui/pending?legacy=1'>Pending</a> <a href='/ui/sessions?legacy=1'>Sessions</a> <a href='/ui/audit?legacy=1'>Audit</a> <a href='/ui/executors?legacy=1'>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
 <tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th><th>Outcome</th><th>Stdout</th><th>Stderr</th><th>Output</th></tr>
 {% for entry in entries %}<tr><td>{{ entry.at }}</td><td>{{ entry.machine }}</td><td>{{ entry.user }}</td><td>{{ entry.sudo }}</td><td>{{ entry.purpose }}</td><td><code>{{ entry.command }}</code></td><td>{{ entry.outcome }}</td><td>{{ entry.stdout }}</td><td>{{ entry.stderr }}</td><td>{% if entry.has_output %}<details><summary>show</summary>{% if entry.stdout_output %}<p>stdout{% if entry.stdout_truncated %} (truncated at 64 KiB){% endif %}</p><pre>{{ entry.stdout_output }}</pre>{% endif %}{% if entry.stderr_output %}<p>stderr{% if entry.stderr_truncated %} (truncated at 64 KiB){% endif %}</p><pre>{{ entry.stderr_output }}</pre>{% endif %}</details>{% else %}—{% endif %}</td></tr>
@@ -387,7 +387,7 @@ fn stream_parts(completion: &AuditCompletion, stdout: bool) -> (u64, Option<&str
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Approver<th>Activity<th>Status<th>Expires<th></tr>\
+<nav><a href='/ui/pending?legacy=1'>Pending</a> <a href='/ui/sessions?legacy=1'>Sessions</a> <a href='/ui/audit?legacy=1'>Audit</a> <a href='/ui/executors?legacy=1'>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Approver<th>Activity<th>Status<th>Expires<th></tr>\
 {% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.approver }}<td>{{ s.activity }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. The status
@@ -452,8 +452,8 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) 
 }
 
 const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
-{% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}'>Review</a></tr>{% endfor %}</table>";
+<nav><a href='/ui/pending?legacy=1'>Pending</a> <a href='/ui/sessions?legacy=1'>Sessions</a> <a href='/ui/audit?legacy=1'>Audit</a> <a href='/ui/executors?legacy=1'>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
+{% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}?legacy=1'>Review</a></tr>{% endfor %}</table>";
 
 /// Render the pending-requests page. All values are HTML-escaped.
 #[must_use]
@@ -492,7 +492,7 @@ pub fn render_pending_list(requests: &[StoredRequest], csrf_token: &str) -> Stri
 }
 
 const EXECUTORS_TEMPLATE: &str = "<!doctype html><title>musecutor executors</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Protocol<th>Version<th>Connected since<th>Last seen</tr>\
+<nav><a href='/ui/pending?legacy=1'>Pending</a> <a href='/ui/sessions?legacy=1'>Sessions</a> <a href='/ui/audit?legacy=1'>Audit</a> <a href='/ui/executors?legacy=1'>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Protocol<th>Version<th>Connected since<th>Last seen</tr>\
 {% for e in executors %}<tr><td>{{ e.machine }}<td>{{ e.user }}<td>{{ e.elevation_available }}<td>{{ e.protocol_version }}<td>{{ e.package_version }}<td>{{ e.connected_at }}<td>{{ e.last_seen_at }}</tr>{% endfor %}</table>{% else %}<p>No executors connected.</p>{% endif %}";
 
 /// Render the connected-executors page. Timestamps render
@@ -1025,7 +1025,7 @@ mod tests {
         let pending = store.pending_request(NOW).unwrap().unwrap();
         let page = render_pending(&pending, "csrf-1");
         assert!(
-            page.contains("/ui/login?fresh=1&return_to=/ui/requests/req-1"),
+            page.contains("/ui/login?fresh=1&return_to=/ui/requests/req-1?legacy=1"),
             "{page}"
         );
         // Non-sudo approval is unchanged: no re-authentication link.

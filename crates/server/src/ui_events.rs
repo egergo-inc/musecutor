@@ -704,7 +704,7 @@ mod tests {
         async fn csrf(&self, cookie: &str) -> (String, String) {
             let response = self
                 .raw(&format!(
-                    "GET /ui/audit HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+                    "GET /ui/audit?legacy=1 HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
                     self.0
                 ))
                 .await;
