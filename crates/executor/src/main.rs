@@ -110,11 +110,6 @@ struct Args {
         value_parser = parse_hex_key
     )]
     coordinator_backup_public_key: Option<[u8; 32]>,
-    /// Detached-job registry directory (#671): owner-only,
-    /// holding one capped log and record per job. Jobs
-    /// survive session expiry and executor restart.
-    #[arg(long, env = "MUSECUTOR_JOB_DIR", default_value = "musecutor-jobs")]
-    job_dir: PathBuf,
     /// Largest single transferred file, in bytes. Requires the
     /// concurrency limit too; no default is invented.
     #[arg(
@@ -204,22 +199,15 @@ fn coordinator_keys(args: &Args) -> Option<Vec<[u8; 32]>> {
     }
 }
 
-/// Open the detached-job registry and install the
-/// job-exited audit hook (#671): the monitor appends to the
-/// same audit log as the dispatch. `None` after printing
-/// the refusal, so startup fails instead of silently
-/// refusing every job operation later.
-fn open_jobs(args: &Args) -> Option<musecutor_executor::job_registry::JobRegistry> {
-    let jobs = match musecutor_executor::job_registry::JobRegistry::open(
-        &args.job_dir,
+/// Create the in-memory detached-job registry and install
+/// the job-exited audit hook (#671): the monitor appends to
+/// the same audit log as the dispatch. Infallible and
+/// filesystem-free (#788): jobs survive session expiry, not
+/// executor restart, and job support cannot fail startup.
+fn make_jobs(args: &Args) -> musecutor_executor::job_registry::JobRegistry {
+    let jobs = musecutor_executor::job_registry::JobRegistry::new(
         musecutor_executor::job_registry::JobRegistryConfig::default(),
-    ) {
-        Ok(jobs) => jobs,
-        Err(err) => {
-            eprintln!("cannot open detached job registry: {err}");
-            return None;
-        }
-    };
+    );
     let audit_log = args.audit_log.clone();
     let machine = args.machine.clone();
     jobs.set_exit_hook(std::sync::Arc::new(move |record| {
@@ -235,7 +223,7 @@ fn open_jobs(args: &Args) -> Option<musecutor_executor::job_registry::JobRegistr
             eprintln!("audit job-exited append failed");
         }
     }));
-    Some(jobs)
+    jobs
 }
 
 fn main() -> ExitCode {
@@ -267,9 +255,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let Some(jobs) = open_jobs(&args) else {
-        return ExitCode::FAILURE;
-    };
+    let jobs = make_jobs(&args);
     let policy = Policy {
         machine: args.machine.clone(),
         user: Some(args.user),
@@ -500,7 +486,6 @@ mod tests {
             "MUSECUTOR_MACHINE",
             "MUSECUTOR_USER",
             "MUSECUTOR_HELPER_SOCKET",
-            "MUSECUTOR_JOB_DIR",
             "MUSECUTOR_ISSUER_KID",
             "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE",
             "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE",
@@ -515,5 +500,8 @@ mod tests {
         ] {
             assert!(help.contains(name), "help missing {name}");
         }
+        // Detached jobs are in-memory only (#788): no job
+        // directory is configured or needed at startup.
+        assert!(!help.contains("MUSECUTOR_JOB_DIR"));
     }
 }

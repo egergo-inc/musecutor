@@ -12,4 +12,3 @@
   - Filing the PR releases the claim; the open PR then holds the task
   - #677 server: delete the server-rendered UI after next-UI cutover
   - #781 server: show version, commit, and date in the next-UI footer
-  - #788 executor: keep detached jobs in memory only, not across executor restart

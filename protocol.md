@@ -1224,20 +1224,20 @@ field by name through its command-spec parse.
 
 `start` spawns `argv` detached in its own process group
 (stdin null, environment per section 9.1) with stdout and
-stderr redirected to one capped on-disk log per job in the
-executor's owner-only job registry directory
-(`MUSECUTOR_JOB_DIR`, default `musecutor-jobs`, mode `0700`,
-log and JSON record `0600`), and answers immediately with
-the job record as JSON on stdout: identifier (32 lowercase
-hex), pid/pgid, argv, cwd, purpose, starting session `jti`,
-user, elevation, start time, and state. `timeout_secs`
-bounds only the start dispatch, never the job. Bounds:
-16 concurrent jobs, a 16 MiB log cap enforced by a monitor
-that kills the process group, appends a truncation marker,
-and marks the record, and retention of finished jobs for
-seven days up to 128 records, pruned oldest first; every
-bound refuses with a named error on stderr and exit code 1
-for the dispatch. A new session (`setsid`) would need
+stderr captured into one capped in-memory buffer per job,
+held with the job record in the executor process only:
+nothing is persisted, no registry directory is configured
+or opened, and job support cannot fail executor startup.
+It answers immediately with the job record as JSON on
+stdout: identifier (32 lowercase hex), pid/pgid, argv, cwd,
+purpose, starting session `jti`, user, elevation, start
+time, and state. `timeout_secs` bounds only the start
+dispatch, never the job. Bounds: 16 concurrent jobs, a
+16 MiB output cap enforced by the capture reader, which
+kills the process group, appends a truncation marker, and
+marks the record, and at most 128 finished records retained
+in memory, oldest evicted first; every bound refuses with
+a named error on stderr and exit code 1 for the dispatch. A new session (`setsid`) would need
 `pre_exec`, which the workspace unsafe ban forbids, so jobs
 use a new process group like attached execution; whether a
 self-re-exec supervisor is needed for a true session is
@@ -1245,23 +1245,22 @@ undecided, as is the exact log cap.
 
 `status` answers the current record; `output` answers
 `{job_id, offset, next_offset, log_len, state,
-data_base64url}` with at most 64 KiB of stored log from the
-requested offset, resuming exactly where a previous read
-stopped; `kill` signals the whole process group (`SIGTERM`,
-`SIGKILL` when `force`) and answers the record. Every
-operation requires the same Unix user and the same
-elevation the job was started with; a mismatch answers
-exactly like an unknown job (`no such job`, exit 1), so one
-scope cannot probe another scope's identifiers. A fresh
-approved session for the same machine and user can poll,
-read, and kill, so jobs survive session expiry and
-executor restart: after a restart, a record whose pid and
-kernel process start time still match reports `running`
-and stays pollable and killable, and a record with no exit
-state and no matching process reports `unknown`, never a
-fabricated exit. Terminal states are `exited` (with exit
-code) and `signaled` (with signal), each with the stored
-byte total and log SHA-384.
+data_base64url}` with at most 64 KiB of captured output
+from the requested offset, resuming exactly where a
+previous read stopped; `kill` signals the whole process
+group (`SIGTERM`, `SIGKILL` when `force`) and answers the
+record. Every operation requires the same Unix user and
+the same elevation the job was started with; a mismatch
+answers exactly like an unknown job (`no such job`, exit
+1), so one scope cannot probe another scope's identifiers.
+A fresh approved session for the same machine and user can
+poll, read, and kill, so jobs survive session expiry and
+revocation, but not executor restart: a restarted executor
+has no record of earlier jobs, and polling one answers
+`no such job`. Terminal states are `exited` (with exit
+code) and `signaled` (with signal), each observed from the
+held child handle and carrying the captured byte total and
+output SHA-384.
 
 Revocation and session expiry stop attached commands and
 transfers; detached jobs are the explicit exception: they
@@ -1278,8 +1277,7 @@ never reads as the work having finished. The executor audit
 log additionally records `job_started`, `job_killed`, and
 `job_exited` lifecycle entries (the last from the monitor
 when it observes the end, carrying exit code or signal,
-byte total, and log SHA-384; an adopted job whose end no
-monitor observed gets no fabricated exit record).
+byte total, and output SHA-384).
 Sudo jobs are not detached (#672): an elevate-flagged job
 operation routes to the root helper exactly like an
 elevated command and refuses there by name
@@ -1804,7 +1802,7 @@ re-invocation with `--transfer-id`.
 | Purpose | at most 280 chars, one line |
 | Memory nonce store | 8192 entries, fail closed |
 | Command timeout | 1..=120 s, clamped to session remaining life; bounds a job dispatch, never the detached job |
-| Detached jobs | 16 concurrent, 16 MiB log cap, 64 KiB output reads, finished retained 7 d up to 128 records |
+| Detached jobs | 16 concurrent, 16 MiB output cap, 64 KiB output reads, up to 128 finished records in memory; lost on executor restart |
 | Command object JSON | at most 16384 bytes |
 | Concurrent commands per executor | 4 |
 | Concurrent transfers per executor | configured, no default |
