@@ -809,7 +809,7 @@ def main():
                 status in (302, 303),
                 f"callback establishes UI session ({status})",
             )
-            status, _, body = browser.request("GET", f"{base}/ui/pending?legacy=1")
+            status, _, body = browser.request("GET", f"{base}/ui/next/pending")
             check(status == 200, "pending page loads after login")
 
             def start_session(session_file, purpose, sudo=False):
@@ -830,10 +830,26 @@ def main():
 
             def csrf_from(page):
                 match = re.search(
-                    r'name="csrf" value="([^"]+)"', page
-                ) or re.search(r"name='csrf' value='([^']+)'", page)
-                check(match is not None, "CSRF token present in form")
+                    r'name="csrf-token" content="([^"]+)"', page
+                )
+                check(match is not None, "CSRF token present in shell")
                 return html.unescape(match.group(1))
+
+            def approve(request_id, sudo=False):
+                status, _, page = browser.request(
+                    "GET", f"{base}/ui/next/requests/{request_id}"
+                )
+                check(status == 200, "approval page renders")
+                status, _, body = browser.request(
+                    "POST",
+                    f"{base}/ui/next/api/requests/{request_id}/approve",
+                    json_body={
+                        "csrf": csrf_from(page),
+                        "ttl_secs": 1800,
+                        "sudo": sudo,
+                    },
+                )
+                return status, body
 
             # --- approve a session, run commands ---
             session_file = os.path.join(work, "session.json")
@@ -847,17 +863,10 @@ def main():
                 "E2E approved session." in ping,
                 "Discord ping carries purpose",
             )
-            status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
-            )
-            check(status == 200 and MACHINE in page, "approval page renders")
-            status, _, body = browser.request(
-                "POST",
-                f"{base}/ui/requests/{request_id}/approve",
-                form={"csrf": csrf_from(page), "ttl_secs": "1800"},
-            )
+            status, body = approve(request_id)
             check(
-                status == 200 and body.strip() == "approved",
+                status == 200
+                and json.loads(body).get("status") == "approved",
                 f"approve succeeds ({status} {body.strip()})",
             )
             stdout, stderr = client.communicate(timeout=60)
@@ -981,10 +990,22 @@ def main():
                 "E2E echo check." in audit,
                 "executor audit log records command purpose",
             )
-            status, _, page = browser.request("GET", f"{base}/ui/audit?legacy=1")
+            status, _, body = browser.request(
+                "GET", f"{base}/ui/next/api/audit"
+            )
+            entries = json.loads(body).get("entries", []) if status == 200 else []
+            decoded = ""
+            for entry in entries:
+                encoded = (entry.get("completion") or {}).get(
+                    "stdout_base64url"
+                )
+                if encoded:
+                    decoded += base64.urlsafe_b64decode(
+                        encoded + "=" * (-len(encoded) % 4)
+                    ).decode(errors="replace")
             check(
-                status == 200 and "<pre>e2e-hello" in page,
-                "coordinator audit UI shows recorded command output",
+                status == 200 and "e2e-hello" in decoded,
+                "coordinator audit snapshot shows recorded command output",
             )
 
             # --- command duration in audit (#622) ---
@@ -1239,17 +1260,10 @@ def main():
             request_id = re.search(
                 r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
-            status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
-            )
-            check(status == 200, "fresh approval page renders")
-            status, _, body = browser.request(
-                "POST",
-                f"{base}/ui/requests/{request_id}/approve",
-                form={"csrf": csrf_from(page), "ttl_secs": "1800"},
-            )
+            status, body = approve(request_id)
             check(
-                status == 200 and body.strip() == "approved",
+                status == 200
+                and json.loads(body).get("status") == "approved",
                 f"fresh approve succeeds ({status} {body.strip()})",
             )
             _, stderr = client.communicate(timeout=60)
@@ -1523,18 +1537,20 @@ def main():
                 time.sleep(0.1)
 
             # --- revoke, next command refused ---
-            status, _, page = browser.request("GET", f"{base}/ui/sessions?legacy=1")
-            check(status == 200 and "active" in page, "sessions page loads")
-            match = re.search(
-                r"name=csrf_token value='([^']+)'", page
-            ) or re.search(r'name="csrf_token" value="([^"]+)"', page)
-            check(match is not None, "revoke CSRF token present")
-            status, _, _ = browser.request(
-                "POST",
-                f"{base}/ui/sessions/{jti}/revoke",
-                form={"csrf_token": html.unescape(match.group(1))},
+            status, _, page = browser.request(
+                "GET", f"{base}/ui/next/sessions"
             )
-            check(status in (200, 302, 303), f"revoke succeeds ({status})")
+            check(status == 200, "sessions page loads")
+            status, _, body = browser.request(
+                "POST",
+                f"{base}/ui/next/api/sessions/{jti}/revoke",
+                json_body={"csrf": csrf_from(page)},
+            )
+            check(
+                status == 200
+                and json.loads(body).get("status") == "revoked",
+                f"revoke succeeds ({status})",
+            )
             started = time.time()
             stdout, stderr = long_client.communicate(timeout=60)
             check(
@@ -1591,16 +1607,17 @@ def main():
                 r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
             status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
+                "GET", f"{base}/ui/next/requests/{request_id}"
             )
             check(status == 200, "second approval page renders")
             status, _, body = browser.request(
                 "POST",
-                f"{base}/ui/requests/{request_id}/deny",
-                form={"csrf": csrf_from(page)},
+                f"{base}/ui/next/api/requests/{request_id}/deny",
+                json_body={"csrf": csrf_from(page)},
             )
             check(
-                status == 200 and body.strip() == "denied",
+                status == 200
+                and json.loads(body).get("status") == "denied",
                 "deny succeeds",
             )
             _, stderr = client.communicate(timeout=60)
@@ -1625,21 +1642,10 @@ def main():
             request_id = re.search(
                 r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
-            status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
-            )
-            check(status == 200, "sudo approval page renders")
-            status, _, body = browser.request(
-                "POST",
-                f"{base}/ui/requests/{request_id}/approve",
-                form={
-                    "csrf": csrf_from(page),
-                    "ttl_secs": "1800",
-                    "sudo": "on",
-                },
-            )
+            status, body = approve(request_id, sudo=True)
             check(
-                status == 200 and body.strip() == "approved",
+                status == 200
+                and json.loads(body).get("status") == "approved",
                 f"sudo approve succeeds ({status} {body.strip()})",
             )
             stdout, stderr = client.communicate(timeout=60)
@@ -1704,12 +1710,12 @@ def main():
             # Fresh browser: shell requires login, login returns
             # to the shell, and every action below goes through
             # the real JSON endpoints and invalidation socket the
-            # embedded app uses, not the form surface.
+            # embedded app uses.
             nb = Browser()
-            # Cutover (#676): old entry points redirect to the
-            # next-UI equivalents, preserving deep links, while
-            # ?legacy=1 still serves the fallback pages (the
-            # form flows above ran through it).
+            # Old entry points redirect to the next-UI
+            # equivalents, preserving deep links; the
+            # server-rendered pages and form endpoints are
+            # deleted (#677).
             for old, new in (
                 ("/ui/pending", "/ui/next/pending"),
                 ("/ui/sessions", "/ui/next/sessions"),
@@ -1724,6 +1730,22 @@ def main():
                     and location.endswith(new),
                     f"old entry {old} redirects to {new} ({status})",
                 )
+            status, location, _ = nb.request(
+                "GET", f"{base}/ui/pending?legacy=1"
+            )
+            check(
+                status in (302, 303) and location
+                and location.endswith("/ui/next/pending"),
+                f"legacy query redirects like the bare path ({status})",
+            )
+            status, _, _ = nb.request(
+                "POST", f"{base}/ui/logout",
+                form={"csrf": "x"},
+            )
+            check(
+                status == 404,
+                f"deleted form endpoint answers 404 ({status})",
+            )
             # Stale second factor at login, so the sudo approval
             # below must go through fresh re-authentication.
             stub.auth_age_secs = 3600

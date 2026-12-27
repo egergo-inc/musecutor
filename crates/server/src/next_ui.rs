@@ -1,8 +1,8 @@
 //! Embedded next-UI app (#613): hand-rolled single-page app served
-//! under `/ui/next/`, canonical since the #676 cutover: approval
-//! links land here and the old server-rendered entry points
-//! redirect here, staying reachable only as a `?legacy=1`
-//! fallback until deletion (#677).
+//! under `/ui/next/`, the only approval UI since the #676
+//! cutover and the #677 deletion of the server-rendered pages:
+//! approval links land here and the old entry points redirect
+//! here.
 //!
 //! Assets are compiled into the binary; there is no Node in
 //! production. The index page carries the CSRF authenticity token in
@@ -10,7 +10,7 @@
 //! static. Data and actions live under `/ui/next/api/` and live
 //! updates on `/ui/next/events` (separate tasks); this module only
 //! serves the app shell and its assets, behind the same UI session
-//! as the current pages.
+//! as the JSON endpoints.
 
 use axum::extract::{OriginalUri, Path};
 use axum::http::{StatusCode, header};

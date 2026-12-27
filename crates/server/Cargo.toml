@@ -30,7 +30,6 @@ getrandom = "0.4.4"
 p256 = { version = "=0.14.0", features = ["ecdsa", "ecdh"] }
 aes-gcm = "=0.10.3"
 hkdf = "=0.13.0"
-minijinja = "3.1.0"
 openidconnect = { version = "4.1.0", default-features = false, features = ["ureq"] }
 
 ureq = { version = "3.6.0", features = ["json"] }

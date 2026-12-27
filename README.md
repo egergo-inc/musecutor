@@ -262,16 +262,12 @@ login, with live updates over a WebSocket invalidation feed
 (`/ui/next/events`) and JSON snapshots/actions under
 `/ui/next/api/`; approval links in notifications land on its
 request screen, and the coordinator root and the old
-server-rendered entry points (`/ui/pending`, `/ui/sessions`,
-`/ui/audit`, `/ui/executors`, `/ui/requests/{id}`) redirect
-to the equivalent next-UI screens, preserving request deep
-links. The server-rendered pages remain reachable for
-fallback and testing by appending `?legacy=1` to those
-paths, with their form actions unchanged; deleting them is
-a separate later step, taken only after the cutover has
-proven itself in use. Both surfaces share the same approval
-core, session, and CSRF discipline, and neither may drift
-in approval behavior while both exist.
+entry points (`/ui/pending`, `/ui/sessions`, `/ui/audit`,
+`/ui/executors`, `/ui/requests/{id}`) redirect to the
+equivalent next-UI screens, preserving request deep links.
+The server-rendered pages and their form action endpoints
+were deleted after the cutover proved itself in use; the
+next UI is the only approval surface.
 
 The next UI, from sanitised fixture data:
 

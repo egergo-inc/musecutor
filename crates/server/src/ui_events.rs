@@ -565,15 +565,16 @@ mod tests {
         let pong: serde_json::Value = serde_json::from_str(&next_text(&mut socket).await).unwrap();
         assert_eq!(pong["type"], "pong");
 
-        // Deny through the real form path (session + CSRF), which
-        // must bump the feed with a pending invalidation.
+        // Deny through the real JSON action path (session +
+        // CSRF), which must bump the feed with a pending
+        // invalidation.
         let client = reqwest_lite(addr);
-        let (csrf_cookie, form_token) = client.csrf(&cookie).await;
+        let (csrf_cookie, csrf_token) = client.csrf(&cookie).await;
         let status = client
-            .post_form(
-                "/ui/requests/req-1/deny",
+            .post_json(
+                "/ui/next/api/requests/req-1/deny",
                 &format!("{cookie}; {csrf_cookie}"),
-                &format!("csrf={}", urlencoding(&form_token)),
+                &serde_json::json!({ "csrf": csrf_token }).to_string(),
             )
             .await;
         assert_eq!(status, 200, "deny through the real path");
@@ -599,18 +600,19 @@ mod tests {
                 .unwrap();
         let _hello = next_text(&mut socket).await;
 
-        // Log out through the real form path, then a change lands:
-        // the signed-out tab is closed, not sent the invalidation.
+        // Log out through the real JSON action path, then a
+        // change lands: the signed-out tab is closed, not sent
+        // the invalidation.
         let client = reqwest_lite(addr);
-        let (csrf_cookie, form_token) = client.csrf(&cookie).await;
+        let (csrf_cookie, csrf_token) = client.csrf(&cookie).await;
         let status = client
-            .post_form(
-                "/ui/logout",
+            .post_json(
+                "/ui/next/api/logout",
                 &format!("{cookie}; {csrf_cookie}"),
-                &format!("csrf={}", urlencoding(&form_token)),
+                &serde_json::json!({ "csrf": csrf_token }).to_string(),
             )
             .await;
-        assert_eq!(status, 303, "logout through the real path");
+        assert_eq!(status, 200, "logout through the real path");
         events.bump(&[UiEventKind::Pending]);
 
         let closed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -657,7 +659,7 @@ mod tests {
         server.abort();
     }
 
-    /// Minimal HTTP/1.1 client for the form path, mirroring the
+    /// Minimal HTTP/1.1 client for the action path, mirroring the
     /// raw-socket style of the channel tests: no new dependency
     /// for two requests.
     struct ReqwestLite(std::net::SocketAddr);
@@ -680,12 +682,12 @@ mod tests {
                         response.extend_from_slice(&buf[..read]);
                         let text = String::from_utf8_lossy(&response);
                         if text.contains("\r\n\r\n")
-                            && (text.contains("name=csrf value=")
+                            && (text.contains("csrf-token")
                                 || text.starts_with("HTTP/1.1 200")
                                 || text.contains("\r\n0\r\n\r\n"))
                         {
                             // Headers plus the small body arrived;
-                            // the audit page and the deny reply are
+                            // the app shell and the deny reply are
                             // both far below one read in practice,
                             // but keep reading until a short read.
                             if read < buf.len() {
@@ -699,12 +701,13 @@ mod tests {
             String::from_utf8_lossy(&response).into_owned()
         }
 
-        /// GET the audit page and extract the CSRF cookie and the
-        /// embedded form token, as a browser would submit them.
+        /// GET the next-UI shell and extract the CSRF cookie
+        /// and the embedded authenticity token, as a browser
+        /// would submit them.
         async fn csrf(&self, cookie: &str) -> (String, String) {
             let response = self
                 .raw(&format!(
-                    "GET /ui/audit?legacy=1 HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+                    "GET /ui/next/pending HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
                     self.0
                 ))
                 .await;
@@ -717,22 +720,19 @@ mod tests {
                 .next()
                 .unwrap()
                 .to_owned();
-            let form_token = response
-                .split("name=csrf value='")
+            let csrf_token = response
+                .split("name=\"csrf-token\" content=\"")
                 .nth(1)
-                .and_then(|rest| rest.split('\'').next())
-                .expect("form token embedded")
-                .replace("&#x2f;", "/")
-                .replace("&#x2F;", "/")
-                .replace("&#x2b;", "+")
-                .replace("&#x2B;", "+");
-            (csrf_cookie, form_token)
+                .and_then(|rest| rest.split('"').next())
+                .expect("csrf token embedded")
+                .to_owned();
+            (csrf_cookie, csrf_token)
         }
 
-        async fn post_form(&self, path: &str, cookie: &str, body: &str) -> u16 {
+        async fn post_json(&self, path: &str, cookie: &str, body: &str) -> u16 {
             let response = self
                 .raw(&format!(
-                    "POST {path} HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "POST {path} HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     self.0,
                     body.len()
                 ))
@@ -743,21 +743,5 @@ mod tests {
                 .and_then(|code| code.parse().ok())
                 .expect("status line")
         }
-    }
-
-    fn urlencoding(value: &str) -> String {
-        let mut out = String::new();
-        for byte in value.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(byte as char);
-                }
-                _ => {
-                    use std::fmt::Write as _;
-                    let _ = write!(out, "%{byte:02X}");
-                }
-            }
-        }
-        out
     }
 }

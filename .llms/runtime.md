@@ -89,7 +89,7 @@
   - The registered redirect URI is the public callback URL routing to the coordinator's `/ui/callback`, and `MUSECUTOR_OIDC_REDIRECT_URI` carries exactly that value
   - The provider issues ID tokens for scopes `openid`, `profile`, and `groups`, with a `groups` claim; only principals whose groups contain `admins` can use the approval UI
   - Sudo approval requires `auth_time` within 5 minutes and at most 60 seconds in the future, an `amr` claim containing `totp`, `webauthn`, or `mfa`, and the configured `acr` when one is set (#423; the enrollment requirement and its disposition are recorded once in `security.md`, #718)
-  - The provider must honour `prompt=login` with `max_age=300` and the configured `acr_values` for stale-sudo re-authentication; the coordinator starts that fresh login from the sudo approval page and from a stale-sudo approval POST (#430)
+  - The provider must honour `prompt=login` with `max_age=300` and the configured `acr_values` for stale-sudo re-authentication; the coordinator starts that fresh login from the sudo approval screen and from a stale-sudo approval POST (#430)
 - Storage and durability
   - The coordinator database is a local SQLite file, created and tightened to `0600`, in a directory only the coordinator user writes; schema migrations apply automatically and in order when the store opens
   - Backing up the database file and its WAL sidecars is external; the database runs in WAL mode with `synchronous = FULL` (#483), so a backup copies the `-wal` file with the database or checkpoints first; losing the database loses pending requests, the approved-session registry, seen nonces, and coordinator audit metadata, and approved sessions then fail registry checks
