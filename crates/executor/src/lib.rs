@@ -11,6 +11,7 @@ pub mod dial_out;
 pub mod helper_client;
 pub mod helper_loop;
 pub mod helper_stream;
+pub mod job_registry;
 pub mod network_watch;
 pub mod result_buffer;
 pub mod shutdown;
