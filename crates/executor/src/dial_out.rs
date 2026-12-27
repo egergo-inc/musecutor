@@ -211,7 +211,7 @@ fn forward_elevated_streaming_or_reject(
             policy,
             request,
             now,
-            true,
+            request.proof.payload.elevate,
             NO_HELPER_STDERR,
             "no root helper configured",
             ForwardedOutput::default(),
@@ -291,7 +291,7 @@ fn forward_elevated_streaming_or_reject(
                 policy,
                 request,
                 now,
-                true,
+                request.proof.payload.elevate,
                 err.rejection_stderr(),
                 err.rejection_stderr(),
                 forwarded,
@@ -403,7 +403,7 @@ async fn handle_streaming_or_reject(
                 policy,
                 request,
                 now,
-                false,
+                request.proof.payload.elevate,
                 UNAUTHORIZED_STDERR,
                 "executor verification failed",
                 ForwardedOutput::default(),
@@ -425,7 +425,7 @@ async fn handle_streaming_or_reject(
                 policy,
                 request,
                 now,
-                false,
+                request.proof.payload.elevate,
                 POLICY_STDERR,
                 "executor policy refused the command",
                 ForwardedOutput::default(),
@@ -468,7 +468,7 @@ async fn handle_streaming_or_reject(
                 policy,
                 request,
                 now,
-                false,
+                request.proof.payload.elevate,
                 &stderr,
                 &format!("audit log write failed: {reason}"),
                 ForwardedOutput::default(),
@@ -1503,7 +1503,7 @@ async fn channel_loop(
                                 stream_tx,
                                 command_id,
                                 policy,
-                                helper_socket,
+                                                                helper_socket,
                                 *request,
                                 now,
                             )
@@ -2184,6 +2184,31 @@ mod tests {
     }
 
     #[test]
+    fn refusal_sudo_mirrors_elevate_flag() {
+        // #696: sudo is root execution, not session scope.
+        // An elevate-flagged refusal reports true even when
+        // the token does not verify, so the attempted root
+        // execution is visible; the rejection reason says it
+        // never ran.
+        let request = elevated_request();
+        assert!(request.proof.payload.elevate);
+        let (stream_tx, _stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let outcome = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            None,
+            0,
+            &request,
+            42,
+            "c1",
+            &stream_tx,
+            &cancel_rx,
+        );
+        assert!(outcome.audit.sudo);
+        assert!(outcome.audit.rejection_reason.is_some());
+    }
+
+    #[test]
     fn helper_forwarding_failure_streams_rejection() {
         // No socket configured and unreachable socket both
         // complete promptly with a streamed rejection: one
@@ -2229,10 +2254,12 @@ mod tests {
             assert_eq!(outcome.audit.jti, "j1");
             assert_eq!(outcome.audit.machine, "host-a");
             assert_eq!(outcome.audit.user, "carol");
-            assert!(outcome.audit.sudo);
             assert_eq!(outcome.audit.purpose, "Restart the service.");
             assert_eq!(outcome.audit.command, "systemctl restart svc");
             assert_eq!(outcome.audit.at, 42);
+            // Elevate-flagged dispatch: sudo mirrors the
+            // flag even on refusal (#696).
+            assert!(outcome.audit.sudo);
             let mut buffer = crate::result_buffer::ResultBuffer::default();
             let frame = apply_outcome(&mut buffer, "c1".to_owned(), outcome);
             assert!(matches!(
@@ -2289,6 +2316,7 @@ mod tests {
             marker_chunk(&mut stream_rx, "c1", 0),
             b"[musecutor: root helper rejected the elevated command; not executed]"
         );
+        // Elevate-flagged: sudo mirrors the flag (#696).
         assert!(outcome.audit.sudo);
     }
 
@@ -2418,6 +2446,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(outcome.stream_final.exit_code, None);
         assert_eq!(outcome.stream_final.stdout_bytes, 0);
+        // Elevate-flagged: sudo mirrors the flag (#696).
         assert!(outcome.audit.sudo);
         assert_eq!(
             marker_chunk(&mut stream_rx, "c9", 0),
@@ -2690,7 +2719,7 @@ mod tests {
             &test_policy(),
             &request,
             42,
-            request.proof.payload.elevate,
+            true,
             CONCURRENCY_STDERR,
             "executor concurrency limit reached",
             ForwardedOutput::default(),
@@ -2704,7 +2733,7 @@ mod tests {
             &test_policy(),
             &request,
             42,
-            request.proof.payload.elevate,
+            false,
             CONCURRENCY_STDERR,
             "executor concurrency limit reached",
             ForwardedOutput::default(),

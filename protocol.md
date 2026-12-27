@@ -692,6 +692,21 @@ TransferTrailer = {"transfer_id": string, "size": u64,
                    "sha384": "<base64url, 48 bytes>"}
 ```
 
+In `AuditReport`, `sudo` says whether the command ran as
+root: it mirrors the proof elevate flag, not the session
+scope flag. An unflagged command in a sudo session reports
+`sudo: false` (the session could have elevated; this
+command did not), and an elevate-flagged command reports
+`sudo: true`. Refusal reports carry the elevate flag of
+the refused dispatch, so an attempted root execution is
+visible as such even when verification, policy, audit, or
+helper forwarding refused it before it ran; the
+`rejection_reason` distinguishes that from a command that
+ran. Transfers never elevate and report `sudo: false`.
+The same meaning holds for the `sudo` field in
+executor/helper audit log entries (section 11.1) and
+coordinator audit rows (section 11.2).
+
 `command_id` is `{jti}-{16 random bytes, base64url}`, minted
 by the coordinator per dispatch. Chunk `offset` is the byte
 offset within that stream from 0 and is the dedup/resume
