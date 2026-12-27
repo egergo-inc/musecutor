@@ -410,6 +410,28 @@ async fn create(
                     }
                 });
             }
+            if let Some(vapid) = &state.vapid {
+                // Web-push (#675) beside the Discord ping: list
+                // subscriptions under the lock, send outside it
+                // on a blocking task, prune gone endpoints.
+                // Failure never blocks request creation.
+                let vapid = Arc::clone(vapid);
+                let store = Arc::clone(&state.store);
+                let payload = crate::push_send::pending_payload(&stored);
+                tokio::task::spawn_blocking(move || {
+                    let subscriptions = lock_unpoisoned(&store)
+                        .list_push_subscriptions()
+                        .unwrap_or_default();
+                    for subscription in subscriptions {
+                        if crate::push_send::send_one(&vapid, &subscription, &payload, now())
+                            == crate::push_send::PushOutcome::Gone
+                        {
+                            let _ = lock_unpoisoned(&store)
+                                .prune_push_subscription(&subscription.endpoint);
+                        }
+                    }
+                });
+            }
             (StatusCode::CREATED, Json(stored)).into_response()
         }
         Err(err) => error_response(err),
@@ -5047,7 +5069,11 @@ pub(crate) mod tests {
             crate::issuer_signing_key("kid", &[7_u8; 32], &[8_u8; 32]).unwrap(),
         ));
         state.vapid = Some(Arc::new(
-            crate::push_subscriptions::VapidKey::from_private_bytes(&[9_u8; 32]).unwrap(),
+            crate::push_subscriptions::VapidKey::from_private_bytes(
+                &[9_u8; 32],
+                "mailto:ops@example.test",
+            )
+            .unwrap(),
         ));
         let store = Arc::clone(&state.store);
         {
