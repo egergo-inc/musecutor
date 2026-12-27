@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1960,112 +1960,37 @@ async fn transfer_chunks(
     ndjson_lines_response(lines)
 }
 
-/// Authenticity token for forms, or empty on the (unreachable)
-/// HMAC failure; verification will then fail closed.
-fn csrf_form_token(token: &CsrfToken) -> String {
-    token.authenticity_token().unwrap_or_default()
-}
-
 fn csrf_ok(token: &CsrfToken, presented: &str) -> bool {
     token.verify(presented).is_ok()
 }
 
-/// Unauthenticated UI requests go to the login route, which
-/// starts the OIDC flow, instead of a plain 401 body a browser
-/// cannot act on. `Redirect::to` is 303 See Other, so a POST
-/// becomes a GET on `/ui/login`.
-fn login_redirect() -> Response {
-    axum::response::Redirect::to("/ui/login").into_response()
-}
-
-/// Fresh-login redirect for stale-sudo re-authentication
-/// (#430): the login route starts a `prompt=login` authorize
-/// request and the callback returns to this pending request.
-/// `request_id` is server-generated and path-safe; the login
-/// route still validates the return path before storing it.
-fn stale_sudo_redirect(request_id: &str) -> Response {
-    axum::response::Redirect::to(&format!(
-        "/ui/login?fresh=1&return_to=/ui/requests/{request_id}?legacy=1"
-    ))
-    .into_response()
-}
-
-/// Cutover (#676): the next UI is canonical, so the old
-/// server-rendered entry points redirect to their next-UI
-/// equivalents, preserving request deep links. The old pages
-/// stay reachable for fallback and testing with an exact
-/// `?legacy=1` query; their form action endpoints are
-/// unchanged. Deleting them is #677.
-#[derive(Deserialize)]
-struct LegacyQuery {
-    legacy: Option<String>,
-}
-
-impl LegacyQuery {
-    fn is_legacy(&self) -> bool {
-        self.legacy.as_deref() == Some("1")
-    }
-}
-
+/// Old entry points (#676, #677): the server-rendered UI is
+/// deleted, so its paths redirect to the next-UI equivalents,
+/// preserving request deep links. Any query string (including
+/// the former `?legacy=1` fallback) is ignored. The form
+/// action endpoints are gone; actions live under
+/// `/ui/next/api/`.
 fn next_ui_redirect(path: &str) -> Response {
     axum::response::Redirect::to(path).into_response()
 }
 
-async fn ui_request_page(
-    State(state): State<AppState>,
-    Path(request_id): Path<String>,
-    Query(query): Query<LegacyQuery>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-) -> Response {
-    if !query.is_legacy() {
-        return next_ui_redirect(&format!("/ui/next/requests/{request_id}"));
-    }
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    // Fetch under the lock, render after releasing it
-    // (#552): HTML rendering never holds the store mutex.
-    let request = lock_unpoisoned(&state.store).get_request(&request_id, now());
-    match request {
-        Ok(Some(request)) => (
-            csrf.clone(),
-            axum::response::Html(crate::ui::render_pending(&request, &csrf_form_token(&csrf))),
-        )
-            .into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "no such request").into_response(),
-        Err(err) => error_response(err),
-    }
-}
-
-#[derive(Deserialize)]
-struct ApproveForm {
-    csrf: String,
-    ttl_secs: i64,
-    sudo: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DenyForm {
-    csrf: String,
+async fn ui_request_page(Path(request_id): Path<String>) -> Response {
+    next_ui_redirect(&format!("/ui/next/requests/{request_id}"))
 }
 
 /// Why an approval did not land. `FreshAuthRequired` is the
-/// stale-second-factor sudo case, which each UI surface
-/// answers its own way: the form UI redirects through a
-/// fresh provider login (#430), the JSON API returns a 428
-/// carrying that redirect for the client to follow (#611,
-/// #778).
+/// stale-second-factor sudo case: the JSON API returns a 428
+/// carrying the fresh-login redirect for the client to
+/// follow (#611, #778).
 enum ApproveFailure {
     FreshAuthRequired,
     Error(ServerError),
 }
 
-/// Shared approval core for the form and JSON action
-/// endpoints (#611): elevation availability, narrowing-only
+/// Approval core for the JSON action endpoint (#611): elevation availability, narrowing-only
 /// intent validation, minting and notifications are identical
-/// on both surfaces; only request decoding and the response
-/// shape differ.
+/// in one place; the handler only decodes and shapes the
+/// response.
 fn approve_core(
     state: &AppState,
     session: &crate::ui::Session,
@@ -2144,34 +2069,6 @@ fn approve_core(
     }
 }
 
-async fn ui_approve(
-    State(state): State<AppState>,
-    Path(request_id): Path<String>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-    Form(form): Form<ApproveForm>,
-) -> Response {
-    let Some(session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    if !csrf_ok(&csrf, &form.csrf) {
-        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
-    }
-    match approve_core(
-        &state,
-        &session,
-        &request_id,
-        form.ttl_secs,
-        form.sudo.is_some(),
-    ) {
-        Ok(()) => (StatusCode::OK, "approved").into_response(),
-        // Send the approver through a fresh provider login and
-        // back to this request instead of a dead-end 401 (#430).
-        Err(ApproveFailure::FreshAuthRequired) => stale_sudo_redirect(&request_id),
-        Err(ApproveFailure::Error(err)) => error_response(err),
-    }
-}
-
 /// Fire the mint notifications on a blocking task (#552),
 /// mirroring the create and deny paths: the webhook calls
 /// carry 10-second timeouts and must never run under the
@@ -2202,8 +2099,8 @@ fn notify_mint(state: &AppState, jti: &str, request: &crate::StoredRequest) {
     });
 }
 
-/// Shared deny core for the form and JSON action endpoints
-/// (#611), including the Discord status edit. Returns
+/// Deny core for the JSON action endpoint (#611),
+/// including the Discord status edit. Returns
 /// whether a pending request actually transitioned to
 /// denied (#687): denying a non-pending request changes
 /// nothing, bumps nothing, and edits no Discord message,
@@ -2232,26 +2129,6 @@ fn deny_core(state: &AppState, request_id: &str) -> Result<bool, ServerError> {
         });
     }
     Ok(true)
-}
-
-async fn ui_deny(
-    State(state): State<AppState>,
-    Path(request_id): Path<String>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-    Form(form): Form<DenyForm>,
-) -> Response {
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    if !csrf_ok(&csrf, &form.csrf) {
-        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
-    }
-    match deny_core(&state, &request_id) {
-        Ok(true) => (StatusCode::OK, "denied").into_response(),
-        Ok(false) => (StatusCode::OK, "not pending; nothing denied").into_response(),
-        Err(err) => error_response(err),
-    }
 }
 
 #[derive(Deserialize)]
@@ -2349,90 +2226,15 @@ async fn ui_callback(
     }
 }
 
-#[derive(Deserialize)]
-struct LogoutForm {
-    csrf: String,
+async fn ui_pending() -> Response {
+    next_ui_redirect("/ui/next/pending")
 }
 
-async fn ui_logout(
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-    Form(form): Form<LogoutForm>,
-) -> Response {
-    // Logout is state-changing: require the CSRF token like
-    // every other UI POST.
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    if !csrf_ok(&csrf, &form.csrf) {
-        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
-    }
-    // Flush deletes the record from the store; the layer then
-    // removes the cookie.
-    let _ = ui_session.flush().await;
-    axum::response::Redirect::to("/ui/login").into_response()
+async fn ui_sessions() -> Response {
+    next_ui_redirect("/ui/next/sessions")
 }
 
-async fn ui_pending(
-    State(state): State<AppState>,
-    Query(query): Query<LegacyQuery>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-) -> Response {
-    if !query.is_legacy() {
-        return next_ui_redirect("/ui/next/pending");
-    }
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    let requests = lock_unpoisoned(&state.store).list_pending(now());
-    match requests {
-        Ok(requests) => (
-            csrf.clone(),
-            axum::response::Html(crate::ui::render_pending_list(
-                &requests,
-                &csrf_form_token(&csrf),
-            )),
-        )
-            .into_response(),
-        Err(err) => error_response(err),
-    }
-}
-
-async fn ui_sessions(
-    State(state): State<AppState>,
-    Query(query): Query<LegacyQuery>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-) -> Response {
-    if !query.is_legacy() {
-        return next_ui_redirect("/ui/next/sessions");
-    }
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    let sessions = lock_unpoisoned(&state.store).list_sessions(200);
-    match sessions {
-        Ok(sessions) => (
-            csrf.clone(),
-            axum::response::Html(crate::ui::render_sessions(
-                &sessions,
-                &csrf_form_token(&csrf),
-                now(),
-            )),
-        )
-            .into_response(),
-        Err(err) => error_response(err),
-    }
-}
-
-#[derive(Deserialize)]
-struct RevokeForm {
-    csrf_token: String,
-}
-
-/// Shared revoke core for the form and JSON action endpoints
-/// (#611).
+/// Revoke core for the JSON action endpoint (#611).
 fn revoke_core(state: &AppState, jti: &str) -> Result<(), ServerError> {
     let mut store = lock_unpoisoned(&state.store);
     store.revoke(jti)?;
@@ -2448,31 +2250,11 @@ fn revoke_core(state: &AppState, jti: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
-async fn ui_revoke(
-    State(state): State<AppState>,
-    Path(jti): Path<String>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-    Form(form): Form<RevokeForm>,
-) -> Response {
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    if !csrf_ok(&csrf, &form.csrf_token) {
-        return (StatusCode::FORBIDDEN, "bad csrf token").into_response();
-    }
-    match revoke_core(&state, &jti) {
-        Ok(()) => axum::response::Redirect::to("/ui/sessions?legacy=1").into_response(),
-        Err(err) => error_response(err),
-    }
-}
-
 /// JSON action API for the next UI (#611), mounted under
-/// `/ui/next/api/` beside the form endpoints, which stay
-/// untouched. Same UI session cookie and CSRF authenticity
+/// `/ui/next/api/`. UI session cookie and CSRF authenticity
 /// token discipline; the token travels in the JSON body
-/// because `fetch()` posts no form. Unlike the form surface,
-/// failures are JSON with a stable machine-readable `error`
+/// because `fetch()` posts no form. Failures are JSON with a
+/// stable machine-readable `error`
 /// code and never a redirect the client cannot act on:
 /// unauthenticated is 401 `unauthorized`, a bad token is 403
 /// `csrf` (authenticated but forbidden, #785), and stale
@@ -2708,65 +2490,23 @@ async fn ui_next_push_unsubscribe(
     }
 }
 
-async fn ui_audit(
-    State(state): State<AppState>,
-    Query(query): Query<LegacyQuery>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-) -> Response {
-    if !query.is_legacy() {
-        return next_ui_redirect("/ui/next/audit");
-    }
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    // Bounded page (#552): each entry can carry 128 KiB of
-    // recorded output, so 200 entries rendered a ~25 MB page
-    // under the store lock; 50 newest entries, fetched under
-    // the lock and rendered after releasing it.
-    let entries = lock_unpoisoned(&state.store).recent_audit(50);
-    match entries {
-        Ok(entries) => (
-            csrf.clone(),
-            axum::response::Html(crate::ui::render_audit(&entries, &csrf_form_token(&csrf))),
-        )
-            .into_response(),
-        Err(err) => error_response(err),
-    }
+async fn ui_audit() -> Response {
+    next_ui_redirect("/ui/next/audit")
 }
 
-async fn ui_executors(
-    State(state): State<AppState>,
-    Query(query): Query<LegacyQuery>,
-    ui_session: tower_sessions::Session,
-    csrf: CsrfToken,
-) -> Response {
-    if !query.is_legacy() {
-        return next_ui_redirect("/ui/next/executors");
-    }
-    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
-        return login_redirect();
-    };
-    let executors = lock_unpoisoned(&state.channel_registry).connected();
-    (
-        csrf.clone(),
-        axum::response::Html(crate::ui::render_executors(
-            &executors,
-            &csrf_form_token(&csrf),
-        )),
-    )
-        .into_response()
+async fn ui_executors() -> Response {
+    next_ui_redirect("/ui/next/executors")
 }
 
 /// JSON error for the next-UI snapshot API (#610): `fetch()`
 /// callers get a stable machine-readable code, never the login
-/// redirect the HTML pages use.
+/// redirect the app shell uses.
 fn next_json_error(status: StatusCode, error: &'static str) -> Response {
     (status, Json(ErrorBody { error })).into_response()
 }
 
 /// One pending session request in a next-UI snapshot: exactly
-/// the fields the current pending and approval pages show,
+/// the fields the pending and approval screens show,
 /// plus the session-key fingerprint. Key material itself and
 /// the Discord message identifier never leave the server.
 #[derive(Serialize)]
@@ -2941,7 +2681,7 @@ struct NextExecutorsBody {
 }
 
 /// Authenticate a next-UI snapshot request with the same UI
-/// session cookie as the HTML pages; unauthenticated callers
+/// session cookie as the app shell; unauthenticated callers
 /// get a JSON 401, never a redirect a `fetch()` cannot act on.
 async fn next_ui_authenticated(ui_session: &tower_sessions::Session) -> bool {
     crate::ui::load_session(ui_session, now()).await.is_some()
@@ -4166,7 +3906,7 @@ const SMALL_JSON_BODY_LIMIT: usize = 32 * 1024;
 
 /// Body cap for UI form posts: a CSRF token and at most a
 /// TTL and a sudo flag (#363).
-const UI_FORM_BODY_LIMIT: usize = 4 * 1024;
+const UI_ACTION_BODY_LIMIT: usize = 4 * 1024;
 
 /// Body cap for the command and transfer-start routes
 /// (#384): a capability token, a dual-signed proof or
@@ -4245,19 +3985,19 @@ fn next_action_routes() -> Router<AppState> {
     Router::new()
         .route(
             "/ui/next/api/requests/{request_id}/approve",
-            post(ui_next_approve).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+            post(ui_next_approve).layer(DefaultBodyLimit::max(UI_ACTION_BODY_LIMIT)),
         )
         .route(
             "/ui/next/api/requests/{request_id}/deny",
-            post(ui_next_deny).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+            post(ui_next_deny).layer(DefaultBodyLimit::max(UI_ACTION_BODY_LIMIT)),
         )
         .route(
             "/ui/next/api/sessions/{jti}/revoke",
-            post(ui_next_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+            post(ui_next_revoke).layer(DefaultBodyLimit::max(UI_ACTION_BODY_LIMIT)),
         )
         .route(
             "/ui/next/api/logout",
-            post(ui_next_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+            post(ui_next_logout).layer(DefaultBodyLimit::max(UI_ACTION_BODY_LIMIT)),
         )
         .route(
             "/ui/next/api/push/subscribe",
@@ -4307,26 +4047,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
-        .route(
-            "/ui/requests/{request_id}/approve",
-            post(ui_approve).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
-        .route(
-            "/ui/requests/{request_id}/deny",
-            post(ui_deny).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
         .route("/ui/audit", get(ui_audit))
         .route("/ui/executors", get(ui_executors))
         .route("/ui/sessions", get(ui_sessions))
         .route("/ui/pending", get(ui_pending))
-        .route(
-            "/ui/logout",
-            post(ui_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
-        .route(
-            "/ui/sessions/{jti}/revoke",
-            post(ui_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
         .merge(next_action_routes())
         .merge(next_snapshot_routes())
         .route("/ui/next/events", get(crate::ui_events::events))
@@ -5547,12 +5271,13 @@ pub(crate) mod tests {
         let session_cookie = seed.id().unwrap().to_string();
         let app = router(test_state(session_store));
         let session_header = format!("musecutor_session={session_cookie}");
-        // GET page sets the __Host- CSRF cookie and embeds the
-        // authenticity token in the logout form.
+        // GET the next-UI shell: it sets the __Host- CSRF
+        // cookie and embeds the authenticity token in a meta
+        // tag.
         let response = app
             .clone()
             .oneshot(
-                Request::get("/ui/audit?legacy=1")
+                Request::get("/ui/next/pending")
                     .header("cookie", &session_header)
                     .body(Body::empty())
                     .unwrap(),
@@ -5576,24 +5301,19 @@ pub(crate) mod tests {
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
         let form_token = html
-            .split("name=csrf value='")
+            .split("name=\"csrf-token\" content=\"")
             .nth(1)
-            .and_then(|rest| rest.split('\'').next())
-            .expect("form token embedded")
-            // minijinja HTML-escapes base64 punctuation in the
-            // attribute; a browser submits the unescaped value.
-            .replace("&#x2f;", "/")
-            .replace("&#x2F;", "/")
-            .replace("&#x2b;", "+")
-            .replace("&#x2B;", "+");
-        let logout = |cookie: String, form: String| {
+            .and_then(|rest| rest.split('"').next())
+            .expect("csrf token embedded")
+            .to_owned();
+        let logout = |cookie: String, csrf: String| {
             let app = app.clone();
             async move {
                 app.oneshot(
-                    Request::post("/ui/logout")
+                    Request::post("/ui/next/api/logout")
                         .header("cookie", cookie)
-                        .header("content-type", "application/x-www-form-urlencoded")
-                        .body(Body::from(form))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({ "csrf": csrf }).to_string()))
                         .unwrap(),
                 )
                 .await
@@ -5607,19 +5327,15 @@ pub(crate) mod tests {
         assert_eq!(
             logout(
                 format!("{session_header}; {csrf_cookie}"),
-                "csrf=wrong".to_owned()
+                "wrong".to_owned()
             )
             .await,
             StatusCode::FORBIDDEN
         );
         // Matching double-submit token logs out.
         assert_eq!(
-            logout(
-                format!("{session_header}; {csrf_cookie}"),
-                format!("csrf={}", urlencoding(&form_token))
-            )
-            .await,
-            StatusCode::SEE_OTHER
+            logout(format!("{session_header}; {csrf_cookie}"), form_token).await,
+            StatusCode::OK
         );
     }
 
@@ -5699,7 +5415,7 @@ pub(crate) mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::get("/ui/audit?legacy=1")
+                Request::get("/ui/next/pending")
                     .header("cookie", &session_header)
                     .body(Body::empty())
                     .unwrap(),
@@ -5723,14 +5439,11 @@ pub(crate) mod tests {
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
         let form_token = html
-            .split("name=csrf value='")
+            .split("name=\"csrf-token\" content=\"")
             .nth(1)
-            .and_then(|rest| rest.split('\'').next())
-            .expect("form token embedded")
-            .replace("&#x2f;", "/")
-            .replace("&#x2F;", "/")
-            .replace("&#x2b;", "+")
-            .replace("&#x2B;", "+");
+            .and_then(|rest| rest.split('"').next())
+            .expect("csrf token embedded")
+            .to_owned();
         (
             app,
             format!("{session_header}; {csrf_cookie}"),
@@ -6580,15 +6293,15 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
         }
-        // An oversized UI form post is refused the same way.
+        // An oversized UI action post is refused the same way.
         let response = app
             .clone()
             .oneshot(
-                Request::post("/ui/logout")
-                    .header("content-type", "application/x-www-form-urlencoded")
+                Request::post("/ui/next/api/logout")
+                    .header("content-type", "application/json")
                     .body(Body::from(format!(
-                        "csrf={}",
-                        "x".repeat(UI_FORM_BODY_LIMIT)
+                        "{{\"csrf\":\"{}\"}}",
+                        "x".repeat(UI_ACTION_BODY_LIMIT)
                     )))
                     .unwrap(),
             )
@@ -6650,12 +6363,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unauthenticated_ui_routes_redirect_to_login() {
+    async fn old_entry_points_redirect_and_form_endpoints_are_gone() {
         let app = router(test_state(tower_sessions::MemoryStore::default()));
-        // Cutover (#676): old entry points redirect to the
-        // next-UI equivalents (deep link preserved), which
-        // then handle the login redirect; the `?legacy=1`
-        // fallback pages still redirect straight to login.
+        // Old entry points redirect to the next-UI equivalents
+        // (deep link preserved), which then handle the login
+        // redirect. The former `?legacy=1` fallback (#677) is
+        // ignored like any other query string: no route serves
+        // the deleted server-rendered pages.
         for (path, location) in [
             ("/ui/pending", "/ui/next/pending"),
             ("/ui/sessions", "/ui/next/sessions"),
@@ -6665,11 +6379,14 @@ pub(crate) mod tests {
                 "/ui/requests/some-request",
                 "/ui/next/requests/some-request",
             ),
-            ("/ui/pending?legacy=1", "/ui/login"),
-            ("/ui/sessions?legacy=1", "/ui/login"),
-            ("/ui/audit?legacy=1", "/ui/login"),
-            ("/ui/executors?legacy=1", "/ui/login"),
-            ("/ui/requests/some-request?legacy=1", "/ui/login"),
+            ("/ui/pending?legacy=1", "/ui/next/pending"),
+            ("/ui/sessions?legacy=1", "/ui/next/sessions"),
+            ("/ui/audit?legacy=1", "/ui/next/audit"),
+            ("/ui/executors?legacy=1", "/ui/next/executors"),
+            (
+                "/ui/requests/some-request?legacy=1",
+                "/ui/next/requests/some-request",
+            ),
         ] {
             let response = app
                 .clone()
@@ -6683,28 +6400,25 @@ pub(crate) mod tests {
                 "{path}"
             );
         }
-        for (path, form) in [
-            ("/ui/logout", "csrf=x"),
-            ("/ui/requests/some-request/approve", "csrf=x&ttl_secs=60"),
-            ("/ui/requests/some-request/deny", "csrf=x"),
-            ("/ui/sessions/some-jti/revoke", "csrf_token=x"),
+        // The form action endpoints are deleted; actions live
+        // under `/ui/next/api/` only.
+        for path in [
+            "/ui/logout",
+            "/ui/requests/some-request/approve",
+            "/ui/requests/some-request/deny",
+            "/ui/sessions/some-jti/revoke",
         ] {
             let response = app
                 .clone()
                 .oneshot(
                     Request::post(path)
                         .header("content-type", "application/x-www-form-urlencoded")
-                        .body(Body::from(form))
+                        .body(Body::from("csrf=x"))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
-            assert_eq!(
-                response.headers().get(header::LOCATION).unwrap(),
-                "/ui/login",
-                "{path}"
-            );
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
 
@@ -7708,17 +7422,5 @@ pub(crate) mod tests {
                 ..
             }
         ));
-    }
-
-    fn urlencoding(value: &str) -> String {
-        value
-            .bytes()
-            .map(|byte| match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    (byte as char).to_string()
-                }
-                _ => format!("%{byte:02X}"),
-            })
-            .collect()
     }
 }

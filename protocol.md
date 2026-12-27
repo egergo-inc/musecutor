@@ -924,34 +924,37 @@ at 16 concurrent (`503` beyond). The principal is
 `{subject, groups, auth_time, amr, acr}`; login requires
 `admins` in `groups`, else 401. `return_to` must be a
 `/ui/…` path from a restricted charset with no `..`, else it
-is dropped (default landing `/ui/audit`).
+is dropped (default landing `/ui/next/audit`); no query
+string is allowed.
 
 UI session cookie `musecutor_session` (path `/ui`, Secure,
 HttpOnly, SameSite=Lax, 15-minute inactivity and absolute
 expiry; in-memory store, lost on coordinator restart — API
 sessions persist). CSRF cookie `__Host-musecutor_csrf`
-(path `/`, Secure, HttpOnly, SameSite=Lax); every UI POST
-form carries the token (`csrf`, except revoke which uses
-`csrf_token`); a bad token is `403 bad csrf token` (authenticated but forbidden; JSON endpoints answer 403 `{"error":"csrf"}`), checked
-after the session (unauthenticated POSTs redirect to login
-regardless).
+(path `/`, Secure, HttpOnly, SameSite=Lax); every UI action
+POST carries the token as JSON `csrf`; a bad token is 403
+`{"error":"csrf"}` (authenticated but forbidden), checked
+after the session (unauthenticated action POSTs answer 401
+`unauthorized`).
 
 | Method | Path | Result |
 | --- | --- | --- |
 | GET | `/ui/login[?fresh&return_to]` | 303 to provider; `fresh` adds `prompt=login`, `max_age=300`, configured `acr_values` |
 | GET | `/ui/callback?code&state` | 303 to return path; 401 `unknown state` / `login failed` |
-| GET | `/ui/pending` | HTML, newest at most 100 pending requests |
-| GET | `/ui/requests/{request_id}` | HTML approval page (scope, purpose, session-key fingerprint, requestor/peer IP, TTL and sudo controls); 404 `no such request` |
-| POST | `/ui/requests/{request_id}/approve` | form `csrf`, `ttl_secs` (required), `sudo` (presence means true); 200 `approved`; stale sudo 303 to fresh login |
-| POST | `/ui/requests/{request_id}/deny` | form `csrf`; 200 `denied`, or 200 `not pending; nothing denied` when no pending request transitioned |
-| GET | `/ui/sessions` | HTML, newest 200 registry rows with effective status and approver |
-| POST | `/ui/sessions/{jti}/revoke` | form `csrf_token`; 303 `/ui/sessions` |
-| GET | `/ui/executors` | HTML connected instances (elevation, versions, connected/last-seen) |
-| GET | `/ui/audit` | HTML, newest 50 coordinator audit rows |
-| POST | `/ui/logout` | form `csrf`; 303 `/ui/login`, session flushed |
+| GET | `/ui/pending`, `/ui/sessions`, `/ui/audit`, `/ui/executors` | 303 to the `/ui/next/…` equivalent (any query string ignored) |
+| GET | `/ui/requests/{request_id}` | 303 to `/ui/next/requests/{request_id}` |
+| GET | `/ui/next/{pending,sessions,audit,executors}`, `/ui/next/requests/{request_id}` | next-UI app shell (HTML, CSRF token in a meta tag); unauthenticated 303 to login with return path |
+| GET | `/ui/next/api/{pending,sessions,audit,running,executors}`, `/ui/next/api/requests/{request_id}` | JSON snapshots; unauthenticated 401 `unauthorized` |
+| POST | `/ui/next/api/requests/{request_id}/approve` | JSON `csrf`, `ttl_secs` (required), `sudo` (default false); 200 `{"status":"approved"}`; stale sudo 428 `fresh_auth_required` with fresh-login `redirect` |
+| POST | `/ui/next/api/requests/{request_id}/deny` | JSON `csrf`; 200 `{"status":"denied"}`, or `{"status":"not_pending"}` when no pending request transitioned |
+| POST | `/ui/next/api/sessions/{jti}/revoke` | JSON `csrf`; 200 `{"status":"revoked"}` |
+| POST | `/ui/next/api/logout` | JSON `csrf`; 200 `{"status":"logged_out"}`, session flushed |
 
-Unauthenticated UI requests redirect 303 to `/ui/login`.
-Deny reports the real outcome: a non-pending request changes nothing, answers `not pending` (JSON `not_pending` in the next UI), and edits no Discord message; only a real pending-to-denied transition reports `denied`. Revoke reports success whether or not a row changed.
+Unauthenticated next-UI page requests redirect 303 to
+`/ui/login`; the deleted form action endpoints
+(`/ui/logout`, `/ui/requests/{id}/approve|deny`,
+`/ui/sessions/{jti}/revoke`) answer 404.
+Deny reports the real outcome: a non-pending request changes nothing, answers JSON `not_pending`, and edits no Discord message; only a real pending-to-denied transition reports `denied`. Revoke reports success whether or not a row changed.
 The coordinator audit store also records executor-confirmed file-transfer outcomes: a download completion trailer, a transfer abort frame, or an upload completion acknowledgement records one audit row per attempt under a per-attempt identity, with command text `upload {path} ({size} bytes)` or `download {path}`, the purpose, session, machine/user, confirmed byte count, and the abort reason when aborted; an unknown or wrong-instance terminal frame records no row, and no file content is ever recorded.
 
 ### 8.7 HTTP error taxonomy
@@ -1846,8 +1849,8 @@ sequenceDiagram
     C->>S: POST /v1/session-requests (master token, body + proof)
     S->>S: rate limit, allowlists, TTL, proof, nonce, insert pending
     S-->>C: 201 request record (pending, expires +300s)
-    A->>S: GET /ui/requests/{id} (admins group)
-    A->>S: POST approve (CSRF, ttl, sudo, fresh 2FA if sudo)
+    A->>S: GET /ui/next/requests/{id} (admins group)
+    A->>S: POST /ui/next/api/requests/{id}/approve (CSRF, ttl, sudo, fresh 2FA if sudo)
     S->>S: mint jti + claims, dual-sign, registry insert + flip (one tx)
     loop every 5s, max 60
         C->>S: POST /v1/session-requests/{id}/poll (master token, fresh proof)
@@ -1956,7 +1959,7 @@ sequenceDiagram
     participant S as coordinator
     participant E as executor
     participant C as client
-    A->>S: POST /ui/sessions/{jti}/revoke (CSRF)
+    A->>S: POST /ui/next/api/sessions/{jti}/revoke (CSRF)
     S->>S: registry row revoked, token cleared
     S->>E: cancel {command_id} per running command
     S->>E: transfer_abort {cancelled} per transfer
