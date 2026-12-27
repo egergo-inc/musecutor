@@ -11,7 +11,7 @@ import {
   approve,
   connectEvents,
   deny,
-  fetchSnapshot,
+  fetchKinds,
   logout,
   revoke,
 } from "./api.js";
@@ -30,6 +30,7 @@ import {
 /** @typedef {import("./screens.js").Ctx} Ctx */
 /** @typedef {import("./api.js").Snapshot} Snapshot */
 /** @typedef {import("./api.js").PendingRequest} PendingRequest */
+/** @typedef {import("./api.js").Kind} Kind */
 
 /** @type {Snapshot} */
 let data = {
@@ -44,7 +45,15 @@ let connected = false;
 let loaded = false;
 let loadError = "";
 let skewSecs = 0;
-let refetchQueued = false;
+/** @type {Set<Kind>} kinds fetched at least once */
+const loadedKinds = new Set();
+let refetching = false;
+/** @type {Set<Kind> | null} changed kinds queued behind an in-flight refetch */
+let queuedKinds = null;
+let queuedFull = false;
+/** @type {number | null} last feed revision seen; null before first hello */
+let lastRevision = null;
+let suppressNavFetch = false;
 
 /** @type {import("./screens.js").UiState} */
 const ui = {
@@ -118,6 +127,15 @@ function navigate(path, replace = false) {
   else history.pushState(null, "", path);
   window.scrollTo(0, 0);
   render(true);
+  // Navigating fetches the destination screen fresh (#633).
+  // pushState fires no popstate, so this is the fetch trigger;
+  // runAction suppresses it when its finally-refetch covers
+  // the destination.
+  if (suppressNavFetch) {
+    suppressNavFetch = false;
+    return;
+  }
+  void refetch([routeKind(parseRoute())]);
 }
 
 /**
@@ -137,6 +155,18 @@ function translateHashRoute() {
   if (!route) return false;
   navigate(pathFor(route), true);
   return true;
+}
+
+/**
+ * Snapshot kind a route displays.
+ * @param {{name: string}} route
+ * @returns {Kind}
+ */
+function routeKind(route) {
+  if (route.name === "sessions") return "sessions";
+  if (route.name === "audit") return "audit";
+  if (route.name === "executors") return "executors";
+  return "pending";
 }
 
 /** @type {Ctx} */
@@ -206,6 +236,7 @@ function render(force = false) {
     ui.sessionsFilter,
     ui.confirmRevoke,
     ui.busy,
+    [...loadedKinds].sort(),
   ]);
   if (!force && sig === lastSig) {
     tickCountdowns();
@@ -223,17 +254,17 @@ function render(force = false) {
 
   const app = $("#app");
   if (!app) return;
-  if (!loaded) {
+  if (!loadedKinds.has(routeKind(route)) && !loadError) {
     app.replaceChildren(
       h(
         "div",
         { class: "card empty" },
         mascot("idle"),
         h("h2", {}, "Waking the dragon…"),
-        h("p", {}, "Loading the coordinator snapshot."),
+        h("p", {}, "Loading this screen."),
       ),
     );
-  } else if (loadError) {
+  } else if (loadError && !loadedKinds.has(routeKind(route))) {
     app.replaceChildren(
       h(
         "div",
@@ -305,31 +336,72 @@ function tickCountdowns() {
   });
 }
 
-async function refetch() {
-  if (refetchQueued) return;
-  refetchQueued = true;
+/**
+ * Kinds worth fetching now: what the current screen displays, plus
+ * pending (the badge and mascot show it on every screen),
+ * intersected with the kinds that changed. A null change set means
+ * "everything this tab displays" (initial load, resync, safety net).
+ * @param {Kind[] | null} changed
+ * @returns {Set<Kind>}
+ */
+function scopedKinds(changed) {
+  /** @type {Set<Kind>} */
+  const wanted = new Set([routeKind(parseRoute()), "pending"]);
+  if (changed === null) return wanted;
+  return new Set(changed.filter((kind) => wanted.has(kind)));
+}
+
+/**
+ * Refetch the scoped kinds and merge them into the snapshot.
+ * Overlapping calls coalesce: kinds arriving mid-flight queue into
+ * one follow-up fetch instead of a request per event.
+ * @param {Kind[] | null} [changed]  kinds the feed invalidated, or
+ *   null for everything this tab displays
+ */
+async function refetch(changed = null) {
+  if (refetching) {
+    if (changed === null) queuedFull = true;
+    else {
+      queuedKinds ??= new Set();
+      changed.forEach((kind) => queuedKinds?.add(kind));
+    }
+    return;
+  }
+  let todo = scopedKinds(changed);
+  if (!todo.size) return;
+  refetching = true;
   try {
-    const snapshot = await fetchSnapshot();
-    data = snapshot;
-    if (snapshot.serverNow) {
-      skewSecs = snapshot.serverNow - Date.now() / 1000;
-    }
-    notifications.sync(snapshot.pending);
-    loaded = true;
-    loadError = "";
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 401 && !err.redirect) {
-      location.href = `/ui/login?return_to=${encodeURIComponent(location.pathname)}`;
-      return;
-    }
-    if (!loaded) {
-      loadError =
-        err instanceof Error
-          ? `The snapshot request failed (${err.message}).`
-          : "The snapshot request failed.";
+    while (todo.size) {
+      try {
+        const partial = await fetchKinds([...todo]);
+        data = { ...data, ...partial };
+        notifications.sync(data.pending);
+        todo.forEach((kind) => loadedKinds.add(kind));
+        if (partial.serverNow) {
+          skewSecs = partial.serverNow - Date.now() / 1000;
+        }
+        loaded = true;
+        loadError = "";
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && !err.redirect) {
+          location.href = `/ui/login?return_to=${encodeURIComponent(location.pathname)}`;
+          return;
+        }
+        if (!loaded) {
+          loadError =
+            err instanceof Error
+              ? `The snapshot request failed (${err.message}).`
+              : "The snapshot request failed.";
+        }
+      }
+      render();
+      const next = queuedFull ? null : queuedKinds ? [...queuedKinds] : [];
+      queuedFull = false;
+      queuedKinds = null;
+      todo = scopedKinds(next);
     }
   } finally {
-    refetchQueued = false;
+    refetching = false;
     render();
   }
 }
@@ -341,15 +413,20 @@ async function refetch() {
  * @param {string} doneMsg
  * @param {string} [doneKind]
  * @param {string} [nextPath]
+ * @param {Kind[]} [refreshKinds]  kinds the action changes
  */
-async function runAction(action, doneMsg, doneKind = "", nextPath = "") {
+async function runAction(action, doneMsg, doneKind = "", nextPath = "", refreshKinds = []) {
   if (ui.busy) return;
   ui.busy = true;
   render(true);
   try {
     await action();
     toast(doneMsg, doneKind);
-    if (nextPath) navigate(nextPath);
+    if (nextPath && location.pathname !== nextPath) {
+      // The finally-refetch below covers the destination screen.
+      suppressNavFetch = true;
+      navigate(nextPath);
+    }
   } catch (err) {
     if (err instanceof ApiError && err.code === "fresh_auth_required" && err.redirect) {
       location.href = err.redirect;
@@ -361,7 +438,7 @@ async function runAction(action, doneMsg, doneKind = "", nextPath = "") {
     );
   } finally {
     ui.busy = false;
-    await refetch();
+    await refetch(refreshKinds.length ? refreshKinds : null);
     render(true);
   }
 }
@@ -377,6 +454,7 @@ function doApprove(req, ttl, sudo) {
     `Approved: ${req.machine} / ${req.user}${sudo ? " with sudo" : ""} for ${fmtTTL(ttl)}.`,
     "",
     "/ui/next/sessions",
+    ["pending", "sessions"],
   ).then(() => delete ui.approval[req.id]);
 }
 
@@ -387,6 +465,7 @@ function doDeny(req) {
     `Denied the ${req.machine} / ${req.user} request. Nothing was granted.`,
     "bad",
     "/ui/next/pending",
+    ["pending"],
   ).then(() => delete ui.approval[req.id]);
 }
 
@@ -400,6 +479,8 @@ function doRevoke(jti) {
       ? `Revoked the ${session.machine} / ${session.user} session.`
       : "Session revoked.",
     "warn",
+    "",
+    ["sessions"],
   );
 }
 
@@ -427,6 +508,8 @@ if (logoutBtn) {
 
 window.addEventListener("popstate", () => {
   render(true);
+  // Navigating fetches the destination screen fresh.
+  void refetch([routeKind(parseRoute())]);
 });
 window.addEventListener("hashchange", () => {
   translateHashRoute();
@@ -462,7 +545,21 @@ setInterval(tickCountdowns, 1000);
 setInterval(() => void refetch(), 30000);
 
 connectEvents({
-  onEvent: () => void refetch(),
+  onEvent: (event) => {
+    if (event.type === "pong") return;
+    if (event.type === "hello") {
+      // First hello: the initial load covers it. A later hello at a
+      // different revision (reconnect, coordinator restart) resyncs
+      // everything this tab displays.
+      const resync = lastRevision !== null && event.revision !== lastRevision;
+      lastRevision = event.revision;
+      if (resync) void refetch();
+      return;
+    }
+    if (lastRevision !== null && event.revision <= lastRevision) return;
+    lastRevision = event.revision;
+    void refetch(event.kinds.length ? event.kinds : null);
+  },
   onState: (state) => {
     const was = connected;
     connected = state;
