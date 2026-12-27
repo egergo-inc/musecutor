@@ -176,7 +176,7 @@ pub fn fingerprint(request: &StoredRequest) -> String {
 }
 
 /// Approval page template, auto-escaped by minijinja.
-const APPROVAL_TEMPLATE: &str = "<!doctype html><title>Approve session</title>\
+const APPROVAL_TEMPLATE: &str = "<!doctype html><title>Approve session</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
     <h1>Approve session</h1><dl>\
     <dt>Machine</dt><dd>{{ machine }}</dd>\
     <dt>User</dt><dd>{{ user }}</dd>\
@@ -216,11 +216,11 @@ pub fn render_pending(request: &StoredRequest, csrf_token: &str) -> String {
             csrf_token => csrf_token,
         ),
     )
-    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>rendering failed".to_owned())
 }
 
 const AUDIT_TEMPLATE: &str = r"<!doctype html>
-<title>musecutor audit</title>
+<title>musecutor audit</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Audit log</h1>
 <table>
 <tr><th>Time</th><th>Machine</th><th>User</th><th>Sudo</th><th>Purpose</th><th>Command</th><th>Outcome</th><th>Stdout</th><th>Stderr</th><th>Output</th></tr>
@@ -294,7 +294,7 @@ pub fn render_audit(entries: &[AuditRecord], csrf_token: &str) -> String {
         AUDIT_TEMPLATE,
         minijinja::context!(entries => rows, csrf_token => csrf_token),
     )
-    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>rendering failed".to_owned())
 }
 
 /// Outcome cell for one audit entry (#367): the exit code when
@@ -365,7 +365,7 @@ fn stream_parts(completion: &AuditCompletion, stdout: bool) -> (u64, Option<&str
     }
 }
 
-const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title>\
+const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Approver<th>Status<th>Expires<th></tr>\
 {% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.approver }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
@@ -414,10 +414,10 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) 
         SESSIONS_TEMPLATE,
         minijinja::context!(sessions => rows, csrf_token => csrf_token),
     )
-    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>rendering failed".to_owned())
 }
 
-const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title>\
+const PENDING_TEMPLATE: &str = "<!doctype html><title>musecutor pending</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Pending session requests</h1><table><tr><th>Created<th>Machine<th>User<th>Sudo<th>TTL<th>Purpose<th>From<th></tr>\
 {% for r in requests %}<tr><td>{{ r.created_at }}<td>{{ r.machine }}<td>{{ r.user }}<td>{{ r.sudo }}<td>{{ r.ttl_secs }}<td>{{ r.purpose }}<td>{{ r.requestor_ip }}<td><a href='/ui/requests/{{ r.request_id }}'>Review</a></tr>{% endfor %}</table>";
 
@@ -454,10 +454,10 @@ pub fn render_pending_list(requests: &[StoredRequest], csrf_token: &str) -> Stri
         PENDING_TEMPLATE,
         minijinja::context!(requests => rows, csrf_token => csrf_token),
     )
-    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>rendering failed".to_owned())
 }
 
-const EXECUTORS_TEMPLATE: &str = "<!doctype html><title>musecutor executors</title>\
+const EXECUTORS_TEMPLATE: &str = "<!doctype html><title>musecutor executors</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
 <nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Connected executors</h1>{% if executors %}<table><tr><th>Machine<th>User<th>Elevation<th>Protocol<th>Version<th>Connected since<th>Last seen</tr>\
 {% for e in executors %}<tr><td>{{ e.machine }}<td>{{ e.user }}<td>{{ e.elevation_available }}<td>{{ e.protocol_version }}<td>{{ e.package_version }}<td>{{ e.connected_at }}<td>{{ e.last_seen_at }}</tr>{% endfor %}</table>{% else %}<p>No executors connected.</p>{% endif %}";
 
@@ -501,7 +501,7 @@ pub fn render_executors(executors: &[ConnectedExecutor], csrf_token: &str) -> St
         EXECUTORS_TEMPLATE,
         minijinja::context!(executors => rows, csrf_token => csrf_token),
     )
-    .unwrap_or_else(|_| "<!doctype html><title>Error</title>rendering failed".to_owned())
+    .unwrap_or_else(|_| "<!doctype html><title>Error</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>rendering failed".to_owned())
 }
 
 /// A validated approval, possibly narrowed. Minting consumes this.
