@@ -322,6 +322,15 @@ pub struct RegistryRecord {
     pub approver_amr: Option<String>,
     /// Approver `acr`, when asserted (#431).
     pub approver_acr: Option<String>,
+    /// Approver username (`preferred_username`) at approval
+    /// (#627); display only, `None` for older rows and
+    /// providers that do not assert it.
+    pub approver_username: Option<String>,
+    /// Audit entries recorded under this session (#627).
+    pub command_count: i64,
+    /// Newest audit entry time under this session, Unix
+    /// seconds (#627); `None` when nothing ran yet.
+    pub last_command_at: Option<i64>,
 }
 
 impl RegistryRecord {
@@ -579,6 +588,10 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE audit_entries ADD COLUMN stderr_base64url TEXT;
      ALTER TABLE audit_entries ADD COLUMN stdout_truncated INTEGER;
      ALTER TABLE audit_entries ADD COLUMN stderr_truncated INTEGER;",
+    // v11: approver username on the registry record (#627):
+    // display name beside the subject; pre-existing rows and
+    // providers that do not assert it keep null.
+    "ALTER TABLE approved_sessions ADD COLUMN approver_username TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1427,9 +1440,10 @@ impl Store {
              (jti, request_id, request_hash, machine, user, sudo,
               cnf_thumbprint, ed25519_public_key, ml_dsa_65_public_key,
               token, status, issued_at, expires_at, approver_subject,
-              approver_auth_time, approver_amr, approver_acr)
+              approver_auth_time, approver_amr, approver_acr,
+              approver_username)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active',
-                     ?11, ?12, ?13, ?14, ?15, ?16)",
+                     ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 prepared.jti,
                 request.request_id,
@@ -1454,6 +1468,7 @@ impl Store {
                 intent.approver_auth_time,
                 intent.approver_amr.join(","),
                 &intent.approver_acr,
+                &intent.approver_username,
             ],
         )
         .map_err(|_| ServerError::Store)?;
@@ -1485,7 +1500,11 @@ impl Store {
                         a.ml_dsa_65_public_key, a.status, a.issued_at,
                         a.expires_at, a.approver_subject,
                         a.approver_auth_time, a.approver_amr,
-                        a.approver_acr
+                        a.approver_acr, a.approver_username,
+                        (SELECT COUNT(*) FROM audit_entries e
+                          WHERE e.jti = a.jti),
+                        (SELECT MAX(e.at) FROM audit_entries e
+                          WHERE e.jti = a.jti)
                  FROM approved_sessions a
                  LEFT JOIN session_requests r
                    ON r.request_id = a.request_id
@@ -1510,6 +1529,9 @@ impl Store {
                         approver_auth_time: row.get(14)?,
                         approver_amr: row.get(15)?,
                         approver_acr: row.get(16)?,
+                        approver_username: row.get(17)?,
+                        command_count: row.get(18)?,
+                        last_command_at: row.get(19)?,
                     })
                 },
             )
@@ -1532,7 +1554,11 @@ impl Store {
                         a.ml_dsa_65_public_key, a.status, a.issued_at,
                         a.expires_at, a.approver_subject,
                         a.approver_auth_time, a.approver_amr,
-                        a.approver_acr
+                        a.approver_acr, a.approver_username,
+                        (SELECT COUNT(*) FROM audit_entries e
+                          WHERE e.jti = a.jti),
+                        (SELECT MAX(e.at) FROM audit_entries e
+                          WHERE e.jti = a.jti)
                  FROM approved_sessions a
                  LEFT JOIN session_requests r
                    ON r.request_id = a.request_id
@@ -1559,6 +1585,9 @@ impl Store {
                     approver_auth_time: row.get(14)?,
                     approver_amr: row.get(15)?,
                     approver_acr: row.get(16)?,
+                    approver_username: row.get(17)?,
+                    command_count: row.get(18)?,
+                    last_command_at: row.get(19)?,
                 })
             })
             .map_err(|_| ServerError::Store)?;
@@ -2154,6 +2183,7 @@ pub(crate) mod tests {
             approver_auth_time: NOW,
             approver_amr: vec!["pwd".to_owned()],
             approver_acr: None,
+            approver_username: None,
         };
         let issuer = IssuerSigningKey {
             kid: "issuer-1".to_owned(),
@@ -2219,6 +2249,7 @@ pub(crate) mod tests {
             ttl_secs: 900,
             sudo: false,
             approver_subject: "approver-1".to_owned(),
+            approver_username: None,
             approver_auth_time: NOW,
             approver_amr: vec!["pwd".to_owned()],
             approver_acr: None,

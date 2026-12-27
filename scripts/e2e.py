@@ -204,6 +204,15 @@ class Stub:
                         "groups": ["admins"],
                         "amr": ["pwd", "totp"],
                     }
+                    # preferred_username lands in the ID token
+                    # only when the claims parameter asks for it
+                    # there (#627), like a minimal-ID-token
+                    # provider.
+                    requested = json.loads(auth.get("claims") or "{}")
+                    if "preferred_username" in requested.get(
+                        "id_token", {}
+                    ):
+                        claims["preferred_username"] = "alice-e2e"
                     signing = (
                         b64url(json.dumps(header).encode())
                         + "."
@@ -786,6 +795,17 @@ def main():
                 "token" not in body and "public_key" not in body,
                 "next-UI sessions snapshot carries no token material",
             )
+            entry = next(
+                e for e in snapshot.get("sessions", [])
+                if e.get("jti") == jti
+            )
+            check(
+                entry.get("approver_username") == "alice-e2e"
+                and entry.get("approver_subject") == "e2e-admin"
+                and entry.get("command_count") == 0
+                and entry.get("last_command_at") is None,
+                "sessions snapshot approver username + idle activity",
+            )
             status, _, body = Browser().request(
                 "GET", f"{base}/ui/next/api/pending"
             )
@@ -815,6 +835,18 @@ def main():
                 f"run-command echo (rc={result.returncode} "
                 f"stdout={result.stdout.strip()[:200]!r} "
                 f"stderr={result.stderr.strip()[:200]!r})",
+            )
+            status, _, body = browser.request(
+                "GET", f"{base}/ui/next/api/sessions"
+            )
+            entry = next(
+                e for e in json.loads(body).get("sessions", [])
+                if e.get("jti") == jti
+            )
+            check(
+                entry.get("command_count", 0) >= 1
+                and entry.get("last_command_at") is not None,
+                "sessions snapshot activity counts the command",
             )
             check(
                 tls_proxy.versions

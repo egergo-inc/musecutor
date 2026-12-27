@@ -29,6 +29,7 @@ fn approve_mints_polls_and_revokes() {
         approver_auth_time: NOW,
         approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
         approver_acr: Some("urn:example:2fa".to_owned()),
+        approver_username: Some("alice".to_owned()),
     };
     let (jti, token) = store
         .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
@@ -45,6 +46,45 @@ fn approve_mints_polls_and_revokes() {
     assert_eq!(record.approver_auth_time, Some(NOW));
     assert_eq!(record.approver_amr.as_deref(), Some("pwd,totp"));
     assert_eq!(record.approver_acr.as_deref(), Some("urn:example:2fa"));
+    assert_eq!(record.approver_username.as_deref(), Some("alice"));
+    assert_eq!(record.command_count, 0);
+    assert_eq!(record.last_command_at, None);
+
+    // Activity aggregates audit entries under the session jti
+    // (#627); other sessions' entries do not count.
+    for (command_id, at) in [("cmd-1", NOW + 60), ("cmd-2", NOW + 120)] {
+        store
+            .record_audit(
+                command_id,
+                &jti,
+                "host-b",
+                "carol",
+                false,
+                "Check uptime.",
+                "uptime",
+                at,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    store
+        .record_audit(
+            "cmd-other",
+            "other-jti",
+            "host-b",
+            "carol",
+            false,
+            "Check uptime.",
+            "uptime",
+            NOW + 180,
+            None,
+            None,
+        )
+        .unwrap();
+    let listed = store.list_sessions(10).unwrap();
+    assert_eq!(listed[0].command_count, 2);
+    assert_eq!(listed[0].last_command_at, Some(NOW + 120));
 
     // Second approval of the same request fails.
     assert!(
@@ -85,6 +125,7 @@ fn intent(ttl_secs: i64, sudo: bool) -> ApprovalIntent {
         approver_auth_time: NOW,
         approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
         approver_acr: Some("urn:example:2fa".to_owned()),
+        approver_username: None,
     }
 }
 
@@ -183,6 +224,7 @@ fn failed_approval_leaves_no_record_and_request_pending() {
         approver_auth_time: NOW,
         approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
         approver_acr: Some("urn:example:2fa".to_owned()),
+        approver_username: None,
     };
     assert_eq!(
         store.approve_and_mint(&config(), &unknown, &issuer(), "musecutor", NOW, None),

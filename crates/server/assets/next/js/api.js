@@ -28,6 +28,8 @@
  * @property {boolean} sudo
  * @property {string} purpose
  * @property {string} approver
+ * @property {number} commandCount
+ * @property {number} lastCommandAt  unix seconds, 0 when none
  * @property {string} status  active | expired | revoked
  */
 
@@ -192,7 +194,12 @@ function sessionRow(r) {
     user: str(r.user),
     sudo: bool(r.sudo),
     purpose: str(r.purpose),
-    approver: str(pick(r, "approver", "approver_subject", "approved_by")),
+    // Username when recorded, subject fallback for older rows.
+    approver: str(
+      pick(r, "approver_username", "approver", "approver_subject", "approved_by"),
+    ),
+    commandCount: num(pick(r, "command_count", "commandCount")),
+    lastCommandAt: secs(pick(r, "last_command_at", "lastCommandAt")),
     status: str(r.status) || "active",
   };
 }
