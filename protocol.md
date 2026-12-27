@@ -913,6 +913,7 @@ regardless).
 
 Unauthenticated UI requests redirect 303 to `/ui/login`.
 Deny reports the real outcome: a non-pending request changes nothing, answers `not pending` (JSON `not_pending` in the next UI), and edits no Discord message; only a real pending-to-denied transition reports `denied`. Revoke reports success whether or not a row changed.
+The coordinator audit store also records executor-confirmed file-transfer outcomes: a download completion trailer, a transfer abort frame, or an upload completion acknowledgement records one audit row per attempt under a per-attempt identity, with command text `upload {path} ({size} bytes)` or `download {path}`, the purpose, session, machine/user, confirmed byte count, and the abort reason when aborted; an unknown or wrong-instance terminal frame records no row, and no file content is ever recorded.
 
 ### 8.7 HTTP error taxonomy
 

@@ -14,7 +14,6 @@
   - #683 protocol: align nonce-burn semantics with code
   - #696 protocol: define AuditReport sudo field semantics
   - #713 ci: fail llms dupes check on missing root or unknown arguments
-  - #661 server: show in-flight uploads and downloads in next-UI audit
   - #670 executor: detached job registry core with capped log, status, output, and kill
   - #671 protocol: detach and job polling commands over command-shaped proofs
   - #672 helper: detached sudo jobs through the root helper

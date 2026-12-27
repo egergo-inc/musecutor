@@ -34,13 +34,22 @@
 //! registry and answers download chunks with transfer acks
 //! (#181). The transfer routes register and drain relays
 //! (#336); client transport is a later #58 slice.
+//!
+//! The registry is also the next UI's in-flight transfer
+//! list (#661): production entries carry display metadata
+//! and a byte-progress cell the UI snapshot reads without
+//! waiting on a relay offer, and mutations bump the
+//! `running` invalidation kind so tabs refetch that
+//! snapshot beside the running commands. Notification is
+//! a non-blocking broadcast send, coalesced per transfer
+//! for progress, so no tab can backpressure the relay.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use musecutor_protocol::transfer::{
-    TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
+    TransferAbortReason, TransferAck, TransferChunk, TransferDirection, TransferTrailer,
 };
 use tokio::sync::mpsc;
 
@@ -67,6 +76,14 @@ pub const MAX_PENDING_TRANSFERS: usize = 64;
 /// or acknowledgement flood can delay pings and other
 /// relays on the same executor channel.
 pub const RELAY_OFFER_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Shortest gap between progress-driven `running`
+/// invalidations for one transfer (#661), matching the
+/// running-command output coalescing: the first progress
+/// notifies immediately, a burst coalesces to this rate,
+/// and the client's once-a-second running-snapshot poll
+/// while anything runs covers the trailing edge.
+pub const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Why relay registration was refused (#396).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,6 +226,65 @@ pub struct RelaySession {
     pub user: String,
 }
 
+/// Display metadata for one in-flight transfer, recorded
+/// at registration so the next UI can show the transfer
+/// while it runs (#661). `id` is the audit identity the
+/// completed transfer's coordinator audit entry carries,
+/// minted per attempt because a transfer ID is reused
+/// across resumes; `sudo` is the session scope flag,
+/// matching the audit entry.
+#[derive(Clone, Debug)]
+pub struct RunningTransferInfo {
+    /// Audit identity for this attempt, shared with the
+    /// audit entry the transfer transitions into.
+    pub id: String,
+    /// Which way the file moves, relative to the executor.
+    pub direction: TransferDirection,
+    /// One-sentence purpose from the proof of possession.
+    pub purpose: String,
+    /// Absolute file path on the executor. Metadata only:
+    /// no file content ever reaches the UI.
+    pub path: String,
+    /// Whether the session scope carries sudo.
+    pub sudo: bool,
+    /// Total file size when known at registration: the
+    /// declared upload size, `None` for a download, whose
+    /// size only the completion trailer names.
+    pub total_bytes: Option<u64>,
+    /// Registration time, Unix seconds.
+    pub started_at: i64,
+}
+
+/// One in-flight transfer as the next-UI running snapshot
+/// serves it (#661): identity, display metadata, and the
+/// byte progress the relay has confirmed so far.
+#[derive(Clone, Debug)]
+pub struct RunningTransfer {
+    /// Transfer identifier the relay is registered under.
+    pub transfer_id: String,
+    /// Approved-session identifier.
+    pub jti: String,
+    /// Executor machine the transfer dispatched to.
+    pub machine: String,
+    /// Executor user the transfer dispatched to.
+    pub user: String,
+    /// Display metadata recorded at registration.
+    pub info: RunningTransferInfo,
+    /// Bytes confirmed so far: the next expected download
+    /// offset, or the executor's acknowledged upload
+    /// offset.
+    pub bytes: u64,
+}
+
+/// Byte progress for one relay, behind a briefly-held
+/// synchronous mutex outside the async relay mutex so the
+/// UI snapshot never waits on a frame offer suspended on
+/// a full relay queue (#661).
+struct Progress {
+    bytes: u64,
+    last_progress_notify: Option<Instant>,
+}
+
 /// Why a bounded queue-space reservation was refused
 /// (#547).
 enum ReserveRefusal {
@@ -231,8 +307,18 @@ struct PendingTransfer {
 /// One registry entry: the relay queue plus the session it
 /// was admitted under, kept outside the async mutex so
 /// revocation can match it without waiting on a chunk offer.
+/// The cloned handles one offer works with: admission
+/// session, progress cell, and the relay itself.
+type EntryParts = (
+    Option<RelaySession>,
+    Arc<Mutex<Progress>>,
+    Arc<tokio::sync::Mutex<PendingTransfer>>,
+);
+
 struct TransferEntry {
     session: Option<RelaySession>,
+    info: Option<RunningTransferInfo>,
+    progress: Arc<Mutex<Progress>>,
     pending: Arc<tokio::sync::Mutex<PendingTransfer>>,
 }
 
@@ -242,6 +328,10 @@ struct TransferEntry {
 #[derive(Default)]
 pub struct PendingTransfers {
     entries: Mutex<HashMap<String, TransferEntry>>,
+    /// Next-UI invalidation hub bumped on running-list
+    /// changes (#661); `None` in tests that do not watch
+    /// the feed, where bumps are simply dropped.
+    ui_events: Option<Arc<crate::ui_events::UiEvents>>,
     /// Transfers whose relay was cancelled as stalled, so
     /// the consumer ending the client body can name
     /// `relay_stalled` (#547). Taken by that consumer.
@@ -249,6 +339,46 @@ pub struct PendingTransfers {
 }
 
 impl PendingTransfers {
+    /// A registry whose running-list changes bump the
+    /// next-UI invalidation feed (#661). Production wiring
+    /// shares the one hub the feed serves.
+    #[must_use]
+    pub fn with_ui_events(ui_events: Arc<crate::ui_events::UiEvents>) -> Self {
+        Self {
+            ui_events: Some(ui_events),
+            ..Self::default()
+        }
+    }
+
+    /// Tell watching tabs the running list or a transfer's
+    /// progress changed. Never blocks: the broadcast send
+    /// drops the event when no tab is connected, and a
+    /// lagging tab resyncs from the snapshot.
+    fn notify_running(&self) {
+        if let Some(events) = &self.ui_events {
+            events.bump(&[crate::ui_events::UiEventKind::Running]);
+        }
+    }
+
+    /// Record confirmed byte progress and bump `running`,
+    /// coalesced per transfer (#661): the first progress
+    /// notifies immediately, a burst inside
+    /// [`PROGRESS_NOTIFY_INTERVAL`] does not, and the
+    /// client's snapshot poll covers the trailing edge.
+    fn note_progress(&self, progress: &Arc<Mutex<Progress>>, bytes: u64) {
+        let mut progress = crate::lock_unpoisoned(progress);
+        progress.bytes = progress.bytes.max(bytes);
+        let now = Instant::now();
+        let due = progress
+            .last_progress_notify
+            .is_none_or(|last| now.duration_since(last) >= PROGRESS_NOTIFY_INTERVAL);
+        if due {
+            progress.last_progress_notify = Some(now);
+            drop(progress);
+            self.notify_running();
+        }
+    }
+
     /// Register a relay for `transfer_id` with the default
     /// queue capacity.
     ///
@@ -293,12 +423,14 @@ impl PendingTransfers {
         transfer_id: &str,
         resume_offset: u64,
         session: RelaySession,
+        info: RunningTransferInfo,
     ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         self.register_inner(
             transfer_id,
             TRANSFER_RELAY_QUEUE_CAPACITY,
             resume_offset,
             Some(session),
+            Some(info),
         )
     }
 
@@ -323,7 +455,7 @@ impl PendingTransfers {
         capacity: usize,
         resume_offset: u64,
     ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
-        self.register_inner(transfer_id, capacity, resume_offset, None)
+        self.register_inner(transfer_id, capacity, resume_offset, None, None)
     }
 
     fn register_inner(
@@ -332,10 +464,20 @@ impl PendingTransfers {
         capacity: usize,
         resume_offset: u64,
         session: Option<RelaySession>,
+        info: Option<RunningTransferInfo>,
     ) -> Result<mpsc::Receiver<TransferEvent>, RegisterError> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
+        let visible = info.is_some();
         let entry = TransferEntry {
             session,
+            info,
+            // A resumed download already holds the resume
+            // offset's bytes; an upload's retained offset
+            // arrives with its start acknowledgement.
+            progress: Arc::new(Mutex::new(Progress {
+                bytes: resume_offset,
+                last_progress_notify: None,
+            })),
             pending: Arc::new(tokio::sync::Mutex::new(PendingTransfer {
                 next_chunk_offset: resume_offset,
                 acked_offset: 0,
@@ -351,7 +493,55 @@ impl PendingTransfers {
             return Err(RegisterError::Full);
         }
         entries.insert(transfer_id.to_owned(), entry);
+        drop(entries);
+        if visible {
+            self.notify_running();
+        }
         Ok(receiver)
+    }
+
+    /// Every in-flight transfer with display metadata,
+    /// oldest first, for the next-UI running snapshot
+    /// (#661). Sessionless test relays carry no metadata
+    /// and never appear. Reads only briefly-held
+    /// synchronous locks, so a frame offer suspended on a
+    /// full relay queue cannot stall the snapshot.
+    #[must_use]
+    pub fn running_snapshot(&self) -> Vec<RunningTransfer> {
+        let entries = crate::lock_unpoisoned(&self.entries);
+        let mut running: Vec<RunningTransfer> = entries
+            .iter()
+            .filter_map(|(transfer_id, entry)| Self::running_row(transfer_id, entry))
+            .collect();
+        running.sort_by(|a, b| {
+            a.info
+                .started_at
+                .cmp(&b.info.started_at)
+                .then_with(|| a.transfer_id.cmp(&b.transfer_id))
+        });
+        running
+    }
+
+    /// One in-flight transfer by ID, for the audit entry
+    /// its terminal frame transitions into (#661).
+    #[must_use]
+    pub fn running_transfer(&self, transfer_id: &str) -> Option<RunningTransfer> {
+        let entries = crate::lock_unpoisoned(&self.entries);
+        entries
+            .get(transfer_id)
+            .and_then(|entry| Self::running_row(transfer_id, entry))
+    }
+
+    fn running_row(transfer_id: &str, entry: &TransferEntry) -> Option<RunningTransfer> {
+        let (session, info) = (entry.session.as_ref()?, entry.info.as_ref()?);
+        Some(RunningTransfer {
+            transfer_id: transfer_id.to_owned(),
+            jti: session.jti.clone(),
+            machine: session.machine.clone(),
+            user: session.user.clone(),
+            info: info.clone(),
+            bytes: crate::lock_unpoisoned(&entry.progress).bytes,
+        })
     }
 
     /// Drop the relay for `transfer_id`, closing its event
@@ -359,9 +549,11 @@ impl PendingTransfers {
     /// sees the queue end without a terminal event.
     ///
     pub fn cancel(&self, transfer_id: &str) -> bool {
-        crate::lock_unpoisoned(&self.entries)
-            .remove(transfer_id)
-            .is_some()
+        let removed = crate::lock_unpoisoned(&self.entries).remove(transfer_id);
+        if removed.as_ref().is_some_and(|entry| entry.info.is_some()) {
+            self.notify_running();
+        }
+        removed.is_some()
     }
 
     /// Drop every relay admitted under session `jti`,
@@ -383,13 +575,19 @@ impl PendingTransfers {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        ids.into_iter()
+        let cancelled: Vec<(String, RelaySession)> = ids
+            .into_iter()
             .filter_map(|id| {
                 entries
                     .remove(&id)
                     .and_then(|entry| entry.session.map(|session| (id, session)))
             })
-            .collect()
+            .collect();
+        drop(entries);
+        if !cancelled.is_empty() {
+            self.notify_running();
+        }
+        cancelled
     }
 
     /// Drop every relay dispatched to executor instance
@@ -416,6 +614,10 @@ impl PendingTransfers {
             .collect();
         for id in &ids {
             entries.remove(id);
+        }
+        drop(entries);
+        if !ids.is_empty() {
+            self.notify_running();
         }
         ids
     }
@@ -446,7 +648,7 @@ impl PendingTransfers {
         transfer_id: &str,
         dispatch: impl FnOnce() -> Result<(), E>,
     ) -> Option<Result<(), E>> {
-        let (_, entry) = self.entry(transfer_id)?;
+        let (_, _, entry) = self.entry(transfer_id)?;
         let mut pending = entry.lock().await;
         let previous = pending.relay_next_ack;
         pending.relay_next_ack = true;
@@ -467,16 +669,16 @@ impl PendingTransfers {
         crate::lock_unpoisoned(&self.stalled).insert(transfer_id.to_owned());
     }
 
-    fn entry(
-        &self,
-        transfer_id: &str,
-    ) -> Option<(
-        Option<RelaySession>,
-        Arc<tokio::sync::Mutex<PendingTransfer>>,
-    )> {
+    fn entry(&self, transfer_id: &str) -> Option<EntryParts> {
         crate::lock_unpoisoned(&self.entries)
             .get(transfer_id)
-            .map(|entry| (entry.session.clone(), Arc::clone(&entry.pending)))
+            .map(|entry| {
+                (
+                    entry.session.clone(),
+                    Arc::clone(&entry.progress),
+                    Arc::clone(&entry.pending),
+                )
+            })
     }
 
     /// Whether `source` may feed a relay admitted under
@@ -488,13 +690,28 @@ impl PendingTransfers {
             .is_none_or(|session| session.machine == source.machine && session.user == source.user)
     }
 
-    fn remove_if_same(&self, transfer_id: &str, entry: &Arc<tokio::sync::Mutex<PendingTransfer>>) {
+    /// Remove the entry if it is still this relay. `notify`
+    /// bumps `running` for removals with no audit entry
+    /// following; terminal-frame removals pass `false`
+    /// because the channel handler bumps `audit` and
+    /// `running` together once the audit row lands, so the
+    /// card never flickers out before its audit entry
+    /// appears (#661).
+    fn remove_if_same(
+        &self,
+        transfer_id: &str,
+        entry: &Arc<tokio::sync::Mutex<PendingTransfer>>,
+        notify: bool,
+    ) {
         let mut entries = crate::lock_unpoisoned(&self.entries);
-        if entries
+        let removed = entries
             .get(transfer_id)
             .is_some_and(|current| Arc::ptr_eq(&current.pending, entry))
-        {
-            entries.remove(transfer_id);
+            .then(|| entries.remove(transfer_id))
+            .flatten();
+        drop(entries);
+        if notify && removed.as_ref().is_some_and(|entry| entry.info.is_some()) {
+            self.notify_running();
         }
     }
 
@@ -511,11 +728,11 @@ impl PendingTransfers {
         match tokio::time::timeout(deadline, sender.reserve_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) => {
-                self.remove_if_same(transfer_id, entry);
+                self.remove_if_same(transfer_id, entry, true);
                 Err(ReserveRefusal::ReceiverGone)
             }
             Err(_elapsed) => {
-                self.remove_if_same(transfer_id, entry);
+                self.remove_if_same(transfer_id, entry, true);
                 self.mark_stalled(transfer_id);
                 Err(ReserveRefusal::ReceiverStalled)
             }
@@ -540,7 +757,7 @@ impl PendingTransfers {
         deadline: Duration,
     ) -> ChunkOutcome {
         let transfer_id = chunk.transfer_id.clone();
-        let Some((session, entry)) = self.entry(&transfer_id) else {
+        let Some((session, progress, entry)) = self.entry(&transfer_id) else {
             return ChunkOutcome::UnknownTransfer;
         };
         if !Self::source_admitted(session.as_ref(), source) {
@@ -582,6 +799,8 @@ impl PendingTransfers {
         };
         pending.next_chunk_offset = next_offset;
         permit.send(TransferEvent::Chunk(chunk));
+        drop(pending);
+        self.note_progress(&progress, next_offset);
         ChunkOutcome::Queued { ack: next_offset }
     }
 
@@ -605,7 +824,7 @@ impl PendingTransfers {
         deadline: Duration,
     ) -> AckOutcome {
         let transfer_id = ack.transfer_id.clone();
-        let Some((session, entry)) = self.entry(&transfer_id) else {
+        let Some((session, progress, entry)) = self.entry(&transfer_id) else {
             return AckOutcome::UnknownTransfer;
         };
         if !Self::source_admitted(session.as_ref(), source) {
@@ -631,8 +850,11 @@ impl PendingTransfers {
             }
         };
         pending.acked_offset = pending.acked_offset.max(ack.next_offset);
+        let acked_offset = pending.acked_offset;
         pending.relay_next_ack = false;
         permit.send(TransferEvent::Ack(ack));
+        drop(pending);
+        self.note_progress(&progress, acked_offset);
         AckOutcome::Queued
     }
 
@@ -646,7 +868,7 @@ impl PendingTransfers {
         trailer: TransferTrailer,
     ) -> TerminalOutcome {
         let transfer_id = trailer.transfer_id.clone();
-        let Some((session, entry)) = self.entry(&transfer_id) else {
+        let Some((session, _progress, entry)) = self.entry(&transfer_id) else {
             return TerminalOutcome::UnknownTransfer;
         };
         if !Self::source_admitted(session.as_ref(), source) {
@@ -668,7 +890,7 @@ impl PendingTransfers {
         transfer_id: &str,
         reason: TransferAbortReason,
     ) -> TerminalOutcome {
-        let Some((session, entry)) = self.entry(transfer_id) else {
+        let Some((session, _progress, entry)) = self.entry(transfer_id) else {
             return TerminalOutcome::UnknownTransfer;
         };
         if !Self::source_admitted(session.as_ref(), source) {
@@ -720,7 +942,7 @@ impl PendingTransfers {
         };
         permit.send(event);
         drop(pending);
-        self.remove_if_same(transfer_id, entry);
+        self.remove_if_same(transfer_id, entry, false);
         TerminalOutcome::Queued
     }
 }
@@ -735,7 +957,7 @@ mod tests {
 
     use super::{
         AckOutcome, ChunkOutcome, MAX_PENDING_TRANSFERS, PendingTransfers, RegisterError,
-        RelaySession, TerminalOutcome, TransferEvent,
+        RelaySession, RunningTransferInfo, TerminalOutcome, TransferEvent,
     };
 
     fn source() -> FrameSource {
@@ -743,6 +965,18 @@ mod tests {
             machine: "host-a".to_owned(),
             user: "carol".to_owned(),
             generation: 1,
+        }
+    }
+
+    fn info() -> RunningTransferInfo {
+        RunningTransferInfo {
+            id: "audit-1".to_owned(),
+            direction: musecutor_protocol::transfer::TransferDirection::Download,
+            purpose: "Fetch the fictional report.".to_owned(),
+            path: "/srv/report.txt".to_owned(),
+            sudo: false,
+            total_bytes: None,
+            started_at: 42,
         }
     }
 
@@ -1192,6 +1426,7 @@ mod tests {
                     machine: "host-a".to_owned(),
                     user: "carol".to_owned(),
                 },
+                info(),
             )
             .unwrap();
         let intruder = FrameSource {
@@ -1239,5 +1474,63 @@ mod tests {
             pending.offer_complete(&source(), trailer("t1")).await,
             TerminalOutcome::Queued
         );
+    }
+    #[tokio::test]
+    async fn running_snapshot_tracks_progress_and_notifies_coalesced() {
+        // #661: the registry is the UI's in-flight transfer
+        // list. Registration and the first progress bump the
+        // running invalidation; a burst inside the coalescing
+        // window does not, and the snapshot carries the
+        // confirmed byte count and display metadata.
+        let events = std::sync::Arc::new(crate::ui_events::UiEvents::new());
+        let pending = PendingTransfers::with_ui_events(std::sync::Arc::clone(&events));
+        let mut relay = pending
+            .register_at_for_session(
+                "t1",
+                5,
+                RelaySession {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                info(),
+            )
+            .unwrap();
+        assert_eq!(events.revision(), 1, "registration bumps running");
+        let running = pending.running_snapshot();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].transfer_id, "t1");
+        assert_eq!(running[0].info.id, "audit-1");
+        assert_eq!(running[0].info.started_at, 42);
+        assert_eq!(running[0].bytes, 5, "resume offset is confirmed progress");
+        assert_eq!(pending.running_transfer("t1").map(|row| row.bytes), Some(5));
+        assert!(pending.running_transfer("nope").is_none());
+
+        assert_eq!(
+            pending
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 5, b"world"),)
+                .await,
+            ChunkOutcome::Queued { ack: 10 }
+        );
+        assert_eq!(events.revision(), 2, "first progress bumps running");
+        assert_eq!(
+            pending
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 10, b"!"),)
+                .await,
+            ChunkOutcome::Queued { ack: 11 }
+        );
+        assert_eq!(events.revision(), 2, "burst coalesces inside the window");
+        assert_eq!(pending.running_snapshot()[0].bytes, 11);
+        while relay.try_recv().is_ok() {}
+
+        // A terminal frame removes the entry without a
+        // running bump: the channel handler bumps audit and
+        // running together once the audit row lands.
+        assert_eq!(
+            pending.offer_complete(&source(), trailer("t1")).await,
+            TerminalOutcome::Queued
+        );
+        assert_eq!(events.revision(), 2, "terminal removal defers the bump");
+        assert!(pending.running_snapshot().is_empty());
     }
 }

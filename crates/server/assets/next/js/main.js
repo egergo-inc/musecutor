@@ -48,6 +48,7 @@ let data = {
   auditTotal: 0,
   auditNextBefore: null,
   running: [],
+  transfers: [],
   executors: [],
 };
 // Older audit pages loaded on demand (#625), kept across live
@@ -295,8 +296,11 @@ function render(force = false) {
   }
   const runningBadge = $("#runningBadge");
   if (runningBadge) {
-    runningBadge.textContent = String(data.running.length);
-    runningBadge.style.display = data.running.length ? "" : "none";
+    // Commands and in-flight transfers share the running
+    // badge (#661).
+    const runningCount = data.running.length + data.transfers.length;
+    runningBadge.textContent = String(runningCount);
+    runningBadge.style.display = runningCount ? "" : "none";
   }
   const brand = $("#brandMascot");
   if (brand) {
@@ -342,6 +346,8 @@ function render(force = false) {
     // Output growth re-renders the running card; elapsed
     // time alone does not (the tick updates it in place).
     data.running.map((r) => `${r.id}:${r.stdout.bytes}:${r.stderr.bytes}`),
+    // Progress growth re-renders the transfer card (#661).
+    data.transfers.map((t) => `${t.id}:${t.bytes}:${t.totalBytes}`),
     data.executors.map((e) => e.machine + e.lastSeenAt),
     ui.auditSearch,
     ui.auditFilter,
@@ -825,7 +831,10 @@ tickTimer = setInterval(() => {
   // any missed invalidation. Output bumps still arrive
   // immediately over the socket. Both calls are inert
   // while hidden or signed out (#662, #663).
-  if (data.running.length && parseRoute().name === "audit") {
+  if (
+    (data.running.length || data.transfers.length) &&
+    parseRoute().name === "audit"
+  ) {
     void refetch(["running"]);
   }
 }, 1000);

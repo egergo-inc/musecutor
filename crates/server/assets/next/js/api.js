@@ -57,6 +57,9 @@
  * @property {AuditStream | null} stdout
  * @property {AuditStream | null} stderr
  * @property {number | null} durationMs  coordinator-measured runtime (#622)
+ * @property {boolean} transfer  a completed/aborted file transfer (#661),
+ *   whose command text is `upload {path} ({size} bytes)` or
+ *   `download {path}` and whose stdout byte count is bytes moved
  */
 
 /**
@@ -71,6 +74,21 @@
  * @property {string} command
  * @property {AuditStream} stdout  received bytes + capped prefix
  * @property {AuditStream} stderr
+ */
+
+/**
+ * @typedef {Object} TransferRow
+ * @property {string} id  audit identity, shared with the audit entry
+ * @property {string} transferId
+ * @property {number} startedAt  unix seconds
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} sudo  session scope flag, as in audit
+ * @property {"upload" | "download"} direction
+ * @property {string} purpose
+ * @property {string} path  executor path; metadata only, never content
+ * @property {number} bytes  confirmed bytes so far
+ * @property {number | null} totalBytes  declared upload size, null for downloads
  */
 
 /**
@@ -98,6 +116,7 @@
  * @property {number} auditTotal  entries retained server-side
  * @property {number | null} auditNextBefore  cursor for older page
  * @property {RunningRow[]} running
+ * @property {TransferRow[]} transfers  in-flight transfers (#661)
  * @property {ExecutorRow[]} executors
  */
 
@@ -306,6 +325,11 @@ function auditRow(r) {
           ? "warn"
           : "ok";
   const commandId = str(pick(r, "command_id", "commandId"));
+  const command = str(pick(r, "command", "argv_text", "argv"));
+  // A transfer audit entry (#661) carries the executor's
+  // transfer command text; its outcome reads as a transfer
+  // outcome, not a process exit.
+  const transfer = /^(upload|download) \//.test(command);
   return {
     // The command_id is the identity the running card used,
     // so expanded output survives completion (#624).
@@ -318,9 +342,10 @@ function auditRow(r) {
     user: str(r.user),
     sudo: bool(pick(r, "sudo", "elevated", "elevate")),
     purpose: str(r.purpose),
-    command: str(pick(r, "command", "argv_text", "argv")),
-    outcome: label,
-    kind,
+    command,
+    transfer,
+    outcome: transfer && label === "exit 0" ? "completed" : label,
+    kind: transfer && label === "exit 0" ? "ok" : kind,
     durationMs: hasCompletion && completion.duration_ms !== undefined && completion.duration_ms !== null
       ? num(completion.duration_ms)
       : null,
@@ -342,6 +367,24 @@ function runningRow(r) {
     command: str(r.command),
     stdout: completionStream(r, "stdout"),
     stderr: completionStream(r, "stderr"),
+  };
+}
+
+/** @param {Record<string, unknown>} r @returns {TransferRow} */
+function transferRow(r) {
+  const total = pick(r, "total_bytes", "totalBytes");
+  return {
+    id: str(pick(r, "id", "audit_id", "auditId")),
+    transferId: str(pick(r, "transfer_id", "transferId")),
+    startedAt: secs(pick(r, "started_at", "startedAt")),
+    machine: str(r.machine),
+    user: str(r.user),
+    sudo: bool(r.sudo),
+    direction: str(r.direction) === "upload" ? "upload" : "download",
+    purpose: str(r.purpose),
+    path: str(r.path),
+    bytes: num(r.bytes),
+    totalBytes: total === undefined ? null : num(total),
   };
 }
 
@@ -414,6 +457,12 @@ export async function fetchKinds(kinds) {
         body.next_before === null || body.next_before === undefined
           ? null
           : num(body.next_before);
+    }
+    if (kind === "running") {
+      // In-flight transfers ride the running payload
+      // (#661); a scoped refetch must carry them or the
+      // transfer cards would go stale.
+      partial.transfers = rows(payloads[i], "transfers").map(transferRow);
     }
     if (kind === "pending") {
       // The sudo freshness deadline rides the pending payload
