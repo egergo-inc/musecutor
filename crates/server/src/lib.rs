@@ -386,6 +386,13 @@ pub struct AuditCompletion {
     pub stdout_truncated: bool,
     /// Whether recorded stderr is shorter than the total.
     pub stderr_truncated: bool,
+    /// Coordinator-measured command runtime in milliseconds
+    /// (#622): relay registration (immediately before
+    /// dispatch) to final-frame receipt, so it includes
+    /// channel transit and executor scheduling, not just
+    /// process spawn-to-reap. `None` for rejections (no
+    /// process ran) and pre-migration rows.
+    pub duration_ms: Option<u64>,
 }
 
 impl From<&musecutor_protocol::stream::StreamFinal> for AuditCompletion {
@@ -402,6 +409,10 @@ impl From<&musecutor_protocol::stream::StreamFinal> for AuditCompletion {
             stderr_base64url: None,
             stdout_truncated: false,
             stderr_truncated: false,
+            // Set by the channel handler from the relay's
+            // coordinator-side timing (#622); the final frame
+            // itself carries no duration.
+            duration_ms: None,
         }
     }
 }
@@ -595,6 +606,9 @@ const MIGRATIONS: &[&str] = &[
     // display name beside the subject; pre-existing rows and
     // providers that do not assert it keep null.
     "ALTER TABLE approved_sessions ADD COLUMN approver_username TEXT;",
+    // v12: coordinator-measured command runtime (#622), nullable
+    // like the v6/v10 completion metadata.
+    "ALTER TABLE audit_entries ADD COLUMN duration_ms INTEGER;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1707,10 +1721,10 @@ impl Store {
                   exit_code, timed_out, cancelled, stdout_bytes, stderr_bytes,
                   stdout_sha384_hex, stderr_sha384_hex, rejection_reason,
                   stdout_base64url, stderr_base64url,
-                  stdout_truncated, stderr_truncated)
+                  stdout_truncated, stderr_truncated, duration_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                          ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, ?18, ?19, ?20)",
+                         ?17, ?18, ?19, ?20, ?21)",
                 params![
                     command_id,
                     jti,
@@ -1735,6 +1749,11 @@ impl Store {
                     completion.and_then(|completion| completion.stderr_base64url.as_deref()),
                     completion.map(|completion| i64::from(completion.stdout_truncated)),
                     completion.map(|completion| i64::from(completion.stderr_truncated)),
+                    // Clamp to the SQLite range like the byte
+                    // counts above.
+                    completion
+                        .and_then(|completion| completion.duration_ms)
+                        .map(bytes),
                 ],
             )
             .map_err(|_| ServerError::Store)?;
@@ -1776,7 +1795,7 @@ impl Store {
                         exit_code, timed_out, cancelled, stdout_bytes,
                         stderr_bytes, stdout_sha384_hex, stderr_sha384_hex,
                         rejection_reason, stdout_base64url, stderr_base64url,
-                        stdout_truncated, stderr_truncated
+                        stdout_truncated, stderr_truncated, duration_ms
                  FROM audit_entries
                  WHERE (?1 IS NULL OR id < ?1)
                  ORDER BY id DESC LIMIT ?2",
@@ -1806,6 +1825,9 @@ impl Store {
                         stderr_truncated: row
                             .get::<_, Option<i64>>(19)?
                             .is_some_and(|flag| flag != 0),
+                        duration_ms: row
+                            .get::<_, Option<i64>>(20)?
+                            .and_then(|ms| u64::try_from(ms).ok()),
                     }),
                     _ => None,
                 };
@@ -2444,6 +2466,7 @@ pub(crate) mod tests {
             stderr_sha384_hex: "<script>alert(1)</script>".to_owned(),
         });
         let mut completion = completion;
+        completion.duration_ms = Some(1240);
         completion.attach_recorded_output(b"hello", b"");
         assert_eq!(completion.stdout_base64url.as_deref(), Some("aGVsbG8"));
         assert_eq!(completion.stderr_base64url, None);

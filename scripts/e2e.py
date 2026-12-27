@@ -954,6 +954,28 @@ def main():
                 "coordinator audit UI shows recorded command output",
             )
 
+            # --- command duration in audit (#622) ---
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            result = run_command(
+                "E2E duration check.", ["sh", "-c", "sleep 1.2"]
+            )
+            check(result.returncode == 0, "duration sleep command exits 0")
+            status, _, body = browser.request(
+                "GET", f"{base}/ui/next/api/audit"
+            )
+            entries = json.loads(body).get("entries", []) if status == 200 else []
+            duration_entry = next(
+                (e for e in entries if e.get("purpose") == "E2E duration check."),
+                {},
+            )
+            duration_ms = (duration_entry.get("completion") or {}).get(
+                "duration_ms"
+            )
+            check(
+                isinstance(duration_ms, int) and 1200 <= duration_ms < 30000,
+                f"audit snapshot records command duration ({duration_ms}ms)",
+            )
+
             # --- large streamed output, both streams ---
             # Well over the 32 KiB channel frame cap on stdout
             # and stderr: the whole output must survive the

@@ -56,6 +56,7 @@
  * @property {"ok" | "bad" | "warn"} kind
  * @property {AuditStream | null} stdout
  * @property {AuditStream | null} stderr
+ * @property {number | null} durationMs  coordinator-measured runtime (#622)
  */
 
 /**
@@ -301,6 +302,9 @@ function auditRow(r) {
     command: str(pick(r, "command", "argv_text", "argv")),
     outcome: label,
     kind,
+    durationMs: hasCompletion && completion.duration_ms !== undefined && completion.duration_ms !== null
+      ? num(completion.duration_ms)
+      : null,
     stdout: hasCompletion ? completionStream(completion, "stdout") : stream(r.stdout),
     stderr: hasCompletion ? completionStream(completion, "stderr") : stream(r.stderr),
   };

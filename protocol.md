@@ -1305,6 +1305,7 @@ Command completion entry:
  "exit_code": i32|null, "timed_out": bool, "cancelled": bool,
  "stdout_bytes": u64, "stderr_bytes": u64,
  "stdout_sha384_hex": string, "stderr_sha384_hex": string,
+ "duration_ms": u64|null,
  "stdout_base64url": string, "stderr_base64url": string,
  "stdout_truncated": bool, "stderr_truncated": bool}
 ```
@@ -1353,8 +1354,9 @@ the restore remedy). Tables:
 - `audit_entries(id PK, jti, machine, user, sudo, purpose,
   command, at, command_id, exit_code, timed_out, cancelled,
   stdout_bytes, stderr_bytes, stdout_sha384_hex,
-  stderr_sha384_hex, rejection_reason, stdout_base64url,
-  stderr_base64url, stdout_truncated, stderr_truncated)`
+  stderr_sha384_hex, rejection_reason, duration_ms,
+  stdout_base64url, stderr_base64url, stdout_truncated,
+  stderr_truncated)`
   with a partial unique index on non-empty `command_id`.
 
 Coordinator audit rows are written only for
