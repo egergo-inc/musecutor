@@ -53,7 +53,10 @@ pub struct IssuerVerifyingKey {
     /// Previous issuer key trusted only during a planned
     /// rotation overlap; minting never uses it, and removing
     /// it (or never configuring it) is the hard cutover.
-    pub previous: Option<Box<IssuerVerifyingKey>>,
+    /// Private (#697): [`IssuerVerifyingKey::with_previous`]
+    /// is the only way to set it, so a chained previous key
+    /// cannot be constructed through the public API.
+    previous: Option<Box<IssuerVerifyingKey>>,
 }
 
 impl IssuerVerifyingKey {
@@ -490,6 +493,16 @@ mod tests {
                 .with_previous(new.verifying_key())
                 .is_none()
         );
+        // A chain is not an overlap either (#697): a key
+        // already carrying a previous key cannot become
+        // another key's previous, and the field is private
+        // so there is no other construction path.
+        let third = IssuerSigningKey {
+            kid: "issuer-3".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[15; 32]),
+            ml_dsa_65: MlSigningKey::<MlDsa65>::from_seed(&Seed::from([16; 32])),
+        };
+        assert!(third.verifying_key().with_previous(overlap).is_none());
     }
 
     #[test]

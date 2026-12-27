@@ -647,9 +647,7 @@ pub(crate) fn build_proof(
 
 #[cfg(test)]
 mod tests {
-    use musecutor_protocol::pop::{
-        ExpectedProof, MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop,
-    };
+    use musecutor_protocol::pop::{ExpectedProof, MemoryNonceStore, verify_pop};
 
     use super::*;
 
@@ -814,7 +812,6 @@ mod tests {
             },
             &serde_json::to_vec(&command).unwrap(),
             NOW,
-            MAX_PROOF_AGE_SECS,
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
@@ -1677,7 +1674,6 @@ mod tests {
             },
             &body_json,
             NOW,
-            MAX_PROOF_AGE_SECS,
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
@@ -1702,7 +1698,6 @@ mod tests {
             },
             b"{\"argv\":[\"id\"]}",
             NOW,
-            MAX_PROOF_AGE_SECS,
             &mut MemoryNonceStore::default(),
         )
         .unwrap();
@@ -1728,7 +1723,6 @@ mod tests {
             },
             session.request_id.as_bytes(),
             NOW,
-            MAX_PROOF_AGE_SECS,
             &mut MemoryNonceStore::default(),
         )
         .unwrap();

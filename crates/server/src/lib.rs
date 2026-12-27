@@ -2044,7 +2044,6 @@ pub(crate) fn verify_prepared_poll(
         },
         request_id.as_bytes(),
         now,
-        POP_MAX_AGE_SECS,
         &mut nonces,
     )
     .map_err(|_| ServerError::Malformed)
@@ -2100,7 +2099,6 @@ fn verify_request_proof(
         },
         &body_json,
         now,
-        POP_MAX_AGE_SECS,
         &mut nonces,
     )
     .map_err(|_| ServerError::Malformed)

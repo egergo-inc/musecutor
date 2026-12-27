@@ -26,7 +26,6 @@
   - #694 server: bound coordinator shutdown drain
   - #695 docs: correct security-mechanism statements in .llms spec
   - #696 protocol: define AuditReport sudo field semantics
-  - #697 protocol: enforce proof age cap and issuer chain rules in types
   - #698 executor: preserve captured mode on resumed upload
   - #699 executor: bound download ack and trailer handling
   - #700 client: align resume and error reporting with executor behaviour
