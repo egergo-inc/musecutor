@@ -1837,7 +1837,7 @@ def main():
                 },
             )
             check(
-                status == 401
+                status == 428
                 and json.loads(body).get("error")
                 == "fresh_auth_required",
                 f"stale sudo approve demands fresh auth ({status})",
