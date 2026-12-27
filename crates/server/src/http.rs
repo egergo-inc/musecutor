@@ -3619,11 +3619,19 @@ const SIGNED_ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 const TRANSFER_BATCH_BODY_LIMIT: usize = 1024 * 1024;
 
 /// Whether the configured subsystems are internally complete
-/// (#554): startup refuses partial configuration groups, and
-/// `/healthz` re-checks the same invariants so a state built
-/// around that validation still cannot report ready while a
-/// subsystem is half-configured. A subsystem that is entirely
-/// absent is complete; half of one is not.
+/// (#554, #711): this re-checks only the pairings still
+/// representable in [`AppState`] — non-empty machine/user
+/// lists, issuer verifying and signing together, OIDC config
+/// and secret together, channel key and non-empty executor
+/// allowlist together, and an approval base when
+/// notifications are on — so a state built around startup
+/// validation still cannot report ready while one of those
+/// pairings is half-configured. Startup-only group invariants
+/// (the issuer seed trio, the previous-issuer trio and its
+/// signing requirement, the OIDC quartet and its two-factor
+/// modifier) collapse into these fields before `AppState`
+/// exists and are not re-checked here. A subsystem that is
+/// entirely absent is complete; half of one is not.
 fn config_complete(state: &AppState) -> bool {
     !state.config.allowed_machines.is_empty()
         && !state.config.allowed_users.is_empty()
@@ -3638,10 +3646,11 @@ fn config_complete(state: &AppState) -> bool {
 /// The failure body names no detail: this route is
 /// unauthenticated, so it reports readiness, not diagnosis.
 async fn healthz(State(state): State<AppState>) -> (StatusCode, &'static str) {
-    let store_ok = state
-        .store
-        .lock()
-        .is_ok_and(|store| store.health_check().is_ok());
+    // Poison recovery matches request handling (#711): every
+    // other store access goes through `lock_unpoisoned`, so a
+    // panic holding the store lock must not leave healthz
+    // reporting 503 while requests keep succeeding.
+    let store_ok = lock_unpoisoned(&state.store).health_check().is_ok();
     if store_ok && config_complete(&state) {
         (StatusCode::OK, "ok")
     } else {
@@ -5559,8 +5568,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn healthz_fails_when_store_lock_is_poisoned() {
-        // A wedged store must not report ready (#554).
+    async fn healthz_recovers_when_store_lock_is_poisoned() {
+        // Health reporting agrees with request handling (#711):
+        // both recover a poisoned store lock instead of healthz
+        // reporting 503 forever while requests succeed.
         let state = test_state(tower_sessions::MemoryStore::default());
         let store = state.store.clone();
         let poisoner = std::thread::spawn(move || {
@@ -5572,7 +5583,7 @@ pub(crate) mod tests {
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
