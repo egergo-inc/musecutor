@@ -682,7 +682,6 @@ function streamBlock(name, st) {
         `${st.bytes.toLocaleString()} bytes${st.truncated ? " · truncated at 64 KiB" : ""}`,
       ),
     ),
-    st.sha384 ? h("div", { class: "hash" }, `sha384 ${st.sha384}`) : null,
     st.text
       ? h("pre", { class: "out" }, st.text)
       : h("p", { class: "muted small" }, "(no recorded output)"),
@@ -704,7 +703,7 @@ export function screenAudit(ctx) {
   const summary = (/** @type {AuditStream | null} */ st) =>
     !st
       ? "—"
-      : `${st.bytes.toLocaleString()} B${st.sha384 ? ` · sha384 ${st.sha384.slice(0, 12)}…` : ""}`;
+      : `${st.bytes.toLocaleString()} B`;
   const cards = list.map((e) => {
     const open = ctx.ui.expanded.has(e.id);
     const hasOut = Boolean(e.stdout || e.stderr);
