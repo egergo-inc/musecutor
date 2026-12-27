@@ -96,6 +96,7 @@ h1{font-size:clamp(28px,4.4vw,42px);line-height:1.08;letter-spacing:-.03em;margi
 .btn-approve{background:linear-gradient(180deg,#57c98d,#2f9e63);border-color:#2f9e63;color:#06240f}
 .btn-deny{background:transparent;border-color:color-mix(in srgb,var(--bad) 60%,var(--line));color:var(--bad)}
 .btn-ghost{background:transparent;padding:8px 13px}
+.btn[aria-pressed="true"]{border-color:color-mix(in srgb,var(--ok) 65%,var(--line));color:var(--ok)}
 .btn-small{padding:6px 12px;border-radius:9px;font-size:13.5px}
 .btn[disabled]{opacity:.45;cursor:not-allowed;transform:none}
 .scope{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0}
