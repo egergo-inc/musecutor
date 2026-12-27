@@ -11,3 +11,4 @@
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
   - #677 server: delete the server-rendered UI after next-UI cutover
+  - #781 server: show version, commit, and date in the next-UI footer
