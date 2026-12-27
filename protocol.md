@@ -82,15 +82,21 @@ Topology facts:
   approval/registry policy, but *not* trusted with execution
   authority: executors and the helper re-verify the issuer
   signatures, claims, session-key binding, and proof
-  themselves. A compromised coordinator cannot forge a session
-  (no issuer seeds need be online for verification, but the
-  coordinator does hold signing seeds to mint; see
-  `.llms/security.md` for compromise levels) and cannot alter
-  a command, purpose, or transfer body without invalidating
-  the proof hash the executor checks. It *can* withhold,
-  delay, or drop traffic, and download integrity relies on
-  its relay faithfulness for the bytes in flight (section
-  10.5).
+  themselves. Compromise is level-dependent. A relay-only
+  compromise without the issuer signing seeds cannot forge a
+  session and cannot alter a command, purpose, or transfer
+  body without invalidating the proof hash the executor
+  checks; it can only relay, withhold, delay, drop, or
+  observe traffic. The coordinator process, however, holds
+  online issuer signing seeds to mint approvals, so
+  compromise of that process or its seeds can mint valid
+  sessions and bypass registry policy. Executor and helper
+  re-verification stops unsigned or altered dispatches, not
+  validly signed ones; minted sessions remain bounded by
+  executor/helper local policy, scope, lifetime caps, and
+  audit (see `.llms/security.md` for compromise levels).
+  Download integrity relies on relay faithfulness for the
+  bytes in flight (section 10.5).
 - **Executor.** Trusted for its `(machine, user)` identity:
   its Noise static key is pinned in the coordinator allowlist
   (section 7.2). Channel identity is never authorization;

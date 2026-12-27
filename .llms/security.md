@@ -33,6 +33,11 @@
     - Attacker cannot execute
     - Attacker cannot approve
     - Main impact is approval spam
+  - Relay-only coordinator compromise without issuer seeds (#680)
+    - Attacker controls relaying but holds neither issuer signing seed
+    - Attacker cannot mint sessions, forge commands, or alter a signed dispatch without invalidating the proof the executor checks
+    - Attacker can relay, withhold, delay, drop, or observe traffic, and download integrity relies on relay faithfulness for bytes in flight
+    - Coordinator-process or issuer-seed compromise is the full coordinator server RCE level below, not this level: it can mint valid sessions and bypass registry policy, bounded by executor and helper local policy, scope, lifetime caps, and audit
   - Issuer-key leak alone
     - Attacker can mint validly signed JWTs
     - Attacker has no approved registry record

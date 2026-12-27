@@ -77,11 +77,18 @@ as-is under Apache-2.0; see [License](#license).
   root helper) independently verify token, scope, expiry, and
   proof, enforce local policy (concurrency, transfer limits,
   sudo allowlist), and append to their local audit log —
-  fsync'd — before executing. A compromised coordinator
-  cannot mint sessions or forge commands; it can only relay,
-  withhold, or observe. One exception, stated plainly:
-  download integrity relies on the coordinator relaying
-  faithfully (see `protocol.md`).
+  fsync'd — before executing. Compromise is level-dependent:
+  a relay-only compromise without the issuer signing seeds
+  cannot mint sessions, forge commands, or alter a signed
+  dispatch; it can only relay, withhold, or observe. But the
+  coordinator process holds online issuer signing seeds to
+  mint approvals, so compromise of that process or its seeds
+  can mint valid sessions and bypass registry policy —
+  bounded by executor/helper local policy, scope, lifetime
+  caps, and audit. Executor re-verification stops unsigned
+  or altered dispatches, not validly signed ones. One
+  exception, stated plainly: download integrity relies on
+  the coordinator relaying faithfully (see `protocol.md`).
 - **Channels are pinned.** Executor↔coordinator traffic runs
   over a Noise XK channel with pinned static keys and an
   explicit allowlist of executor identities. Unknown or
