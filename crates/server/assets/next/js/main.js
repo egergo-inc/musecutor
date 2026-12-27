@@ -1,7 +1,8 @@
 // Next-UI entry point: path routing, snapshot state, live refetch on
 // WebSocket invalidation, one-second countdown/elapsed ticking. Re-renders
 // preserve scroll, focus, audit search/caret, expanded output and
-// in-progress approval edits.
+// in-progress approval edits. A non-fresh 401 stops every loop and
+// asks for reauthorization instead of retrying (#663).
 
 import { $, $$, h } from "./dom.js";
 import { mascot } from "./mascot.js";
@@ -52,6 +53,13 @@ let auditOlder = [];
 /** @type {number | null} */
 let auditNextBefore = null;
 let connected = false;
+let unauthorized = false;
+/** @type {(() => void) | null} */
+let stopEvents = null;
+/** @type {ReturnType<typeof setInterval> | null} */
+let tickTimer = null;
+/** @type {ReturnType<typeof setInterval> | null} */
+let refetchTimer = null;
 let loaded = false;
 let loadError = "";
 let skewSecs = 0;
@@ -87,6 +95,32 @@ function toast(msg, kind = "") {
   const el = h("div", { class: `toast ${kind}` }, msg);
   box.appendChild(el);
   setTimeout(() => el.remove(), 5200);
+}
+
+/** @returns {string} login URL returning to the current screen */
+function loginUrl() {
+  return `/ui/login?return_to=${encodeURIComponent(location.pathname)}`;
+}
+
+/**
+ * The session is gone (401 from a snapshot, an action, or the
+ * events socket): stop every loop — snapshot refetch timer,
+ * ticker, WebSocket reconnect/ping — and ask the user to sign in
+ * again (#663). Nothing retries on its own; an expired tab left
+ * open must not generate a 401 storm against the fronting layer.
+ * Resuming is the login round-trip, which reloads the page.
+ * The sudo fresh_auth_required flow never lands here.
+ */
+function enterUnauthorized() {
+  if (unauthorized) return;
+  unauthorized = true;
+  connected = false;
+  if (tickTimer) clearInterval(tickTimer);
+  if (refetchTimer) clearInterval(refetchTimer);
+  tickTimer = null;
+  refetchTimer = null;
+  if (stopEvents) stopEvents();
+  render(true);
 }
 
 const APP_PREFIX = "/ui/next/";
@@ -189,6 +223,9 @@ const ctx = {
   get connected() {
     return connected;
   },
+  get unauthorized() {
+    return unauthorized;
+  },
   get skewSecs() {
     return skewSecs;
   },
@@ -266,13 +303,24 @@ function render(force = false) {
   const dot = $("#liveDot");
   if (dot) dot.className = `dot${connected ? " on" : ""}`;
   const liveLabel = $("#liveLabel");
-  if (liveLabel) liveLabel.textContent = connected ? "Live" : "Reconnecting…";
+  if (liveLabel) {
+    liveLabel.textContent = connected
+      ? "Live"
+      : unauthorized
+        ? "Signed out"
+        : "Reconnecting…";
+  }
+  const banner = $("#authBanner");
+  if (banner) banner.hidden = !unauthorized;
+  const bannerLink = $("#authBannerLink");
+  if (bannerLink) bannerLink.setAttribute("href", loginUrl());
 
   const sig = JSON.stringify([
     route,
     loaded,
     loadError,
     connected,
+    unauthorized,
     data.pending.map((r) => r.id),
     data.sessions.map(
       (s) => s.jti + s.status + s.approver + s.commandCount + s.lastCommandAt,
@@ -307,7 +355,31 @@ function render(force = false) {
   const app = $("#app");
   if (!app) return;
   const phase = mascotPhase(app);
-  if (!loadedKinds.has(routeKind(route)) && !loadError) {
+  if (unauthorized && !loaded) {
+    app.replaceChildren(
+      h(
+        "div",
+        { class: "card empty error-card" },
+        mascot("droopy", "Droopy Pip"),
+        h("h2", {}, "You are signed out"),
+        h(
+          "p",
+          {},
+          "Your session has expired, so polling has stopped. " +
+            "Sign in again to resume where you left off.",
+        ),
+        h(
+          "p",
+          {},
+          h(
+            "a",
+            { class: "btn btn-reauth", href: loginUrl() },
+            "Sign in again",
+          ),
+        ),
+      ),
+    );
+  } else if (!loadedKinds.has(routeKind(route)) && !loadError) {
     app.replaceChildren(
       h(
         "div",
@@ -455,6 +527,7 @@ function scopedKinds(changed) {
  *   null for everything this tab displays
  */
 async function refetch(changed = null) {
+  if (unauthorized) return;
   if (refetching) {
     if (changed === null) queuedFull = true;
     else {
@@ -468,6 +541,11 @@ async function refetch(changed = null) {
   refetching = true;
   try {
     while (todo.size) {
+      if (unauthorized) {
+        queuedFull = false;
+        queuedKinds = null;
+        break;
+      }
       try {
         const partial = await fetchKinds([...todo]);
         if (partial.audit) {
@@ -502,8 +580,12 @@ async function refetch(changed = null) {
         loaded = true;
         loadError = "";
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401 && !err.redirect) {
-          location.href = `/ui/login?return_to=${encodeURIComponent(location.pathname)}`;
+        if (err instanceof ApiError && err.status === 401) {
+          if (err.code === "fresh_auth_required" && err.redirect) {
+            location.href = err.redirect;
+          } else {
+            enterUnauthorized();
+          }
           return;
         }
         if (!loaded) {
@@ -566,6 +648,12 @@ async function loadMoreAudit() {
  * @param {Kind[]} [refreshKinds]  kinds the action changes
  */
 async function runAction(action, doneMsg, doneKind = "", nextPath = "", refreshKinds = []) {
+  if (unauthorized) {
+    // No request is issued: it could only 401 again. The banner
+    // is the way back in.
+    toast("You are signed out — sign in again to continue.", "bad");
+    return;
+  }
   if (ui.busy) return;
   ui.busy = true;
   render(true);
@@ -580,6 +668,10 @@ async function runAction(action, doneMsg, doneKind = "", nextPath = "", refreshK
   } catch (err) {
     if (err instanceof ApiError && err.code === "fresh_auth_required" && err.redirect) {
       location.href = err.redirect;
+      return;
+    }
+    if (err instanceof ApiError && err.status === 401) {
+      enterUnauthorized();
       return;
     }
     toast(
@@ -646,6 +738,10 @@ const logoutBtn = $("#logoutBtn");
 if (logoutBtn) {
   logoutBtn.addEventListener("click", () => {
     void (async () => {
+      if (unauthorized) {
+        location.href = loginUrl();
+        return;
+      }
       try {
         await logout();
       } catch {
@@ -690,11 +786,11 @@ document.addEventListener("click", (event) => {
   if (url.pathname !== location.pathname) navigate(url.pathname);
   else window.scrollTo(0, 0);
 });
-setInterval(tickCountdowns, 1000);
+tickTimer = setInterval(tickCountdowns, 1000);
 // Safety net if an invalidation is ever missed.
-setInterval(() => void refetch(), 30000);
+refetchTimer = setInterval(() => void refetch(), 30000);
 
-connectEvents({
+stopEvents = connectEvents({
   onEvent: (event) => {
     if (event.type === "pong") return;
     if (event.type === "hello") {
@@ -710,7 +806,13 @@ connectEvents({
     lastRevision = event.revision;
     void refetch(event.kinds.length ? event.kinds : null);
   },
+  onUnauthorized: () => enterUnauthorized(),
   onState: (state) => {
+    if (unauthorized) {
+      connected = false;
+      render(true);
+      return;
+    }
     const was = connected;
     connected = state;
     if (was && !state) toast("Connection lost — reconnecting…", "bad");

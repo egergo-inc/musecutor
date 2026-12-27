@@ -488,7 +488,20 @@ export function logout() {
  * Invalidation socket with reconnect backoff. The client sends only
  * ping frames; server frames are parsed and handed to onEvent so
  * the caller can refetch only the kinds that changed.
- * @param {{onEvent: (event: UiEvent) => void, onState: (connected: boolean) => void}} hooks
+ * Authorization failure stops the loop for good (#663) and is
+ * reported through onUnauthorized; the caller stops its own
+ * timers and prompts for reauthorization. Two shapes: an
+ * established socket the server closes with a "ui session …"
+ * reason (expiry or logout), and a handshake refused before the
+ * socket ever opened. The browser WebSocket API hides the
+ * handshake HTTP status, so the second shape is confirmed with
+ * exactly one snapshot probe: a 401 probe means the session is
+ * gone, anything else (network down, 5xx, probe succeeding)
+ * keeps the normal reconnect backoff for a transient outage.
+ * Either way a dead session costs a bounded handful of 401s,
+ * never a retry storm.
+ * @param {{onEvent: (event: UiEvent) => void, onState: (connected: boolean) => void,
+ *          onUnauthorized: () => void}} hooks
  * @returns {() => void} stop function
  */
 export function connectEvents(hooks) {
@@ -501,18 +514,28 @@ export function connectEvents(hooks) {
   /** @type {ReturnType<typeof setInterval> | null} */
   let ping = null;
 
+  const scheduleReconnect = () => {
+    if (stopped) return;
+    attempt += 1;
+    const delay = Math.min(15000, 500 * 2 ** Math.min(attempt, 5));
+    timer = setTimeout(open, delay);
+  };
+
   const open = () => {
     if (stopped) return;
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    socket = new WebSocket(`${scheme}//${location.host}/ui/next/events`);
-    socket.addEventListener("open", () => {
+    const ws = new WebSocket(`${scheme}//${location.host}/ui/next/events`);
+    socket = ws;
+    let opened = false;
+    ws.addEventListener("open", () => {
+      opened = true;
       attempt = 0;
       hooks.onState(true);
       ping = setInterval(() => {
         if (socket && socket.readyState === WebSocket.OPEN) socket.send("ping");
       }, 25000);
     });
-    socket.addEventListener("message", (message) => {
+    ws.addEventListener("message", (message) => {
       let frame = null;
       try {
         frame = JSON.parse(String(message.data));
@@ -528,18 +551,44 @@ export function connectEvents(hooks) {
         kinds,
       });
     });
-    socket.addEventListener("close", () => {
+    ws.addEventListener("close", (event) => {
       if (ping) clearInterval(ping);
       ping = null;
+      if (socket === ws) socket = null;
       hooks.onState(false);
-      if (!stopped) {
-        attempt += 1;
-        const delay = Math.min(15000, 500 * 2 ** Math.min(attempt, 5));
-        timer = setTimeout(open, delay);
+      if (stopped) return;
+      if (event.reason.startsWith("ui session")) {
+        stopped = true;
+        hooks.onUnauthorized();
+        return;
       }
+      if (opened) {
+        scheduleReconnect();
+        return;
+      }
+      // Handshake refused (401, 403, or the server unreachable):
+      // one probe decides whether this is a dead session.
+      void (async () => {
+        try {
+          await getJson("/ui/next/api/pending");
+        } catch (err) {
+          if (
+            err instanceof ApiError &&
+            err.status === 401 &&
+            err.code !== "fresh_auth_required"
+          ) {
+            if (!stopped) {
+              stopped = true;
+              hooks.onUnauthorized();
+            }
+            return;
+          }
+        }
+        scheduleReconnect();
+      })();
     });
-    socket.addEventListener("error", () => {
-      if (socket) socket.close();
+    ws.addEventListener("error", () => {
+      ws.close();
     });
   };
   open();

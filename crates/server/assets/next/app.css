@@ -213,3 +213,8 @@ pre.out{background:#0a0c12;color:#d7e0f2;border:1px solid var(--line);border-rad
 .meta-top{margin-top:9px}
 .note-top{margin-top:18px}
 .error-card{border-color:color-mix(in srgb,var(--bad) 55%,var(--line))}
+.auth-banner{display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  max-width:1120px;margin:16px auto 0;padding:14px 18px;border-radius:15px;font-weight:650;
+  border:1px solid color-mix(in srgb,var(--bad) 60%,var(--line));
+  background:color-mix(in srgb,var(--bad) 12%,var(--panel));box-shadow:var(--shadow)}
+.auth-banner[hidden]{display:none}
