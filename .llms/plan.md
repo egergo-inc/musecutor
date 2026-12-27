@@ -18,7 +18,6 @@
   - #687 server: report denial only when a request was denied
   - #690 ci: guard release tag against workspace version
   - #692 docs: refresh or date the security review
-  - #693 executor: separate helper and executor audit-log defaults
   - #694 server: bound coordinator shutdown drain
   - #696 protocol: define AuditReport sudo field semantics
   - #698 executor: preserve captured mode on resumed upload

@@ -18,6 +18,7 @@
 *.db-shm
 *audit*.log
 musecutor-audit.jsonl
+musecutor-helper-audit.jsonl
 # Transfer temp files
 .musecutor-*.part
 # Session files and key material must never be committed by a

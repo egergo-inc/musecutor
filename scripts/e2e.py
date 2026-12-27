@@ -622,7 +622,7 @@ def main():
                     os.path.join(issuer_dir, "issuer-ed25519.pub"),
                 "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE":
                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
-                "MUSECUTOR_AUDIT_LOG": os.path.join(work, "helper-audit.jsonl"),
+                "MUSECUTOR_HELPER_AUDIT_LOG": os.path.join(work, "helper-audit.jsonl"),
                 "MUSECUTOR_HELPER_SOCKET": helper_socket,
                 # Executor (harness user) must connect to the
                 # root-owned socket: group access, mode 0660.
