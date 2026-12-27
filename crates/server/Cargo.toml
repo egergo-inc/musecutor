@@ -27,6 +27,7 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "s
 
 nix = { version = "0.32", features = ["fs"] }
 getrandom = "0.4.4"
+p256 = { version = "=0.14.0", features = ["ecdsa"] }
 minijinja = "3.1.0"
 openidconnect = { version = "4.1.0", default-features = false, features = ["ureq"] }
 

@@ -29,8 +29,9 @@
   - The executor channel requires `MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE` and `MUSECUTOR_EXECUTOR_ALLOWLIST` in `machine/user=hexkey,hexkey;...` form together, or neither; one without the other, or an allowlist naming no instance, refuses startup naming the missing variable, and an instance absent from the allowlist is refused (#554)
   - `MUSECUTOR_BIND` defaults to `127.0.0.1:8125`, `MUSECUTOR_DB` defaults to `musecutor.sqlite3`, and `MUSECUTOR_ISS` defaults to `musecutor`
   - `MUSECUTOR_APPROVAL_BASE` is the public base URL approval links are built from; setting `MUSECUTOR_DISCORD_WEBHOOK_URL` without it refuses startup, because notification links would be broken (#554)
-  - Startup logs one line naming the bind address and which subsystems enabled (issuer signing, OIDC, channel, notifications, machine/user counts), with no configured values (#554)
+  - Startup logs one line naming the bind address and which subsystems enabled (issuer signing, OIDC, channel, notifications, push, machine/user counts), with no configured values (#554)
   - `MUSECUTOR_DISCORD_WEBHOOK_URL` is optional and environment-only; without it no request or mint ping is sent and approval relies on the UI pending page
+  - `MUSECUTOR_VAPID_PRIVATE_KEY_FILE` is optional and names an owner-only file holding the raw 32-byte P-256 VAPID private scalar for web-push subscriptions (#674); without it push opt-in is unavailable and notifications stay in-page, and rotation is replacing the file and restarting, after which browsers re-subscribe against the new public key
   - `MUSECUTOR_OIDC_TWO_FACTOR_ACR` is optional; when set, sudo approval requires the ID token's asserted `acr` to equal it exactly, so the provider must assert that value after second-factor authentication (#423)
   - `MUSECUTOR_TRUSTED_PROXIES` lists the proxy addresses and CIDR ranges whose `X-Forwarded-For` headers are honoured for requestor-IP recording; unset trusts none, and only actual proxy hops are listed
   - Coordinator outbound URLs (webhook, approval base, OIDC issuer, OIDC redirect) must be `https://`, with plaintext `http://` accepted only to loopback

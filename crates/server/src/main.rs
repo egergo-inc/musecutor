@@ -185,6 +185,13 @@ struct Args {
     #[arg(long, env = "MUSECUTOR_EXECUTOR_ALLOWLIST", hide_env_values = true, value_parser = ExecutorAllowlist::parse)]
     executor_allowlist: Option<ExecutorAllowlist>,
 
+    /// Path of the raw 32-byte P-256 VAPID private key file
+    /// for web-push subscriptions (#674). Owner-only; rotation
+    /// is replacing the file and restarting, after which
+    /// browsers re-subscribe.
+    #[arg(long, env = "MUSECUTOR_VAPID_PRIVATE_KEY_FILE", hide_env_values = true)]
+    vapid_private_key_file: Option<PathBuf>,
+
     /// Trusted proxy addresses and CIDR ranges, comma-separated,
     /// whose `X-Forwarded-For` headers are honoured for
     /// requestor-IP recording. Unset trusts none.
@@ -384,6 +391,7 @@ impl Subsystems {
     const OIDC: u8 = 2;
     const CHANNEL: u8 = 4;
     const NOTIFICATIONS: u8 = 8;
+    const PUSH: u8 = 16;
 
     fn issuer_signing(self) -> bool {
         self.0 & Self::ISSUER_SIGNING != 0
@@ -399,6 +407,10 @@ impl Subsystems {
 
     fn notifications(self) -> bool {
         self.0 & Self::NOTIFICATIONS != 0
+    }
+
+    fn push(self) -> bool {
+        self.0 & Self::PUSH != 0
     }
 }
 
@@ -550,6 +562,9 @@ fn validate_config(
     if notifications {
         flags |= Subsystems::NOTIFICATIONS;
     }
+    if args.vapid_private_key_file.is_some() {
+        flags |= Subsystems::PUSH;
+    }
     Ok(Subsystems(flags))
 }
 
@@ -603,6 +618,20 @@ fn load_channel_key(path: Option<&std::path::Path>) -> Option<Arc<[u8; 32]>> {
     Some(Arc::new(key))
 }
 
+/// Load the VAPID keypair (#674): an owner-only file holding
+/// the raw 32-byte P-256 private scalar. The public key is
+/// derived and served to the UI; no key material is logged.
+fn load_vapid_key(
+    path: Option<&std::path::Path>,
+) -> Option<Arc<musecutor_server::push_subscriptions::VapidKey>> {
+    let path = path?;
+    let bytes = read_owner_only(path).expect("read VAPID private key (owner-only file)");
+    Some(Arc::new(
+        musecutor_server::push_subscriptions::VapidKey::from_private_bytes(&bytes)
+            .expect("VAPID private key is a valid 32-byte P-256 scalar"),
+    ))
+}
+
 /// Open the session-request store, printing the refusal and
 /// exiting non-zero instead of panicking: a database migrated
 /// by a newer release must tell the operator both schema
@@ -634,11 +663,12 @@ fn validated_subsystems(
 fn log_startup(bind: &str, subsystems: Subsystems, machines: usize, users: usize) {
     eprintln!(
         "musecutor-server: listening on {bind}; issuer_signing={} oidc={} \
-         channel={} notifications={} machines={machines} users={users}",
+         channel={} notifications={} push={} machines={machines} users={users}",
         on_off(subsystems.issuer_signing()),
         on_off(subsystems.oidc()),
         on_off(subsystems.channel()),
         on_off(subsystems.notifications()),
+        on_off(subsystems.push()),
     );
 }
 
@@ -757,6 +787,7 @@ async fn main() {
         ),
         channel_handshakes: Arc::new(musecutor_server::http::ChannelHandshakeGate::default()),
         ui_events,
+        vapid: load_vapid_key(args.vapid_private_key_file.as_deref()),
     });
     log_startup(&args.bind, subsystems, machine_count, user_count);
     serve(&args.bind, app).await;

@@ -1809,6 +1809,7 @@ dependencies = [
  "musecutor-protocol",
  "nix",
  "openidconnect",
+ "p256",
  "rusqlite",
  "rustls",
  "serde",

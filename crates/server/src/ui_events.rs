@@ -362,6 +362,7 @@ mod tests {
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(crate::http::ChannelHandshakeGate::default()),
             ui_events,
+            vapid: None,
         }
     }
 
