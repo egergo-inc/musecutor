@@ -10,4 +10,5 @@
   - A remainder line is split into task issues before any part of it is claimed; the remainder issue itself is not claimable
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
+  - #778 server: answer fresh-auth-required with 428 instead of 401
   - #677 server: delete the server-rendered UI after next-UI cutover
