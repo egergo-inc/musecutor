@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 
 use musecutor_protocol::channel::ChannelFrame;
 use tokio::sync::Notify;
@@ -20,7 +20,7 @@ struct Connection {
     package_version: String,
     connected_at: i64,
     last_seen_at: i64,
-    sender: Sender<ChannelFrame>,
+    sender: SyncSender<ChannelFrame>,
     notify: Arc<Notify>,
     close: Arc<Notify>,
 }
@@ -65,6 +65,27 @@ pub struct ConnectedExecutor {
     pub last_seen_at: i64,
 }
 
+/// Cap on frames queued for one executor instance in the
+/// dispatch channel, and separately in the pump's outbound
+/// priority backlog (#707): a stalled executor accumulates at
+/// most twice this many frames, and dispatch past the cap
+/// refuses `dispatch_queue_full` instead of growing without
+/// bound. Relay registries cap at 64 streams plus 64
+/// transfers, so 256 leaves room for every admitted relay's
+/// start plus control frames.
+pub const DISPATCH_QUEUE_CAP: usize = 256;
+
+/// Why dispatching a frame to an executor instance failed.
+#[derive(Debug)]
+pub enum DispatchError {
+    /// No matching instance is connected, or its channel is
+    /// closed. Carries the frame back.
+    Offline(Box<ChannelFrame>),
+    /// The instance's bounded dispatch queue is full (#707).
+    /// Carries the frame back.
+    QueueFull(Box<ChannelFrame>),
+}
+
 /// Connected executors by `(machine, user)` identity.
 #[derive(Default)]
 pub struct ChannelRegistry {
@@ -100,7 +121,7 @@ impl ChannelRegistry {
         protocol_version: u32,
         package_version: &str,
         now: i64,
-        sender: Sender<ChannelFrame>,
+        sender: SyncSender<ChannelFrame>,
         notify: Arc<Notify>,
     ) -> (u64, Arc<Notify>, Option<Arc<Notify>>) {
         self.next_generation += 1;
@@ -171,23 +192,27 @@ impl ChannelRegistry {
 
     /// Send a frame to a connected executor instance. Fails fast
     /// when no matching instance is connected: no stale queue.
+    /// The queue is bounded ([`DISPATCH_QUEUE_CAP`], #707):
+    /// dispatch never blocks and never grows it past the cap.
     ///
     /// # Errors
     ///
-    /// Returns the frame back when the instance is not connected
-    /// or its channel is closed.
+    /// Returns [`DispatchError::Offline`] when the instance is
+    /// not connected or its channel is closed, and
+    /// [`DispatchError::QueueFull`] when its dispatch queue is
+    /// at the cap; both carry the frame back.
     pub fn dispatch(
         &self,
         machine: &str,
         user: &str,
         frame: ChannelFrame,
-    ) -> Result<(), Box<ChannelFrame>> {
+    ) -> Result<(), DispatchError> {
         match self.connections.get(&(machine.to_owned(), user.to_owned())) {
             Some(connection) => {
-                connection
-                    .sender
-                    .send(frame)
-                    .map_err(|err| Box::new(err.0))?;
+                connection.sender.try_send(frame).map_err(|err| match err {
+                    TrySendError::Full(frame) => DispatchError::QueueFull(Box::new(frame)),
+                    TrySendError::Disconnected(frame) => DispatchError::Offline(Box::new(frame)),
+                })?;
                 // Wake the frame pump. `notify_one` stores a
                 // permit when the pump is not waiting yet, so a
                 // dispatch racing the pump's drain is not lost;
@@ -196,7 +221,7 @@ impl ChannelRegistry {
                 connection.notify.notify_one();
                 Ok(())
             }
-            None => Err(Box::new(frame)),
+            None => Err(DispatchError::Offline(Box::new(frame))),
         }
     }
 
@@ -263,7 +288,7 @@ mod tests {
     #[test]
     fn register_supersede_dispatch_unregister() {
         let mut registry = ChannelRegistry::default();
-        let (tx1, rx1) = mpsc::channel();
+        let (tx1, rx1) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let (gen1, _close1, previous) = registry.register(
             "host-a",
             "alice",
@@ -281,7 +306,7 @@ mod tests {
             .unwrap();
         assert!(matches!(rx1.recv().unwrap(), ChannelFrame::Ping { .. }));
 
-        let (tx2, _rx2) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let (gen2, _close2, previous) = registry.register(
             "host-a",
             "alice",
@@ -308,8 +333,8 @@ mod tests {
     #[test]
     fn instances_on_one_machine_are_distinct() {
         let mut registry = ChannelRegistry::default();
-        let (tx_alice, rx_alice) = mpsc::channel();
-        let (tx_bob, _rx_bob) = mpsc::channel();
+        let (tx_alice, rx_alice) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
+        let (tx_bob, _rx_bob) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         registry.register(
             "host-a",
             "alice",
@@ -354,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_notifies_only_the_current_connection() {
         let mut registry = ChannelRegistry::default();
-        let (tx1, _rx1) = mpsc::channel();
+        let (tx1, _rx1) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let notify1 = Arc::new(Notify::new());
         registry.register(
             "host-a",
@@ -390,7 +415,7 @@ mod tests {
 
         // After supersede, dispatch wakes the new connection's
         // pump, not the superseded one.
-        let (tx2, _rx2) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let notify2 = Arc::new(Notify::new());
         let (gen2, _close2, previous) = registry.register(
             "host-a",
@@ -428,7 +453,7 @@ mod tests {
     fn connected_snapshot_tracks_since_and_last_seen() {
         let mut registry = ChannelRegistry::default();
         assert_eq!(registry.connected().len(), 0);
-        let (tx_bob, _rx_bob) = mpsc::channel();
+        let (tx_bob, _rx_bob) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         registry.register(
             "host-b",
             "bob",
@@ -439,7 +464,7 @@ mod tests {
             tx_bob,
             Arc::new(Notify::new()),
         );
-        let (tx_alice, _rx_alice) = mpsc::channel();
+        let (tx_alice, _rx_alice) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let (generation, _close, _) = registry.register(
             "host-a",
             "alice",
@@ -479,7 +504,7 @@ mod tests {
         // terminated via its close signal, and its generation
         // stops being current immediately.
         let mut registry = ChannelRegistry::default();
-        let (tx1, _rx1) = mpsc::channel();
+        let (tx1, _rx1) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let (gen1, close1, previous) = registry.register(
             "host-a",
             "alice",
@@ -493,7 +518,7 @@ mod tests {
         assert!(previous.is_none());
         assert!(registry.is_current("host-a", "alice", gen1));
 
-        let (tx2, _rx2) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let (gen2, _close2, previous) = registry.register(
             "host-a",
             "alice",
@@ -525,7 +550,7 @@ mod tests {
         // replaces it.
         let mut registry = ChannelRegistry::default();
         let register = |registry: &mut ChannelRegistry| {
-            let (tx, _rx) = mpsc::channel();
+            let (tx, _rx) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
             registry
                 .register(
                     "host-a",
@@ -561,5 +586,41 @@ mod tests {
         assert!(!registry.absence_started_by("host-a", "alice", gen2));
         assert!(registry.unregister("host-a", "alice", gen3));
         assert!(registry.absence_started_by("host-a", "alice", gen3));
+    }
+
+    #[test]
+    fn dispatch_queue_is_bounded_and_refuses_full() {
+        // #707: filling the bounded dispatch queue refuses the
+        // next frame as QueueFull, distinct from Offline, and
+        // draining frees space again.
+        let mut registry = ChannelRegistry::default();
+        let (tx, rx) = mpsc::sync_channel(2);
+        registry.register(
+            "host-a",
+            "alice",
+            false,
+            1,
+            "test",
+            100,
+            tx,
+            Arc::new(Notify::new()),
+        );
+        for sequence in 1..=2 {
+            registry
+                .dispatch("host-a", "alice", ChannelFrame::Ping { sequence })
+                .unwrap();
+        }
+        assert!(matches!(
+            registry.dispatch("host-a", "alice", ChannelFrame::Ping { sequence: 3 }),
+            Err(super::DispatchError::QueueFull(_))
+        ));
+        assert!(matches!(
+            registry.dispatch("host-a", "carol", ChannelFrame::Ping { sequence: 4 }),
+            Err(super::DispatchError::Offline(_))
+        ));
+        assert!(rx.try_recv().is_ok());
+        registry
+            .dispatch("host-a", "alice", ChannelFrame::Ping { sequence: 5 })
+            .unwrap();
     }
 }

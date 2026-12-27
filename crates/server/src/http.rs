@@ -923,16 +923,20 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
                 "elevation_unavailable",
                 "elevation_unavailable: executor instance has no root helper configured; run without --elevate or configure the helper",
             ))
-        } else if registry
-            .dispatch(&claims.scope.machine, &claims.scope.user, frame)
-            .is_ok()
-        {
-            None
         } else {
-            Some((
-                "executor_offline",
-                "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
-            ))
+            match registry.dispatch(&claims.scope.machine, &claims.scope.user, frame) {
+                Ok(()) => None,
+                // Bounded dispatch queue at its cap (#707):
+                // enumerated like the relay-registry refusal.
+                Err(crate::channel_registry::DispatchError::QueueFull(_)) => Some((
+                    "dispatch_queue_full",
+                    "dispatch_queue_full: coordinator dispatch queue for this executor is full; retry shortly",
+                )),
+                Err(crate::channel_registry::DispatchError::Offline(_)) => Some((
+                    "executor_offline",
+                    "executor_offline: no executor instance is connected for this machine and user; retry when it reconnects",
+                )),
+            }
         }
     };
     drop(store_guard);
@@ -1078,10 +1082,8 @@ struct TransferRelay {
 }
 
 impl TransferRelay {
-    fn dispatch(&self, frame: ChannelFrame) -> bool {
-        lock_unpoisoned(&self.channel_registry)
-            .dispatch(&self.machine, &self.user, frame)
-            .is_ok()
+    fn dispatch(&self, frame: ChannelFrame) -> Result<(), crate::channel_registry::DispatchError> {
+        lock_unpoisoned(&self.channel_registry).dispatch(&self.machine, &self.user, frame)
     }
 
     fn dispatch_abort(&self, reason: musecutor_protocol::transfer::TransferAbortReason) {
@@ -1324,16 +1326,21 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 }),
             },
         };
-        if !relay.dispatch(frame) {
+        if let Err(error) = relay.dispatch(frame) {
             state.pending_transfers.cancel(&transfer_id);
-            // Executor offline: fail fast, no stale queue, shaped
-            // like the command route's offline answer.
+            // Executor offline or dispatch queue full: fail
+            // fast, no stale queue, shaped like the command
+            // route's enumerated answer (#707).
+            let code = match error {
+                crate::channel_registry::DispatchError::QueueFull(_) => "dispatch_queue_full",
+                crate::channel_registry::DispatchError::Offline(_) => "executor_offline",
+            };
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "verified": true,
                     "dispatched": false,
-                    "error": "executor_offline",
+                    "error": code,
                     "machine": claims.scope.machine,
                     "jti": claims.jti,
                     "transfer_id": transfer_id,
@@ -1677,11 +1684,15 @@ async fn transfer_chunks(
             .pending_transfers
             .expect_ack(&transfer_id)
             .await;
-        if !session
+        if let Err(error) = session
             .relay
             .dispatch(ChannelFrame::TransferChunk { chunk })
         {
-            lines.push(transfer_error_line("executor_offline", &transfer_id));
+            let code = match error {
+                crate::channel_registry::DispatchError::QueueFull(_) => "dispatch_queue_full",
+                crate::channel_registry::DispatchError::Offline(_) => "executor_offline",
+            };
+            lines.push(transfer_error_line(code, &transfer_id));
             terminal = true;
             break;
         }
@@ -1756,6 +1767,7 @@ async fn transfer_chunks(
             if session
                 .relay
                 .dispatch(ChannelFrame::TransferComplete { trailer })
+                .is_ok()
             {
                 match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
                     Some(Some(TransferEvent::Ack(ack))) if ack.next_offset == session.size => {
@@ -2903,7 +2915,25 @@ fn drain_dispatch(
     queue: &mut PriorityQueue<ChannelFrame>,
     receiver: &std::sync::mpsc::Receiver<ChannelFrame>,
 ) {
-    while let Ok(frame) = receiver.try_recv() {
+    // Bounded backlog (#707): frames past the cap stay in the
+    // bounded dispatch channel, where dispatch refuses
+    // `dispatch_queue_full`, instead of accumulating here
+    // behind a stalled socket.
+    while queue.len() < crate::channel_registry::DISPATCH_QUEUE_CAP {
+        let Ok(frame) = receiver.try_recv() else {
+            break;
+        };
+        queue.push(frame_priority(&frame), frame);
+    }
+}
+
+/// Queue one pump-generated reply (pong, stream/transfer ack)
+/// in the bounded outbound backlog (#707). At the cap the
+/// reply is dropped: a pong is superseded by the next
+/// keepalive, and an ack's frame is resent by the executor
+/// after reconnect, so neither loss wedges the transfer.
+fn push_outbound(queue: &mut PriorityQueue<ChannelFrame>, frame: ChannelFrame) {
+    if queue.len() < crate::channel_registry::DISPATCH_QUEUE_CAP {
         queue.push(frame_priority(&frame), frame);
     }
 }
@@ -3320,7 +3350,8 @@ async fn handle_channel_socket(
     else {
         return;
     };
-    let (sender, receiver) = std::sync::mpsc::channel::<ChannelFrame>();
+    let (sender, receiver) =
+        std::sync::mpsc::sync_channel::<ChannelFrame>(crate::channel_registry::DISPATCH_QUEUE_CAP);
     let notify = Arc::new(tokio::sync::Notify::new());
     let (generation, close, superseded) = lock_unpoisoned(&state.channel_registry).register(
         &machine,
@@ -3458,7 +3489,7 @@ async fn handle_channel_socket(
                 match frame {
                     ChannelFrame::Ping { sequence } => {
                         let pong = ChannelFrame::Pong { sequence };
-                        outbound.push(frame_priority(&pong), pong);
+                        push_outbound(&mut outbound, pong);
                     }
                     frame @ (ChannelFrame::Stream { .. } | ChannelFrame::StreamFinal { .. }) => {
                         // A superseded generation injects
@@ -3472,7 +3503,7 @@ async fn handle_channel_socket(
                             break;
                         }
                         if let Some(reply) = handle_stream_frame(&state, &source, frame).await {
-                            outbound.push(frame_priority(&reply), reply);
+                            push_outbound(&mut outbound, reply);
                         }
                     }
                     frame @ (ChannelFrame::TransferChunk { .. }
@@ -3487,7 +3518,7 @@ async fn handle_channel_socket(
                             break;
                         }
                         if let Some(reply) = handle_transfer_frame(&state, &source, frame).await {
-                            outbound.push(frame_priority(&reply), reply);
+                            push_outbound(&mut outbound, reply);
                         }
                     }
                     _ => {}
@@ -3916,7 +3947,8 @@ pub(crate) mod tests {
         // Queued bulk-first, as a backlog behind a blocked send
         // would accumulate: the drain must hand the pump
         // control first, then stream, FIFO within a class.
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         sender
             .send(ChannelFrame::Stream {
                 command_id: "c1".to_owned(),
@@ -4285,7 +4317,8 @@ pub(crate) mod tests {
         // session_revoked error instead of the relay
         // deadline.
         let state = test_state(tower_sessions::MemoryStore::default());
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         state.channel_registry.lock().unwrap().register(
             "host-a",
             "carol",
@@ -4371,7 +4404,8 @@ pub(crate) mod tests {
         // (client disconnect) must still dispatch Cancel to
         // the executor promptly and unregister the relay.
         let state = test_state(tower_sessions::MemoryStore::default());
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         state.channel_registry.lock().unwrap().register(
             "host-a",
             "carol",
@@ -4434,7 +4468,8 @@ pub(crate) mod tests {
         // the executor, the body ends with an explicit
         // session_expired error, and the relay unregisters.
         let state = test_state(tower_sessions::MemoryStore::default());
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         state.channel_registry.lock().unwrap().register(
             "host-a",
             "carol",
@@ -4895,7 +4930,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         state.channel_registry.lock().unwrap().register(
             "host-b",
             "carol",
@@ -5319,7 +5354,8 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-        let (sender, _receiver) = std::sync::mpsc::channel();
+        let (sender, _receiver) =
+            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         lock_unpoisoned(&state.channel_registry).register(
             "host-b",
             "carol",
@@ -6083,7 +6119,8 @@ pub(crate) mod tests {
         let mut state = test_state(tower_sessions::MemoryStore::default());
         state.store = Arc::new(Mutex::new(store));
         state.issuer = Some(Arc::new(transfer_issuer().verifying_key()));
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         if executor {
             state.channel_registry.lock().unwrap().register(
                 "host-b",

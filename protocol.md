@@ -1659,6 +1659,7 @@ re-invocation with `--transfer-id`.
 | Reconnect backoff | 1 s doubling to 60 s |
 | Executor disconnect grace | 15 s, then in-flight relays fail `executor_disconnected` |
 | Coordinator relays | 64 stream + 64 transfer, queues of 8, 5 s offer deadline |
+| Coordinator dispatch queue | 256 frames per executor instance in the dispatch channel plus 256 in the pump outbound backlog; past the cap dispatch refuses `dispatch_queue_full` |
 | Command relay deadline | 130 s (120 + 10 grace) |
 | Transfer ack deadline | 30 s per ack |
 | Executor retained chunks / finals | 64 / 64 |
