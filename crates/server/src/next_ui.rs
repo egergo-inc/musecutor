@@ -43,10 +43,12 @@ pub fn is_next_ui_path(path: &str) -> bool {
     path == "/ui/next" || path.starts_with("/ui/next/")
 }
 
-/// `/ui/next` and `/ui/next/` redirect to the canonical first
-/// screen. A fragment on an old hash link (`/ui/next/#/sessions`)
-/// is inherited across the redirect by the browser and translated
-/// to the equivalent path by the client on boot.
+/// `/`, `/ui/next`, and `/ui/next/` redirect to the canonical
+/// first screen (#659: the coordinator root is the human entry
+/// point; approval links stay on the old UI). A fragment on an
+/// old hash link (`/ui/next/#/sessions`) is inherited across
+/// the redirect by the browser and translated to the
+/// equivalent path by the client on boot.
 pub async fn next_ui_root() -> Response {
     axum::response::Redirect::to("/ui/next/pending").into_response()
 }
