@@ -72,6 +72,7 @@ h1{font-size:clamp(28px,4.4vw,42px);line-height:1.08;letter-spacing:-.03em;margi
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
   border-radius:var(--radius);box-shadow:var(--shadow);padding:20px}
 .stack{display:grid;gap:14px}
+.running-now{margin-bottom:14px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
 .req-card{display:grid;grid-template-columns:1fr auto;gap:8px 18px;align-items:start}
 .req-card.fresh{animation:arrive .7s ease;border-color:color-mix(in srgb,var(--amber) 65%,var(--line))}

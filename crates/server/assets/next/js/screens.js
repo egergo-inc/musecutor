@@ -994,7 +994,7 @@ export function screenAudit(ctx) {
     runningCount
       ? h(
           "div",
-          { class: "stack" },
+          { class: "stack running-now" },
           h("h2", { class: "eyebrow" }, "Running now"),
           running.map((r) => runningCard(ctx, r)),
           transfers.map((t) => transferCard(t)),
