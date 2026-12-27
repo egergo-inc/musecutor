@@ -614,6 +614,18 @@ const MIGRATIONS: &[&str] = &[
     // v12: coordinator-measured command runtime (#622), nullable
     // like the v6/v10 completion metadata.
     "ALTER TABLE audit_entries ADD COLUMN duration_ms INTEGER;",
+    // v13: web-push subscriptions (#673), keyed by endpoint and
+    // recorded per approver identity; no routes or sending yet.
+    "CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        identity TEXT NOT NULL,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS push_subscriptions_identity
+        ON push_subscriptions (identity);",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -757,12 +769,12 @@ impl Store {
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
                  AND name IN ('session_requests', 'approved_sessions', \
-                 'seen_nonces', 'audit_entries')",
+                 'seen_nonces', 'audit_entries', 'push_subscriptions')",
                 [],
                 |row| row.get(0),
             )
             .map_err(|_| ServerError::Store)?;
-        if tables == 4 {
+        if tables == 5 {
             Ok(())
         } else {
             Err(ServerError::Store)
@@ -3156,6 +3168,10 @@ pub mod ui;
 
 #[cfg(test)]
 mod registry_tests;
+
+/// Web-push subscription store (#673): storage and validation
+/// only, no routes or sending yet.
+pub mod push_subscriptions;
 
 /// Discord notifications for session requests and mints.
 ///
