@@ -1252,8 +1252,10 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         Err(err) => return error_response(err),
     };
     // The session public keys in the request must be the
-    // registry keys; the coordinator forwards the registry
-    // keys, never caller-supplied substitutes.
+    // registry keys (already enforced before nonce
+    // recording in proxy verification, #683; re-checked
+    // here so the forwarded keys are never caller-supplied
+    // substitutes even if verification changes).
     if presented_ed != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
         || presented_ml != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
     {
@@ -7471,7 +7473,8 @@ pub(crate) mod tests {
             .unwrap();
             let body =
                 serde_json::json!({"token": token, "proof": proof, "command": command}).to_string();
-            let response = router(state)
+            let replay = body.clone();
+            let response = router(state.clone())
                 .oneshot(
                     Request::post("/v1/commands")
                         .header("content-type", "application/json")
@@ -7491,6 +7494,22 @@ pub(crate) mod tests {
                 "{value}"
             );
             assert!(frames.try_recv().is_err(), "nothing dispatched");
+            // #683: a dispatch refusal after proof
+            // verification has already recorded the nonce
+            // (the replay gate precedes dispatch), so the
+            // same proof replayed refuses 401 instead of
+            // dispatching on the second attempt.
+            let response = router(state)
+                .oneshot(
+                    Request::post("/v1/commands")
+                        .header("content-type", "application/json")
+                        .body(Body::from(replay))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(frames.try_recv().is_err(), "replay dispatched nothing");
         }
     }
 

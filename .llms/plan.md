@@ -11,7 +11,6 @@
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
   - #679 docs: regenerate screenshots from sanitised fixtures
-  - #683 protocol: align nonce-burn semantics with code
   - #670 executor: detached job registry core with capped log, status, output, and kill
   - #671 protocol: detach and job polling commands over command-shaped proofs
   - #672 helper: detached sudo jobs through the root helper

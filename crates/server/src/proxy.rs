@@ -273,6 +273,16 @@ pub fn verify_upload(
     let mut timing = CommandTiming::default();
     let (claims, record, session_key) =
         verify_token_and_registry(store, issuer, &request.token, now, &mut timing)?;
+    // Presented keys must be the registry keys, checked
+    // before proof verification records the nonce (#683):
+    // a substituted key refuses without burning it.
+    if request.session_ed25519_public_key
+        != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
+        || request.session_ml_dsa_65_public_key
+            != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
+    {
+        return Err(ServerError::Unauthorized);
+    }
     if claims.scope.user == "root" {
         return Err(ServerError::Coded("root_refused"));
     }
@@ -344,6 +354,16 @@ pub fn verify_download(
     let mut timing = CommandTiming::default();
     let (claims, record, session_key) =
         verify_token_and_registry(store, issuer, &request.token, now, &mut timing)?;
+    // Presented keys must be the registry keys, checked
+    // before proof verification records the nonce (#683):
+    // a substituted key refuses without burning it.
+    if request.session_ed25519_public_key
+        != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
+        || request.session_ml_dsa_65_public_key
+            != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
+    {
+        return Err(ServerError::Unauthorized);
+    }
     if claims.scope.user == "root" {
         return Err(ServerError::Coded("root_refused"));
     }
