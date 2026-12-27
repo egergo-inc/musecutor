@@ -640,7 +640,6 @@
   - Discord webhook URL is runtime configuration, never committed
   - Discord request message carries scope, purpose, resolved requestor IP, peer IP where it differs, and approval link, never a token
   - Discord mint message carries scope, `jti`, and expiry, never a token
-  - Enrolled provider second factor is unverified (#9)
   - Issuer keys are generated where the server will run, by `musecutor-keygen`, so seeds never transit (#20); the provisioning procedure itself is deployment-owned, outside this repo
   - Keygen accepts any non-empty kid without whitespace, passed as an argument; kid naming is a deployment choice
   - Issuer seeds are raw 32-byte files, mode 0600
