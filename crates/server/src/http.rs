@@ -1883,7 +1883,7 @@ fn approve_core(
         Ok(token) => token,
         Err(err) => return Err(ApproveFailure::Error(err)),
     };
-    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token, now());
+    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token);
     match minted {
         Ok((jti, _token)) => {
             state.ui_events.bump(&[

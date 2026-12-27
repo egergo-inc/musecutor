@@ -1323,7 +1323,7 @@ impl Store {
     ) -> Result<(String, String), ServerError> {
         let prepared = self.prepare_approve(config, intent, iss, now)?;
         let token = prepared.sign(issuer)?;
-        let (jti, token) = self.finish_approve(intent, &prepared, token, now)?;
+        let (jti, token) = self.finish_approve(intent, &prepared, token)?;
         if let Some(notifier) = notifier {
             if let Ok(Some(record)) = self.registry_record(&jti) {
                 let _ = notifier.send(&crate::notify::mint_message(&record));
@@ -1417,7 +1417,6 @@ impl Store {
         intent: &crate::ui::ApprovalIntent,
         prepared: &PreparedApprove,
         token: String,
-        now: i64,
     ) -> Result<(String, String), ServerError> {
         let request = &prepared.request;
         let request_hash =
@@ -1442,8 +1441,15 @@ impl Store {
                 request.ed25519_public_key,
                 request.ml_dsa_65_public_key,
                 token,
-                now,
-                now + intent.ttl_secs,
+                // The registry row must carry the signed
+                // claims' own iat/exp (#640): sampling the
+                // clock again here, after lock-free signing,
+                // could cross a second boundary and leave
+                // expires_at one second past claims.exp, and
+                // exact-match verification then refused every
+                // command for the session with 401.
+                prepared.claims.iat,
+                prepared.claims.exp,
                 &intent.approver_subject,
                 intent.approver_auth_time,
                 intent.approver_amr.join(","),
@@ -2193,6 +2199,45 @@ pub(crate) mod tests {
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_approve_records_claims_timestamps_not_a_second_sample() {
+        // #640: prepare samples `now` for claims iat/exp and
+        // signing runs lock-free; finish must record those
+        // same timestamps. A second clock sample crossing a
+        // second boundary left expires_at = claims.exp + 1
+        // and exact-match verification refused every command
+        // for the minted session with 401 (the recurring
+        // post-mint e2e flake).
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        let intent = crate::ui::ApprovalIntent {
+            request_id: "req-1".to_owned(),
+            ttl_secs: 900,
+            sudo: false,
+            approver_subject: "approver-1".to_owned(),
+            approver_auth_time: NOW,
+            approver_amr: vec!["pwd".to_owned()],
+            approver_acr: None,
+        };
+        let issuer = IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[7; 32]),
+            ml_dsa_65: MlSigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(&Seed::from(
+                [9; 32],
+            )),
+        };
+        let prepared = store
+            .prepare_approve(&config(), &intent, "musecutor", NOW)
+            .unwrap();
+        let token = prepared.sign(&issuer).unwrap();
+        let (jti, _token) = store.finish_approve(&intent, &prepared, token).unwrap();
+        let record = store.registry_record(&jti).unwrap().unwrap();
+        assert_eq!(record.issued_at, NOW);
+        assert_eq!(record.expires_at, NOW + 900);
     }
 
     #[test]
