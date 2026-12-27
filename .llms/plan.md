@@ -14,5 +14,4 @@
   - #683 protocol: align nonce-burn semantics with code
   - #696 protocol: define AuditReport sudo field semantics
   - #709 channel: bound channel pump sends and reconnect drain
-  - #710 server: close expect_ack registration race
   - #713 ci: fail llms dupes check on missing root or unknown arguments

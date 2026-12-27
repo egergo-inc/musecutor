@@ -1212,7 +1212,11 @@ frame variant, never by a signed field.
    `size`, trailer matches the admitted id/size/hash and
    batch end), re-verifies registry and proof every batch,
    dispatches chunks sequentially awaiting each executor
-   `transfer_ack` (30 s deadline per ack), and relays acks.
+   `transfer_ack` (30 s deadline per ack), and relays acks;
+   the expectation of each chunk's and the trailer's
+   acknowledgement is registered atomically with dispatch,
+   so a racing acknowledgement cannot consume it and
+   suppress the dispatched frame's answer.
    A gap or regressed ack ends the batch with that ack; the
    client resends from the acknowledged offset. Completion
    is the ack at full size plus a synthesized `complete`

@@ -1676,18 +1676,20 @@ async fn transfer_chunks(
     for chunk in batch.chunks {
         let next_offset = chunk.next_offset().unwrap_or(session.acked);
         // Expect this chunk's acknowledgement even when it
-        // does not advance (gap or duplicate), so the batch
+        // does not advance (gap or duplicate), registered
+        // atomically with dispatch (#710), so the batch
         // answer is deterministic instead of waiting for an
         // ack the relay registry would suppress.
-        session
+        let dispatched = session
             .relay
             .pending_transfers
-            .expect_ack(&transfer_id)
+            .expect_ack_dispatch(&transfer_id, || {
+                session
+                    .relay
+                    .dispatch(ChannelFrame::TransferChunk { chunk })
+            })
             .await;
-        if let Err(error) = session
-            .relay
-            .dispatch(ChannelFrame::TransferChunk { chunk })
-        {
+        if let Some(Err(error)) = dispatched {
             let code = match error {
                 crate::channel_registry::DispatchError::QueueFull(_) => "dispatch_queue_full",
                 crate::channel_registry::DispatchError::Offline(_) => "executor_offline",
@@ -1757,18 +1759,18 @@ async fn transfer_chunks(
                 return ndjson_lines_response(lines);
             }
             // The completion acknowledgement repeats the full
-            // size; expect it before dispatching so it relays
-            // as the landing confirmation.
-            session
+            // size; expect it atomically with dispatch (#710)
+            // so it relays as the landing confirmation.
+            let dispatched = session
                 .relay
                 .pending_transfers
-                .expect_ack(&transfer_id)
+                .expect_ack_dispatch(&transfer_id, || {
+                    session
+                        .relay
+                        .dispatch(ChannelFrame::TransferComplete { trailer })
+                })
                 .await;
-            if session
-                .relay
-                .dispatch(ChannelFrame::TransferComplete { trailer })
-                .is_ok()
-            {
+            if matches!(dispatched, Some(Ok(()))) {
                 match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
                     Some(Some(TransferEvent::Ack(ack))) if ack.next_offset == session.size => {
                         session.acked = ack.next_offset;
