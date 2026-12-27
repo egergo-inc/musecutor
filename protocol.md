@@ -1078,8 +1078,11 @@ Framing is newline-delimited JSON, one request per
 connection, request line at most 1 MiB excluding the newline,
 complete within 30 s of accept; at most 16 incomplete
 requests are held, excess connections are accepted and
-dropped. Requests are handled sequentially in accept order:
-**at most one elevated command executes at a time**, however
+dropped. The request deadline is enforced while an elevated
+command runs: execution is serialized on a worker thread
+while the poll loop keeps accepting and expiring pending
+requests, and at most 16 completed requests may queue or run.
+**At most one elevated command executes at a time**, however
 many incomplete connections are pending.
 
 ```json
@@ -1095,12 +1098,17 @@ many incomplete connections are pending.
 ```
 
 Execution answers zero or more `stream_chunk` replies then
-exactly one `stream_final`; `rejected` is valid only before
-any chunk. Reasons are coarse, with no oracle detail. Reply
-writes abandon the connection after 30 s without progress.
-Closing the connection before the final reply is
-cancellation: the process group is killed, the completion
-audit entry is still appended, and no final is sent. Helper
+exactly one terminal reply: `stream_final`, or `rejected`
+before any chunk when verification or policy refuses (a
+`rejected` after chunks is a protocol violation the
+executor fails closed on as helper-unavailable). Reasons
+are the closed typed set above, coarse, with no oracle
+detail. Reply writes abandon the connection after 30 s
+without progress. Closing the connection before the final
+reply is cancellation: the process group is killed, the
+completion audit entry is still appended, and no final is
+sent; an executor that sees the connection close before a
+terminal reply treats the command as not completed. Helper
 SIGTERM/SIGINT likewise kill a running root command rather
 than orphaning it.
 
@@ -1120,9 +1128,12 @@ returned audit report against the forwarded request (`jti`,
 machine, user, `sudo: true`, purpose, space-joined argv, no
 rejection reason) and requires final totals to equal the
 bytes received; mismatch is treated as helper unavailable.
-Executor-side, a helper silent beyond
-`clamp(timeout_secs, 1, 3600) + 30` s per read fails as
-unavailable; reply lines are capped at 1 MiB.
+Executor-side, a helper that has not answered with a
+terminal reply within `clamp(timeout_secs, 1, 120) + 30` s
+of the request fails as unavailable: the bound is absolute,
+so a trickle of reply bytes cannot extend it, and a
+partitioned helper releases the elevated slot within 150 s
+at the command cap. Reply lines are capped at 1 MiB.
 
 ## 10. File transfer transactions
 
@@ -1595,7 +1606,7 @@ re-invocation with `--transfer-id`.
 | Command relay deadline | 130 s (120 + 10 grace) |
 | Transfer ack deadline | 30 s per ack |
 | Executor retained chunks / finals | 64 / 64 |
-| Helper | 16 pending, 1 MiB request line, 30 s request deadline, 30 s reply stall, 1 elevated at a time |
+| Helper | 16 pending/in-flight, 1 MiB request line, 30 s request deadline (enforced while busy), 30 s reply stall, terminal reply within command timeout (cap 120 s) + 30 s, 1 elevated at a time |
 | Audit output prefix | 65536 bytes per stream (executor, helper, coordinator) |
 | JSON-mode retained output | 262144 bytes per stream |
 | HTTP body caps | 32 KiB create/poll, 128 KiB command/transfer start, 1 MiB batch, 4 KiB UI forms |

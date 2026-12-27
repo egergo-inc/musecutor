@@ -122,7 +122,7 @@ fn handle_request(
                 }
                 Err(_) => {
                     connection.send(&HelperReply::Rejected {
-                        reason: "rejected".to_owned(),
+                        reason: musecutor_protocol::helper::HelperRejectionReason::Rejected,
                     });
                 }
             }
@@ -275,7 +275,7 @@ fn main() -> ExitCode {
     let Ok(mut helper) = HelperLoop::new(
         listener,
         HelperLoopConfig::default(),
-        |request, connection| {
+        move |request, connection| {
             handle_request(
                 &policy,
                 &issuer,
