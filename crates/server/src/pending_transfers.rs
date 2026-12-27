@@ -123,7 +123,11 @@ pub enum ChunkOutcome {
     },
     /// Chunk partially overlaps received bytes, is empty,
     /// does not decode, or exceeds the chunk cap; not
-    /// queued. A conforming executor never emits it.
+    /// queued. Malformed takes precedence over Duplicate
+    /// and Gap: an empty chunk is malformed wherever it
+    /// sits, and a partially overlapping chunk is malformed
+    /// even though part of it was already received. A
+    /// conforming executor never emits it.
     Malformed {
         /// Acknowledgement at the unchanged receiver state.
         ack: u64,
@@ -217,8 +221,9 @@ struct PendingTransfer {
     acked_offset: u64,
     // Relay the next acknowledgement even when it does not
     // advance: set at registration for the start
-    // acknowledgement and by `expect_ack` before a completion
-    // trailer is dispatched, cleared once one is queued.
+    // acknowledgement and by `expect_ack_dispatch` while it
+    // dispatches the frame the acknowledgement answers,
+    // cleared once one is queued.
     relay_next_ack: bool,
     sender: mpsc::Sender<TransferEvent>,
 }
@@ -417,19 +422,39 @@ impl PendingTransfers {
 
     /// Expect one acknowledgement for `transfer_id` to be
     /// relayed even when it does not advance past the last
-    /// relayed offset. The transfer route calls this before
-    /// dispatching an upload completion trailer: the
-    /// executor answers a landed upload with an
-    /// acknowledgement at the full size, which the last chunk
-    /// acknowledgement already reached, and that answer is
-    /// the only landing confirmation. Returns whether a
-    /// relay is registered for the transfer.
-    pub async fn expect_ack(&self, transfer_id: &str) -> bool {
-        let Some((_, entry)) = self.entry(transfer_id) else {
-            return false;
-        };
-        entry.lock().await.relay_next_ack = true;
-        true
+    /// relayed offset, dispatching the frame it answers
+    /// atomically with that registration (#710): `dispatch`
+    /// runs while the entry lock is held, so no
+    /// acknowledgement can be processed between registration
+    /// and dispatch. Without that, an acknowledgement racing
+    /// registration (a duplicate or gap answer for an
+    /// earlier frame) could consume the expectation, and the
+    /// dispatched frame's own non-advancing answer would
+    /// then be suppressed as a duplicate, stalling a
+    /// transfer that actually progressed. The transfer route
+    /// dispatches each upload chunk and the completion
+    /// trailer this way: the executor answers a landed
+    /// upload with an acknowledgement at the full size,
+    /// which the last chunk acknowledgement already reached,
+    /// and that answer is the only landing confirmation.
+    /// `dispatch` must be synchronous and must not offer
+    /// frames to this registry. Returns `None` when no relay
+    /// is registered, otherwise the dispatch result; a
+    /// failed dispatch restores the previous expectation.
+    pub async fn expect_ack_dispatch<E>(
+        &self,
+        transfer_id: &str,
+        dispatch: impl FnOnce() -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        let (_, entry) = self.entry(transfer_id)?;
+        let mut pending = entry.lock().await;
+        let previous = pending.relay_next_ack;
+        pending.relay_next_ack = true;
+        let dispatched = dispatch();
+        if dispatched.is_err() {
+            pending.relay_next_ack = previous;
+        }
+        Some(dispatched)
     }
 
     /// Whether `transfer_id`'s relay was cancelled as
@@ -563,7 +588,7 @@ impl PendingTransfers {
     /// Offer one upload acknowledgement from the executor.
     /// An acknowledgement advancing past the last relayed
     /// offset is queued, as is the first acknowledgement and
-    /// one made expected with [`Self::expect_ack`]; any other
+    /// one made expected with [`Self::expect_ack_dispatch`]; any other
     /// non-advancing acknowledgement is a duplicate. Queueing
     /// suspends while the bounded relay queue is full, and
     /// the relayed offset advances only once queue space is
@@ -852,8 +877,16 @@ mod tests {
         // The completion acknowledgement repeats the full
         // size; expected, it relays once as the landing
         // confirmation, then duplicates drop again.
-        assert!(pending.expect_ack("t1").await);
-        assert!(!pending.expect_ack("nope").await);
+        assert_eq!(
+            pending.expect_ack_dispatch("t1", || Ok::<(), ()>(())).await,
+            Some(Ok(()))
+        );
+        assert_eq!(
+            pending
+                .expect_ack_dispatch("nope", || Ok::<(), ()>(()))
+                .await,
+            None
+        );
         assert_eq!(
             pending.offer_ack(&source(), ack(5)).await,
             AckOutcome::Queued
@@ -870,6 +903,104 @@ mod tests {
             offsets.push(ack.next_offset);
         }
         assert_eq!(offsets, vec![0, 5, 5]);
+    }
+
+    #[tokio::test]
+    async fn ack_racing_expectation_cannot_consume_it() {
+        // #710: an acknowledgement processed while the
+        // expectation is being registered must not consume
+        // it. Registration and dispatch hold the entry lock,
+        // so the racing acknowledgement is processed only
+        // after dispatch and relays as the expected answer
+        // instead of being suppressed as a duplicate while
+        // the dispatched frame's answer is lost.
+        let pending = std::sync::Arc::new(PendingTransfers::default());
+        let mut events = pending.register("t1").unwrap();
+        let ack = |next_offset| TransferAck {
+            transfer_id: "t1".to_owned(),
+            next_offset,
+        };
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Queued
+        );
+        // A duplicate acknowledgement racing registration:
+        // it is offered while dispatch is in progress.
+        let racing = {
+            let pending = std::sync::Arc::clone(&pending);
+            tokio::spawn(async move { pending.offer_ack(&source(), ack(5)).await })
+        };
+        let dispatched = pending
+            .expect_ack_dispatch("t1", || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Ok::<(), ()>(())
+            })
+            .await;
+        assert_eq!(dispatched, Some(Ok(())));
+        assert_eq!(racing.await.unwrap(), AckOutcome::Queued);
+        // The expectation is spent exactly once.
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Duplicate
+        );
+        // A failed dispatch restores the previous
+        // expectation instead of arming a new one.
+        assert_eq!(
+            pending
+                .expect_ack_dispatch("t1", || Err::<(), ()>(()))
+                .await,
+            Some(Err(()))
+        );
+        assert_eq!(
+            pending.offer_ack(&source(), ack(5)).await,
+            AckOutcome::Duplicate
+        );
+        let mut offsets = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            let TransferEvent::Ack(ack) = event else {
+                panic!("ack event expected");
+            };
+            offsets.push(ack.next_offset);
+        }
+        assert_eq!(offsets, vec![5, 5]);
+    }
+
+    #[tokio::test]
+    async fn empty_and_overlapping_chunks_are_malformed_at_any_position() {
+        // Malformed takes precedence over Duplicate and Gap
+        // (#710): empty chunks below, at, and past the
+        // receiver state, and a partially overlapping chunk,
+        // all classify Malformed; a fully received chunk is
+        // the Duplicate case.
+        let pending = PendingTransfers::default();
+        let _events = pending.register("t1").unwrap();
+        assert_eq!(
+            pending
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 0, b"hello"))
+                .await,
+            ChunkOutcome::Queued { ack: 5 }
+        );
+        for offset in [0, 5, 10] {
+            assert_eq!(
+                pending
+                    .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), offset, b""))
+                    .await,
+                ChunkOutcome::Malformed { ack: 5 },
+                "empty chunk at {offset}"
+            );
+        }
+        assert_eq!(
+            pending
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 3, b"lo wo"))
+                .await,
+            ChunkOutcome::Malformed { ack: 5 }
+        );
+        assert_eq!(
+            pending
+                .offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 0, b"hello"))
+                .await,
+            ChunkOutcome::Duplicate { ack: 5 }
+        );
     }
 
     #[tokio::test]
