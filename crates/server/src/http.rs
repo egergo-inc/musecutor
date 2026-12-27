@@ -4849,6 +4849,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn next_ui_request_deep_link_serves_shell_and_preserves_return() {
+        // The fresh-auth redirect returns to
+        // /ui/next/requests/{id}; path routing (#647) serves the
+        // shell there, and this router-level test pins it
+        // against a 404 regression (#655).
+        let (app, cookie, _csrf, _store) = next_ui_app(&["pwd"], false, false).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/next/requests/req-1")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("csrf-token"), "shell served at deep link");
+        assert!(!html.contains("__CSRF_TOKEN__"), "token substituted");
+        // Unauthenticated: login redirect preserving the deep
+        // link as the return path, so re-login lands back on
+        // the request instead of the pending list.
+        let response = app
+            .oneshot(
+                Request::get("/ui/next/requests/req-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/ui/login?return_to=/ui/next/requests/req-1"
+        );
+    }
+
+    #[tokio::test]
     async fn next_ui_deny_csrf_and_auth() {
         let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
         // Bad CSRF token: JSON 401, request untouched.
