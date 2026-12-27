@@ -105,7 +105,15 @@
 /** @typedef {"pending" | "sessions" | "audit" | "running" | "executors"} Kind */
 
 /**
+ * @typedef {Object} BuildInfo
+ * @property {string} version  version label, e.g. v1.1.0 pre-release
+ * @property {string} commit  git hash the coordinator was built from
+ * @property {string} date  that commit's date
+ */
+
+/**
  * @typedef {Object} Snapshot
+ * @property {BuildInfo | null} build  coordinator build identity (#781)
  * @property {number} serverNow  unix seconds, for countdown skew
  * @property {number | null} sudoFreshUntil  unix seconds through which
  *   the approver's second factor is fresh for sudo approval, null when
@@ -446,6 +454,16 @@ export async function fetchKinds(kinds) {
   kinds.forEach((kind, i) => {
     const endpoint = KIND_ENDPOINTS[kind];
     partial.serverNow = partial.serverNow || serverNow(payloads[i]);
+    // Build identity rides every snapshot envelope (#781);
+    // the first payload that carries it wins.
+    const build = obj(obj(payloads[i]).build);
+    if (!partial.build && (build.version || build.commit || build.date)) {
+      partial.build = {
+        version: str(build.version),
+        commit: str(build.commit),
+        date: str(build.date),
+      };
+    }
     partial[kind] = rows(payloads[i], ...endpoint.keys).map(endpoint.row);
     if (kind === "audit") {
       // Pagination metadata rides the audit payload (#625); a

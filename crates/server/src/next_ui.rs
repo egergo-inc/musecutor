@@ -202,6 +202,17 @@ mod tests {
     }
 
     #[test]
+    fn index_carries_build_footer() {
+        // Footer build identity (#781): the shell carries the
+        // footer on every screen; main.js fills it from the
+        // snapshot envelope as text only.
+        assert!(INDEX_HTML.contains(r#"<footer class="app-footer">"#));
+        assert!(INDEX_HTML.contains(r#"<span id="buildInfo"></span>"#));
+        assert!(JS_MAIN.contains("buildInfo.textContent"));
+        assert!(JS_API.contains("build.version"));
+    }
+
+    #[test]
     fn index_links_favicon_and_asset_is_svg() {
         assert!(INDEX_HTML.contains(r#"<link rel="icon" href="/ui/next/favicon.svg""#));
         assert!(FAVICON_SVG.starts_with("<svg "));
