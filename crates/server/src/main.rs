@@ -745,8 +745,9 @@ async fn main() {
         "previous issuer overlap requires current issuer signing"
     );
     // One invalidation hub shared by the feed and the
-    // pending-stream registry, so running-command changes
-    // reach watching tabs (#624).
+    // pending-stream and pending-transfer registries, so
+    // running-command and in-flight-transfer changes reach
+    // watching tabs (#624, #661).
     let ui_events = Arc::new(musecutor_server::ui_events::UiEvents::new());
     let app = router(AppState {
         config: Arc::new(config),
@@ -795,7 +796,9 @@ async fn main() {
             )),
         ),
         pending_transfers: Arc::new(
-            musecutor_server::pending_transfers::PendingTransfers::default(),
+            musecutor_server::pending_transfers::PendingTransfers::with_ui_events(Arc::clone(
+                &ui_events,
+            )),
         ),
         upload_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         trusted_proxies: Arc::new(

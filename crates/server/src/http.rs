@@ -1306,6 +1306,41 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 }
             }
         }
+        // Display metadata for the next UI's running view
+        // (#661), matching the audit entry this transfer
+        // transitions into: direction, purpose from the
+        // proof, executor path, session sudo flag, and the
+        // declared upload size (a download's size is known
+        // only at its completion trailer). The audit
+        // identity is minted per attempt, because a
+        // transfer ID is reused across resumes and audit
+        // dedup is by that identity.
+        let Ok(audit_id) = new_command_id(&claims.jti) else {
+            return error_response(ServerError::Store);
+        };
+        let (direction, purpose, path, total_bytes) = match &start {
+            TransferStartBody::Upload { request } => (
+                musecutor_protocol::transfer::TransferDirection::Upload,
+                request.proof.payload.purpose.clone(),
+                request.body.path.clone(),
+                Some(request.body.size),
+            ),
+            TransferStartBody::Download { request } => (
+                musecutor_protocol::transfer::TransferDirection::Download,
+                request.proof.payload.purpose.clone(),
+                request.body.path.clone(),
+                None,
+            ),
+        };
+        let running_info = crate::pending_transfers::RunningTransferInfo {
+            id: audit_id,
+            direction,
+            purpose,
+            path,
+            sudo: claims.scope.sudo,
+            total_bytes,
+            started_at: now(),
+        };
         // Register the relay before dispatch, like the command
         // route: executor frames can only arrive for a
         // registered transfer. A download registers at the
@@ -1318,6 +1353,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 machine: claims.scope.machine.clone(),
                 user: claims.scope.user.clone(),
             },
+            running_info,
         ) {
             Ok(events) => events,
             Err(crate::pending_transfers::RegisterError::Full) => {
@@ -1804,6 +1840,15 @@ async fn transfer_chunks(
                 match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
                     Some(Some(TransferEvent::Ack(ack))) if ack.next_offset == session.size => {
                         session.acked = ack.next_offset;
+                        // The completion acknowledgement is the
+                        // executor-confirmed landing (#661):
+                        // record the coordinator audit entry
+                        // the running card transitions into.
+                        if let Some(running) =
+                            state.pending_transfers.running_transfer(&transfer_id)
+                        {
+                            record_transfer_audit(&state, &running, session.size, None);
+                        }
                         lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
                         lines.push(transfer_event_line(&TransferEvent::Complete(
                             musecutor_protocol::transfer::TransferTrailer {
@@ -2966,9 +3011,33 @@ struct NextRunningSnapshot {
     stderr_truncated: bool,
 }
 
+/// One in-flight transfer in a next-UI snapshot (#661):
+/// the audit entry's identity and display fields plus
+/// direction, executor path, start time, and confirmed
+/// byte progress against the total when known. Metadata
+/// only: no file content ever reaches the UI.
+#[derive(Serialize)]
+struct NextTransferSnapshot {
+    /// Audit identity, the same identifier the audit
+    /// entry carries on completion.
+    id: String,
+    transfer_id: String,
+    jti: String,
+    machine: String,
+    user: String,
+    sudo: bool,
+    direction: musecutor_protocol::transfer::TransferDirection,
+    purpose: String,
+    path: String,
+    started_at: i64,
+    bytes: u64,
+    total_bytes: Option<u64>,
+}
+
 #[derive(Serialize)]
 struct NextRunningBody {
     running: Vec<NextRunningSnapshot>,
+    transfers: Vec<NextTransferSnapshot>,
 }
 
 async fn next_running(
@@ -3007,9 +3076,103 @@ async fn next_running(
                     stderr_base64url: encode(&running.recorded_stderr),
                 })
                 .collect(),
+            // In-flight transfers ride the running snapshot
+            // kind (#661): one invalidation feed and one
+            // poll cover commands and transfers alike.
+            transfers: state
+                .pending_transfers
+                .running_snapshot()
+                .into_iter()
+                .map(|transfer| NextTransferSnapshot {
+                    id: transfer.info.id,
+                    transfer_id: transfer.transfer_id,
+                    jti: transfer.jti,
+                    machine: transfer.machine,
+                    user: transfer.user,
+                    sudo: transfer.info.sudo,
+                    direction: transfer.info.direction,
+                    purpose: transfer.info.purpose,
+                    path: transfer.info.path,
+                    started_at: transfer.info.started_at,
+                    bytes: transfer.bytes,
+                    total_bytes: transfer.info.total_bytes,
+                })
+                .collect(),
         },
     })
     .into_response()
+}
+
+/// Record one executor-confirmed transfer outcome in the
+/// coordinator audit store (#661), under the running
+/// card's audit identity, so the card transitions into
+/// an identifiable audit entry: the executor's own
+/// transfer audit command text (`upload {path} ({size}
+/// bytes)` / `download {path}`), purpose, session, and
+/// machine/user, with the confirmed byte count and
+/// coordinator-measured duration in the completion
+/// metadata. `rejection_reason` names the abort reason
+/// for an aborted transfer; `None` is a completion.
+/// Audit and running bump together once the row lands;
+/// running bumps even when the audit write failed, so
+/// the card never outlives the relay.
+fn record_transfer_audit(
+    state: &AppState,
+    running: &crate::pending_transfers::RunningTransfer,
+    bytes: u64,
+    rejection_reason: Option<&str>,
+) {
+    use musecutor_protocol::transfer::TransferDirection;
+
+    let command = match running.info.direction {
+        TransferDirection::Upload => format!(
+            "upload {} ({} bytes)",
+            running.info.path,
+            running.info.total_bytes.unwrap_or(bytes)
+        ),
+        TransferDirection::Download => format!("download {}", running.info.path),
+    };
+    let completed = rejection_reason.is_none();
+    let completion = crate::AuditCompletion {
+        exit_code: completed.then_some(0),
+        timed_out: false,
+        cancelled: !completed,
+        stdout_bytes: bytes,
+        stderr_bytes: 0,
+        stdout_sha384_hex: None,
+        stderr_sha384_hex: None,
+        stdout_base64url: None,
+        stderr_base64url: None,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        duration_ms: Some(
+            u64::try_from(now().saturating_sub(running.info.started_at).max(0))
+                .unwrap_or(0)
+                .saturating_mul(1000),
+        ),
+    };
+    let recorded = lock_unpoisoned(&state.store).record_audit(
+        &running.info.id,
+        &running.jti,
+        &running.machine,
+        &running.user,
+        running.info.sudo,
+        &running.info.purpose,
+        &command,
+        now(),
+        Some(&completion),
+        rejection_reason,
+    );
+    if recorded.is_ok() {
+        state.ui_events.bump(&[
+            crate::ui_events::UiEventKind::Audit,
+            crate::ui_events::UiEventKind::Running,
+        ]);
+    } else {
+        state
+            .ui_events
+            .bump(&[crate::ui_events::UiEventKind::Running]);
+    }
 }
 
 async fn next_executors(
@@ -3272,7 +3435,7 @@ async fn handle_transfer_frame(
 ) -> Option<ChannelFrame> {
     use musecutor_protocol::transfer::{TransferAbortReason, TransferAck};
 
-    use crate::pending_transfers::{AckOutcome, ChunkOutcome, TerminalOutcome};
+    use crate::pending_transfers::{AckOutcome, ChunkOutcome};
 
     match frame {
         ChannelFrame::TransferChunk { chunk } => {
@@ -3328,37 +3491,70 @@ async fn handle_transfer_frame(
             }
         }
         ChannelFrame::TransferComplete { trailer } => {
-            if state
+            // Capture the running row before the terminal
+            // offer removes it (#661).
+            let running = state
+                .pending_transfers
+                .running_transfer(&trailer.transfer_id);
+            let size = trailer.size;
+            let outcome = state
                 .pending_transfers
                 .offer_complete(source, trailer)
-                .await
-                == TerminalOutcome::WrongInstance
-            {
-                eprintln!(
-                    "musecutor-server: transfer complete from wrong instance {}/{} dropped",
-                    source.machine, source.user
-                );
-            }
+                .await;
+            record_transfer_terminal(state, source, running, outcome, size, None);
             None
         }
         ChannelFrame::TransferAbort {
             transfer_id,
             reason,
         } => {
-            if state
+            let running = state.pending_transfers.running_transfer(&transfer_id);
+            let bytes = running.as_ref().map_or(0, |row| row.bytes);
+            let outcome = state
                 .pending_transfers
                 .offer_abort(source, &transfer_id, reason)
-                .await
-                == TerminalOutcome::WrongInstance
-            {
-                eprintln!(
-                    "musecutor-server: transfer abort for {transfer_id} from wrong instance {}/{} dropped",
-                    source.machine, source.user
-                );
-            }
+                .await;
+            let reason = serde_json::to_value(reason)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "policy".to_owned());
+            record_transfer_terminal(state, source, running, outcome, bytes, Some(&reason));
             None
         }
         _ => None,
+    }
+}
+
+/// Record one terminal transfer frame's outcome (#661): a
+/// queued completion or abort is the executor-confirmed
+/// outcome the coordinator audit entry records, under the
+/// running row captured before the offer removed it. An
+/// unknown or wrong-instance terminal frame records
+/// nothing, so a forged completion cannot falsify the
+/// trail; a wrong-instance frame is logged and dropped.
+fn record_transfer_terminal(
+    state: &AppState,
+    source: &FrameSource,
+    running: Option<crate::pending_transfers::RunningTransfer>,
+    outcome: crate::pending_transfers::TerminalOutcome,
+    bytes: u64,
+    rejection_reason: Option<&str>,
+) {
+    use crate::pending_transfers::TerminalOutcome;
+
+    match outcome {
+        TerminalOutcome::Queued => {
+            if let Some(running) = running {
+                record_transfer_audit(state, &running, bytes, rejection_reason);
+            }
+        }
+        TerminalOutcome::WrongInstance => {
+            eprintln!(
+                "musecutor-server: transfer terminal frame from wrong instance {}/{} dropped",
+                source.machine, source.user
+            );
+        }
+        _ => {}
     }
 }
 
@@ -4081,6 +4277,18 @@ pub(crate) mod tests {
     use super::*;
     use crate::tests::{TOKEN, config, request};
 
+    fn transfer_info() -> crate::pending_transfers::RunningTransferInfo {
+        crate::pending_transfers::RunningTransferInfo {
+            id: "audit-t1".to_owned(),
+            direction: musecutor_protocol::transfer::TransferDirection::Download,
+            purpose: "Fetch the fictional report.".to_owned(),
+            path: "/srv/report.txt".to_owned(),
+            sudo: false,
+            total_bytes: None,
+            started_at: 0,
+        }
+    }
+
     fn running_info() -> crate::pending_streams::RunningCommandInfo {
         crate::pending_streams::RunningCommandInfo {
             purpose: "Test.".to_owned(),
@@ -4578,6 +4786,110 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn transfer_terminal_frames_record_audit() {
+        use musecutor_protocol::transfer::{TransferAbortReason, TransferTrailer};
+
+        let state = test_state(tower_sessions::MemoryStore::default());
+        // #661: an executor-confirmed completion of a
+        // visible transfer records the coordinator audit
+        // entry its running card transitions into, and an
+        // abort records its reason; an unknown transfer's
+        // terminal frame records nothing.
+        let _visible = state
+            .pending_transfers
+            .register_at_for_session(
+                "t3",
+                0,
+                crate::pending_transfers::RelaySession {
+                    jti: "jti-3".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                transfer_info(),
+            )
+            .unwrap();
+        assert!(
+            handle_transfer_frame(
+                &state,
+                &frame_source(),
+                ChannelFrame::TransferComplete {
+                    trailer: TransferTrailer {
+                        transfer_id: "t3".to_owned(),
+                        size: 5,
+                        sha384: "A".repeat(64),
+                    },
+                },
+            )
+            .await
+            .is_none()
+        );
+        let _aborted = state
+            .pending_transfers
+            .register_at_for_session(
+                "t4",
+                7,
+                crate::pending_transfers::RelaySession {
+                    jti: "jti-3".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                crate::pending_transfers::RunningTransferInfo {
+                    id: "audit-t4".to_owned(),
+                    ..transfer_info()
+                },
+            )
+            .unwrap();
+        assert!(
+            handle_transfer_frame(
+                &state,
+                &frame_source(),
+                ChannelFrame::TransferAbort {
+                    transfer_id: "t4".to_owned(),
+                    reason: TransferAbortReason::PathNotFound,
+                },
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            handle_transfer_frame(
+                &state,
+                &frame_source(),
+                ChannelFrame::TransferComplete {
+                    trailer: TransferTrailer {
+                        transfer_id: "nope".to_owned(),
+                        size: 5,
+                        sha384: "A".repeat(64),
+                    },
+                },
+            )
+            .await
+            .is_none()
+        );
+        let entries = state.store.lock().unwrap().recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 2);
+        let aborted = &entries[0];
+        assert_eq!(aborted.command_id, "audit-t4");
+        assert_eq!(aborted.command, "download /srv/report.txt");
+        assert_eq!(aborted.purpose, "Fetch the fictional report.");
+        assert_eq!(aborted.rejection_reason.as_deref(), Some("path_not_found"));
+        let completed = &entries[1];
+        assert_eq!(completed.command_id, "audit-t1");
+        assert_eq!(completed.jti, "jti-3");
+        assert_eq!(completed.machine, "host-a");
+        assert_eq!(completed.command, "download /srv/report.txt");
+        assert!(completed.rejection_reason.is_none());
+        assert_eq!(
+            completed.completion.as_ref().map(|c| c.exit_code),
+            Some(Some(0))
+        );
+        assert_eq!(
+            completed.completion.as_ref().map(|c| c.stdout_bytes),
+            Some(5)
+        );
+    }
+
+    #[tokio::test]
     async fn revoke_cancels_in_flight_command_and_download() {
         // #428: cancelling a session drops only its relays,
         // dispatches Cancel for its command and a cancelled
@@ -4618,11 +4930,11 @@ pub(crate) mod tests {
         };
         let mut download_events = state
             .pending_transfers
-            .register_at_for_session("t1", 0, transfer_session("jti-1"))
+            .register_at_for_session("t1", 0, transfer_session("jti-1"), transfer_info())
             .unwrap();
         let _other_download = state
             .pending_transfers
-            .register_at_for_session("t2", 0, transfer_session("jti-2"))
+            .register_at_for_session("t2", 0, transfer_session("jti-2"), transfer_info())
             .unwrap();
         let response = command_relay_response(
             &state,
@@ -4759,6 +5071,7 @@ pub(crate) mod tests {
                     machine: "host-a".to_owned(),
                     user: "carol".to_owned(),
                 },
+                transfer_info(),
             )
             .unwrap();
         let relay = TransferRelay {
@@ -5655,15 +5968,17 @@ pub(crate) mod tests {
     }
 
     /// Seed one approved session, one pending request, one
-    /// audit entry, one running command, and one connected
-    /// executor; returns the minted token so tests can
-    /// assert it never appears in a snapshot payload, plus
-    /// the running relay's receiver so it stays admitted.
+    /// audit entry, one running command, one running
+    /// transfer, and one connected executor; returns the
+    /// minted token so tests can assert it never appears
+    /// in a snapshot payload, plus the running relays'
+    /// receivers so they stay admitted.
     fn seed_next_ui_state(
         state: &AppState,
     ) -> (
         String,
         tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
+        tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
     ) {
         let at = now();
         let mut store = lock_unpoisoned(&state.store);
@@ -5749,6 +6064,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
+        let transfer_events = seed_running_transfer(state, at);
         let (sender, _receiver) =
             std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         lock_unpoisoned(&state.channel_registry).register(
@@ -5761,7 +6077,33 @@ pub(crate) mod tests {
             sender,
             Arc::new(tokio::sync::Notify::new()),
         );
-        (token, running_events)
+        (token, running_events, transfer_events)
+    }
+
+    /// Seed one in-flight download for the running
+    /// snapshot (#661), resumed at 1234 confirmed bytes.
+    fn seed_running_transfer(
+        state: &AppState,
+        at: i64,
+    ) -> tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent> {
+        state
+            .pending_transfers
+            .register_at_for_session(
+                "transfer-running",
+                1234,
+                crate::pending_transfers::RelaySession {
+                    jti: "jti-1".to_owned(),
+                    machine: "host-b".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                crate::pending_transfers::RunningTransferInfo {
+                    id: "audit-transfer".to_owned(),
+                    sudo: true,
+                    started_at: at - 9,
+                    ..transfer_info()
+                },
+            )
+            .unwrap()
     }
 
     async fn next_ui_session_cookie(session_store: &tower_sessions::MemoryStore) -> String {
@@ -5846,6 +6188,20 @@ pub(crate) mod tests {
         assert_eq!(running["stdout_truncated"], false);
         assert_eq!(running["stderr_bytes"], 5);
         assert_eq!(running["stderr_base64url"], "d2Fybgo");
+        // The in-flight transfer rides the running snapshot
+        // (#661): direction, path, and confirmed progress,
+        // metadata only.
+        let transfer = &bodies["/ui/next/api/running"]["transfers"][0];
+        assert_eq!(transfer["id"], "audit-transfer");
+        assert_eq!(transfer["transfer_id"], "transfer-running");
+        assert_eq!(transfer["machine"], "host-b");
+        assert_eq!(transfer["user"], "carol");
+        assert_eq!(transfer["sudo"], true);
+        assert_eq!(transfer["direction"], "download");
+        assert_eq!(transfer["purpose"], "Fetch the fictional report.");
+        assert_eq!(transfer["path"], "/srv/report.txt");
+        assert_eq!(transfer["bytes"], 1234);
+        assert!(transfer["total_bytes"].is_null());
         let executor = &bodies["/ui/next/api/executors"]["executors"][0];
         assert_eq!(executor["machine"], "host-b");
         assert_eq!(executor["elevation_available"], true);
@@ -5857,7 +6213,7 @@ pub(crate) mod tests {
     async fn next_ui_snapshots_require_session_and_serve_seeded_state() {
         let session_store = tower_sessions::MemoryStore::default();
         let state = test_state(session_store.clone());
-        let (token, _running_events) = seed_next_ui_state(&state);
+        let (token, _running_events, _transfer_events) = seed_next_ui_state(&state);
         // Live output lands in the running snapshot (#624).
         for (stream, data) in [
             (

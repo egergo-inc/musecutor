@@ -13,7 +13,6 @@
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
   - #713 ci: fail llms dupes check on missing root or unknown arguments
-  - #661 server: show in-flight uploads and downloads in next-UI audit
   - #670 executor: detached job registry core with capped log, status, output, and kill
   - #671 protocol: detach and job polling commands over command-shaped proofs
   - #672 helper: detached sudo jobs through the root helper

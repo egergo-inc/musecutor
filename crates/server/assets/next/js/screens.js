@@ -9,6 +9,7 @@ import { mascot } from "./mascot.js";
  * @typedef {import("./api.js").PendingRequest} PendingRequest
  * @typedef {import("./api.js").AuditStream} AuditStream
  * @typedef {import("./api.js").RunningRow} RunningRow
+ * @typedef {import("./api.js").TransferRow} TransferRow
  */
 
 /**
@@ -784,6 +785,76 @@ function runningCard(ctx, r) {
   );
 }
 
+/**
+ * One in-flight transfer card (#661): direction, identity
+ * and purpose as its audit entry will carry them, ticking
+ * elapsed time, and confirmed byte progress against the
+ * total when known. Metadata only: no file content is
+ * ever shown.
+ * @param {TransferRow} t
+ * @returns {HTMLElement}
+ */
+function transferCard(t) {
+  const pct =
+    t.totalBytes !== null && t.totalBytes > 0
+      ? Math.min(100, Math.floor((t.bytes / t.totalBytes) * 100))
+      : null;
+  const progress =
+    t.totalBytes !== null
+      ? `${t.bytes.toLocaleString()} of ${t.totalBytes.toLocaleString()} bytes${pct !== null ? ` (${pct}%)` : ""}`
+      : `${t.bytes.toLocaleString()} bytes so far`;
+  return h(
+    "article",
+    { class: "card card-pad running-card" },
+    h(
+      "div",
+      { class: "row" },
+      h(
+        "span",
+        { class: "pill running" },
+        h("span", { class: "cdot" }),
+        t.direction === "upload" ? "uploading" : "downloading",
+      ),
+      sudoPill(t.sudo),
+      h(
+        "span",
+        { class: "muted small" },
+        "elapsed ",
+        h("span", { class: "elapsed", "data-elapsed": String(t.startedAt) }, "…"),
+        ` · started ${fmtTime(t.startedAt)}`,
+      ),
+      h(
+        "span",
+        { class: "muted small spacer" },
+        h("b", {}, t.machine),
+        ` / ${t.user}`,
+      ),
+    ),
+    h("p", { class: "purpose purpose-sm" }, t.purpose),
+    h(
+      "div",
+      { class: "row" },
+      h("code", { class: "cmd grow" }, `${t.direction} ${t.path}`),
+    ),
+    // A native progress element, not an inline-styled
+    // fill: the page CSP is style-src 'self', which
+    // blocks inline style attributes.
+    pct !== null && t.totalBytes !== null
+      ? h("progress", {
+          class: "transfer-progress",
+          value: String(t.bytes),
+          max: String(t.totalBytes),
+          "aria-label": `${t.direction} progress`,
+        })
+      : null,
+    h(
+      "div",
+      { class: "meta meta-top" },
+      h("span", {}, "transferred ", h("b", {}, progress)),
+    ),
+  );
+}
+
 /** @param {Ctx} ctx @returns {Node[]} */
 export function screenAudit(ctx) {
   const q = ctx.ui.auditSearch.trim().toLowerCase();
@@ -852,10 +923,21 @@ export function screenAudit(ctx) {
         "div",
         { class: "meta meta-top" },
         e.durationMs !== null
-          ? h("span", {}, "ran ", h("b", {}, fmtDuration(e.durationMs)))
+          ? h(
+              "span",
+              {},
+              e.transfer ? "moved in " : "ran ",
+              h("b", {}, fmtDuration(e.durationMs)),
+            )
           : null,
-        h("span", {}, "stdout ", h("b", {}, summary(e.stdout))),
-        h("span", {}, "stderr ", h("b", {}, summary(e.stderr))),
+        // A transfer entry's byte count is bytes moved,
+        // never recorded output (#661).
+        e.transfer
+          ? h("span", {}, "transferred ", h("b", {}, summary(e.stdout)))
+          : [
+              h("span", {}, "stdout ", h("b", {}, summary(e.stdout))),
+              h("span", {}, "stderr ", h("b", {}, summary(e.stderr))),
+            ],
       ),
       open && hasOut
         ? [...streamBlock("stdout", e.stdout), ...streamBlock("stderr", e.stderr)]
@@ -893,10 +975,12 @@ export function screenAudit(ctx) {
   });
 
   const running = ctx.data.running;
-  const bubble = running.length
+  const transfers = ctx.data.transfers ?? [];
+  const runningCount = running.length + transfers.length;
+  const bubble = runningCount
     ? [
-        h("strong", {}, `${running.length} running now`),
-        " — output streams in below, then lands here as an audit entry.",
+        h("strong", {}, `${runningCount} running now`),
+        " — output and transfer progress stream in below, then land here as audit entries.",
       ]
     : ["Everything that ran is written down here. ", h("strong", {}, "Search"), " it like you mean it."];
   return [
@@ -907,12 +991,13 @@ export function screenAudit(ctx) {
       bubble,
       !ctx.connected ? "droopy" : "idle",
     ),
-    running.length
+    runningCount
       ? h(
           "div",
           { class: "stack" },
           h("h2", { class: "eyebrow" }, "Running now"),
           running.map((r) => runningCard(ctx, r)),
+          transfers.map((t) => transferCard(t)),
         )
       : null,
     h(
@@ -931,7 +1016,7 @@ export function screenAudit(ctx) {
     // While a command runs and nothing has finished yet,
     // the running section is the content; the empty card
     // would wrongly blame the search.
-    cards.length || (running.length && !q && !ctx.ui.auditFilter)
+    cards.length || (runningCount && !q && !ctx.ui.auditFilter)
       ? h("div", { class: "stack" }, cards)
       : h(
           "div",
