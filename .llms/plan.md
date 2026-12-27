@@ -16,3 +16,12 @@
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race
   - #713 ci: fail llms dupes check on missing root or unknown arguments
+  - #661 server: show in-flight uploads and downloads in next-UI audit
+  - #670 executor: detached job registry core with capped log, status, output, and kill
+  - #671 protocol: detach and job polling commands over command-shaped proofs
+  - #672 helper: detached sudo jobs through the root helper
+  - #673 server: web-push subscription store with validation and pruning
+  - #674 server: VAPID configuration, push subscription API, and service worker opt-in
+  - #675 server: send web-push notifications for pending requests
+  - #676 server: cut approval links over to the next UI
+  - #677 server: delete the server-rendered UI after next-UI cutover
