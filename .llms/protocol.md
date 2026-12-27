@@ -5,11 +5,11 @@
   - Where `protocol.md` and the code disagree, the code is right and `protocol.md` is a bug
 - Master token
   - One static token
-  - Vault-substituted on public HTTPS egress
+  - Sent as a bearer credential on public HTTPS; a deployment may substitute the real value externally in transit, which the protocol neither requires nor detects (#715)
   - Client never receives the real token value
-  - Client receives an `hsurr:` surrogate
-  - Surrogate is sent as `Authorization: Bearer <surrogate>`
-  - Sentinel swaps surrogate for real token only on approved egress to the registered host
+  - Client receives the bearer value from its environment and does not know whether it is the real token or a substitute
+  - Bearer value is sent as `Authorization: Bearer <value>`
+  - Any external substitution layer is deployment-owned, outside this repo, and must swap only on approved egress to the registered host over HTTPS with a publicly trusted certificate
   - Master token can create session requests
   - Master token can poll session requests
   - Master token cannot execute commands

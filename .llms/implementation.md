@@ -265,7 +265,7 @@
   - Next-UI browser notifications (#637) are opt-in from the header button (permission never requested on load, denied state reflected without re-prompting): the first pending snapshot seeds the seen set silently, only request ids first seen afterwards notify and only while the tab is hidden or unfocused, the notification carries machine/user, sudo marker and purpose, click focuses the tab and opens the request, and it closes when the request resolves or expires; plain `Notification` constructor, no service worker. Since #662 a hidden tab fetches nothing, so a request arriving while hidden is first seen at the visible resync and notifies then only if the tab is still unfocused; a focused tab simply shows it
   - Next-UI routes carry a strict CSP (`default-src 'self'`, `script-src 'self'`, no inline script) from the security-headers middleware; other routes keep `frame-ancestors 'none'`
   - Next-UI end-to-end smoke (#614) runs in `scripts/e2e.py` against the assembled surface: app root canonicalizing to `/ui/next/pending`, fresh login returning to that path, shell and assets, live pending invalidations over `/ui/next/events`, JSON approve narrowed with sudo dropped, audit recorded output decoding from the snapshot, JSON revoke and deny, and JSON logout ending the session; approval links in notifications stay on the old UI
-  - Parallel-UI arrangement: old server-rendered UI under `/ui/` stays canonical for approval links, next UI under `/ui/next/` is functionally equivalent with no new capabilities, and cutover plus old-template deletion is a separate later decision after the next UI proves itself in daily use; README's Approval UI section states the same for operators
+  - Parallel-UI arrangement: old server-rendered UI under `/ui/` stays canonical for approval links, next UI under `/ui/next/` is functionally equivalent with no new capabilities, and cutover plus old-template deletion is a separate later decision; README's Approval UI section states the same for operators
   - Next-UI mascot is Pip, a blue dragon drawn as inline SVG (idle, wave, sleepy, droopy-on-disconnect, sudo-shield states) with a short factual speech line per screen; dark and light themes, mobile sticky deny/approve bar, and reduced-motion are respected, and re-renders preserve scroll, focus, audit search, expanded output, and in-progress approval edits, and the mascot animation phase (cached mascot nodes per slot, phase carried across re-renders)
   - Next-UI document title names the current screen (`Pending · musecutor`, `Sessions · musecutor`, `Audit · musecutor`, `Executors · musecutor`, `Approve <machine> / <user>` with `(sudo)` when requested, `Approval · musecutor` once the request is gone), prefixed with a `(<count>)` badge while approvals wait; the shell static title is `Pending · musecutor`, matching the default route
   - Next-UI countdown (expires-in) and elapsed (created/issued/connected/last-seen ago) labels tick once a second by updating textContent in place, formatted consistently (e.g. `1m 15s ago`), with no re-render per tick
@@ -406,7 +406,7 @@
   - Root helper configuration carries no secret values: issuer keys are public and only paths are configured, so no helper field is env-only or `hide_env_values`
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
-  - `musecutor-client` is a library crate plus a binary for the agent-VM client
+  - `musecutor-client` is a library crate plus a client binary
   - All packages share workspace version 1.0.0
   - All packages use Rust edition 2024
   - All packages declare rust-version 1.100
@@ -603,16 +603,16 @@
   - Public key is 1,952 bytes
   - Signature is 3,309 bytes
   - Private-key seed is 32 bytes
-- Vault client integration
-  - Surrogate acquisition is the external wrapper `scripts/musecutor-wrapped.py`, not the Rust client
-  - Wrapper fetches the surrogate via `dynamic_credentials.py` using `MUSECUTOR_CREDENTIAL_NAME`
+- Client credential integration (#715)
+  - Credential acquisition is external to the Rust client; `scripts/musecutor-wrapped.py` is an optional wrapper around it
+  - Wrapper fetches a substitute credential value from a deployment-supplied helper module using `MUSECUTOR_CREDENTIAL_NAME`; the helper is not part of this repo
   - Wrapper requires bearer-header placement for the credential
   - Wrapper sets `MUSECUTOR_BEARER_TOKEN` in the client environment and execs the client
   - Rust client reads `MUSECUTOR_BASE_URL` (or `--base-url`) and the environment-only `MUSECUTOR_BEARER_TOKEN`
   - Rust client sends the bearer value as given and does not know where it came from
-  - Authd socket details are external to this repo and appear in neither the client nor the wrapper
-  - External vault substitution is intended to swap the surrogate for the real token only on approved egress to the registered public host
-  - External vault substitution is intended to require HTTPS with a publicly trusted certificate
+  - Credential-store details are external to this repo and appear in neither the client nor the wrapper
+  - External credential substitution, where a deployment uses it, swaps the substitute for the real token only on approved egress to the registered public host
+  - External credential substitution, where a deployment uses it, requires HTTPS with a publicly trusted certificate
   - Honoring `HTTPS_PROXY` is an external egress requirement; the client transport sets no explicit proxy configuration
   - Client transport TLS roots are the webpki (Mozilla) roots from `webpki-root-certs` 1.0.12 plus every PEM certificate in the file named by `SSL_CERT_FILE` when set and non-empty, so a TLS-intercepting egress proxy CA distributed through `SSL_CERT_FILE` is trusted in addition to, never instead of, the webpki roots
   - An unreadable or certificate-free `SSL_CERT_FILE` fails the client transport loudly with the path and cause; there is no silent fallback to webpki-only roots
@@ -626,10 +626,9 @@
   - Bearer value attaches only to session-request create calls
   - Bearer value attaches only to session-request poll calls
   - Bearer value does not attach to command requests
-  - Native Rust authd client is rejected; the client stays agnostic to Muse internals
-  - Vault-substitution spike #2 is closed; no spike code or result is recorded in this repo
-  - Surrogate never travels through argv
-  - Surrogate never appears in wrapper or client logs
+  - A native credential-store client in the Rust client is rejected; the client stays agnostic to credential acquisition
+  - Substitute credential value never travels through argv
+  - Substitute credential value never appears in wrapper or client logs
 - Open implementation details
   - Decided 2026-12-24: there is no session idle timeout
   - Absolute TTL bounds the approved window: 30 minutes default, 2 hours maximum, sudo capped at 30 minutes
@@ -641,19 +640,17 @@
   - Discord request message carries scope, purpose, resolved requestor IP, peer IP where it differs, and approval link, never a token
   - Discord mint message carries scope, `jti`, and expiry, never a token
   - Enrolled provider second factor is unverified (#9)
-  - Intended ceremony generates issuer keys where the server will run, by `musecutor-keygen`, so seeds never transit (#20)
-  - Intended ceremony kid is date-based and passed to keygen as an argument; keygen accepts any non-empty kid without whitespace
-  - Production generation only on explicit go-ahead
+  - Issuer keys are generated where the server will run, by `musecutor-keygen`, so seeds never transit (#20); the provisioning procedure itself is deployment-owned, outside this repo
+  - Keygen accepts any non-empty kid without whitespace, passed as an argument; kid naming is a deployment choice
   - Issuer seeds are raw 32-byte files, mode 0600
   - No deliberate seed backup; recovery from loss is rotation
   - Seed files live outside the repo, mode 0600, readable only by the server user; incidental inclusion in encrypted backups is acceptable
   - Planned rotation trusts old and new kid during overlap: server, executor, and root helper accept optional previous-issuer kid and public key files (`MUSECUTOR_PREVIOUS_ISSUER_KID`, `MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE`, `MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE`), all three together or none, previous kid distinct from current, and tests verify old-kid, new-kid, post-overlap refusal, and same-kid refusal
   - Emergency rotation configures no previous key and revokes all sessions by hard cutover; no epoch mechanism is implemented
   - Ceremony rehearsal script generates a second kid on throwaway keys and checks fingerprints differ
-  - Intended ceremony commits issuer public keys to the repo with SHA-384 fingerprints; no issuer public keys are committed yet
-  - Intended ceremony pre-generates a coordinator Noise backup keypair pinned on every executor from day one
+  - A coordinator Noise backup keypair can be pre-generated and pinned on every executor before it is needed; whether a deployment does so is deployment-owned
   - Executor binary configures the primary coordinator pin from `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX` and an optional backup pin from `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (#414); dial-out tries pins in order, primary first, each with a fresh WebSocket and handshake, so a coordinator presenting the backup key connects without executor reconfiguration; a backup pin equal to the primary refuses startup, and tests verify primary-only, primary-plus-backup, duplicate-pin refusal, backup-key failover after a failed primary attempt, and primary preference in one attempt
-  - Intended ceremony pastes the keygen master token into the vault, then deletes the 0600 file
+  - The keygen master token is provisioned into the client credential store, then the 0600 file is deleted; the procedure is deployment-owned
   - Master-token rotation is a single-hash swap with a brief create/poll failure window
   - Public hostname is a deployment choice outside this repo
   - Reverse proxy, if any, must pass long-lived `wss://` channel connections and must not throttle reconnect bursts
@@ -738,9 +735,5 @@
   - A pull request that decides an `undecided` item replaces the line with the decided fact
   - Changes to this repo are committed through its pull-request workflow
   - Deployment automation is external to this repo and is run by the operator
-  - Existing files are backed up before overwriting on operator systems
-  - Production keys are not generated without explicit go-ahead
-  - Public endpoints are not exposed without explicit go-ahead
-  - Vault credentials are not registered without explicit go-ahead
   - Terminal (expired or denied) session-request rows are pruned on the lazy-expiry touch once older than `TERMINAL_REQUEST_RETENTION_SECS` (7 days), so approval spam at the create rate limit cannot grow `session_requests` without bound; pending rows expire in 5 minutes, bounding live pending requests by the 10-second create rate limit (#468)
   - Approved-session registry rows are pruned on the same lazy-expiry touch once the session has been expired for `APPROVED_SESSION_RETENTION_SECS` (30 days), never before expiry so a revoked session's record outlives its token, and the approved session-request row is deleted once no registry row references it; `list_pending` returns at most `MAX_PENDING_LISTED` (100) newest pending rows; coordinator audit rows are not pruned (#556)
