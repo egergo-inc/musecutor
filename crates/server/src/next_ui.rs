@@ -22,6 +22,7 @@ const FAVICON_SVG: &str = include_str!("../assets/next/favicon.svg");
 const JS_MAIN: &str = include_str!("../assets/next/js/main.js");
 const JS_API: &str = include_str!("../assets/next/js/api.js");
 const JS_DOM: &str = include_str!("../assets/next/js/dom.js");
+const JS_NOTIFY: &str = include_str!("../assets/next/js/notify.js");
 const JS_MASCOT: &str = include_str!("../assets/next/js/mascot.js");
 const JS_SCREENS: &str = include_str!("../assets/next/js/screens.js");
 
@@ -99,6 +100,7 @@ pub async fn next_ui_js(Path(name): Path<String>) -> Response {
         "api.js" => JS_API,
         "dom.js" => JS_DOM,
         "mascot.js" => JS_MASCOT,
+        "notify.js" => JS_NOTIFY,
         "screens.js" => JS_SCREENS,
         _ => return (StatusCode::NOT_FOUND, "no such asset").into_response(),
     };
@@ -132,6 +134,7 @@ mod tests {
             ("api.js", JS_API),
             ("dom.js", JS_DOM),
             ("mascot.js", JS_MASCOT),
+            ("notify.js", JS_NOTIFY),
             ("screens.js", JS_SCREENS),
         ] {
             assert!(!body.contains("innerHTML"), "{name} uses innerHTML");

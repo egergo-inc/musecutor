@@ -5,6 +5,7 @@
 
 import { $, $$, h } from "./dom.js";
 import { mascot } from "./mascot.js";
+import { initNotifications } from "./notify.js";
 import {
   ApiError,
   approve,
@@ -288,6 +289,7 @@ async function refetch() {
     if (snapshot.serverNow) {
       skewSecs = snapshot.serverNow - Date.now() / 1000;
     }
+    notifications.sync(snapshot.pending);
     loaded = true;
     loadError = "";
   } catch (err) {
@@ -375,6 +377,14 @@ function doRevoke(jti) {
     "warn",
   );
 }
+
+const notifications = initNotifications({
+  button: /** @type {HTMLButtonElement | null} */ ($("#notifyBtn")),
+  toast,
+  navigate: (id) => {
+    navigate(pathFor({ name: "request", id }));
+  },
+});
 
 const logoutBtn = $("#logoutBtn");
 if (logoutBtn) {
