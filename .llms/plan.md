@@ -13,7 +13,6 @@
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
   - #670 executor: detached job registry core with capped log, status, output, and kill
-  - #671 protocol: detach and job polling commands over command-shaped proofs
   - #672 helper: detached sudo jobs through the root helper
   - #673 server: web-push subscription store with validation and pruning
   - #676 server: cut approval links over to the next UI

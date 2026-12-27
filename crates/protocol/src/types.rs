@@ -55,9 +55,12 @@ pub fn command_intake_refusal(
         .get("timeout_secs")
         .and_then(serde_json::Value::as_u64)
     {
-        Some(secs) if (1..=MAX_COMMAND_TIMEOUT_SECS).contains(&secs) => None,
-        _ => Some("timeout_out_of_range"),
+        Some(secs) if (1..=MAX_COMMAND_TIMEOUT_SECS).contains(&secs) => {}
+        _ => return Some("timeout_out_of_range"),
     }
+    // A malformed detached-job operation refuses here too,
+    // before the proof nonce is recorded (#671).
+    crate::job::job_intake_refusal(command)
 }
 
 const HYBRID_THUMBPRINT_DOMAIN: &[u8] = b"musecutor/hybrid-session-key/v1";

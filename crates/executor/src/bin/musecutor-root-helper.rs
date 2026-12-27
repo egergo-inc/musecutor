@@ -109,6 +109,7 @@ fn handle_request(
                 policy,
                 issuer,
                 audit_log,
+                None,
                 &request,
                 now(),
                 nonces,

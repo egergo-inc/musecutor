@@ -719,6 +719,7 @@ def main():
                     "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE":
                     os.path.join(issuer_dir, "issuer-ml-dsa-65.pub"),
                     "MUSECUTOR_AUDIT_LOG": audit_log,
+                    "MUSECUTOR_JOB_DIR": os.path.join(work, "jobs"),
                     "MUSECUTOR_CHANNEL_URL":
                     f"wss://127.0.0.1:{tls_proxy.port}/v1/channel",
                     # Trust the harness CA on top of the webpki roots.
@@ -1174,6 +1175,26 @@ def main():
             )
             print("ok: interrupted upload resumed byte-exact")
 
+            # --- detached job survives into a fresh session ---
+            time.sleep(1.1)  # command_id is jti + whole seconds
+            result = run(client_bin, [
+                "run-command", "--detach", session_file,
+                "E2E detached job check.", "--",
+                "sh", "-c", "printf detached-hello; sleep 60",
+            ], env=client_env, timeout=60)
+            check(
+                result.returncode == 0,
+                "detached start exits 0 "
+                f"({result.returncode} {result.stderr.strip()[:200]})",
+            )
+            job_record = json.loads(result.stdout)
+            job_id = job_record["id"]
+            check(
+                job_record["state"] == "running"
+                and len(job_id) == 32,
+                f"detached start returns running job {job_id}",
+            )
+
             # Fresh session: a second approval re-authorizes
             # the same transfer ID and hash (#550).
             wait = create_started + 11 - time.time()
@@ -1230,6 +1251,51 @@ def main():
                 f"({len(resumed)} of {len(payload)} bytes)",
             )
             print("ok: upload resumed under fresh session byte-exact")
+
+            # Poll, read, and kill the detached job from the
+            # fresh session (#671).
+            time.sleep(1.1)
+            result = run(client_bin, [
+                "job-status", fresh_file,
+                "E2E detached job status check.", "--", job_id,
+            ], env=client_env, timeout=60)
+            check(
+                result.returncode == 0
+                and json.loads(result.stdout)["state"] == "running",
+                "fresh-session job-status reports running "
+                f"({result.stdout.strip()[:200]})",
+            )
+            time.sleep(1.1)
+            result = run(client_bin, [
+                "job-output", "--offset", "9", fresh_file,
+                "E2E detached job output check.", "--", job_id,
+            ], env=client_env, timeout=60)
+            check(
+                result.returncode == 0
+                and result.stdout == "hello"
+                and "next_offset=14" in result.stderr,
+                "fresh-session job-output resumes at offset "
+                f"({result.stdout!r} {result.stderr.strip()[:200]})",
+            )
+            time.sleep(1.1)
+            result = run(client_bin, [
+                "job-kill", fresh_file,
+                "E2E detached job kill check.", "--", job_id,
+            ], env=client_env, timeout=60)
+            check(
+                result.returncode == 0
+                and json.loads(result.stdout)["killed"] is True,
+                "fresh-session job-kill signals the job",
+            )
+            with open(audit_log) as handle:
+                audit = handle.read()
+            check(
+                '"event":"job_started"' in audit
+                and '"event":"job_killed"' in audit
+                and "job-start sh -c" in audit,
+                "executor audit records job lifecycle",
+            )
+            print("ok: detached job polled, read, killed from fresh session")
 
             # --- command timeout kills the process group ---
             time.sleep(1.1)  # command_id is jti + whole seconds

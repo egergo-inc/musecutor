@@ -116,10 +116,13 @@ in [`protocol.md`](protocol.md).
 | Command stdin | Null. There is no interactive stdin |
 | File transfer as root | Refused |
 
-Longer work is started as a background process on the target
-(`nohup ... >log 2>&1 &`) and polled with later commands, so
-approval, audit, and revocation stay meaningful for the whole
-job. The complete limits table is in `protocol.md` §13.
+Longer work runs as a detached job: `run-command --detach`
+starts it past the 120-second cap and past session expiry,
+and `job-status`, `job-output --offset`, and `job-kill`
+reach it from any later approved session for the same
+machine and user. Detached jobs are the explicit, visible,
+killable exception to revocation stopping work. The
+complete limits table is in `protocol.md` §13.
 
 ## Build
 
@@ -206,7 +209,8 @@ Subcommands:
 - `start-session [--sudo] [--ttl SECS] --session-file <path>
   <machine> <user> <purpose...>` — request and poll. Session
   file is created `0600`, never overwritten, no default path.
-- `run-command [--elevate] [--plain] [--timeout-secs SECS]
+- `run-command [--elevate] [--plain] [--detach]
+  [--timeout-secs SECS]
   [--cwd PATH] [--env KEY=VALUE]... <session.json>
   <purpose...> -- <argv...>` — run one command. Default output
   is one JSON line (exit code/signal, capped stdout/stderr,
@@ -219,6 +223,12 @@ Subcommands:
   failure, 121 refused before execution, 122 incomplete
   output, 124 timeout, 125 cancelled/revoked, 126 executor
   refusal, 128+signal, 1 local failure.
+- `job-status [--elevate] <session.json> <purpose...> --
+  <job-id>`, `job-output [--elevate] [--offset BYTES] ...`,
+  `job-kill [--elevate] [--force] ...` — poll, read stored
+  output from a byte offset, and signal a detached job
+  started by `run-command --detach`, which prints the job
+  record as JSON.
 - `curl-command [--elevate] [--timeout-secs SECS] [--cwd PATH]
   [--env KEY=VALUE]... <session.json> <purpose...> --
   <argv...>` — print the equivalent single-use curl command

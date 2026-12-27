@@ -397,6 +397,113 @@ impl AuditTransferOutcome {
     }
 }
 
+/// Lifecycle record for one detached job, appended to the
+/// same audit log as the dispatch that caused it (#671):
+/// `job_started` when a detach start spawns, `job_killed`
+/// when a kill is signalled, and `job_exited` when the
+/// monitor observes the end, carrying the exit code or
+/// signal, the stored byte total, and the log SHA-384. The
+/// dispatch's own start/completion entries record who asked;
+/// these record what the job did, so a detach start never
+/// reads as the work having finished.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditJobEvent {
+    /// Record kind: `job_started`, `job_killed`, or
+    /// `job_exited`.
+    pub event: &'static str,
+    /// Token identifier of the dispatch (the starting
+    /// session for `job_exited`, which no dispatch causes).
+    pub jti: String,
+    /// Target machine.
+    pub machine: String,
+    /// Unix user the job runs as.
+    pub user: String,
+    /// Whether the job runs elevated through the helper.
+    pub sudo: bool,
+    /// One-sentence purpose recorded with the job.
+    pub purpose: String,
+    /// Exact argv array the job runs.
+    pub argv: Vec<String>,
+    /// Event time, Unix seconds.
+    pub at: i64,
+    /// Job identifier.
+    pub job_id: String,
+    /// Lifecycle state at the event.
+    pub state: job_registry::JobState,
+    /// Exit code when the job exited normally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Terminating signal when the job was signalled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// Stored log length in bytes at exit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_total: Option<u64>,
+    /// SHA-384 hex of the stored log at exit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_sha384_hex: Option<String>,
+    /// A kill was signalled through the registry.
+    pub killed: bool,
+    /// The log cap fired and the monitor killed the job.
+    pub log_capped: bool,
+}
+
+impl AuditJobEvent {
+    /// Build one event from a job record and the dispatch
+    /// identity that caused it.
+    #[must_use]
+    pub fn from_record(
+        event: &'static str,
+        jti: &str,
+        machine: &str,
+        at: i64,
+        record: &job_registry::JobRecord,
+    ) -> Self {
+        Self {
+            event,
+            jti: jti.to_owned(),
+            machine: machine.to_owned(),
+            user: record.user.clone(),
+            sudo: record.sudo,
+            purpose: record.purpose.clone(),
+            argv: record.argv.clone(),
+            at,
+            job_id: record.id.clone(),
+            state: record.state,
+            exit_code: record.exit_code,
+            signal: record.signal,
+            byte_total: record.byte_total,
+            log_sha384_hex: record.log_sha384_hex.clone(),
+            killed: record.killed,
+            log_capped: record.log_capped,
+        }
+    }
+
+    /// Render as one JSON line for append-only audit logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutorError::Unauthorized`] if
+    /// serialization fails.
+    pub fn to_json_line(&self) -> Result<String, ExecutorError> {
+        serde_json::to_string(self).map_err(|_| ExecutorError::Unauthorized)
+    }
+}
+
+/// Append one job lifecycle record as a JSON line with
+/// fsync, like [`append_audit`].
+///
+/// # Errors
+///
+/// Returns [`ExecutorError::Audit`] on any I/O or
+/// serialization failure.
+pub fn append_audit_job_event(
+    path: &std::path::Path,
+    entry: &AuditJobEvent,
+) -> Result<(), ExecutorError> {
+    append_audit_line(path, &entry.to_json_line()?)
+}
+
 /// Append one transfer outcome record as a JSON line with
 /// fsync, like [`append_audit`]. The transfer has already ended
 /// when this is called, so callers report failure without
@@ -465,6 +572,9 @@ fn append_audit_line(path: &std::path::Path, line: &str) -> Result<(), ExecutorE
 struct PreparedCommand {
     spec: CommandSpec,
     entry: AuditEntry,
+    /// The proof's elevate flag: root execution through the
+    /// helper, and the elevation a job operation must match.
+    elevate: bool,
 }
 
 impl PreparedCommand {
@@ -638,6 +748,9 @@ fn prepare_command(
         now,
         nonces,
     )?;
+    if musecutor_protocol::job::job_intake_refusal(&request.command).is_some() {
+        return Err(ExecutorError::Policy);
+    }
     let mut spec: CommandSpec =
         serde_json::from_value(request.command.clone()).map_err(|_| ExecutorError::Policy)?;
     spec.timeout_secs = clamp_timeout_to_session(spec.timeout_secs, now, claims.exp)?;
@@ -648,7 +761,7 @@ fn prepare_command(
         // Root execution, not session scope (#696).
         sudo: request.proof.payload.elevate,
         purpose: request.proof.payload.purpose.clone(),
-        command: spec.argv.join(" "),
+        command: command_rendering(&spec),
         argv: spec.argv.clone(),
         cwd: spec.cwd.clone(),
         env: spec.env.clone(),
@@ -659,7 +772,11 @@ fn prepare_command(
         &claims.scope.user,
         current_ids(),
     )?;
-    Ok(PreparedCommand { spec, entry })
+    Ok(PreparedCommand {
+        spec,
+        entry,
+        elevate: request.proof.payload.elevate,
+    })
 }
 
 /// Stage durations for one executor-handled command, for the
@@ -749,6 +866,164 @@ fn spawn_recording_forwarder(chunks: ChunkSender) -> RecordingForwarder {
     (inner_tx, forwarder)
 }
 
+/// Outcome of one job-operation dispatch: the JSON answer
+/// on stdout, an error line on stderr, and the dispatch exit
+/// code (0 answered, 1 refused by the registry). The job
+/// itself is never the dispatch: a start answers as soon as
+/// the job is spawned, and the job outlives the dispatch,
+/// the session, and revocation, which is the explicit,
+/// visible, killable exception to revocation stopping work.
+struct JobOutcome {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: i32,
+}
+
+fn job_error(message: &str) -> JobOutcome {
+    JobOutcome {
+        stdout: format!("{{\"error\":{}}}\n", serde_json::json!(message)).into_bytes(),
+        stderr: format!("[musecutor: {message}]\n").into_bytes(),
+        exit_code: 1,
+    }
+}
+
+fn job_answer(value: &serde_json::Value) -> JobOutcome {
+    let mut stdout = serde_json::to_vec(value).unwrap_or_default();
+    stdout.push(b'\n');
+    JobOutcome {
+        stdout,
+        stderr: Vec::new(),
+        exit_code: 0,
+    }
+}
+
+/// Whether this dispatch may reach `record`: the same Unix
+/// user and the same elevation the job was started with. A
+/// mismatch answers exactly like an unknown job, so one
+/// scope cannot probe another scope's job identifiers. A
+/// legacy record with no owner matches only a non-elevated
+/// dispatch on the single-user executor registry.
+fn job_reachable(prepared: &PreparedCommand, record: &job_registry::JobRecord) -> bool {
+    record.sudo == prepared.elevate
+        && (record.user == prepared.entry.user || (record.user.is_empty() && !prepared.elevate))
+}
+
+fn append_job_event(
+    audit_path: &std::path::Path,
+    prepared: &PreparedCommand,
+    event: &'static str,
+    record: &job_registry::JobRecord,
+) {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(prepared.entry.at, |d| {
+            i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
+        });
+    let entry = AuditJobEvent::from_record(
+        event,
+        &prepared.entry.jti,
+        &prepared.entry.machine,
+        at,
+        record,
+    );
+    if append_audit_job_event(audit_path, &entry).is_err() {
+        eprintln!("audit job event append failed; dispatch entries remain the record");
+    }
+}
+
+/// Run one verified job operation against `jobs`. The audit
+/// start entry for the dispatch is already appended by the
+/// caller; `job_started`/`job_killed` records follow here,
+/// and `job_exited` follows from the registry exit hook.
+fn run_job_operation(
+    prepared: &PreparedCommand,
+    jobs: Option<&job_registry::JobRegistry>,
+    audit_path: &std::path::Path,
+) -> JobOutcome {
+    use base64ct::{Base64UrlUnpadded, Encoding as _};
+    use musecutor_protocol::job::JobOperation;
+    let Some(operation) = &prepared.spec.job else {
+        return job_error("not a job operation");
+    };
+    let Some(jobs) = jobs else {
+        return job_error("detached jobs are not configured on this executor");
+    };
+    match operation {
+        JobOperation::Start => {
+            let spec = job_registry::JobSpec {
+                argv: prepared.spec.argv.clone(),
+                cwd: prepared.spec.cwd.clone(),
+                env: prepared.spec.env.clone(),
+                purpose: prepared.entry.purpose.clone(),
+                session_id: prepared.entry.jti.clone(),
+                user: prepared.entry.user.clone(),
+                sudo: prepared.elevate,
+            };
+            match jobs.spawn(&spec) {
+                Ok(record) => {
+                    append_job_event(audit_path, prepared, "job_started", &record);
+                    job_answer(&serde_json::json!({"job": record}))
+                }
+                Err(err) => job_error(&err.to_string()),
+            }
+        }
+        JobOperation::Status { id } => match jobs.status(id) {
+            Ok(record) if job_reachable(prepared, &record) => {
+                job_answer(&serde_json::json!({"job": record}))
+            }
+            _ => job_error("no such job"),
+        },
+        JobOperation::Output { id, offset } => {
+            let reachable = jobs
+                .status(id)
+                .is_ok_and(|record| job_reachable(prepared, &record));
+            if !reachable {
+                return job_error("no such job");
+            }
+            match jobs.output(id, *offset) {
+                Ok(output) => job_answer(&serde_json::json!({
+                    "job_id": id,
+                    "offset": offset,
+                    "next_offset": output.next_offset,
+                    "log_len": output.log_len,
+                    "state": output.state,
+                    "data_base64url": Base64UrlUnpadded::encode_string(&output.bytes),
+                })),
+                Err(err) => job_error(&err.to_string()),
+            }
+        }
+        JobOperation::Kill { id, force } => {
+            let reachable = jobs
+                .status(id)
+                .is_ok_and(|record| job_reachable(prepared, &record));
+            if !reachable {
+                return job_error("no such job");
+            }
+            match jobs.kill(id, *force) {
+                Ok(record) => {
+                    append_job_event(audit_path, prepared, "job_killed", &record);
+                    job_answer(&serde_json::json!({"job": record}))
+                }
+                Err(err) => job_error(&err.to_string()),
+            }
+        }
+    }
+}
+
+/// Stream final for one job-operation dispatch answer.
+fn job_stream_final(outcome: &JobOutcome) -> musecutor_protocol::stream::StreamFinal {
+    musecutor_protocol::stream::StreamFinal {
+        exit_code: Some(outcome.exit_code),
+        timed_out: false,
+        cancelled: false,
+        signal: None,
+        stdout_bytes: u64::try_from(outcome.stdout.len()).unwrap_or(u64::MAX),
+        stderr_bytes: u64::try_from(outcome.stderr.len()).unwrap_or(u64::MAX),
+        stdout_sha384_hex: sha384_hex(&outcome.stdout),
+        stderr_sha384_hex: sha384_hex(&outcome.stderr),
+    }
+}
+
 /// Handle one forwarded command with streaming output (#68):
 /// verification, local policy, execution-identity, and
 /// audit-before-execution, then the
@@ -775,6 +1050,7 @@ pub async fn handle_command_streaming(
     policy: &Policy,
     issuer: &IssuerVerifyingKey,
     audit_path: &std::path::Path,
+    jobs: Option<&job_registry::JobRegistry>,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     nonces: &std::sync::Mutex<Box<dyn NonceStore + Send>>,
@@ -819,7 +1095,35 @@ pub async fn handle_command_streaming(
     // execution, as a direct queue drop did before.
     let (inner_tx, forwarder) = spawn_recording_forwarder(chunks);
     let stage = std::time::Instant::now();
-    let stream_result = stream_exec::execute_streaming(&prepared.spec, inner_tx, cancel).await;
+    // A job operation answers from the registry instead of
+    // executing attached: the dispatch completes promptly
+    // while the job itself keeps running (#671).
+    let stream_result = if prepared.spec.job.is_some() {
+        let outcome = run_job_operation(&prepared, jobs, audit_path);
+        for (stream, bytes) in [
+            (
+                musecutor_protocol::stream::OutputStream::Stdout,
+                &outcome.stdout,
+            ),
+            (
+                musecutor_protocol::stream::OutputStream::Stderr,
+                &outcome.stderr,
+            ),
+        ] {
+            let mut offset = 0_u64;
+            for slice in bytes.chunks(musecutor_protocol::chunking::CHUNK_RAW_BYTES) {
+                let chunk = musecutor_protocol::stream::StreamChunk::new(stream, offset, slice);
+                offset += u64::try_from(slice.len()).unwrap_or(u64::MAX);
+                if inner_tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        }
+        drop(inner_tx);
+        Ok(job_stream_final(&outcome))
+    } else {
+        stream_exec::execute_streaming(&prepared.spec, inner_tx, cancel).await
+    };
     timing.spawn_to_exit = stage.elapsed();
     let stream_final = match stream_result {
         Ok(stream_final) => stream_final,
@@ -897,6 +1201,7 @@ pub fn handle_command_streaming_sync(
     policy: &Policy,
     issuer: &IssuerVerifyingKey,
     audit_path: &std::path::Path,
+    jobs: Option<&job_registry::JobRegistry>,
     request: &musecutor_protocol::channel::CommandRequest,
     now: i64,
     nonces: &mut dyn NonceStore,
@@ -949,7 +1254,20 @@ pub fn handle_command_streaming_sync(
         return Err(err);
     }
     let stage = std::time::Instant::now();
-    let outcome_result = helper_stream::execute_streaming_sync(&prepared.spec, peer, stall_timeout);
+    // Elevated job operations answer from the helper's
+    // registry instead of executing attached (#671/#672).
+    let outcome_result = if prepared.spec.job.is_some() {
+        let outcome = run_job_operation(&prepared, jobs, audit_path);
+        Ok(helper_stream::write_job_outcome(
+            peer,
+            &outcome.stdout,
+            &outcome.stderr,
+            outcome.exit_code,
+            stall_timeout,
+        ))
+    } else {
+        helper_stream::execute_streaming_sync(&prepared.spec, peer, stall_timeout)
+    };
     timing.spawn_to_exit = stage.elapsed();
     let outcome = match outcome_result {
         Ok(outcome) => outcome,
@@ -2159,6 +2477,128 @@ mod tests {
         assert!(!line.contains("sha384"), "{line}");
     }
 
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn job_operations_start_poll_output_kill_and_gate_scope() {
+        use base64ct::Encoding as _;
+        use musecutor_protocol::job::JobOperation;
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-job-ops-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let jobs = job_registry::JobRegistry::open(
+            &dir.join("jobs"),
+            job_registry::JobRegistryConfig::default(),
+        )
+        .unwrap();
+        let audit_path = dir.join("audit.jsonl");
+        let prepared = |job: JobOperation, argv: Vec<String>, user: &str| PreparedCommand {
+            spec: CommandSpec {
+                argv,
+                cwd: None,
+                env: Vec::new(),
+                timeout_secs: 120,
+                job: Some(job),
+            },
+            entry: AuditEntry {
+                jti: "jti-1".to_owned(),
+                machine: "host-b".to_owned(),
+                user: user.to_owned(),
+                sudo: false,
+                purpose: "Run a detached job.".to_owned(),
+                command: "job".to_owned(),
+                argv: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
+                at: NOW,
+            },
+            elevate: false,
+        };
+        let start = prepared(
+            JobOperation::Start,
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "printf detached-hello; sleep 30".to_owned(),
+            ],
+            "carol",
+        );
+        let outcome = run_job_operation(&start, Some(&jobs), &audit_path);
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        let answer: serde_json::Value = serde_json::from_slice(&outcome.stdout).unwrap();
+        let id = answer["job"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(answer["job"]["state"], "running");
+        assert_eq!(answer["job"]["user"], "carol");
+
+        // A different user cannot see, read, or kill the job.
+        for operation in [
+            JobOperation::Status { id: id.clone() },
+            JobOperation::Kill {
+                id: id.clone(),
+                force: true,
+            },
+        ] {
+            let other = prepared(operation, Vec::new(), "mallory");
+            let outcome = run_job_operation(&other, Some(&jobs), &audit_path);
+            assert_eq!(outcome.exit_code, 1);
+            assert!(String::from_utf8_lossy(&outcome.stderr).contains("no such job"));
+        }
+
+        // Output resumes from a byte offset.
+        let mut output = None;
+        for _ in 0..100 {
+            let poll = prepared(
+                JobOperation::Output {
+                    id: id.clone(),
+                    offset: 9,
+                },
+                Vec::new(),
+                "carol",
+            );
+            let outcome = run_job_operation(&poll, Some(&jobs), &audit_path);
+            assert_eq!(outcome.exit_code, 0);
+            let answer: serde_json::Value = serde_json::from_slice(&outcome.stdout).unwrap();
+            if answer["next_offset"].as_u64().unwrap_or(0) > 9 {
+                output = Some(answer);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = output.expect("job output appears");
+        let data =
+            base64ct::Base64UrlUnpadded::decode_vec(output["data_base64url"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(data, b"hello");
+
+        let kill = prepared(
+            JobOperation::Kill {
+                id: id.clone(),
+                force: false,
+            },
+            Vec::new(),
+            "carol",
+        );
+        let outcome = run_job_operation(&kill, Some(&jobs), &audit_path);
+        assert_eq!(outcome.exit_code, 0);
+        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit.contains("\"event\":\"job_started\""), "{audit}");
+        assert!(audit.contains("\"event\":\"job_killed\""), "{audit}");
+        assert!(audit.contains(&id), "{audit}");
+        // No registry configured: named refusal, nothing runs.
+        let outcome = run_job_operation(&start, None, &audit_path);
+        assert_eq!(outcome.exit_code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn streaming_request() -> (String, musecutor_protocol::channel::CommandRequest) {
         use base64ct::{Base64UrlUnpadded, Encoding};
 
@@ -2285,6 +2725,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &std::sync::Mutex::new(
@@ -2361,6 +2802,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &nonces,
@@ -2373,6 +2815,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &nonces,
@@ -2420,6 +2863,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &std::sync::Mutex::new(
@@ -2494,6 +2938,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &mut nonces,
@@ -2527,6 +2972,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &mut nonces,
@@ -2582,6 +3028,7 @@ mod tests {
             &helper,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &mut nonces,
@@ -2607,6 +3054,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &mut nonces,
@@ -2682,6 +3130,7 @@ mod tests {
             &instance,
             &issuer().verifying_key(),
             &audit_path,
+            None,
             &request,
             NOW,
             &std::sync::Mutex::new(
@@ -2915,8 +3364,33 @@ pub struct CommandSpec {
     pub cwd: Option<String>,
     /// Extra environment variables, added to a minimal base.
     pub env: Vec<(String, String)>,
-    /// Kill the command after this many seconds.
+    /// Kill the command after this many seconds. For a job
+    /// operation this bounds only the dispatch, never the
+    /// detached job.
     pub timeout_secs: u64,
+    /// Detached-job operation (#671); absent for an attached
+    /// command. Inside the signed command JSON, so it cannot
+    /// be added or removed in transit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<musecutor_protocol::job::JobOperation>,
+}
+
+/// Audit/coordinator rendering of one command: a job
+/// operation names itself first, so a detach start never
+/// reads as the work having finished and a poll never reads
+/// as the work itself.
+#[must_use]
+pub fn command_rendering(spec: &CommandSpec) -> String {
+    use musecutor_protocol::job::JobOperation;
+    match &spec.job {
+        None => spec.argv.join(" "),
+        Some(JobOperation::Start) => format!("job-start {}", spec.argv.join(" ")),
+        Some(operation) => format!(
+            "{} {}",
+            operation.name(),
+            operation.id().unwrap_or_default()
+        ),
+    }
 }
 
 /// Default command timeout when the caller does not specify one.
