@@ -8,6 +8,14 @@ import { mascot } from "./mascot.js";
  * @typedef {import("./api.js").Snapshot} Snapshot
  * @typedef {import("./api.js").PendingRequest} PendingRequest
  * @typedef {import("./api.js").AuditStream} AuditStream
+ * @typedef {Object} RunningRow  in-flight command (#624 snapshot)
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} sudo
+ * @property {boolean} elevated
+ * @property {string} purpose
+ * @property {string} command
+ * @property {number} startedAt
  */
 
 /**
@@ -868,11 +876,60 @@ export function screenAudit(ctx) {
   ];
 }
 
+/**
+ * One actively running command on an executor card (#636): the
+ * same in-flight row the Audit screen streams output for (#624),
+ * listed here without output. Elapsed ticks in place through
+ * [data-elapsed], like the audit running card.
+ * @param {Ctx} ctx
+ * @param {RunningRow} r
+ * @returns {HTMLElement}
+ */
+function execRunningRow(ctx, r) {
+  const now = Date.now() / 1000 + ctx.skewSecs;
+  return h(
+    "li",
+    { class: "exec-running-row" },
+    h(
+      "div",
+      { class: "row" },
+      h("span", { class: "pill ok" }, h("span", { class: "cdot" }), "running"),
+      r.elevated
+        ? h("span", { class: "pill sudo" }, "elevated")
+        : sudoPill(r.sudo),
+      h(
+        "span",
+        { class: "muted small" },
+        "elapsed ",
+        h(
+          "span",
+          { class: "elapsed", "data-elapsed": String(r.startedAt) },
+          fmtDur(now - r.startedAt),
+        ),
+      ),
+    ),
+    h("p", { class: "purpose" }, r.purpose),
+    h("p", { class: "mono exec-running-cmd" }, r.command),
+    h(
+      "div",
+      { class: "meta" },
+      h("span", {}, "Session user ", h("b", {}, r.user)),
+      h("a", { href: "#/audit" }, "Watch output in Audit"),
+    ),
+  );
+}
+
 /** @param {Ctx} ctx @returns {Node[]} */
 export function screenExecutors(ctx) {
   const list = ctx.data.executors;
-  const cards = list.map((e) =>
-    h(
+  // In-flight commands from the running snapshot (#624), grouped
+  // by machine: this screen is the per-executor surface on the
+  // same data the Audit screen streams from (#636).
+  const running =
+    /** @type {{ running?: RunningRow[] }} */ (ctx.data).running ?? [];
+  const cards = list.map((e) => {
+    const mine = running.filter((r) => r.machine === e.machine);
+    return h(
       "article",
       { class: "card" },
       h(
@@ -904,8 +961,26 @@ export function screenExecutors(ctx) {
         h("dt", {}, "Last seen"),
         h("dd", {}, ago(e.lastSeenAt)),
       ),
-    ),
-  );
+      h(
+        "section",
+        { class: "exec-running" },
+        h(
+          "h3",
+          { class: "exec-running-title" },
+          mine.length
+            ? `Running now (${mine.length})`
+            : "Running now",
+        ),
+        mine.length
+          ? h(
+              "ul",
+              { class: "exec-running-list" },
+              mine.map((r) => execRunningRow(ctx, r)),
+            )
+          : h("p", { class: "muted small" }, "No commands running."),
+      ),
+    );
+  });
   return [
     hero(
       "Fleet",
@@ -914,7 +989,9 @@ export function screenExecutors(ctx) {
       list.length
         ? [
             h("strong", {}, `${list.length} executor${list.length > 1 ? "s" : ""}`),
-            " connected and accounted for.",
+            running.length
+              ? ` connected, ${running.length} command${running.length > 1 ? "s" : ""} running.`
+              : " connected and accounted for.",
           ]
         : ["Nobody is connected. It is very quiet in here."],
       !ctx.connected ? "droopy" : list.length ? "idle" : "sleepy",

@@ -154,6 +154,12 @@ pre.out{background:#0a0c12;color:#d7e0f2;border:1px solid var(--line);border-rad
 .exec-name{font-size:20px;font-weight:850;letter-spacing:-.02em}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:5px 16px;font-size:14px}
 .kv dt{color:var(--faint);font-weight:700}.kv dd{margin:0}
+.exec-running{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.exec-running-title{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint)}
+.exec-running-list{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.exec-running-row{display:grid;gap:6px}
+.exec-running-row .purpose{margin:0}
+.exec-running-cmd{margin:0}
 .toasts{position:fixed;right:18px;bottom:18px;z-index:60;display:grid;gap:10px;max-width:min(380px,92vw)}
 .toast{background:var(--panel2);border:1px solid var(--line);border-left:5px solid var(--ok);
   border-radius:14px;padding:13px 16px;box-shadow:var(--shadow);font-weight:650;animation:arrive .35s ease}
