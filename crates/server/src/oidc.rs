@@ -230,7 +230,7 @@ fn authorize_request(
         .add_scope(Scope::new("profile".to_owned()))
         .add_scope(Scope::new("groups".to_owned()))
         // `preferred_username` defaults to UserInfo at some
-        // providers (Authelia minimal ID token); request it in
+        // providers (minimal ID token); request it in
         // the ID token so the approver display name needs no
         // deployment claims policy (#627).
         .add_extra_param("claims", r#"{"id_token":{"preferred_username":null}}"#)

@@ -743,8 +743,8 @@
   - Every `undecided` line in `.llms/` carries its issue number
   - A pull request that decides an `undecided` item replaces the line with the decided fact
   - Changes to this repo are committed through its pull-request workflow
-  - Deployment automation is external to this repo and is run by Gergo
-  - Existing files are backed up before overwriting on Gergo systems
+  - Deployment automation is external to this repo and is run by the operator
+  - Existing files are backed up before overwriting on operator systems
   - Production keys are not generated without explicit go-ahead
   - Public endpoints are not exposed without explicit go-ahead
   - Vault credentials are not registered without explicit go-ahead

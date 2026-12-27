@@ -1,6 +1,6 @@
 - Security invariants
   - Standing master token cannot execute
-  - Session creation always requires Gergo approval
+  - Session creation always requires operator approval
   - Public API cannot mint
   - Public API cannot assert approval
   - Execution requires signed JWT
