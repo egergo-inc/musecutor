@@ -8,14 +8,7 @@ import { mascot } from "./mascot.js";
  * @typedef {import("./api.js").Snapshot} Snapshot
  * @typedef {import("./api.js").PendingRequest} PendingRequest
  * @typedef {import("./api.js").AuditStream} AuditStream
- * @typedef {Object} RunningRow  in-flight command (#624 snapshot)
- * @property {string} machine
- * @property {string} user
- * @property {boolean} sudo
- * @property {boolean} elevated
- * @property {string} purpose
- * @property {string} command
- * @property {number} startedAt
+ * @typedef {import("./api.js").RunningRow} RunningRow
  */
 
 /**
@@ -24,6 +17,7 @@ import { mascot } from "./mascot.js";
  * @property {string} auditFilter
  * @property {boolean} auditLoadingMore
  * @property {Set<string>} expanded
+ * @property {Set<string>} collapsedRunning  running cards start open
  * @property {string} sessionsFilter
  * @property {string | null} confirmRevoke
  * @property {Record<string, {ttl: number, sudo: boolean}>} approval
@@ -678,9 +672,10 @@ export function screenSessions(ctx) {
 /**
  * @param {string} name
  * @param {AuditStream | null} st
+ * @param {string} [emptyText]
  * @returns {Node[]}
  */
-function streamBlock(name, st) {
+function streamBlock(name, st, emptyText = "(no recorded output)") {
   if (!st) return [];
   return [
     h(
@@ -695,7 +690,7 @@ function streamBlock(name, st) {
     ),
     st.text
       ? h("pre", { class: "out" }, st.text)
-      : h("p", { class: "muted small" }, "(no recorded output)"),
+      : h("p", { class: "muted small" }, emptyText),
   ].filter((node) => node !== null);
 }
 
@@ -710,6 +705,83 @@ function fmtDuration(ms) {
   if (m < 60) return s ? `${m}m ${s}s` : `${m}m`;
   const h = Math.floor(m / 60);
   return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+}
+
+/**
+ * One in-flight command card (#624): identity and purpose
+ * as its audit entry will carry them, ticking elapsed
+ * time, and live stdout/stderr from the capped recorded
+ * prefix. Output starts expanded; collapsing is remembered
+ * per command, and the expanded identity is the
+ * command_id the audit entry keeps on completion.
+ * @param {Ctx} ctx
+ * @param {RunningRow} r
+ * @returns {HTMLElement}
+ */
+function runningCard(ctx, r) {
+  const open = !ctx.ui.collapsedRunning.has(r.id);
+  // Mirror the open state into the audit expanded set under
+  // the shared command_id, so output stays open when the
+  // card transitions to its audit entry (#624).
+  if (open) ctx.ui.expanded.add(r.id);
+  else ctx.ui.expanded.delete(r.id);
+  return h(
+    "article",
+    { class: "card card-pad running-card" },
+    h(
+      "div",
+      { class: "row" },
+      h("span", { class: "pill running" }, h("span", { class: "cdot" }), "running"),
+      sudoPill(r.sudo),
+      r.elevated ? h("span", { class: "pill sudo" }, "elevated") : null,
+      h(
+        "span",
+        { class: "muted small" },
+        "elapsed ",
+        h("span", { class: "elapsed", "data-elapsed": String(r.startedAt) }, "…"),
+        ` · started ${fmtTime(r.startedAt)}`,
+      ),
+      h(
+        "span",
+        { class: "muted small spacer" },
+        h("b", {}, r.machine),
+        ` / ${r.user}`,
+      ),
+    ),
+    h("p", { class: "purpose purpose-sm" }, r.purpose),
+    h(
+      "div",
+      { class: "row" },
+      h("code", { class: "cmd grow" }, r.command),
+      h(
+        "button",
+        {
+          class: "btn btn-small",
+          onclick: () => copyText(ctx, r.command, "Command"),
+        },
+        "Copy command",
+      ),
+      h(
+        "button",
+        {
+          class: "btn btn-small",
+          "aria-expanded": String(open),
+          onclick: () => {
+            if (open) ctx.ui.collapsedRunning.add(r.id);
+            else ctx.ui.collapsedRunning.delete(r.id);
+            ctx.rerender();
+          },
+        },
+        open ? "Hide output" : "Show output",
+      ),
+    ),
+    open
+      ? [
+          ...streamBlock("stdout", r.stdout, "(nothing yet)"),
+          ...streamBlock("stderr", r.stderr, "(nothing yet)"),
+        ]
+      : null,
+  );
 }
 
 /** @param {Ctx} ctx @returns {Node[]} */
@@ -820,14 +892,29 @@ export function screenAudit(ctx) {
     ctx.rerender();
   });
 
+  const running = ctx.data.running;
+  const bubble = running.length
+    ? [
+        h("strong", {}, `${running.length} running now`),
+        " — output streams in below, then lands here as an audit entry.",
+      ]
+    : ["Everything that ran is written down here. ", h("strong", {}, "Search"), " it like you mean it."];
   return [
     hero(
       "Audit log",
       "Audit",
       null,
-      ["Everything that ran is written down here. ", h("strong", {}, "Search"), " it like you mean it."],
+      bubble,
       !ctx.connected ? "droopy" : "idle",
     ),
+    running.length
+      ? h(
+          "div",
+          { class: "stack" },
+          h("h2", { class: "eyebrow" }, "Running now"),
+          running.map((r) => runningCard(ctx, r)),
+        )
+      : null,
     h(
       "div",
       { class: "toolbar" },
@@ -841,12 +928,15 @@ export function screenAudit(ctx) {
           "search and filter apply to loaded entries · updates live",
       ),
     ),
-    h(
-      "div",
-      { class: "stack" },
-      cards.length
-        ? cards
-        : emptyCard(
+    // While a command runs and nothing has finished yet,
+    // the running section is the content; the empty card
+    // would wrongly blame the search.
+    cards.length || (running.length && !q && !ctx.ui.auditFilter)
+      ? h("div", { class: "stack" }, cards)
+      : h(
+          "div",
+          { class: "stack" },
+          emptyCard(
             "Nothing matches",
             ctx.data.auditNextBefore !== null
               ? "No loaded entries match. Load older commands below to search further back, or clear the filter."
@@ -876,7 +966,7 @@ export function screenAudit(ctx) {
             )
           : null,
     ),
-  ];
+  ].filter((node) => node !== null);
 }
 
 /**

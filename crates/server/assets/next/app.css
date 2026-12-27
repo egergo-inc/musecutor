@@ -85,6 +85,11 @@ h1{font-size:clamp(28px,4.4vw,42px);line-height:1.08;letter-spacing:-.03em;margi
 .pill.sudo{color:#2a1d02;background:linear-gradient(180deg,#f6cd6b,#e8b44a);border-color:#c9962e}
 .pill.nosudo{color:var(--muted)}
 .pill.ok{color:var(--ok)} .pill.bad{color:var(--bad)} .pill.warn{color:var(--amber)} .pill.muted{color:var(--muted)}
+.pill.running{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
+.pill.running .cdot{animation:pulse 1.6s infinite}
+.badge-running{background:var(--accent);color:var(--accent-ink)}
+.running-card{border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
+.elapsed{font-family:var(--mono);font-weight:700}
 .pill .cdot{width:8px;height:8px;border-radius:50%;background:currentColor}
 .countdown{font-family:var(--mono);font-weight:700}
 .countdown.urgent{color:var(--bad)}

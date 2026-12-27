@@ -3,7 +3,8 @@
 //! One WebSocket per tab at `/ui/next/events`. The socket carries
 //! no data and accepts no actions: the server pushes small
 //! invalidation events with a monotonic revision counter whenever
-//! pending requests, sessions, audit, or executors change, and the
+//! pending requests, sessions, audit, executors, or running
+//! commands change, and the
 //! client refetches the authoritative JSON snapshot. The client
 //! sends only `ping` and `subscribe` text frames. Upgrade requires
 //! the UI session cookie and a same-origin `Origin` header, and the
@@ -39,11 +40,21 @@ pub enum UiEventKind {
     Audit,
     /// Connected executors changed.
     Executors,
+    /// In-flight commands or their output changed (#624);
+    /// the client refetches the running snapshot, whose
+    /// capped recorded prefix is the live output view.
+    Running,
 }
 
 impl UiEventKind {
     /// Every kind, for resync events.
-    pub const ALL: [Self; 4] = [Self::Pending, Self::Sessions, Self::Audit, Self::Executors];
+    pub const ALL: [Self; 5] = [
+        Self::Pending,
+        Self::Sessions,
+        Self::Audit,
+        Self::Executors,
+        Self::Running,
+    ];
 }
 
 /// One invalidation event: the revision after the change and the
@@ -321,6 +332,7 @@ mod tests {
     use crate::{Store, lock_unpoisoned};
 
     fn test_state(session_store: tower_sessions::MemoryStore) -> AppState {
+        let ui_events = Arc::new(UiEvents::new());
         AppState {
             config: Arc::new(config()),
             store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
@@ -342,12 +354,14 @@ mod tests {
             channel_registry: Arc::new(Mutex::new(
                 crate::channel_registry::ChannelRegistry::default(),
             )),
-            pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
+            pending_streams: Arc::new(crate::pending_streams::PendingStreams::with_ui_events(
+                Arc::clone(&ui_events),
+            )),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(crate::http::ChannelHandshakeGate::default()),
-            ui_events: Arc::new(UiEvents::new()),
+            ui_events,
         }
     }
 

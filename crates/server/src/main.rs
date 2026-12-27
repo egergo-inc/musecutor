@@ -697,6 +697,10 @@ async fn main() {
         previous_issuer.is_none() || issuer_signing.is_some(),
         "previous issuer overlap requires current issuer signing"
     );
+    // One invalidation hub shared by the feed and the
+    // pending-stream registry, so running-command changes
+    // reach watching tabs (#624).
+    let ui_events = Arc::new(musecutor_server::ui_events::UiEvents::new());
     let app = router(AppState {
         config: Arc::new(config),
         store: Arc::new(Mutex::new(store)),
@@ -738,7 +742,11 @@ async fn main() {
         channel_registry: Arc::new(Mutex::new(
             musecutor_server::channel_registry::ChannelRegistry::default(),
         )),
-        pending_streams: Arc::new(musecutor_server::pending_streams::PendingStreams::default()),
+        pending_streams: Arc::new(
+            musecutor_server::pending_streams::PendingStreams::with_ui_events(Arc::clone(
+                &ui_events,
+            )),
+        ),
         pending_transfers: Arc::new(
             musecutor_server::pending_transfers::PendingTransfers::default(),
         ),
@@ -748,7 +756,7 @@ async fn main() {
                 .expect("parse MUSECUTOR_TRUSTED_PROXIES"),
         ),
         channel_handshakes: Arc::new(musecutor_server::http::ChannelHandshakeGate::default()),
-        ui_events: Arc::new(musecutor_server::ui_events::UiEvents::new()),
+        ui_events,
     });
     log_startup(&args.bind, subsystems, machine_count, user_count);
     serve(&args.bind, app).await;

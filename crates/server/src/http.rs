@@ -849,10 +849,33 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         machine: claims.scope.machine.clone(),
         user: claims.scope.user.clone(),
     };
-    let stream_events = match state
-        .pending_streams
-        .register_for_session(&command_id, relay_session.clone())
-    {
+    // Display metadata for the next UI's running view
+    // (#624), matching the audit entry this command
+    // transitions into: session sudo flag, purpose from
+    // the proof, argv joined with spaces (the raw command
+    // JSON when argv is not a string array, as the
+    // executor's rejection audit renders it).
+    let running_info = crate::pending_streams::RunningCommandInfo {
+        purpose: parsed.proof.payload.purpose.clone(),
+        command: parsed
+            .command
+            .get("argv")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|argv| {
+                argv.iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+            })
+            .map_or_else(|| parsed.command.to_string(), |argv| argv.join(" ")),
+        sudo: claims.scope.sudo,
+        elevated: parsed.proof.payload.elevate,
+        started_at: now,
+    };
+    let stream_events = match state.pending_streams.register_for_session(
+        &command_id,
+        relay_session.clone(),
+        running_info,
+    ) {
         Ok(events) => events,
         // No relay, no dispatch (#396): a full registry is a
         // rate refusal, a duplicate ID a conflict. Dispatching
@@ -2453,6 +2476,7 @@ struct NextSessionSnapshot {
 struct NextAuditSnapshot {
     /// Row id; the pagination cursor for older pages (#625).
     id: i64,
+    command_id: String,
     jti: String,
     machine: String,
     user: String,
@@ -2680,6 +2704,7 @@ async fn next_audit(
                         .into_iter()
                         .map(|entry| NextAuditSnapshot {
                             id: entry.id,
+                            command_id: entry.command_id,
                             jti: entry.jti,
                             machine: entry.machine,
                             user: entry.user,
@@ -2699,6 +2724,79 @@ async fn next_audit(
         }
         Err(err) => error_response(err),
     }
+}
+
+/// One in-flight command in a next-UI snapshot (#624):
+/// the audit entry's identity and display fields plus
+/// start time, received byte totals, and the capped
+/// recorded output prefixes in the audit snapshot's
+/// base64url encoding, so the client renders live output
+/// exactly as audit will record it and keeps one expanded
+/// identity across completion.
+#[derive(Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+struct NextRunningSnapshot {
+    command_id: String,
+    jti: String,
+    machine: String,
+    user: String,
+    sudo: bool,
+    elevated: bool,
+    purpose: String,
+    command: String,
+    started_at: i64,
+    stdout_bytes: u64,
+    stdout_base64url: Option<String>,
+    stdout_truncated: bool,
+    stderr_bytes: u64,
+    stderr_base64url: Option<String>,
+    stderr_truncated: bool,
+}
+
+#[derive(Serialize)]
+struct NextRunningBody {
+    running: Vec<NextRunningSnapshot>,
+}
+
+async fn next_running(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let encode =
+        |bytes: &[u8]| (!bytes.is_empty()).then(|| Base64UrlUnpadded::encode_string(bytes));
+    let truncated =
+        |recorded: &[u8], total: u64| u64::try_from(recorded.len()).unwrap_or(u64::MAX) < total;
+    Json(NextSnapshot {
+        server_time: now(),
+        body: NextRunningBody {
+            running: state
+                .pending_streams
+                .running_snapshot()
+                .into_iter()
+                .map(|running| NextRunningSnapshot {
+                    command_id: running.command_id,
+                    jti: running.jti,
+                    machine: running.machine,
+                    user: running.user,
+                    sudo: running.info.sudo,
+                    elevated: running.info.elevated,
+                    purpose: running.info.purpose,
+                    command: running.info.command,
+                    started_at: running.info.started_at,
+                    stdout_bytes: running.stdout_bytes,
+                    stdout_truncated: truncated(&running.recorded_stdout, running.stdout_bytes),
+                    stdout_base64url: encode(&running.recorded_stdout),
+                    stderr_bytes: running.stderr_bytes,
+                    stderr_truncated: truncated(&running.recorded_stderr, running.stderr_bytes),
+                    stderr_base64url: encode(&running.recorded_stderr),
+                })
+                .collect(),
+        },
+    })
+    .into_response()
 }
 
 async fn next_executors(
@@ -2850,10 +2948,20 @@ async fn handle_stream_frame(
                     Some(&completion),
                     audit.rejection_reason.as_deref(),
                 );
+                // Audit and running change together: the
+                // command leaves the running list as its
+                // audit entry lands (#624). Running bumps
+                // even when the audit write failed, so the
+                // card never outlives the relay.
                 if recorded.is_ok() {
+                    state.ui_events.bump(&[
+                        crate::ui_events::UiEventKind::Audit,
+                        crate::ui_events::UiEventKind::Running,
+                    ]);
+                } else {
                     state
                         .ui_events
-                        .bump(&[crate::ui_events::UiEventKind::Audit]);
+                        .bump(&[crate::ui_events::UiEventKind::Running]);
                 }
             }
             Some(ChannelFrame::Ack { command_id })
@@ -3487,6 +3595,18 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, &'static str) {
     }
 }
 
+/// Next-UI snapshot routes, split out of [`router`] so the
+/// route table stays under the clippy line cap.
+fn next_snapshot_routes() -> Router<AppState> {
+    Router::new()
+        .route("/ui/next/api/pending", get(next_pending))
+        .route("/ui/next/api/requests/{request_id}", get(next_request))
+        .route("/ui/next/api/sessions", get(next_sessions))
+        .route("/ui/next/api/audit", get(next_audit))
+        .route("/ui/next/api/running", get(next_running))
+        .route("/ui/next/api/executors", get(next_executors))
+}
+
 /// Build the public API router. No route can mint a token or assert
 /// approval; approval and command routes land in later issues.
 /// Every body-bearing route carries an explicit body cap
@@ -3496,9 +3616,7 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, &'static str) {
 pub fn router(state: AppState) -> Router {
     let session_store = state.session_store.clone();
     Router::new()
-        // The coordinator root is the human entry point (#659):
-        // redirect to the next UI's first screen. Approval links
-        // stay on the old UI; this changes no existing route.
+        // Coordinator root: human entry point (#659).
         .route("/", get(crate::next_ui::next_ui_root))
         .route("/healthz", get(healthz))
         .route(
@@ -3559,11 +3677,7 @@ pub fn router(state: AppState) -> Router {
             "/ui/next/api/logout",
             post(ui_next_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
         )
-        .route("/ui/next/api/pending", get(next_pending))
-        .route("/ui/next/api/requests/{request_id}", get(next_request))
-        .route("/ui/next/api/sessions", get(next_sessions))
-        .route("/ui/next/api/audit", get(next_audit))
-        .route("/ui/next/api/executors", get(next_executors))
+        .merge(next_snapshot_routes())
         .route("/ui/next/events", get(crate::ui_events::events))
         .route("/ui/next", get(crate::next_ui::next_ui_root))
         .route("/ui/next/", get(crate::next_ui::next_ui_root))
@@ -3609,6 +3723,16 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::tests::{TOKEN, config, request};
+
+    fn running_info() -> crate::pending_streams::RunningCommandInfo {
+        crate::pending_streams::RunningCommandInfo {
+            purpose: "Test.".to_owned(),
+            command: "true".to_owned(),
+            sudo: false,
+            elevated: false,
+            started_at: 0,
+        }
+    }
 
     fn frame_source() -> FrameSource {
         FrameSource {
@@ -3885,6 +4009,7 @@ pub(crate) mod tests {
                     machine: "host-a".to_owned(),
                     user: "carol".to_owned(),
                 },
+                running_info(),
             )
             .unwrap();
         let intruder = FrameSource {
@@ -4037,11 +4162,11 @@ pub(crate) mod tests {
         };
         let command_events = state
             .pending_streams
-            .register_for_session("c1", session("jti-1"))
+            .register_for_session("c1", session("jti-1"), running_info())
             .unwrap();
         let _other_command = state
             .pending_streams
-            .register_for_session("c2", session("jti-2"))
+            .register_for_session("c2", session("jti-2"), running_info())
             .unwrap();
         let transfer_session = |jti: &str| crate::pending_transfers::RelaySession {
             jti: jti.to_owned(),
@@ -4125,6 +4250,7 @@ pub(crate) mod tests {
                     machine: "host-a".to_owned(),
                     user: "carol".to_owned(),
                 },
+                running_info(),
             )
             .unwrap();
         let response = command_relay_response(
@@ -4428,6 +4554,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn create_requires_bearer_and_accepts_valid() {
+        let ui_events = Arc::new(crate::ui_events::UiEvents::new());
         let state = AppState {
             config: Arc::new(config()),
             store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
@@ -4449,12 +4576,14 @@ pub(crate) mod tests {
             channel_registry: Arc::new(Mutex::new(
                 crate::channel_registry::ChannelRegistry::default(),
             )),
-            pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
+            pending_streams: Arc::new(crate::pending_streams::PendingStreams::with_ui_events(
+                Arc::clone(&ui_events),
+            )),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
-            ui_events: Arc::new(crate::ui_events::UiEvents::new()),
+            ui_events,
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
@@ -4982,10 +5111,16 @@ pub(crate) mod tests {
     }
 
     /// Seed one approved session, one pending request, one
-    /// audit entry, and one connected executor; returns the
-    /// minted token so tests can assert it never appears in a
-    /// snapshot payload.
-    fn seed_next_ui_state(state: &AppState) -> String {
+    /// audit entry, one running command, and one connected
+    /// executor; returns the minted token so tests can
+    /// assert it never appears in a snapshot payload, plus
+    /// the running relay's receiver so it stays admitted.
+    fn seed_next_ui_state(
+        state: &AppState,
+    ) -> (
+        String,
+        tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
+    ) {
         let at = now();
         let mut store = lock_unpoisoned(&state.store);
         store
@@ -5052,6 +5187,24 @@ pub(crate) mod tests {
             )
             .unwrap();
         drop(store);
+        let running_events = state
+            .pending_streams
+            .register_for_session(
+                "cmd-running",
+                crate::pending_streams::RelaySession {
+                    jti: "jti-1".to_owned(),
+                    machine: "host-b".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                crate::pending_streams::RunningCommandInfo {
+                    purpose: "Watch the fictional log.".to_owned(),
+                    command: "tail -f fictional.log".to_owned(),
+                    sudo: true,
+                    elevated: true,
+                    started_at: at - 5,
+                },
+            )
+            .unwrap();
         let (sender, _receiver) = std::sync::mpsc::channel();
         lock_unpoisoned(&state.channel_registry).register(
             "host-b",
@@ -5063,7 +5216,7 @@ pub(crate) mod tests {
             sender,
             Arc::new(tokio::sync::Notify::new()),
         );
-        token
+        (token, running_events)
     }
 
     async fn next_ui_session_cookie(session_store: &tower_sessions::MemoryStore) -> String {
@@ -5128,11 +5281,26 @@ pub(crate) mod tests {
         assert!(audit["next_before"].is_null());
         let entry = &audit["entries"][0];
         assert!(entry["id"].as_i64().is_some_and(|id| id > 0));
+        assert_eq!(entry["command_id"], "cmd-1");
         assert_eq!(entry["command"], "uptime");
         assert_eq!(entry["completion"]["exit_code"], 0);
         assert_eq!(entry["completion"]["stdout_bytes"], 5);
         assert_eq!(entry["completion"]["stdout_base64url"], "aGVsbG8");
         assert_eq!(entry["completion"]["duration_ms"], 1240);
+        let running = &bodies["/ui/next/api/running"]["running"][0];
+        assert_eq!(running["command_id"], "cmd-running");
+        assert_eq!(running["machine"], "host-b");
+        assert_eq!(running["user"], "carol");
+        assert_eq!(running["sudo"], true);
+        assert_eq!(running["elevated"], true);
+        assert_eq!(running["purpose"], "Watch the fictional log.");
+        assert_eq!(running["command"], "tail -f fictional.log");
+        assert_eq!(running["stdout_bytes"], 7);
+        // "tick 1\n" in the audit snapshot's base64url encoding.
+        assert_eq!(running["stdout_base64url"], "dGljayAxCg");
+        assert_eq!(running["stdout_truncated"], false);
+        assert_eq!(running["stderr_bytes"], 5);
+        assert_eq!(running["stderr_base64url"], "d2Fybgo");
         let executor = &bodies["/ui/next/api/executors"]["executors"][0];
         assert_eq!(executor["machine"], "host-b");
         assert_eq!(executor["elevation_available"], true);
@@ -5144,13 +5312,38 @@ pub(crate) mod tests {
     async fn next_ui_snapshots_require_session_and_serve_seeded_state() {
         let session_store = tower_sessions::MemoryStore::default();
         let state = test_state(session_store.clone());
-        let token = seed_next_ui_state(&state);
+        let (token, _running_events) = seed_next_ui_state(&state);
+        // Live output lands in the running snapshot (#624).
+        for (stream, data) in [
+            (
+                musecutor_protocol::stream::OutputStream::Stdout,
+                &b"tick 1\n"[..],
+            ),
+            (
+                musecutor_protocol::stream::OutputStream::Stderr,
+                &b"warn\n"[..],
+            ),
+        ] {
+            state
+                .pending_streams
+                .offer_chunk(
+                    &FrameSource {
+                        machine: "host-b".to_owned(),
+                        user: "carol".to_owned(),
+                        generation: 1,
+                    },
+                    "cmd-running",
+                    musecutor_protocol::stream::StreamChunk::new(stream, 0, data),
+                )
+                .await;
+        }
         let app = router(state);
         let paths = [
             "/ui/next/api/pending",
             "/ui/next/api/requests/req-pending",
             "/ui/next/api/sessions",
             "/ui/next/api/audit",
+            "/ui/next/api/running",
             "/ui/next/api/executors",
         ];
         // Unauthenticated: JSON 401 on every snapshot, never a
@@ -5441,6 +5634,7 @@ pub(crate) mod tests {
     }
 
     fn test_state(session_store: tower_sessions::MemoryStore) -> AppState {
+        let ui_events = Arc::new(crate::ui_events::UiEvents::new());
         AppState {
             config: Arc::new(config()),
             store: Arc::new(Mutex::new(Store::in_memory().unwrap())),
@@ -5462,12 +5656,14 @@ pub(crate) mod tests {
             channel_registry: Arc::new(Mutex::new(
                 crate::channel_registry::ChannelRegistry::default(),
             )),
-            pending_streams: Arc::new(crate::pending_streams::PendingStreams::default()),
+            pending_streams: Arc::new(crate::pending_streams::PendingStreams::with_ui_events(
+                Arc::clone(&ui_events),
+            )),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
-            ui_events: Arc::new(crate::ui_events::UiEvents::new()),
+            ui_events,
         }
     }
 

@@ -60,6 +60,20 @@
  */
 
 /**
+ * @typedef {Object} RunningRow
+ * @property {string} id  command_id, shared with the audit entry
+ * @property {number} startedAt  unix seconds
+ * @property {string} machine
+ * @property {string} user
+ * @property {boolean} sudo  session scope flag, as in audit
+ * @property {boolean} elevated  this command runs as root
+ * @property {string} purpose
+ * @property {string} command
+ * @property {AuditStream} stdout  received bytes + capped prefix
+ * @property {AuditStream} stderr
+ */
+
+/**
  * @typedef {Object} ExecutorRow
  * @property {string} machine
  * @property {string} user
@@ -70,7 +84,7 @@
  * @property {number} lastSeenAt
  */
 
-/** @typedef {"pending" | "sessions" | "audit" | "executors"} Kind */
+/** @typedef {"pending" | "sessions" | "audit" | "running" | "executors"} Kind */
 
 /**
  * @typedef {Object} Snapshot
@@ -83,6 +97,7 @@
  * @property {AuditRow[]} audit
  * @property {number} auditTotal  entries retained server-side
  * @property {number | null} auditNextBefore  cursor for older page
+ * @property {RunningRow[]} running
  * @property {ExecutorRow[]} executors
  */
 
@@ -290,9 +305,13 @@ function auditRow(r) {
         : /timed out|cancelled|no exit code/.test(label)
           ? "warn"
           : "ok";
+  const commandId = str(pick(r, "command_id", "commandId"));
   return {
-    id: str(pick(r, "id", "command_id", "commandId", "jti")) +
-      `@${secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp"))}`,
+    // The command_id is the identity the running card used,
+    // so expanded output survives completion (#624).
+    id: commandId ||
+      str(pick(r, "id", "jti")) +
+        `@${secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp"))}`,
     cursor: num(r.id),
     at: secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp")),
     machine: str(r.machine),
@@ -307,6 +326,22 @@ function auditRow(r) {
       : null,
     stdout: hasCompletion ? completionStream(completion, "stdout") : stream(r.stdout),
     stderr: hasCompletion ? completionStream(completion, "stderr") : stream(r.stderr),
+  };
+}
+
+/** @param {Record<string, unknown>} r @returns {RunningRow} */
+function runningRow(r) {
+  return {
+    id: str(pick(r, "command_id", "commandId", "id")),
+    startedAt: secs(pick(r, "started_at", "startedAt")),
+    machine: str(r.machine),
+    user: str(r.user),
+    sudo: bool(r.sudo),
+    elevated: bool(pick(r, "elevated", "elevate")),
+    purpose: str(r.purpose),
+    command: str(r.command),
+    stdout: completionStream(r, "stdout"),
+    stderr: completionStream(r, "stderr"),
   };
 }
 
@@ -349,6 +384,7 @@ const KIND_ENDPOINTS = {
   pending: { path: "/ui/next/api/pending", keys: ["pending", "requests", "items"], row: pendingRow },
   sessions: { path: "/ui/next/api/sessions", keys: ["sessions", "items"], row: sessionRow },
   audit: { path: "/ui/next/api/audit", keys: ["audit", "entries", "items"], row: auditRow },
+  running: { path: "/ui/next/api/running", keys: ["running", "items"], row: runningRow },
   executors: { path: "/ui/next/api/executors", keys: ["executors", "items"], row: executorRow },
 };
 
@@ -395,7 +431,7 @@ export async function fetchKinds(kinds) {
  * @returns {Promise<Snapshot>}
  */
 export async function fetchSnapshot() {
-  const partial = await fetchKinds(["pending", "sessions", "audit", "executors"]);
+  const partial = await fetchKinds(["pending", "sessions", "audit", "running", "executors"]);
   return /** @type {Snapshot} */ (partial);
 }
 
