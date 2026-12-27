@@ -39,7 +39,6 @@
   - #708 protocol: enforce chunk size before decode
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race
-  - #711 server: make healthz agree with lock-poison recovery
   - #712 ci: time e2e denied-session wait from fresh-session create
   - #713 ci: fail llms dupes check on missing root or unknown arguments
   - #714 docs: delete stale implementation spec blocks
