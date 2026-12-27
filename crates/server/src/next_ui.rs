@@ -1,5 +1,5 @@
 //! Embedded next-UI app (#613): hand-rolled single-page app served
-//! from `/ui/next/` beside the server-rendered UI, which stays
+//! under `/ui/next/` beside the server-rendered UI, which stays
 //! canonical for approval links until a separate cutover decision.
 //!
 //! Assets are compiled into the binary; there is no Node in
@@ -10,7 +10,7 @@
 //! serves the app shell and its assets, behind the same UI session
 //! as the current pages.
 
-use axum::extract::Path;
+use axum::extract::{OriginalUri, Path};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_csrf::CsrfToken;
@@ -42,20 +42,37 @@ pub fn is_next_ui_path(path: &str) -> bool {
     path == "/ui/next" || path.starts_with("/ui/next/")
 }
 
-/// `/ui/next` redirects to the canonical trailing-slash app root.
+/// `/ui/next` and `/ui/next/` redirect to the canonical first
+/// screen. A fragment on an old hash link (`/ui/next/#/sessions`)
+/// is inherited across the redirect by the browser and translated
+/// to the equivalent path by the client on boot.
 pub async fn next_ui_root() -> Response {
-    axum::response::Redirect::to("/ui/next/").into_response()
+    axum::response::Redirect::to("/ui/next/pending").into_response()
 }
 
-/// App shell. Requires the UI session like every other UI page;
+/// Login redirect for an unauthenticated app path, preserving the
+/// path as the post-login return target. The login handler
+/// re-validates the return path; anything outside its charset is
+/// dropped there and lands on the default page instead.
+fn login_redirect(path: &str) -> String {
+    format!("/ui/login?return_to={path}")
+}
+
+/// App shell, served for every app path (`pending`, `sessions`,
+/// `audit`, `executors`, `requests/{id}`); the client routes on
+/// the path. Requires the UI session like every other UI page;
 /// unauthenticated requests redirect to login with a return path
-/// back here.
-pub async fn next_ui_index(ui_session: tower_sessions::Session, csrf: CsrfToken) -> Response {
+/// back to the exact screen requested.
+pub async fn next_ui_index(
+    OriginalUri(uri): OriginalUri,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+) -> Response {
     if crate::ui::load_session(&ui_session, crate::http::now_unix())
         .await
         .is_none()
     {
-        return axum::response::Redirect::to("/ui/login?return_to=/ui/next/").into_response();
+        return axum::response::Redirect::to(&login_redirect(uri.path())).into_response();
     }
     let token = csrf.authenticity_token().unwrap_or_default();
     let html = INDEX_HTML.replacen(CSRF_PLACEHOLDER, &token, 1);
@@ -135,6 +152,18 @@ mod tests {
         assert!(INDEX_HTML.contains(r#"<link rel="icon" href="/ui/next/favicon.svg""#));
         assert!(FAVICON_SVG.starts_with("<svg "));
         assert!(FAVICON_SVG.contains("#4f83d1"));
+    }
+
+    #[test]
+    fn login_redirect_preserves_app_path() {
+        assert_eq!(
+            login_redirect("/ui/next/sessions"),
+            "/ui/login?return_to=/ui/next/sessions"
+        );
+        assert_eq!(
+            login_redirect("/ui/next/requests/req-1"),
+            "/ui/login?return_to=/ui/next/requests/req-1"
+        );
     }
 
     #[test]
