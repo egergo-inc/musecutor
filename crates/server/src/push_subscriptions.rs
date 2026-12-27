@@ -260,6 +260,29 @@ pub struct VapidKey {
 }
 
 impl VapidKey {
+    /// Generate a fresh private scalar and its public key
+    /// (#768): rejection-sampled through the curve library, so
+    /// the scalar is always in range — raw random bytes could
+    /// fall outside it and be refused at load. Returns the raw
+    /// 32-byte scalar for the owner-only key file and the
+    /// public key in the form the UI serves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] when randomness fails.
+    pub fn generate() -> Result<([u8; 32], String), ServerError> {
+        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        let mut bytes = [0_u8; 32];
+        let secret = loop {
+            getrandom::fill(&mut bytes).map_err(|_| ServerError::Store)?;
+            if let Ok(secret) = p256::SecretKey::from_slice(&bytes) {
+                break secret;
+            }
+        };
+        let public = secret.public_key().to_sec1_point(false);
+        Ok((bytes, Base64UrlUnpadded::encode_string(public.as_bytes())))
+    }
+
     /// Build from the raw 32-byte private scalar. Zero and
     /// out-of-range scalars are refused by the curve library.
     ///
@@ -331,6 +354,17 @@ mod tests {
         assert_eq!(decoded[0], 0x04);
         assert!(VapidKey::from_private_bytes(&[0_u8; 32], "mailto:ops@example.test").is_err());
         assert!(VapidKey::from_private_bytes(&[7_u8; 31], "mailto:ops@example.test").is_err());
+    }
+
+    #[test]
+    fn generated_vapid_scalar_round_trips_through_the_loader() {
+        let (bytes, public) = VapidKey::generate().unwrap();
+        assert_ne!(bytes, [0_u8; 32]);
+        let key = VapidKey::from_private_bytes(&bytes, "mailto:ops@example.test").unwrap();
+        assert_eq!(key.public_key_base64url(), public);
+        let decoded = Base64UrlUnpadded::decode_vec(&public).unwrap();
+        assert_eq!(decoded.len(), 65);
+        assert_eq!(decoded[0], 0x04);
     }
 
     #[test]

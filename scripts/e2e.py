@@ -545,6 +545,26 @@ def main():
             )
             check(match is not None, "keygen prints master-token hash")
             master_hash = match.group(1)
+            match = re.search(
+                r"vapid public key: ([A-Za-z0-9_-]{87})", result.stdout
+            )
+            check(match is not None, "keygen prints VAPID public key")
+            vapid_public = base64.urlsafe_b64decode(
+                match.group(1) + "=="
+            )
+            check(
+                len(vapid_public) == 65 and vapid_public[0] == 0x04,
+                "VAPID public key is an uncompressed P-256 point",
+            )
+            vapid_path = os.path.join(issuer_dir, "vapid-private.key")
+            check(
+                os.path.getsize(vapid_path) == 32,
+                "vapid-private.key holds a raw 32-byte scalar",
+            )
+            check(
+                stat.S_IMODE(os.stat(vapid_path).st_mode) == 0o600,
+                "vapid-private.key is owner-only",
+            )
             with open(os.path.join(issuer_dir, "master-token")) as handle:
                 master_token = handle.read().strip()
 
@@ -669,6 +689,11 @@ def main():
                 ),
                 "MUSECUTOR_EXECUTOR_ALLOWLIST":
                     f"{MACHINE}/{user}={channel_hex['executor']}",
+                # Push configured from the keygen-generated
+                # VAPID key (#768): server startup below proves
+                # the loader accepts the generated scalar.
+                "MUSECUTOR_VAPID_PRIVATE_KEY_FILE": vapid_path,
+                "MUSECUTOR_VAPID_SUBJECT": "mailto:ops@example.test",
             }))
 
             browser = Browser()
