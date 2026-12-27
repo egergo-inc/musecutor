@@ -28,7 +28,6 @@
   - #698 executor: preserve captured mode on resumed upload
   - #699 executor: bound download ack and trailer handling
   - #700 client: align resume and error reporting with executor behaviour
-  - #703 protocol: refuse unknown keygen arguments and clean partial key files
   - #704 protocol: bound transfer identifier and path lengths
   - #705 executor: define and enforce download resume identity
   - #706 helper: bound helper stall and enforce request deadline

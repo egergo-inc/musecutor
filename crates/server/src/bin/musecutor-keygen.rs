@@ -22,19 +22,33 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+const USAGE: &str = "usage: musecutor-keygen <output-dir> <kid>";
+
 fn main() -> ExitCode {
-    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
-        println!(
-            "{}",
-            musecutor_protocol::version::version_line("musecutor-keygen")
-        );
-        return ExitCode::SUCCESS;
-    }
-    let mut args = std::env::args().skip(1);
-    let (Some(dir), Some(kid)) = (args.next(), args.next()) else {
-        eprintln!("usage: musecutor-keygen <output-dir> <kid>");
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let positional = match musecutor_protocol::key_file::parse_keygen_args(&argv, 2) {
+        Ok(musecutor_protocol::key_file::KeygenArgs::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(musecutor_protocol::key_file::KeygenArgs::Version) => {
+            println!(
+                "{}",
+                musecutor_protocol::version::version_line("musecutor-keygen")
+            );
+            return ExitCode::SUCCESS;
+        }
+        Ok(musecutor_protocol::key_file::KeygenArgs::Positional(positional)) => positional,
+        Err(reason) => {
+            eprintln!("{reason}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let [dir, kid] = positional.as_slice() else {
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
+    let kid = kid.clone();
     if kid.is_empty() || kid.chars().any(char::is_whitespace) {
         eprintln!("kid must be non-empty without whitespace");
         return ExitCode::FAILURE;
