@@ -1343,8 +1343,14 @@ pub fn prepare_download(
     now: i64,
     nonces: &mut dyn NonceStore,
 ) -> Result<PreparedTransfer, ExecutorError> {
-    musecutor_protocol::transfer::validate_download_start(body)
-        .map_err(|_| ExecutorError::Policy)?;
+    musecutor_protocol::transfer::validate_download_start(body).map_err(|err| match err {
+        musecutor_protocol::transfer::TransferStartError::PathInvalid => {
+            ExecutorError::TransferRefused(
+                musecutor_protocol::transfer::TransferAbortReason::PathInvalid,
+            )
+        }
+        _ => ExecutorError::Policy,
+    })?;
     let canonical = body.canonical_bytes().map_err(|_| ExecutorError::Policy)?;
     let claims = verify_transfer_start(
         policy,

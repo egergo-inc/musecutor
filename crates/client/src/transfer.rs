@@ -49,9 +49,9 @@ use base64ct::{Base64UrlUnpadded, Encoding as _};
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use musecutor_protocol::pop::{PopError, sign_pop};
 use musecutor_protocol::transfer::{
-    DownloadRequest, DownloadStart, MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TRANSFER_START_PATH,
-    TransferAbortReason, TransferAck, TransferChunk, TransferStartError, TransferTrailer,
-    UploadRequest, UploadStart, validate_download_start, validate_upload_start,
+    DownloadRequest, DownloadStart, MAX_TRANSFER_MODE, TRANSFER_START_PATH, TransferAbortReason,
+    TransferAck, TransferChunk, TransferStartError, TransferTrailer, UploadRequest, UploadStart,
+    validate_download_start, validate_upload_start,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
@@ -99,7 +99,7 @@ pub struct UploadParams<'a> {
     /// Existing transfer ID to resume the executor's
     /// retained temp file under, or `None` to generate a
     /// fresh one. A supplied ID must be unpadded base64url
-    /// for at least 16 bytes, exactly as a generated one
+    /// for 16 to 32 bytes, exactly as a generated one
     /// is. Re-preparing under the same ID re-presents the
     /// identical body under a fresh proof, a fresh session
     /// included; the executor's first acknowledgement then
@@ -315,7 +315,7 @@ pub fn prepare_upload(
         Some(id) => {
             validate_transfer_id(id).map_err(|_| {
                 ClientError::Refused(
-                    "transfer_id_invalid: transfer ID must be unpadded base64url for at least 16 bytes, as printed by the failed run"
+                    "transfer_id_invalid: transfer ID must be unpadded base64url for 16 to 32 bytes, as printed by the failed run"
                         .to_owned(),
                 )
             })?;
@@ -388,20 +388,15 @@ pub fn prepare_upload(
 }
 
 /// A supplied resume transfer ID has exactly the shape a
-/// generated one does: unpadded base64url, at least 16
-/// bytes decoded. The ID names retained temp files on
-/// both sides, so nothing path-like may pass.
+/// generated one does: canonical unpadded base64url for
+/// 16..=32 bytes decoded, the same bound the coordinator
+/// and executor enforce (#704). The ID names retained temp
+/// files on both sides, so nothing path-like may pass, and
+/// an oversized ID refuses here instead of failing late as
+/// a transport error.
 fn validate_transfer_id(id: &str) -> Result<(), DownloadReceiveError> {
-    let decoded =
-        Base64UrlUnpadded::decode_vec(id).map_err(|_| DownloadReceiveError::TransferIdInvalid)?;
-    if decoded.len() < MIN_TRANSFER_ID_LEN
-        || id
-            .chars()
-            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-    {
-        return Err(DownloadReceiveError::TransferIdInvalid);
-    }
-    Ok(())
+    musecutor_protocol::transfer::validate_transfer_id(id)
+        .map_err(|_| DownloadReceiveError::TransferIdInvalid)
 }
 
 fn generate_transfer_id() -> Result<String, DownloadReceiveError> {
@@ -449,7 +444,7 @@ pub struct DownloadParams<'a> {
     pub max_bytes: Option<u64>,
     /// Existing transfer ID to resume a retained temp file
     /// under, or `None` to generate a fresh one. A supplied
-    /// ID must be unpadded base64url for at least 16 bytes,
+    /// ID must be unpadded base64url for 16 to 32 bytes,
     /// exactly as a generated one is.
     pub transfer_id: Option<&'a str>,
     /// Mandatory one-sentence purpose summary, inside both
@@ -1896,13 +1891,16 @@ mod tests {
         assert!(prepared.is_fully_acked());
         assert_eq!(prepared.chunks_to_send().unwrap().count(), 0);
 
-        // A malformed supplied resume ID is refused.
-        let mut bad = params(&source, "carol");
-        bad.transfer_id = Some("short");
-        assert!(matches!(
-            prepare_upload(&session, "token", &bad),
-            Err(ClientError::Refused(message)) if message.starts_with("transfer_id_invalid:")
-        ));
+        // A malformed or oversized supplied resume ID is
+        // refused before transport (#704).
+        for supplied in ["short".to_owned(), "A".repeat(4096)] {
+            let mut bad = params(&source, "carol");
+            bad.transfer_id = Some(&supplied);
+            assert!(matches!(
+                prepare_upload(&session, "token", &bad),
+                Err(ClientError::Refused(message)) if message.starts_with("transfer_id_invalid:")
+            ));
+        }
         std::fs::remove_file(&source).unwrap();
     }
 

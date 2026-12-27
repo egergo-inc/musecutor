@@ -13,7 +13,6 @@
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
   - #696 protocol: define AuditReport sudo field semantics
-  - #704 protocol: bound transfer identifier and path lengths
   - #707 server: bound coordinator dispatch queue
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race

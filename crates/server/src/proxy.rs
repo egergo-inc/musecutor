@@ -347,7 +347,10 @@ pub fn verify_download(
     if claims.scope.user == "root" {
         return Err(ServerError::Coded("root_refused"));
     }
-    validate_download_start(&request.body).map_err(|_| ServerError::Malformed)?;
+    validate_download_start(&request.body).map_err(|err| match err {
+        TransferStartError::PathInvalid => ServerError::Coded("path_invalid"),
+        TransferStartError::ModeInvalid | TransferStartError::Malformed => ServerError::Malformed,
+    })?;
     if request.proof.payload.jti != claims.jti
         || request.proof.payload.method != "POST"
         || request.proof.payload.path != TRANSFER_START_PATH
