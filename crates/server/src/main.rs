@@ -762,19 +762,67 @@ async fn main() {
     serve(&args.bind, app).await;
 }
 
+/// Bound on the coordinator shutdown drain (#694): after
+/// SIGTERM/SIGINT stops new connections, in-flight requests
+/// get this long to finish before the process exits anyway.
+/// Thirty seconds exceeds the 15-second executor disconnect
+/// grace, so a relay waiting on a disconnected executor ends
+/// through that grace first; a stuck relay (silent executor,
+/// long download) is cut at the bound instead of holding
+/// shutdown indefinitely.
+const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Bind and serve until SIGTERM/SIGINT, draining in-flight
-/// requests instead of dropping relays mid-command (#546).
+/// requests instead of dropping relays mid-command (#546),
+/// bounded by [`SHUTDOWN_DRAIN`] (#694).
 async fn serve(bind: &str, app: axum::Router) {
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .expect("bind public API");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("serve public API");
+    serve_listener(listener, app, shutdown_signal(), SHUTDOWN_DRAIN).await;
+}
+
+/// Serve on `listener` until `signal` resolves, then drain
+/// in-flight connections for at most `drain`. At the bound
+/// the server task is aborted and remaining connections
+/// drop: in-flight command and transfer bodies end
+/// truncated, held uploads stay resumable under a fresh
+/// session from the executor's retained temp file, and
+/// executor channels drop for reconnect to the restarted
+/// coordinator (#694).
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    signal: impl std::future::Future<Output = ()> + Send,
+    drain: std::time::Duration,
+) {
+    let (trigger, triggered) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = triggered.await;
+        })
+        .await
+    });
+    signal.await;
+    let _ = trigger.send(());
+    match tokio::time::timeout(drain, &mut server).await {
+        Ok(joined) => {
+            joined
+                .expect("serve task panicked")
+                .expect("serve public API");
+        }
+        Err(_elapsed) => {
+            eprintln!(
+                "shutdown drain bound of {}s reached; exiting with connections still open",
+                drain.as_secs()
+            );
+            server.abort();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1132,5 +1180,42 @@ mod tests {
     #[test]
     fn positional_arguments_are_rejected() {
         assert!(parse_args_from(["musecutor-server", "stray"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_is_bounded_with_stuck_connection() {
+        // #694: a connection whose handler never answers
+        // must not hold shutdown past the drain bound.
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/hang",
+            axum::routing::get(|| async {
+                std::future::pending::<()>().await;
+                "never"
+            }),
+        );
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(super::serve_listener(
+            listener,
+            app,
+            async move {
+                let _ = signal_rx.await;
+            },
+            std::time::Duration::from_millis(200),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /hang HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        // Let the request reach the hanging handler.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        signal_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("shutdown held past the drain bound")
+            .unwrap();
     }
 }
