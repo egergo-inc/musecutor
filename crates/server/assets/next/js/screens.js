@@ -163,7 +163,7 @@ function hero(eyebrow, title, lede, bubble, state) {
   return h(
     "section",
     { class: "hero" },
-    h("div", { class: "hero-mascot", "aria-hidden": "true" }, mascot(state)),
+    h("div", { class: "hero-mascot", "aria-hidden": "true" }, mascot(state, undefined, "hero")),
     h(
       "div",
       { class: "hero-copy" },
@@ -184,7 +184,7 @@ function emptyCard(heading, text) {
   return h(
     "div",
     { class: "card empty" },
-    mascot("sleepy", "Sleepy Pip"),
+    mascot("sleepy", "Sleepy Pip", "empty"),
     h("h2", {}, heading),
     h("p", {}, text),
   );
@@ -344,7 +344,7 @@ export function screenRequest(ctx, id) {
     ? h(
         "div",
         { class: "sudo-banner" },
-        mascot("sudo", "Pip with a sudo shield"),
+        mascot("sudo", "Pip with a sudo shield", "sudo"),
         h(
           "div",
           {},

@@ -9,12 +9,39 @@ import { h, svg } from "./dom.js";
 
 const INK = "#101318";
 
+// One cached node per slot: re-renders reuse the same element instead
+// of recreating it, so the CSS animation (bob/blink/wave) keeps its
+// phase instead of restarting on every render. Slots distinguish
+// mascots that are on screen at the same time (brand vs hero); the
+// state is part of the key so a state change swaps in that state's
+// node, whose phase main.js carries over.
+const cache = new Map();
+
 /**
  * @param {MascotState} [state]
  * @param {string} [label]
+ * @param {string} [slot] cache slot for mascots shown simultaneously
  * @returns {HTMLElement}
  */
-export function mascot(state = "idle", label = "Pip, the musecutor dragon") {
+export function mascot(
+  state = "idle",
+  label = "Pip, the musecutor dragon",
+  slot = "main",
+) {
+  const key = `${slot}:${state}:${label}`;
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const node = buildMascot(state, label);
+  cache.set(key, node);
+  return node;
+}
+
+/**
+ * @param {MascotState} state
+ * @param {string} label
+ * @returns {HTMLElement}
+ */
+function buildMascot(state, label) {
   const eye =
     state === "sleepy"
       ? svg("path", {
