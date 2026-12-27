@@ -894,7 +894,7 @@ regardless).
 | GET | `/ui/pending` | HTML, newest at most 100 pending requests |
 | GET | `/ui/requests/{request_id}` | HTML approval page (scope, purpose, session-key fingerprint, requestor/peer IP, TTL and sudo controls); 404 `no such request` |
 | POST | `/ui/requests/{request_id}/approve` | form `csrf`, `ttl_secs` (required), `sudo` (presence means true); 200 `approved`; stale sudo 303 to fresh login |
-| POST | `/ui/requests/{request_id}/deny` | form `csrf`; 200 `denied` |
+| POST | `/ui/requests/{request_id}/deny` | form `csrf`; 200 `denied`, or 200 `not pending; nothing denied` when no pending request transitioned |
 | GET | `/ui/sessions` | HTML, newest 200 registry rows with effective status and approver |
 | POST | `/ui/sessions/{jti}/revoke` | form `csrf_token`; 303 `/ui/sessions` |
 | GET | `/ui/executors` | HTML connected instances (elevation, versions, connected/last-seen) |
@@ -902,7 +902,7 @@ regardless).
 | POST | `/ui/logout` | form `csrf`; 303 `/ui/login`, session flushed |
 
 Unauthenticated UI requests redirect 303 to `/ui/login`.
-Deny and revoke report success whether or not a row changed.
+Deny reports the real outcome: a non-pending request changes nothing, answers `not pending` (JSON `not_pending` in the next UI), and edits no Discord message; only a real pending-to-denied transition reports `denied`. Revoke reports success whether or not a row changed.
 
 ### 8.7 HTTP error taxonomy
 

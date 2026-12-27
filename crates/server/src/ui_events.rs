@@ -328,7 +328,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     use super::*;
-    use crate::tests::{TOKEN, config, request};
+    use crate::tests::{TOKEN, config};
     use crate::{Store, lock_unpoisoned};
 
     fn test_state(session_store: tower_sessions::MemoryStore) -> AppState {
@@ -537,14 +537,17 @@ mod tests {
         let cookie = seed_session(&session_store, crate::ui::SESSION_TTL_SECS).await;
         let state = test_state(session_store);
         // Seed a pending request in the store the router serves.
+        // Seed at wall time: deny only bumps on a real
+        // pending-to-denied transition (#687), so the seeded
+        // request must still be pending at handler time.
         lock_unpoisoned(&state.store)
             .create_request(
                 &config(),
                 TOKEN,
-                &request(false, None),
+                &crate::http::request_at_wall_now(false),
                 None,
                 None,
-                crate::tests::NOW,
+                crate::http::now(),
             )
             .unwrap();
         let (addr, server) = serve(state).await;

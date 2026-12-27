@@ -13,7 +13,6 @@
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
   - #686 executor: close download filesystem races
-  - #687 server: report denial only when a request was denied
   - #694 server: bound coordinator shutdown drain
   - #696 protocol: define AuditReport sudo field semantics
   - #699 executor: bound download ack and trailer handling
