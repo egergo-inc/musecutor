@@ -45,6 +45,7 @@
 /**
  * @typedef {Object} AuditRow
  * @property {string} id
+ * @property {number} cursor  audit row id; pagination cursor
  * @property {number} at
  * @property {string} machine
  * @property {string} user
@@ -79,6 +80,8 @@
  * @property {PendingRequest[]} pending
  * @property {SessionRow[]} sessions
  * @property {AuditRow[]} audit
+ * @property {number} auditTotal  entries retained server-side
+ * @property {number | null} auditNextBefore  cursor for older page
  * @property {ExecutorRow[]} executors
  */
 
@@ -289,6 +292,7 @@ function auditRow(r) {
   return {
     id: str(pick(r, "id", "command_id", "commandId", "jti")) +
       `@${secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp"))}`,
+    cursor: num(r.id),
     at: secs(pick(r, "at", "created_at", "createdAt", "time", "timestamp")),
     machine: str(r.machine),
     user: str(r.user),
@@ -360,6 +364,17 @@ export async function fetchKinds(kinds) {
     const endpoint = KIND_ENDPOINTS[kind];
     partial.serverNow = partial.serverNow || serverNow(payloads[i]);
     partial[kind] = rows(payloads[i], ...endpoint.keys).map(endpoint.row);
+    if (kind === "audit") {
+      // Pagination metadata rides the audit payload (#625); a
+      // scoped refetch must carry it or the toolbar counts and
+      // load-older cursor would go stale.
+      const body = obj(payloads[i]);
+      partial.auditTotal = num(body.total);
+      partial.auditNextBefore =
+        body.next_before === null || body.next_before === undefined
+          ? null
+          : num(body.next_before);
+    }
     if (kind === "pending") {
       // The sudo freshness deadline rides the pending payload
       // (#629); a scoped refetch must not drop it, or the
@@ -378,6 +393,28 @@ export async function fetchKinds(kinds) {
 export async function fetchSnapshot() {
   const partial = await fetchKinds(["pending", "sessions", "audit", "executors"]);
   return /** @type {Snapshot} */ (partial);
+}
+
+/**
+ * One older audit page behind the cursor (#625). The cursor is
+ * the audit row id, so entries recorded while paging cannot
+ * duplicate or hide rows.
+ * @param {number} before
+ * @returns {Promise<{entries: AuditRow[], total: number, nextBefore: number | null}>}
+ */
+export async function fetchAuditPage(before) {
+  const page = await getJson(
+    `/ui/next/api/audit?before=${encodeURIComponent(before)}&limit=50`,
+  );
+  const body = obj(page);
+  return {
+    entries: rows(page, "audit", "entries", "items").map(auditRow),
+    total: num(body.total),
+    nextBefore:
+      body.next_before === null || body.next_before === undefined
+        ? null
+        : num(body.next_before),
+  };
 }
 
 /**

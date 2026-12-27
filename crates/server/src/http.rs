@@ -2451,6 +2451,8 @@ struct NextSessionSnapshot {
 /// server recorded.
 #[derive(Serialize)]
 struct NextAuditSnapshot {
+    /// Row id; the pagination cursor for older pages (#625).
+    id: i64,
     jti: String,
     machine: String,
     user: String,
@@ -2511,6 +2513,11 @@ struct NextSessionsBody {
 #[derive(Serialize)]
 struct NextAuditBody {
     entries: Vec<NextAuditSnapshot>,
+    /// Total audit entries retained (rows are never pruned).
+    total: i64,
+    /// Cursor for the next older page: pass as `before`.
+    /// `None` when this page reaches the oldest entry.
+    next_before: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -2623,36 +2630,73 @@ async fn next_sessions(
     }
 }
 
+#[derive(Deserialize)]
+struct NextAuditQuery {
+    /// Cursor: only entries with a smaller row id.
+    before: Option<String>,
+    /// Page size, 1..=100; defaults to 50.
+    limit: Option<String>,
+}
+
+/// Audit snapshot, cursor-paginated (#625): newest page by
+/// default, `?before=<id>` for older pages. The cursor is the
+/// audit row id, so live inserts never shift a page boundary.
+/// `total` counts every retained entry (rows are never
+/// pruned); `next_before` is null at the oldest entry.
 async fn next_audit(
     State(state): State<AppState>,
+    Query(query): Query<NextAuditQuery>,
     ui_session: tower_sessions::Session,
 ) -> Response {
     if !next_ui_authenticated(&ui_session).await {
         return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let before = match query.before.as_deref().map(str::parse::<i64>) {
+        None => None,
+        Some(Ok(id)) if id > 0 => Some(id),
+        Some(_) => return next_json_error(StatusCode::BAD_REQUEST, "bad_request"),
+    };
+    let limit = match query.limit.as_deref().map(str::parse::<i64>) {
+        None => 50,
+        Some(Ok(limit)) if (1..=100).contains(&limit) => limit,
+        Some(_) => return next_json_error(StatusCode::BAD_REQUEST, "bad_request"),
+    };
     let server_time = now();
-    // Same bound as the audit page: 50 newest entries.
-    match lock_unpoisoned(&state.store).recent_audit(50) {
-        Ok(entries) => Json(NextSnapshot {
-            server_time,
-            body: NextAuditBody {
-                entries: entries
-                    .into_iter()
-                    .map(|entry| NextAuditSnapshot {
-                        jti: entry.jti,
-                        machine: entry.machine,
-                        user: entry.user,
-                        sudo: entry.sudo,
-                        purpose: entry.purpose,
-                        command: entry.command,
-                        at: entry.at,
-                        rejection_reason: entry.rejection_reason,
-                        completion: entry.completion,
-                    })
-                    .collect(),
-            },
-        })
-        .into_response(),
+    // Fetch one extra row so `next_before` is exact: a page
+    // that happens to end at the oldest entry reports null
+    // instead of sending the client after an empty page.
+    match lock_unpoisoned(&state.store).audit_page(before, limit + 1) {
+        Ok((mut entries, total)) => {
+            let page_len = usize::try_from(limit).unwrap_or(50);
+            let has_older = entries.len() > page_len;
+            entries.truncate(page_len);
+            let next_before = has_older
+                .then(|| entries.last().map(|entry| entry.id))
+                .flatten();
+            Json(NextSnapshot {
+                server_time,
+                body: NextAuditBody {
+                    entries: entries
+                        .into_iter()
+                        .map(|entry| NextAuditSnapshot {
+                            id: entry.id,
+                            jti: entry.jti,
+                            machine: entry.machine,
+                            user: entry.user,
+                            sudo: entry.sudo,
+                            purpose: entry.purpose,
+                            command: entry.command,
+                            at: entry.at,
+                            rejection_reason: entry.rejection_reason,
+                            completion: entry.completion,
+                        })
+                        .collect(),
+                    total,
+                    next_before,
+                },
+            })
+            .into_response()
+        }
         Err(err) => error_response(err),
     }
 }
@@ -5026,7 +5070,11 @@ pub(crate) mod tests {
         assert_eq!(session["command_count"], 1);
         assert!(session["last_command_at"].as_i64().is_some());
         assert_eq!(session["sudo"], true);
-        let entry = &bodies["/ui/next/api/audit"]["entries"][0];
+        let audit = &bodies["/ui/next/api/audit"];
+        assert_eq!(audit["total"], 1);
+        assert!(audit["next_before"].is_null());
+        let entry = &audit["entries"][0];
+        assert!(entry["id"].as_i64().is_some_and(|id| id > 0));
         assert_eq!(entry["command"], "uptime");
         assert_eq!(entry["completion"]["exit_code"], 0);
         assert_eq!(entry["completion"]["stdout_bytes"], 5);

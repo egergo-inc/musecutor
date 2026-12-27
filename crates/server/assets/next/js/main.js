@@ -11,6 +11,7 @@ import {
   approve,
   connectEvents,
   deny,
+  fetchAuditPage,
   fetchKinds,
   logout,
   revoke,
@@ -31,6 +32,7 @@ import {
 /** @typedef {import("./api.js").Snapshot} Snapshot */
 /** @typedef {import("./api.js").PendingRequest} PendingRequest */
 /** @typedef {import("./api.js").Kind} Kind */
+/** @typedef {import("./api.js").AuditRow} AuditRow */
 
 /** @type {Snapshot} */
 let data = {
@@ -39,8 +41,16 @@ let data = {
   pending: [],
   sessions: [],
   audit: [],
+  auditTotal: 0,
+  auditNextBefore: null,
   executors: [],
 };
+// Older audit pages loaded on demand (#625), kept across live
+// refetches: a refetch only replaces the newest page.
+/** @type {AuditRow[]} */
+let auditOlder = [];
+/** @type {number | null} */
+let auditNextBefore = null;
 let connected = false;
 let loaded = false;
 let loadError = "";
@@ -59,6 +69,7 @@ let suppressNavFetch = false;
 const ui = {
   auditSearch: "",
   auditFilter: "",
+  auditLoadingMore: false,
   expanded: new Set(),
   sessionsFilter: "all",
   confirmRevoke: null,
@@ -186,6 +197,7 @@ const ctx = {
   onApprove: (req, ttl, sudo) => void doApprove(req, ttl, sudo),
   onDeny: (req) => void doDeny(req),
   onRevoke: (jti) => void doRevoke(jti),
+  onLoadMoreAudit: () => void loadMoreAudit(),
 };
 
 let lastSig = "";
@@ -232,6 +244,9 @@ function render(force = false) {
     data.executors.map((e) => e.machine + e.lastSeenAt),
     ui.auditSearch,
     ui.auditFilter,
+    data.auditTotal,
+    data.auditNextBefore,
+    ui.auditLoadingMore,
     [...ui.expanded],
     ui.sessionsFilter,
     ui.confirmRevoke,
@@ -374,6 +389,29 @@ async function refetch(changed = null) {
     while (todo.size) {
       try {
         const partial = await fetchKinds([...todo]);
+        if (partial.audit) {
+          // Merge the fresh newest page with older pages already
+          // loaded, so a live invalidation never throws away
+          // paging progress or scroll. If a burst pushed the
+          // head past everything loaded (no overlap), the older
+          // pages would leave a silent gap, so they reset
+          // instead and the cursor follows the head.
+          const head = partial.audit;
+          const loadedCursors = new Set(data.audit.map((e) => e.cursor));
+          const overlaps = head.some((e) => loadedCursors.has(e.cursor));
+          if (auditOlder.length && overlaps && head.length) {
+            const tail = head[head.length - 1]?.cursor ?? 0;
+            // Everything previously loaded below the new head
+            // tail stays, including entries the fresh head just
+            // pushed out of its page.
+            auditOlder = data.audit.filter((e) => e.cursor < tail);
+            partial.audit = [...head, ...auditOlder];
+            partial.auditNextBefore = auditNextBefore;
+          } else {
+            auditOlder = [];
+            auditNextBefore = partial.auditNextBefore ?? null;
+          }
+        }
         data = { ...data, ...partial };
         notifications.sync(data.pending);
         todo.forEach((kind) => loadedKinds.add(kind));
@@ -403,6 +441,37 @@ async function refetch(changed = null) {
   } finally {
     refetching = false;
     render();
+  }
+}
+
+async function loadMoreAudit() {
+  if (ui.auditLoadingMore || auditNextBefore === null) return;
+  ui.auditLoadingMore = true;
+  render(true);
+  try {
+    const page = await fetchAuditPage(auditNextBefore);
+    const seen = new Set(data.audit.map((e) => e.cursor));
+    auditOlder = [
+      ...auditOlder,
+      ...page.entries.filter((e) => !seen.has(e.cursor)),
+    ];
+    auditNextBefore = page.nextBefore;
+    data = {
+      ...data,
+      audit: [...data.audit.filter((e) => !auditOlder.includes(e)), ...auditOlder],
+      auditTotal: page.total,
+      auditNextBefore,
+    };
+  } catch (err) {
+    toast(
+      err instanceof Error
+        ? `Older commands did not load: ${err.message}`
+        : "Older commands did not load.",
+      "bad",
+    );
+  } finally {
+    ui.auditLoadingMore = false;
+    render(true);
   }
 }
 
