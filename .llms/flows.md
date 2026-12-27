@@ -46,7 +46,7 @@
   - Approval generates `jti` on the server
   - Approval writes the approved-session registry record
   - Approval mints the dual-signed JWT
-  - Approval transition, registry insertion, and minting are one transaction
+  - Approval transition, registry insertion, and minting are one transaction, and the finish transition re-checks pending expiry so a request that expires during lock-free signing mints nothing and leaves no registry row (#689)
   - Server sends the Discord mint ping
 - Poll flow
   - Client polls with the master token

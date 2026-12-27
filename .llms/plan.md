@@ -17,7 +17,6 @@
   - #685 executor: report helper and spawn failures truthfully in audit
   - #686 executor: close download filesystem races
   - #687 server: report denial only when a request was denied
-  - #689 server: re-check pending expiry when finishing approval
   - #690 ci: guard release tag against workspace version
   - #691 docs: correct false mitigations in security spec
   - #692 docs: refresh or date the security review
