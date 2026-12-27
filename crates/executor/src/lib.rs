@@ -900,12 +900,9 @@ fn job_answer(value: &serde_json::Value) -> JobOutcome {
 /// Whether this dispatch may reach `record`: the same Unix
 /// user and the same elevation the job was started with. A
 /// mismatch answers exactly like an unknown job, so one
-/// scope cannot probe another scope's job identifiers. A
-/// legacy record with no owner matches only a non-elevated
-/// dispatch on the single-user executor registry.
+/// scope cannot probe another scope's job identifiers.
 fn job_reachable(prepared: &PreparedCommand, record: &job_registry::JobRecord) -> bool {
-    record.sudo == prepared.elevate
-        && (record.user == prepared.entry.user || (record.user.is_empty() && !prepared.elevate))
+    record.sudo == prepared.elevate && record.user == prepared.entry.user
 }
 
 fn append_job_event(
@@ -2498,11 +2495,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let jobs = job_registry::JobRegistry::open(
-            &dir.join("jobs"),
-            job_registry::JobRegistryConfig::default(),
-        )
-        .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let jobs = job_registry::JobRegistry::new(job_registry::JobRegistryConfig::default());
         let audit_path = dir.join("audit.jsonl");
         let prepared = |job: JobOperation, argv: Vec<String>, user: &str| PreparedCommand {
             spec: CommandSpec {
@@ -2573,7 +2567,12 @@ mod tests {
                 "carol",
             );
             let outcome = run_job_operation(&poll, Some(&jobs), &audit_path);
-            assert_eq!(outcome.exit_code, 0);
+            if outcome.exit_code != 0 {
+                // Offset past the output captured so far;
+                // the reader thread has not caught up yet.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
             let answer: serde_json::Value = serde_json::from_slice(&outcome.stdout).unwrap();
             if answer["next_offset"].as_u64().unwrap_or(0) > 9 {
                 output = Some(answer);
@@ -2623,11 +2622,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let jobs = job_registry::JobRegistry::open(
-            &dir.join("jobs"),
-            job_registry::JobRegistryConfig::default(),
-        )
-        .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let jobs = job_registry::JobRegistry::new(job_registry::JobRegistryConfig::default());
         let audit_path = dir.join("audit.jsonl");
         let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
         for operation in [

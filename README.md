@@ -120,7 +120,9 @@ Longer work runs as a detached job: `run-command --detach`
 starts it past the 120-second cap and past session expiry,
 and `job-status`, `job-output --offset`, and `job-kill`
 reach it from any later approved session for the same
-machine and user. Detached jobs are the explicit, visible,
+machine and user. Jobs and their output live in the
+executor's memory only, so an executor restart loses them.
+Detached jobs are the explicit, visible,
 killable exception to revocation stopping work; sudo jobs
 are not detached, elevated work runs attached within the
 command cap. The
