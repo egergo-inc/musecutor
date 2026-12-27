@@ -94,6 +94,7 @@ h1{font-size:clamp(28px,4.4vw,42px);line-height:1.08;letter-spacing:-.03em;margi
 .btn:hover{border-color:var(--accent);transform:translateY(-1px)}
 .btn-primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .btn-approve{background:linear-gradient(180deg,#57c98d,#2f9e63);border-color:#2f9e63;color:#06240f}
+.btn-reauth{background:linear-gradient(180deg,#f2c14e,#d99a26);border-color:#d99a26;color:#2a1a02}
 .btn-deny{background:transparent;border-color:color-mix(in srgb,var(--bad) 60%,var(--line));color:var(--bad)}
 .btn-ghost{background:transparent;padding:8px 13px}
 .btn[aria-pressed="true"]{border-color:color-mix(in srgb,var(--ok) 65%,var(--line));color:var(--ok)}
