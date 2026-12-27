@@ -254,19 +254,22 @@ Subcommands:
 ## Approval UI
 
 Pending requests, live sessions with revocation, connected
-executors, and the audit log. Two UIs run in parallel behind
-the same login: the server-rendered pages under `/ui/`
-(pending, approval detail, sessions, audit, executors), which
-stay canonical — approval links in notifications land there —
-and a hand-rolled single-page app under `/ui/next/` with the
-same screens, live updates over a WebSocket invalidation feed
-(`/ui/next/events`), and JSON snapshots/actions under
-`/ui/next/api/`. The new UI adds no capabilities; it is the
-same approval surface with auto-updating screens. Cutover
-(making `/ui/next/` canonical and deleting the old templates)
-is a separate decision, taken only after the new UI has
-proven itself in daily use; until then both are maintained
-and neither may drift in approval behavior.
+executors, and the audit log. The approval UI is a
+hand-rolled single-page app under `/ui/next/` behind the
+login, with live updates over a WebSocket invalidation feed
+(`/ui/next/events`) and JSON snapshots/actions under
+`/ui/next/api/`; approval links in notifications land on its
+request screen, and the coordinator root and the old
+server-rendered entry points (`/ui/pending`, `/ui/sessions`,
+`/ui/audit`, `/ui/executors`, `/ui/requests/{id}`) redirect
+to the equivalent next-UI screens, preserving request deep
+links. The server-rendered pages remain reachable for
+fallback and testing by appending `?legacy=1` to those
+paths, with their form actions unchanged; deleting them is
+a separate later step, taken only after the cutover has
+proven itself in use. Both surfaces share the same approval
+core, session, and CSRF discipline, and neither may drift
+in approval behavior while both exist.
 
 The next UI, from sanitised fixture data:
 

@@ -112,6 +112,11 @@ class Stub:
         self.messages = []  # (kind, content)
         self.lock = threading.Lock()
         self.counter = 0
+        # Seconds subtracted from auth_time; the next-UI smoke
+        # sets this so its login is stale for sudo and the
+        # fresh-auth step is exercised. A prompt=login
+        # authorize (fresh re-authentication) resets it.
+        self.auth_age_secs = 0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -157,6 +162,8 @@ class Stub:
                     # asymmetric keys to publish.
                     self.reply_json(200, {"keys": []})
                 elif parsed.path == "/authorize":
+                    if query.get("prompt") == "login":
+                        stub.auth_age_secs = 0
                     with stub.lock:
                         stub.counter += 1
                         code = f"e2e-code-{stub.counter}"
@@ -199,7 +206,7 @@ class Stub:
                         "sub": "e2e-admin",
                         "exp": now + 600,
                         "iat": now,
-                        "auth_time": now,
+                        "auth_time": now - stub.auth_age_secs,
                         "nonce": auth["nonce"],
                         "groups": ["admins"],
                         "amr": ["pwd", "totp"],
@@ -802,7 +809,7 @@ def main():
                 status in (302, 303),
                 f"callback establishes UI session ({status})",
             )
-            status, _, body = browser.request("GET", f"{base}/ui/pending")
+            status, _, body = browser.request("GET", f"{base}/ui/pending?legacy=1")
             check(status == 200, "pending page loads after login")
 
             def start_session(session_file, purpose, sudo=False):
@@ -833,7 +840,7 @@ def main():
             create_started = time.time()
             client = start_session(session_file, "E2E approved session.")
             _, ping = stub.wait_message("session request")
-            match = re.search(r"/ui/requests/([A-Za-z0-9_-]+)", ping)
+            match = re.search(r"/ui/next/requests/([A-Za-z0-9_-]+)", ping)
             check(match is not None, "Discord ping carries approval link")
             request_id = match.group(1)
             check(
@@ -841,7 +848,7 @@ def main():
                 "Discord ping carries purpose",
             )
             status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}"
+                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
             )
             check(status == 200 and MACHINE in page, "approval page renders")
             status, _, body = browser.request(
@@ -974,7 +981,7 @@ def main():
                 "E2E echo check." in audit,
                 "executor audit log records command purpose",
             )
-            status, _, page = browser.request("GET", f"{base}/ui/audit")
+            status, _, page = browser.request("GET", f"{base}/ui/audit?legacy=1")
             check(
                 status == 200 and "<pre>e2e-hello" in page,
                 "coordinator audit UI shows recorded command output",
@@ -1230,10 +1237,10 @@ def main():
             client = start_session(fresh_file, "E2E fresh session.")
             _, ping = stub.wait_message("E2E fresh session.")
             request_id = re.search(
-                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+                r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
             status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}"
+                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
             )
             check(status == 200, "fresh approval page renders")
             status, _, body = browser.request(
@@ -1516,7 +1523,7 @@ def main():
                 time.sleep(0.1)
 
             # --- revoke, next command refused ---
-            status, _, page = browser.request("GET", f"{base}/ui/sessions")
+            status, _, page = browser.request("GET", f"{base}/ui/sessions?legacy=1")
             check(status == 200 and "active" in page, "sessions page loads")
             match = re.search(
                 r"name=csrf_token value='([^']+)'", page
@@ -1581,10 +1588,10 @@ def main():
             client = start_session(denied_file, "E2E denied session.")
             _, ping = stub.wait_message("E2E denied session.")
             request_id = re.search(
-                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+                r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
             status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}"
+                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
             )
             check(status == 200, "second approval page renders")
             status, _, body = browser.request(
@@ -1616,10 +1623,10 @@ def main():
             )
             _, ping = stub.wait_message("E2E sudo session.")
             request_id = re.search(
-                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+                r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
             status, _, page = browser.request(
-                "GET", f"{base}/ui/requests/{request_id}"
+                "GET", f"{base}/ui/requests/{request_id}?legacy=1"
             )
             check(status == 200, "sudo approval page renders")
             status, _, body = browser.request(
@@ -1699,6 +1706,27 @@ def main():
             # the real JSON endpoints and invalidation socket the
             # embedded app uses, not the form surface.
             nb = Browser()
+            # Cutover (#676): old entry points redirect to the
+            # next-UI equivalents, preserving deep links, while
+            # ?legacy=1 still serves the fallback pages (the
+            # form flows above ran through it).
+            for old, new in (
+                ("/ui/pending", "/ui/next/pending"),
+                ("/ui/sessions", "/ui/next/sessions"),
+                ("/ui/audit", "/ui/next/audit"),
+                ("/ui/executors", "/ui/next/executors"),
+                ("/ui/requests/some-request",
+                 "/ui/next/requests/some-request"),
+            ):
+                status, location, _ = nb.request("GET", base + old)
+                check(
+                    status in (302, 303) and location
+                    and location.endswith(new),
+                    f"old entry {old} redirects to {new} ({status})",
+                )
+            # Stale second factor at login, so the sudo approval
+            # below must go through fresh re-authentication.
+            stub.auth_age_secs = 3600
             # Path routing (#632): the app root canonicalizes to
             # the first screen before any login redirect.
             status, location, _ = nb.request("GET", f"{base}/ui/next/")
@@ -1760,8 +1788,10 @@ def main():
                 "next-UI events hello carries the revision",
             )
 
-            # Sudo request arrives live over the socket, then is
-            # approved narrowed (TTL cut, sudo dropped) as JSON.
+            # Sudo request arrives live over the socket; approval
+            # from the notification link with a stale second
+            # factor goes through fresh re-authentication, then
+            # approves narrowed (TTL cut) as JSON.
             time.sleep(11)  # session-request create rate limit
             next_file = os.path.join(work, "next-session.json")
             next_started = time.time()
@@ -1770,11 +1800,20 @@ def main():
             )
             _, ping = stub.wait_message("E2E next-UI session.")
             next_request = re.search(
-                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+                r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
             check(
-                "/ui/next/" not in ping,
-                "approval link stays on the canonical old UI",
+                f"/ui/next/requests/{next_request}" in ping,
+                "approval link lands on the canonical next UI",
+            )
+            # Follow the notification link itself: the shell
+            # serves at the deep link for this session.
+            status, _, shell = nb.request(
+                "GET", f"{base}/ui/next/requests/{next_request}"
+            )
+            check(
+                status == 200 and "csrf-token" in shell,
+                "notification deep link serves the next-UI shell",
             )
             events.wait_invalidate("pending")
             print("ok: next-UI pending invalidation arrives live")
@@ -1794,13 +1833,68 @@ def main():
                 "POST",
                 f"{base}/ui/next/api/requests/{next_request}/approve",
                 json_body={
-                    "csrf": next_csrf, "ttl_secs": 900, "sudo": False,
+                    "csrf": next_csrf, "ttl_secs": 900, "sudo": True,
+                },
+            )
+            check(
+                status == 401
+                and json.loads(body).get("error")
+                == "fresh_auth_required",
+                f"stale sudo approve demands fresh auth ({status})",
+            )
+            redirect = json.loads(body).get("redirect", "")
+            check(
+                redirect == "/ui/login?fresh=1&return_to="
+                f"/ui/next/requests/{next_request}",
+                "fresh-auth redirect returns to the request",
+            )
+            status, location, _ = nb.request("GET", base + redirect)
+            check(
+                status in (302, 303) and location
+                and location.startswith(f"{stub_base}/authorize"),
+                "fresh-auth login reaches the provider",
+            )
+            status, location, _ = nb.request("GET", location)
+            status, location, _ = nb.request("GET", location)
+            check(
+                status in (302, 303) and location
+                and location.endswith(
+                    f"/ui/next/requests/{next_request}"
+                ),
+                "fresh-auth callback returns to the request",
+            )
+            status, _, shell = nb.request(
+                "GET", f"{base}/ui/next/requests/{next_request}"
+            )
+            csrf_match = re.search(
+                r'name="csrf-token" content="([^"]+)"', shell
+            )
+            check(
+                status == 200 and csrf_match is not None,
+                "request shell serves after fresh auth",
+            )
+            next_csrf = html.unescape(csrf_match.group(1))
+            # Fresh re-authentication replaced the UI session,
+            # so the server closed the events socket bound to
+            # the old one; reconnect as the app would.
+            events.close()
+            events = WsClient(base, nb.cookies)
+            hello = events.recv_json()
+            check(
+                hello.get("type") == "hello",
+                "next-UI events reconnect after fresh auth",
+            )
+            status, _, body = nb.request(
+                "POST",
+                f"{base}/ui/next/api/requests/{next_request}/approve",
+                json_body={
+                    "csrf": next_csrf, "ttl_secs": 900, "sudo": True,
                 },
             )
             check(
                 status == 200
                 and json.loads(body).get("status") == "approved",
-                f"next-UI narrowed approve succeeds ({status} {body})",
+                f"next-UI sudo approve succeeds ({status} {body})",
             )
             stdout, stderr = client.communicate(timeout=60)
             check(
@@ -1809,9 +1903,9 @@ def main():
             )
             metadata = json.loads(stdout)
             check(
-                metadata["sudo"] is False
+                metadata["sudo"] is True
                 and metadata["remaining_secs"] <= 900,
-                "next-UI approval narrowed TTL and dropped sudo",
+                "next-UI approval narrowed TTL, kept sudo",
             )
             stub.wait_message("session minted")
 
@@ -1893,7 +1987,7 @@ def main():
             client = start_session(deny_file, "E2E next-UI denied.")
             _, ping = stub.wait_message("E2E next-UI denied.")
             deny_request = re.search(
-                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+                r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
             ).group(1)
             events.wait_invalidate("pending")
             print("ok: next-UI second pending invalidation arrives live")

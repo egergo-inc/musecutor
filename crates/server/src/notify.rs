@@ -165,7 +165,7 @@ pub fn session_request_message(request: &StoredRequest, approval_base: &str) -> 
         _ => String::new(),
     };
     format!(
-        "musecutor session request: {}@{} sudo={} ttl={}s from {}{}\nPurpose: {}\nApprove: {}/ui/requests/{}",
+        "musecutor session request: {}@{} sudo={} ttl={}s from {}{}\nPurpose: {}\nApprove: {}/ui/next/requests/{}",
         flatten(&request.user),
         flatten(&request.machine),
         request.sudo,
@@ -233,7 +233,7 @@ mod tests {
         assert!(message.contains("carol@host-b"));
         assert!(message.contains("sudo=true"));
         assert!(message.contains("Restart the stuck service."));
-        assert!(message.contains("https://musecutor.example/ui/requests/req-1"));
+        assert!(message.contains("https://musecutor.example/ui/next/requests/req-1"));
         // Resolved client IP leads; the differing peer stays visible.
         assert!(message.contains("from 192.0.2.1 via peer 10.0.0.1"));
     }

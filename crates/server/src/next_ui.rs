@@ -1,6 +1,8 @@
 //! Embedded next-UI app (#613): hand-rolled single-page app served
-//! under `/ui/next/` beside the server-rendered UI, which stays
-//! canonical for approval links until a separate cutover decision.
+//! under `/ui/next/`, canonical since the #676 cutover: approval
+//! links land here and the old server-rendered entry points
+//! redirect here, staying reachable only as a `?legacy=1`
+//! fallback until deletion (#677).
 //!
 //! Assets are compiled into the binary; there is no Node in
 //! production. The index page carries the CSRF authenticity token in
@@ -47,7 +49,8 @@ pub fn is_next_ui_path(path: &str) -> bool {
 
 /// `/`, `/ui/next`, and `/ui/next/` redirect to the canonical
 /// first screen (#659: the coordinator root is the human entry
-/// point; approval links stay on the old UI). A fragment on an
+/// point; #676 made this UI canonical for approval links too).
+/// A fragment on an
 /// old hash link (`/ui/next/#/sessions`) is inherited across
 /// the redirect by the browser and translated to the
 /// equivalent path by the client on boot.
