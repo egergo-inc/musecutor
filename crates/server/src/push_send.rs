@@ -1,14 +1,18 @@
 //! Web-push sending (#675, split from #654): RFC 8291 payload
 //! encryption, RFC 8292 VAPID authentication, and delivery to
 //! every stored subscription when a session request becomes
-//! pending.
+//! pending, plus a resolve push when it is approved, denied,
+//! or expires (#771) so the service worker can close the
+//! pending notification even with no tab open.
 //!
-//! The payload is minimal — machine, user, sudo flag, and
-//! request identifier. Purpose text is not included, since the
-//! payload transits a third-party push service, and is fetched
-//! on open. Send failures never block request creation or
-//! approval; subscriptions the push service reports gone
-//! (404/410) are pruned.
+//! The payloads are minimal — the pending payload carries
+//! machine, user, sudo flag, and request identifier, the
+//! resolve payload only the request identifier and a resolved
+//! marker. Purpose text is not included, since the payload
+//! transits a third-party push service, and is fetched on
+//! open. Send failures never block request creation,
+//! approval, denial, or expiry; subscriptions the push
+//! service reports gone (404/410) are pruned on both paths.
 
 use std::time::Duration;
 
@@ -25,6 +29,11 @@ use crate::{ServerError, StoredRequest};
 /// lifetime, so a stale notification is not delivered after
 /// the request it announces has expired.
 pub const PUSH_TTL_SECS: i64 = crate::PENDING_EXPIRY_SECS;
+/// Resolve-push TTL in seconds (#771): closing a stale
+/// notification is only useful promptly, so a resolve push
+/// the push service cannot deliver within a minute is
+/// discarded instead of lingering in its queue.
+pub const RESOLVED_PUSH_TTL_SECS: i64 = 60;
 /// VAPID JWT lifetime in seconds, inside the RFC 8292
 /// 24-hour maximum.
 const VAPID_EXPIRY_SECS: i64 = 12 * 60 * 60;
@@ -165,13 +174,18 @@ pub enum PushOutcome {
     Failed,
 }
 
-/// Send one encrypted payload to one subscription. Never
-/// logs the endpoint, which is a capability URL.
+/// Send one encrypted payload to one subscription with the
+/// given push-service `TTL` in seconds. Urgency is `high` on
+/// both paths: the pending push must wake the device to
+/// announce the request, the resolve push to close its
+/// notification before it is acted on stale. Never logs the
+/// endpoint, which is a capability URL.
 #[must_use]
 pub fn send_one(
     vapid: &VapidKey,
     subscription: &PushSubscription,
     payload: &[u8],
+    ttl_secs: i64,
     now: i64,
 ) -> PushOutcome {
     let (Ok(body), Ok(jwt)) = (
@@ -188,7 +202,7 @@ pub fn send_one(
         .new_agent();
     let response = agent
         .post(&subscription.endpoint)
-        .header("TTL", PUSH_TTL_SECS.to_string())
+        .header("TTL", ttl_secs.to_string())
         .header("Urgency", "high")
         .header("Content-Encoding", "aes128gcm")
         .header("Content-Type", "application/octet-stream")
@@ -226,6 +240,40 @@ pub fn pending_payload(request: &StoredRequest) -> Vec<u8> {
     })
     .to_string()
     .into_bytes()
+}
+
+/// Minimal resolve payload (#771): only the request
+/// identifier and a resolved marker, so the service worker
+/// closes the notification with the matching
+/// `musecutor-request-{id}` tag and shows nothing new. No
+/// machine, user, sudo flag, or purpose text: the close
+/// needs none of them.
+#[must_use]
+pub fn resolved_payload(request_id: &str) -> Vec<u8> {
+    serde_json::json!({
+        "request_id": request_id,
+        "resolved": true,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Deliver one payload to every subscription through `send`,
+/// pruning each subscription the push service reports gone
+/// (404/410) through `prune`; other failures keep the
+/// subscription. Shared by the pending and resolve paths so
+/// pruning cannot drift between them. The sender is injected
+/// so tests can prove the pruning without a push service.
+pub fn deliver(
+    subscriptions: &[PushSubscription],
+    mut send: impl FnMut(&PushSubscription) -> PushOutcome,
+    mut prune: impl FnMut(&str),
+) {
+    for subscription in subscriptions {
+        if send(subscription) == PushOutcome::Gone {
+            prune(&subscription.endpoint);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -318,5 +366,53 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["request_id"], "req-1");
         assert_eq!(parsed["sudo"], true);
+    }
+
+    #[test]
+    fn resolved_payload_carries_only_id_and_marker() {
+        let payload = String::from_utf8(resolved_payload("req-1")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        // Exactly the identifier and the resolved marker: no
+        // purpose text, machine, user, or sudo flag.
+        assert_eq!(
+            parsed,
+            serde_json::json!({"request_id": "req-1", "resolved": true})
+        );
+        // A stale resolve push must not linger in the push
+        // service queue past its prompt-close usefulness:
+        // one minute, well inside the pending lifetime.
+        assert_eq!(RESOLVED_PUSH_TTL_SECS, 60);
+    }
+
+    #[test]
+    fn deliver_prunes_only_gone_subscriptions() {
+        let subscription = |endpoint: &str| PushSubscription {
+            identity: "approver".to_owned(),
+            endpoint: endpoint.to_owned(),
+            p256dh: String::new(),
+            auth: String::new(),
+            created_at: 0,
+            last_seen_at: 0,
+        };
+        let subscriptions = [
+            subscription("https://push.example.test/gone"),
+            subscription("https://push.example.test/ok"),
+            subscription("https://push.example.test/flaky"),
+        ];
+        // The resolve path runs through this same delivery:
+        // a 404/410 there prunes exactly like the pending path.
+        let payload = String::from_utf8(resolved_payload("req-1")).unwrap();
+        assert!(payload.contains("\"resolved\":true"), "{payload}");
+        let mut pruned = Vec::new();
+        deliver(
+            &subscriptions,
+            |subscription| match subscription.endpoint.rsplit('/').next() {
+                Some("gone") => PushOutcome::Gone,
+                Some("ok") => PushOutcome::Delivered,
+                _ => PushOutcome::Failed,
+            },
+            |endpoint| pruned.push(endpoint.to_owned()),
+        );
+        assert_eq!(pruned, ["https://push.example.test/gone"]);
     }
 }

@@ -1,11 +1,13 @@
 // Web-push service worker (#674). Registered from the next UI
 // only after explicit opt-in; shows the notification for a
-// pending request even with no tab open, and focuses or opens
-// the request deep link on click. The payload carries no
-// purpose text (it transits a third-party push service); the
-// request screen fetches the detail on open. The tag matches
-// the in-page notification tag so both paths dedupe instead
-// of double-notifying.
+// pending request even with no tab open, closes it when the
+// resolve push reports the request approved, denied, or
+// expired (#771), and focuses or opens the request deep link
+// on click. The payloads carry no purpose text (they transit
+// a third-party push service); the request screen fetches
+// the detail on open. The tag matches the in-page
+// notification tag so both paths dedupe instead of
+// double-notifying.
 
 self.addEventListener("push", (event) => {
   let payload = {};
@@ -15,6 +17,21 @@ self.addEventListener("push", (event) => {
     payload = {};
   }
   const id = typeof payload.request_id === "string" ? payload.request_id : "";
+  if (payload.resolved === true) {
+    // Resolve push (#771): close the pending notification
+    // with the matching tag and show nothing new. A resolve
+    // push without an id closes nothing.
+    if (id) {
+      event.waitUntil(
+        self.registration
+          .getNotifications({ tag: `musecutor-request-${id}` })
+          .then((notifications) => {
+            for (const notification of notifications) notification.close();
+          }),
+      );
+    }
+    return;
+  }
   const machine = typeof payload.machine === "string" ? payload.machine : "";
   const user = typeof payload.user === "string" ? payload.user : "";
   const sudo = payload.sudo === true;

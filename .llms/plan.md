@@ -12,4 +12,3 @@
   - Filing the PR releases the claim; the open PR then holds the task
   - #676 server: cut approval links over to the next UI
   - #677 server: delete the server-rendered UI after next-UI cutover
-  - #771 server: close web-push notifications when the request resolves
