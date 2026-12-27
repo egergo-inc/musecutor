@@ -34,6 +34,15 @@ use crate::pop::ProofOfPossession;
 /// offset, so the ID must be unguessable enough that another
 /// session cannot claim the retained upload temp file.
 pub const MIN_TRANSFER_ID_LEN: usize = 16;
+/// Maximum transfer-ID length in bytes, before base64url
+/// encoding (#704). The client generates 16 bytes; the cap
+/// leaves headroom while keeping every frame carrying the ID
+/// (start, chunk, ack, trailer) inside the channel frame cap.
+pub const MAX_TRANSFER_ID_LEN: usize = 32;
+/// Maximum transfer path length in bytes (#704): the usual
+/// `PATH_MAX`, and small enough that a start frame carrying
+/// the path stays inside the channel frame cap.
+pub const MAX_TRANSFER_PATH_BYTES: usize = 4096;
 /// SHA-384 digest length in bytes.
 pub const SHA384_LEN: usize = 48;
 /// Largest accepted upload mode: permission bits only. Setuid,
@@ -65,7 +74,7 @@ pub const TRANSFER_START_PATH: &str = "/v1/transfers";
 #[serde(deny_unknown_fields)]
 pub struct DownloadStart {
     /// Client-generated transfer identifier, unpadded base64url
-    /// for at least [`MIN_TRANSFER_ID_LEN`] random bytes.
+    /// for [`MIN_TRANSFER_ID_LEN`]..=[`MAX_TRANSFER_ID_LEN`] random bytes.
     /// Correlation and dedup only, never authority.
     pub transfer_id: String,
     /// Absolute path of the single regular file on the executor.
@@ -89,6 +98,43 @@ impl DownloadStart {
     }
 }
 
+/// Validate one transfer ID (#704): canonical unpadded
+/// base64url decoding to [`MIN_TRANSFER_ID_LEN`]..=
+/// [`MAX_TRANSFER_ID_LEN`] bytes. The encoded-length check
+/// runs before decoding, so a multi-KB ID is refused without
+/// allocating its decode, and re-encoding rejects
+/// non-canonical variants (padding, non-zero trailing bits).
+///
+/// # Errors
+///
+/// Returns [`TransferStartError::Malformed`] for any ID
+/// outside that shape.
+pub fn validate_transfer_id(transfer_id: &str) -> Result<(), TransferStartError> {
+    // 32 bytes encode to 43 unpadded base64url characters.
+    if transfer_id.len() > 43 {
+        return Err(TransferStartError::Malformed);
+    }
+    let decoded = unb64(transfer_id)?;
+    if !(MIN_TRANSFER_ID_LEN..=MAX_TRANSFER_ID_LEN).contains(&decoded.len())
+        || b64(&decoded) != transfer_id
+    {
+        return Err(TransferStartError::Malformed);
+    }
+    Ok(())
+}
+
+fn validate_transfer_path(path: &str) -> Result<(), TransferStartError> {
+    if path.len() > MAX_TRANSFER_PATH_BYTES
+        || !path.starts_with('/')
+        || path == "/"
+        || path.ends_with('/')
+        || path.contains('\0')
+    {
+        return Err(TransferStartError::PathInvalid);
+    }
+    Ok(())
+}
+
 /// Structural validation of a download start body. This does
 /// not authenticate it; the proof of possession does, and the
 /// verifiers check the claims scope (including the root
@@ -96,21 +142,17 @@ impl DownloadStart {
 ///
 /// # Errors
 ///
-/// Returns [`TransferStartError::Malformed`] for a short or
-/// undecodable transfer ID or a non-absolute, root, trailing-
-/// slash, or NUL-carrying path.
+/// Returns [`TransferStartError::Malformed`] for a transfer
+/// ID outside [`validate_transfer_id`]'s shape and
+/// [`TransferStartError::PathInvalid`] for a path over
+/// [`MAX_TRANSFER_PATH_BYTES`] or non-absolute, root,
+/// trailing-slash, or NUL-carrying. Both bounds are checked
+/// before proof verification at every verifier, so an
+/// oversized start refuses with an enumerated reason and
+/// never burns the proof nonce (#704).
 pub fn validate_download_start(start: &DownloadStart) -> Result<(), TransferStartError> {
-    if unb64(&start.transfer_id)?.len() < MIN_TRANSFER_ID_LEN {
-        return Err(TransferStartError::Malformed);
-    }
-    if !start.path.starts_with('/')
-        || start.path == "/"
-        || start.path.ends_with('/')
-        || start.path.contains('\0')
-    {
-        return Err(TransferStartError::Malformed);
-    }
-    Ok(())
+    validate_transfer_id(&start.transfer_id)?;
+    validate_transfer_path(&start.path)
 }
 
 /// One download as presented to the coordinator and forwarded
@@ -145,7 +187,7 @@ pub struct DownloadRequest {
 #[serde(deny_unknown_fields)]
 pub struct UploadStart {
     /// Client-generated transfer identifier, unpadded base64url
-    /// for at least [`MIN_TRANSFER_ID_LEN`] random bytes.
+    /// for [`MIN_TRANSFER_ID_LEN`]..=[`MAX_TRANSFER_ID_LEN`] random bytes.
     /// Correlation and dedup only, never authority.
     pub transfer_id: String,
     /// Absolute path of the single regular file on the executor.
@@ -186,24 +228,19 @@ impl UploadStart {
 ///
 /// # Errors
 ///
-/// Returns [`TransferStartError::PathInvalid`] for a
-/// non-absolute, root, trailing-slash, or NUL-carrying path,
+/// Returns [`TransferStartError::PathInvalid`] for a path
+/// over [`MAX_TRANSFER_PATH_BYTES`] or non-absolute, root,
+/// trailing-slash, or NUL-carrying,
 /// [`TransferStartError::ModeInvalid`] for a mode past
 /// [`MAX_TRANSFER_MODE`], and
-/// [`TransferStartError::Malformed`] for a short or
-/// undecodable transfer ID or a SHA-384 that is not exactly
-/// [`SHA384_LEN`] bytes.
+/// [`TransferStartError::Malformed`] for a transfer ID
+/// outside [`validate_transfer_id`]'s shape or a SHA-384
+/// that is not exactly [`SHA384_LEN`] bytes. Bounds are
+/// checked before proof verification at every verifier, so
+/// an oversized start never burns the proof nonce (#704).
 pub fn validate_upload_start(start: &UploadStart) -> Result<(), TransferStartError> {
-    if unb64(&start.transfer_id)?.len() < MIN_TRANSFER_ID_LEN {
-        return Err(TransferStartError::Malformed);
-    }
-    if !start.path.starts_with('/')
-        || start.path == "/"
-        || start.path.ends_with('/')
-        || start.path.contains('\0')
-    {
-        return Err(TransferStartError::PathInvalid);
-    }
+    validate_transfer_id(&start.transfer_id)?;
+    validate_transfer_path(&start.path)?;
     if unb64(&start.sha384)?.len() != SHA384_LEN {
         return Err(TransferStartError::Malformed);
     }
@@ -621,6 +658,67 @@ mod tests {
     }
 
     #[test]
+    fn transfer_id_and_path_bounds_are_exact() {
+        // ID boundaries: 15/33 bytes refuse, 16/32 accept, for
+        // both start bodies; a multi-KB ID refuses by encoded
+        // length, and non-canonical variants refuse.
+        for (len, ok) in [(15, false), (16, true), (32, true), (33, false)] {
+            let id = b64(&vec![7_u8; len]);
+            assert_eq!(validate_transfer_id(&id).is_ok(), ok, "id len {len}");
+            let mut start = upload();
+            start.transfer_id = id;
+            assert_eq!(
+                validate_upload_start(&start).is_ok(),
+                ok,
+                "upload id len {len}"
+            );
+        }
+        assert_eq!(
+            validate_transfer_id(&"A".repeat(4096)),
+            Err(TransferStartError::Malformed)
+        );
+        // Padded and non-canonical trailing-bit variants of a
+        // valid 16-byte ID refuse.
+        let valid = b64(&[7_u8; 16]);
+        assert_eq!(
+            validate_transfer_id(&format!("{valid}==")),
+            Err(TransferStartError::Malformed)
+        );
+        let mut non_canonical = valid.clone();
+        non_canonical.replace_range(21..22, "B");
+        assert_eq!(
+            validate_transfer_id(&non_canonical),
+            Err(TransferStartError::Malformed)
+        );
+        // Path boundaries: exactly the cap accepts, one byte
+        // past refuses as path_invalid in both directions.
+        let at_cap = format!("/{}", "a".repeat(MAX_TRANSFER_PATH_BYTES - 1));
+        let past_cap = format!("/{}", "a".repeat(MAX_TRANSFER_PATH_BYTES));
+        let mut start = upload();
+        start.path = at_cap.clone();
+        assert_eq!(validate_upload_start(&start), Ok(()));
+        start.path = past_cap.clone();
+        assert_eq!(
+            validate_upload_start(&start),
+            Err(TransferStartError::PathInvalid)
+        );
+        let download = DownloadStart {
+            transfer_id: b64(&[7; 16]),
+            path: at_cap,
+            offset: 0,
+        };
+        assert_eq!(validate_download_start(&download), Ok(()));
+        let download = DownloadStart {
+            path: past_cap,
+            ..download
+        };
+        assert_eq!(
+            validate_download_start(&download),
+            Err(TransferStartError::PathInvalid)
+        );
+    }
+
+    #[test]
     fn download_start_shape_and_validation() {
         let start = DownloadStart {
             transfer_id: b64(&[7; 16]),
@@ -637,27 +735,20 @@ mod tests {
             )
             .into_bytes()
         );
-        for bad in [
-            DownloadStart {
+        assert_eq!(
+            validate_download_start(&DownloadStart {
                 transfer_id: b64(&[7; 15]),
                 ..start.clone()
-            },
-            DownloadStart {
-                path: "relative.txt".to_owned(),
-                ..start.clone()
-            },
-            DownloadStart {
-                path: "/".to_owned(),
-                ..start.clone()
-            },
-            DownloadStart {
-                path: "/home/carol/".to_owned(),
-                ..start.clone()
-            },
-        ] {
+            }),
+            Err(TransferStartError::Malformed)
+        );
+        for path in ["relative.txt", "/", "/home/carol/"] {
             assert_eq!(
-                validate_download_start(&bad),
-                Err(TransferStartError::Malformed)
+                validate_download_start(&DownloadStart {
+                    path: path.to_owned(),
+                    ..start.clone()
+                }),
+                Err(TransferStartError::PathInvalid)
             );
         }
         // Unknown fields do not deserialize.

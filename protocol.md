@@ -1155,8 +1155,8 @@ Transfers are command-shaped: there is no signed manifest.
 The token and proof are the only signed objects; the start
 body is inside the proof hash, and continuation or resume is
 the same semantic body under a fresh proof. `transfer_id`
-(16+ random bytes, unpadded base64url, charset
-`[A-Za-z0-9_-]`) is correlation, dedupe, and audit only —
+(16..=32 random bytes, canonical unpadded base64url,
+charset `[A-Za-z0-9_-]`; the client generates 16) is correlation, dedupe, and audit only —
 never authority. File transfer as root is refused in both
 directions (`root_refused`); the helper never receives
 chunks. A sudo session may transfer as the executor user
@@ -1174,8 +1174,15 @@ DownloadStart = {"transfer_id": string, "path": string,
                  "offset": u64}
 ```
 
-Validation: `transfer_id` decodes to at least 16 bytes;
-`path` is absolute, not `/`, no trailing `/`, no NUL;
+Validation: `transfer_id` is canonical unpadded base64url
+decoding to 16..=32 bytes (encoded length checked before
+decoding, non-canonical variants refused); `path` is at
+most 4096 bytes, absolute, not `/`, no trailing `/`, no
+NUL. Both bounds are checked before proof verification at
+the coordinator and the executor, so an oversized start
+refuses with an enumerated reason (`malformed` /
+`path_invalid`) and never burns the proof nonce, and every
+frame carrying the ID or path fits the channel frame cap;
 upload `sha384` decodes to exactly 48 bytes; `mode` at most
 `0o777` (setuid/setgid/sticky rejected; absent mode means
 the executor umask decides the landed mode; absent
@@ -1637,6 +1644,7 @@ re-invocation with `--transfer-id`.
 | Concurrent commands per executor | 4 |
 | Concurrent transfers per executor | configured, no default |
 | Transfer file size | configured `max_file_bytes`, no default |
+| Transfer ID / path | ID 16..=32 bytes decoded; path at most 4096 bytes |
 | Transfer idle deadline | 300 s; retained uploads at most 64 |
 | Chunk raw bytes | 18432 (24 KiB base64url) |
 | Upload batch | at most 32 chunks (~576 KiB raw) |

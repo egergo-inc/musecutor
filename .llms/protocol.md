@@ -226,8 +226,8 @@
   - Upload start body overwrite flag is explicit; absent means false and an existing file is refused
   - Download start body contains only transfer ID, path, and offset; machine and user come from the token claims, and size and hash are executor-side facts reported in the download trailer (#549)
   - Direction is named by the `kind` discriminator and the frame variant, never by a signed direction field; the executor admitted-state record synthesized from claims, body, and purpose is internal and never signed or sent (#550)
-  - Transfer ID is unpadded base64url for at least 16 random bytes, client-generated; resume is by transfer ID plus offset
-  - Path is one absolute path to a single regular file; relative paths, the root directory, trailing slash, and NUL are rejected
+  - Transfer ID is canonical unpadded base64url for 16..=32 random bytes, client-generated (16 bytes generated; a supplied resume ID is held to the same bound by the client before transport); resume is by transfer ID plus offset; encoded length is checked before decoding and non-canonical variants refuse (#704)
+  - Path is one absolute path to a single regular file, at most 4096 bytes; relative paths, the root directory, trailing slash, NUL, and over-cap paths are rejected as `path_invalid` in both directions, and ID/path bounds are validated before proof verification at coordinator and executor so an oversized start never burns the proof nonce (#704)
   - Mode is permission bits only, at most `0o777`; setuid, setgid, and sticky bits are rejected
   - SHA-384 is unpadded base64url for exactly 48 bytes
   - Purpose follows the proof-of-possession rules: non-empty, single-line, at most 280 characters, inside both signatures
