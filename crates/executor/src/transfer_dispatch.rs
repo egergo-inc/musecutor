@@ -118,12 +118,21 @@ fn same_upload_body(a: &AdmittedTransfer, b: &AdmittedTransfer) -> bool {
         && a.overwrite == b.overwrite
 }
 
+/// One retained upload awaiting fresh-session resume: the
+/// prepared record (claims, admitted body, audit entry) so an
+/// explicit abort can still audit truthfully, plus the bytes
+/// received before retention.
+struct RetainedUpload {
+    prepared: PreparedTransfer,
+    received: u64,
+}
+
 /// Transfers currently open on this executor instance, by
 /// transfer ID, plus retained uploads awaiting resume.
 #[derive(Default)]
 pub struct Transfers {
     active: HashMap<String, ActiveTransfer>,
-    retained: Vec<(String, AdmittedTransfer)>,
+    retained: Vec<(String, RetainedUpload)>,
 }
 
 fn ack(transfer_id: &str, next_offset: u64) -> ChannelFrame {
@@ -520,11 +529,18 @@ impl Transfers {
                 _ => Some(abort(&transfer_id, TransferAbortReason::TransferIdConflict)),
             };
         }
-        if let Some(position) = self.retained.iter().position(|(id, _)| id == &transfer_id) {
-            if !same_upload_body(&self.retained[position].1, &prepared.admitted) {
-                return Some(abort(&transfer_id, TransferAbortReason::TransferIdConflict));
-            }
-            self.retained.remove(position);
+        // The retained record is only released once the resume
+        // actually opens below (#684): a refused resume (no
+        // limits, over cap, audit or open failure) keeps the
+        // transfer-ID conflict protection for the original.
+        let retained_position = self.retained.iter().position(|(id, _)| id == &transfer_id);
+        if let Some(position) = retained_position
+            && !same_upload_body(
+                &self.retained[position].1.prepared.admitted,
+                &prepared.admitted,
+            )
+        {
+            return Some(abort(&transfer_id, TransferAbortReason::TransferIdConflict));
         }
         let Some(limits) = limits else {
             return Some(abort(
@@ -554,6 +570,9 @@ impl Transfers {
             }
         };
         let next_offset = receiver.received();
+        if let Some(position) = retained_position {
+            self.retained.remove(position);
+        }
         self.active.insert(
             transfer_id.clone(),
             ActiveTransfer::Upload(Box::new(ActiveUpload {
@@ -893,11 +912,13 @@ impl Transfers {
         }
     }
 
-    /// Handle one inbound `TransferAbort`: an upload deletes
-    /// its temp file and records the abort with bytes
-    /// received; a download task is cancelled and records
-    /// its own abort with bytes queued. Unknown transfers
-    /// are ignored; no frame answers an abort.
+    /// Handle one inbound `TransferAbort`: an active or
+    /// retained upload deletes its temp file and records the
+    /// abort with bytes received, so a same-ID restart starts
+    /// clean instead of resuming onto cancelled bytes (#684);
+    /// a download task is cancelled and records its own abort
+    /// with bytes queued. Unknown transfers are ignored; no
+    /// frame answers an abort.
     pub async fn handle_abort(
         &mut self,
         audit_log: &std::path::Path,
@@ -906,13 +927,11 @@ impl Transfers {
         now: i64,
     ) {
         self.prune_finished();
-        // An explicit abort ends resume state too: the
-        // retained record goes, and the temp file with the
-        // active upload below. (Expiry never arrives here;
-        // it retains instead, #550.)
-        self.retained.retain(|(id, _)| id != transfer_id);
+        // An explicit abort ends resume state too. (Expiry
+        // never arrives here; it retains instead, #550.)
         match self.active.get(transfer_id) {
             Some(ActiveTransfer::Upload(_)) => {
+                self.retained.retain(|(id, _)| id != transfer_id);
                 let _ = self
                     .terminate_upload(audit_log, transfer_id, reason, now)
                     .await;
@@ -920,7 +939,23 @@ impl Transfers {
             Some(ActiveTransfer::Download(_)) => {
                 self.cancel_download(transfer_id, reason, false);
             }
-            None => {}
+            None => {
+                if let Some(position) = self.retained.iter().position(|(id, _)| id == transfer_id) {
+                    let (_, retained) = self.retained.remove(position);
+                    if let Some(parent) =
+                        std::path::Path::new(&retained.prepared.admitted.path).parent()
+                    {
+                        let temp = parent.join(format!(".musecutor-upload-{transfer_id}.part"));
+                        let _ = tokio::fs::remove_file(temp).await;
+                    }
+                    record_outcome(
+                        audit_log,
+                        &retained
+                            .prepared
+                            .abort_entry(now, reason, retained.received),
+                    );
+                }
+            }
         }
     }
 
@@ -950,7 +985,6 @@ impl Transfers {
     ) -> ChannelFrame {
         if let Some(ActiveTransfer::Upload(active)) = self.active.remove(transfer_id) {
             let received = active.receiver.received();
-            let admitted = active.prepared.admitted.clone();
             drop(active.receiver);
             record_outcome(
                 audit_log,
@@ -959,12 +993,21 @@ impl Transfers {
                     .abort_entry(now, TransferAbortReason::Policy, received),
             );
             self.retained.retain(|(id, _)| id != transfer_id);
-            self.retained.push((transfer_id.to_owned(), admitted));
+            self.retained.push((
+                transfer_id.to_owned(),
+                RetainedUpload {
+                    prepared: active.prepared,
+                    received,
+                },
+            ));
             while self.retained.len() > MAX_RETAINED_UPLOADS {
                 let (_, evicted) = self.retained.remove(0);
-                if let Some(parent) = std::path::Path::new(&evicted.path).parent() {
-                    let temp =
-                        parent.join(format!(".musecutor-upload-{}.part", evicted.transfer_id));
+                if let Some(parent) = std::path::Path::new(&evicted.prepared.admitted.path).parent()
+                {
+                    let temp = parent.join(format!(
+                        ".musecutor-upload-{}.part",
+                        evicted.prepared.admitted.transfer_id
+                    ));
                     let _ = tokio::fs::remove_file(temp).await;
                 }
             }
@@ -1997,6 +2040,32 @@ mod tests {
         let temp = dir.join(format!(".musecutor-upload-{id}.part"));
         assert_eq!(std::fs::read(&temp).unwrap(), &CONTENTS[..5]);
 
+        // A refused resume (no limits configured) keeps the
+        // retained record (#684): conflict protection is only
+        // released on success or expiry.
+        let (refused, policy) =
+            make_upload_request_full(&dir, 54, "jti-2", NOW + 901, NOW + 1801, CONTENTS);
+        let frame = transfers
+            .handle_upload_start(
+                &policy,
+                &issuer,
+                &audit,
+                None,
+                &refused,
+                &nonces,
+                &frame_tx,
+                NOW + 901,
+            )
+            .await
+            .expect("abort frame");
+        assert!(matches!(
+            frame,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::TransfersNotConfigured,
+                ..
+            }
+        ));
+
         // A fresh session presenting a changed file under
         // the same transfer ID conflicts; the retained temp
         // file stays for the original upload.
@@ -2064,6 +2133,80 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), CONTENTS);
         assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_of_retained_upload_deletes_temp_audits_and_restarts_clean() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-transfer-dispatch-retained-abort-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let issuer = issuer().verifying_key();
+        let (request, policy) = make_upload_request(&dir, 61);
+        let id = request.body.transfer_id.clone();
+        let limits = limits();
+        let nonces = nonce_store();
+        let mut transfers = Transfers::default();
+        let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(16);
+        transfers
+            .handle_upload_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &request,
+                &nonces,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("ack frame");
+        let first = TransferChunk::new(id.clone(), 0, &CONTENTS[..5]);
+        assert_eq!(
+            ack_offset(&transfers.handle_chunk(&audit, &first, NOW).await),
+            5
+        );
+        // Expiry retains; explicit abort then deletes the
+        // retained temp and audits the cancellation (#684).
+        transfers.expire(&audit, NOW + 901).await;
+        let temp = dir.join(format!(".musecutor-upload-{id}.part"));
+        assert_eq!(std::fs::read(&temp).unwrap(), &CONTENTS[..5]);
+        transfers
+            .handle_abort(&audit, &id, TransferAbortReason::Cancelled, NOW + 902)
+            .await;
+        assert!(!temp.exists());
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert!(
+            logged.contains("\"abort_reason\":\"cancelled\""),
+            "{logged}"
+        );
+        assert!(logged.contains("\"bytes_transferred\":5"), "{logged}");
+
+        // A same-ID restart starts clean at offset 0, never
+        // resuming onto the cancelled bytes.
+        let (restart, policy) =
+            make_upload_request_full(&dir, 62, "jti-2", NOW + 902, NOW + 1802, CONTENTS);
+        let frame = transfers
+            .handle_upload_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &restart,
+                &nonces,
+                &frame_tx,
+                NOW + 902,
+            )
+            .await
+            .expect("ack frame");
+        assert_eq!(ack_offset(&frame), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

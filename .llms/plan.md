@@ -13,7 +13,6 @@
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #682 server: trust-check previous-issuer public key files
   - #683 protocol: align nonce-burn semantics with code
-  - #684 executor: make transfer abort and resume retention exact
   - #685 executor: report helper and spawn failures truthfully in audit
   - #686 executor: close download filesystem races
   - #687 server: report denial only when a request was denied
