@@ -1786,6 +1786,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "ml-dsa",
+ "nix",
  "serde",
  "serde_json",
  "sha2 0.11.3",

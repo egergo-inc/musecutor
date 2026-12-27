@@ -90,6 +90,62 @@ pub fn parse_keygen_args(args: &[String], expected: usize) -> Result<KeygenArgs,
     Ok(KeygenArgs::Positional(args.to_vec()))
 }
 
+/// Read one issuer public-key file with the trust checks its role
+/// demands (#555, #682): the file decides whose tokens this process
+/// trusts, so a writable key file would let a local user substitute
+/// an issuer. The open is `O_NOFOLLOW | O_NONBLOCK`, so a symlink is
+/// refused and a FIFO cannot hang startup; the opened handle must be
+/// a regular file of exactly `expected_len` bytes, owned by root or
+/// this process's euid, and not group- or other-writable. Shared by
+/// the coordinator (previous issuer), executor, and root helper.
+///
+/// # Errors
+/// Returns the underlying I/O error when the file cannot be opened or
+/// read, and `PermissionDenied` when it fails the ownership, mode,
+/// type, or size check.
+pub fn read_public_key_file(path: &Path, expected_len: usize) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let euid = nix::unistd::geteuid().as_raw();
+    if !public_key_metadata_trusted(
+        metadata.is_file(),
+        metadata.len(),
+        expected_len,
+        metadata.uid(),
+        metadata.mode(),
+        euid,
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "issuer public key file fails ownership, mode, type, or size check",
+        ));
+    }
+    let mut bytes = vec![0_u8; expected_len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The trust predicate behind [`read_public_key_file`], split out so
+/// the wrong-owner refusal is testable without chowning a file.
+fn public_key_metadata_trusted(
+    is_file: bool,
+    len: u64,
+    expected_len: usize,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+) -> bool {
+    is_file
+        && len == u64::try_from(expected_len).unwrap_or(u64::MAX)
+        && (uid == 0 || uid == euid)
+        && mode & 0o022 == 0
+}
+
 /// Write a new key file and fsync it before returning (#544).
 ///
 /// Refuses to overwrite. Secret files are created mode `0600`.
@@ -148,8 +204,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        KeygenArgs, MAX_PRIVATE_KEY_FILE_BYTES, parse_keygen_args, read_owner_only, sync_directory,
-        write_new_key_file, write_new_key_file_with,
+        KeygenArgs, MAX_PRIVATE_KEY_FILE_BYTES, parse_keygen_args, public_key_metadata_trusted,
+        read_owner_only, read_public_key_file, sync_directory, write_new_key_file,
+        write_new_key_file_with,
     };
 
     fn key_file(name: &str, mode: u32) -> PathBuf {
@@ -279,5 +336,65 @@ mod tests {
         );
         // A flag-like kid or directory refuses.
         assert!(parse_keygen_args(&args(&["out", "--help"]), 2).is_err());
+    }
+
+    #[test]
+    fn public_key_file_is_trust_checked() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("musecutor-pubkey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("issuer.pub");
+        std::fs::write(&key, [7_u8; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_public_key_file(&key, 32).unwrap(), [7_u8; 32]);
+
+        // Group-writable and other-writable are refused.
+        for mode in [0o664, 0o646] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(read_public_key_file(&key, 32).is_err(), "mode {mode:o}");
+        }
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Wrong length and symlink are refused.
+        assert!(read_public_key_file(&key, 1952).is_err());
+        let link = dir.join("link.pub");
+        symlink(&key, &link).unwrap();
+        assert!(read_public_key_file(&link, 32).is_err());
+
+        // A FIFO is refused without hanging startup.
+        let fifo = dir.join("fifo.pub");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+        assert!(read_public_key_file(&fifo, 32).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_key_metadata_trust_predicate() {
+        // Root-owned and euid-owned regular files of exact size pass.
+        assert!(public_key_metadata_trusted(
+            true, 32, 32, 0, 0o100_644, 1000
+        ));
+        assert!(public_key_metadata_trusted(
+            true, 32, 32, 1000, 0o100_644, 1000
+        ));
+        // Wrong owner, group/other-writable, wrong size, non-regular refuse.
+        assert!(!public_key_metadata_trusted(
+            true, 32, 32, 1001, 0o100_644, 1000
+        ));
+        assert!(!public_key_metadata_trusted(
+            true, 32, 32, 1000, 0o100_664, 1000
+        ));
+        assert!(!public_key_metadata_trusted(
+            true, 32, 32, 1000, 0o100_646, 1000
+        ));
+        assert!(!public_key_metadata_trusted(
+            true, 31, 32, 1000, 0o100_644, 1000
+        ));
+        assert!(!public_key_metadata_trusted(
+            false, 32, 32, 1000, 0o100_644, 1000
+        ));
     }
 }
