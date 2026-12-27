@@ -256,6 +256,7 @@ impl Store {
 pub struct VapidKey {
     signing_key: p256::ecdsa::SigningKey,
     public_key_base64url: String,
+    subject: String,
 }
 
 impl VapidKey {
@@ -266,16 +267,23 @@ impl VapidKey {
     ///
     /// Returns [`ServerError::Malformed`] for a wrong-length or
     /// invalid scalar.
-    pub fn from_private_bytes(bytes: &[u8]) -> Result<Self, ServerError> {
+    pub fn from_private_bytes(bytes: &[u8], subject: &str) -> Result<Self, ServerError> {
         use p256::elliptic_curve::sec1::ToSec1Point as _;
         if bytes.len() != 32 {
             return Err(ServerError::Malformed);
         }
         let secret = p256::SecretKey::from_slice(bytes).map_err(|_| ServerError::Malformed)?;
         let public = secret.public_key().to_sec1_point(false);
+        if !(subject.starts_with("mailto:") || subject.starts_with("https://"))
+            || subject.len() > 256
+            || subject.chars().any(char::is_control)
+        {
+            return Err(ServerError::Malformed);
+        }
         Ok(Self {
             signing_key: p256::ecdsa::SigningKey::from(secret),
             public_key_base64url: Base64UrlUnpadded::encode_string(public.as_bytes()),
+            subject: subject.to_owned(),
         })
     }
 
@@ -285,6 +293,13 @@ impl VapidKey {
     #[must_use]
     pub fn public_key_base64url(&self) -> &str {
         &self.public_key_base64url
+    }
+
+    /// Contact URI (`mailto:` or `https:`) carried as the
+    /// VAPID JWT `sub` claim.
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
     }
 
     /// Signing key for the VAPID JWT in the sender task.
@@ -310,12 +325,12 @@ mod tests {
 
     #[test]
     fn vapid_public_key_derives_from_private_scalar() {
-        let key = VapidKey::from_private_bytes(&[7_u8; 32]).unwrap();
+        let key = VapidKey::from_private_bytes(&[7_u8; 32], "mailto:ops@example.test").unwrap();
         let decoded = Base64UrlUnpadded::decode_vec(key.public_key_base64url()).unwrap();
         assert_eq!(decoded.len(), 65);
         assert_eq!(decoded[0], 0x04);
-        assert!(VapidKey::from_private_bytes(&[0_u8; 32]).is_err());
-        assert!(VapidKey::from_private_bytes(&[7_u8; 31]).is_err());
+        assert!(VapidKey::from_private_bytes(&[0_u8; 32], "mailto:ops@example.test").is_err());
+        assert!(VapidKey::from_private_bytes(&[7_u8; 31], "mailto:ops@example.test").is_err());
     }
 
     #[test]

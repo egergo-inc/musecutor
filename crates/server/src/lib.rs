@@ -3173,6 +3173,10 @@ mod registry_tests;
 /// only, no routes or sending yet.
 pub mod push_subscriptions;
 
+/// Web-push sending (#675): RFC 8291 encryption and VAPID
+/// delivery for pending requests.
+pub mod push_send;
+
 /// Discord notifications for session requests and mints.
 ///
 /// Messages carry no token and no approval capability; approval only

@@ -192,6 +192,12 @@ struct Args {
     #[arg(long, env = "MUSECUTOR_VAPID_PRIVATE_KEY_FILE", hide_env_values = true)]
     vapid_private_key_file: Option<PathBuf>,
 
+    /// VAPID contact URI (`mailto:` or `https:`) carried as
+    /// the push JWT `sub` claim (#675); set with the VAPID
+    /// private key file, or neither.
+    #[arg(long, env = "MUSECUTOR_VAPID_SUBJECT", hide_env_values = true)]
+    vapid_subject: Option<String>,
+
     /// Trusted proxy addresses and CIDR ranges, comma-separated,
     /// whose `X-Forwarded-For` headers are honoured for
     /// requestor-IP recording. Unset trusts none.
@@ -562,7 +568,17 @@ fn validate_config(
     if notifications {
         flags |= Subsystems::NOTIFICATIONS;
     }
-    if args.vapid_private_key_file.is_some() {
+    let push = require_group(
+        "web push",
+        &[
+            (
+                "MUSECUTOR_VAPID_PRIVATE_KEY_FILE",
+                args.vapid_private_key_file.is_some(),
+            ),
+            ("MUSECUTOR_VAPID_SUBJECT", args.vapid_subject.is_some()),
+        ],
+    )?;
+    if push {
         flags |= Subsystems::PUSH;
     }
     Ok(Subsystems(flags))
@@ -623,12 +639,13 @@ fn load_channel_key(path: Option<&std::path::Path>) -> Option<Arc<[u8; 32]>> {
 /// derived and served to the UI; no key material is logged.
 fn load_vapid_key(
     path: Option<&std::path::Path>,
+    subject: Option<&str>,
 ) -> Option<Arc<musecutor_server::push_subscriptions::VapidKey>> {
-    let path = path?;
+    let (path, subject) = (path?, subject?);
     let bytes = read_owner_only(path).expect("read VAPID private key (owner-only file)");
     Some(Arc::new(
-        musecutor_server::push_subscriptions::VapidKey::from_private_bytes(&bytes)
-            .expect("VAPID private key is a valid 32-byte P-256 scalar"),
+        musecutor_server::push_subscriptions::VapidKey::from_private_bytes(&bytes, subject)
+            .expect("VAPID private key is a valid 32-byte P-256 scalar and subject a contact URI"),
     ))
 }
 
@@ -787,7 +804,10 @@ async fn main() {
         ),
         channel_handshakes: Arc::new(musecutor_server::http::ChannelHandshakeGate::default()),
         ui_events,
-        vapid: load_vapid_key(args.vapid_private_key_file.as_deref()),
+        vapid: load_vapid_key(
+            args.vapid_private_key_file.as_deref(),
+            args.vapid_subject.as_deref(),
+        ),
     });
     log_startup(&args.bind, subsystems, machine_count, user_count);
     serve(&args.bind, app).await;
