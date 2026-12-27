@@ -367,6 +367,7 @@ mod tests {
             &seed,
             crate::ui::Principal {
                 subject: "admin".to_owned(),
+                username: Some("admin".to_owned()),
                 groups: std::collections::HashSet::from(["admins".to_owned()]),
                 auth_time: crate::http::now(),
                 amr: std::collections::HashSet::from(["pwd".to_owned()]),

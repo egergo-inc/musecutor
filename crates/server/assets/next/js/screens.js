@@ -86,6 +86,29 @@ export function fmtAgo(elapsedSecs) {
 }
 
 /**
+ * @param {Ctx} ctx
+ * @param {number} secs
+ * @returns {string}
+ */
+function rel(ctx, secs) {
+  return fmtRel(secs, Date.now() / 1000 + ctx.skewSecs);
+}
+
+/**
+ * Relative time against an explicit now; main.js ticks
+ * [data-rel] spans once a second with this (#627). Formatting
+ * is fmtAgo's, so activity labels tick at the same resolution
+ * as every other elapsed label.
+ * @param {number} secs
+ * @param {number} nowSecs
+ * @returns {string}
+ */
+export function fmtRel(secs, nowSecs) {
+  if (!secs) return "—";
+  return fmtAgo(nowSecs - secs);
+}
+
+/**
  * Elapsed-time span; main.js ticks [data-ago] once a second, updating
  * textContent in place (no re-render, so the mascot animation and
  * scroll/focus state are untouched).
@@ -95,6 +118,21 @@ export function fmtAgo(elapsedSecs) {
 function ago(secs) {
   if (!secs) return h("span", {}, "—");
   return h("span", { class: "ago", "data-ago": String(secs) }, "…");
+}
+
+/**
+ * Ticking relative-time span.
+ * @param {Ctx} ctx
+ * @param {number} secs
+ * @param {string} prefix
+ * @returns {HTMLElement}
+ */
+function relSpan(ctx, secs, prefix) {
+  return h(
+    "span",
+    { "data-rel": String(secs), "data-rel-prefix": prefix },
+    `${prefix}${rel(ctx, secs)}`,
+  );
 }
 
 /** @param {boolean} sudo @returns {HTMLElement} */
@@ -530,12 +568,22 @@ export function screenSessions(ctx) {
             "span",
             { class: "muted small" },
             "issued ",
-            ago(s.issuedAt),
+            relSpan(ctx, s.issuedAt, ""),
             ` · ${fmtTime(s.issuedAt)}`,
           ),
         ),
         h("td", { "data-k": "Scope" }, h("b", {}, s.machine), ` / ${s.user}`, h("br"), sudoPill(s.sudo)),
-        h("td", { "data-k": "Approver" }, s.approver),
+        h("td", { "data-k": "Approver" }, s.approver || "unknown"),
+        h(
+          "td",
+          { "data-k": "Activity" },
+          s.commandCount > 0 && s.lastCommandAt
+            ? [
+                `${s.commandCount} command${s.commandCount === 1 ? "" : "s"} · `,
+                relSpan(ctx, s.lastCommandAt, "last "),
+              ]
+            : h("span", { class: "muted" }, "no commands yet"),
+        ),
         h("td", { "data-k": "Status" }, pill),
         h("td", { "data-k": "Expires" }, expiry),
         h("td", { "data-k": "Action" }, action),
@@ -592,6 +640,7 @@ export function screenSessions(ctx) {
             h("th", {}, "Purpose"),
             h("th", {}, "Scope"),
             h("th", {}, "Approver"),
+            h("th", {}, "Activity"),
             h("th", {}, "Status"),
             h("th", {}, "Expires"),
             h("th", {}, ""),
@@ -605,7 +654,7 @@ export function screenSessions(ctx) {
             : h(
                 "tr",
                 {},
-                h("td", { colspan: "6", class: "muted" }, "No sessions match this filter."),
+                h("td", { colspan: "7", class: "muted" }, "No sessions match this filter."),
               ),
         ),
       ),

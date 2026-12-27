@@ -504,6 +504,7 @@ mod tests {
             approver_auth_time: NOW,
             approver_amr: vec!["pwd".to_owned()],
             approver_acr: None,
+            approver_username: None,
         };
         let (jti, token) = store
             .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)
@@ -594,6 +595,7 @@ mod tests {
             approver_auth_time: NOW,
             approver_amr: vec!["pwd".to_owned()],
             approver_acr: None,
+            approver_username: None,
         };
         let (jti, token) = store
             .approve_and_mint(&config(), &intent, &issuer(), "musecutor", NOW, None)

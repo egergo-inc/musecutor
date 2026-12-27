@@ -7,7 +7,7 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     // v7 indexes seen_nonces by seen_at for the prune scan (#397).
     let nonce_index: i64 = conn
         .query_row(
@@ -112,15 +112,17 @@ fn populated_old_database_upgrades_without_losing_rows() {
         ("host-a".to_owned(), "approved".to_owned(), None),
         "later columns start null on pre-existing rows"
     );
-    let session: (String, Option<String>) = conn
+    let session: (String, Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT token, approver_subject FROM approved_sessions
-             WHERE jti = 'jti-1'",
+            "SELECT token, approver_subject, approver_username
+             FROM approved_sessions WHERE jti = 'jti-1'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(session, ("token-1".to_owned(), None));
+    // Pre-v11 rows keep a null username; display falls back to
+    // the subject (#627).
+    assert_eq!(session, ("token-1".to_owned(), None, None));
     let nonces: i64 = conn
         .query_row("SELECT count(*) FROM seen_nonces", [], |row| row.get(0))
         .unwrap();

@@ -45,6 +45,10 @@ pub fn format_unix_utc(unix_secs: i64) -> String {
 pub struct Principal {
     /// Subject identifier.
     pub subject: String,
+    /// Provider username (`preferred_username`), when asserted.
+    /// Display only; `subject` stays the identity key (#627).
+    #[serde(default)]
+    pub username: Option<String>,
     /// Group memberships.
     pub groups: HashSet<String>,
     /// Authentication time, Unix seconds.
@@ -383,8 +387,8 @@ fn stream_parts(completion: &AuditCompletion, stdout: bool) -> (u64, Option<&str
 }
 
 const SESSIONS_TEMPLATE: &str = "<!doctype html><title>musecutor sessions</title><link rel='icon' href='/ui/next/favicon.svg' type='image/svg+xml'>\
-<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Approver<th>Status<th>Expires<th></tr>\
-{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.approver }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
+<nav><a href=/ui/pending>Pending</a> <a href=/ui/sessions>Sessions</a> <a href=/ui/audit>Audit</a> <a href=/ui/executors>Executors</a> <form method=post action=/ui/logout style=display:inline><input type=hidden name=csrf value='{{ csrf_token }}'><button>Log out</button></form></nav><h1>Approved sessions</h1><table><tr><th>Issued<th>Machine<th>User<th>Sudo<th>Purpose<th>Approver<th>Activity<th>Status<th>Expires<th></tr>\
+{% for s in sessions %}<tr><td>{{ s.issued_at }}<td>{{ s.machine }}<td>{{ s.user }}<td>{{ s.sudo }}<td>{{ s.purpose }}<td>{{ s.approver }}<td>{{ s.activity }}<td>{{ s.status }}<td>{{ s.expires_at }}<td>{% if s.status == 'active' %}<form method=post action='/ui/sessions/{{ s.jti }}/revoke'><input type=hidden name=csrf_token value='{{ csrf_token }}'><button>Revoke</button></form>{% endif %}</tr>{% endfor %}</table>";
 
 /// Render the approved-sessions page with revoke forms. The status
 /// column is derived at `now` (Unix seconds), so expired sessions
@@ -411,10 +415,23 @@ pub fn render_sessions(sessions: &[RegistryRecord], csrf_token: &str, now: i64) 
                     "approver",
                     minijinja::Value::from(
                         session
-                            .approver_subject
+                            .approver_username
                             .clone()
+                            .or_else(|| session.approver_subject.clone())
                             .unwrap_or_else(|| "unknown".to_owned()),
                     ),
+                ),
+                (
+                    "activity",
+                    minijinja::Value::from(match session.last_command_at {
+                        Some(at) => format!(
+                            "{} command{} · last {}",
+                            session.command_count,
+                            if session.command_count == 1 { "" } else { "s" },
+                            format_unix_utc(at)
+                        ),
+                        None => "no commands yet".to_owned(),
+                    }),
                 ),
                 (
                     "status",
@@ -532,6 +549,9 @@ pub struct ApprovalIntent {
     pub sudo: bool,
     /// Approver subject from the OIDC principal (#431).
     pub approver_subject: String,
+    /// Approver username from the OIDC principal, when asserted
+    /// (#627); display only.
+    pub approver_username: Option<String>,
     /// Approver `auth_time`, Unix seconds (#431).
     pub approver_auth_time: i64,
     /// Approver `amr` values, sorted (#431).
@@ -578,6 +598,7 @@ pub fn approve(
         ttl_secs,
         sudo,
         approver_subject: session.principal.subject.clone(),
+        approver_username: session.principal.username.clone(),
         approver_auth_time: session.principal.auth_time,
         approver_amr,
         approver_acr: session.principal.acr.clone(),
@@ -601,12 +622,27 @@ mod tests {
 
     fn principal(groups: &[&str], amr: &[&str], auth_time: i64) -> Principal {
         Principal {
-            subject: "carol".to_owned(),
+            subject: "carol-subject".to_owned(),
+            username: Some("carol".to_owned()),
             groups: groups.iter().map(|g| (*g).to_owned()).collect(),
             auth_time,
             amr: amr.iter().map(|a| (*a).to_owned()).collect(),
             acr: None,
         }
+    }
+
+    #[test]
+    fn principal_without_username_field_deserializes() {
+        // UI sessions stored before #627 carry no username.
+        let principal: Principal = serde_json::from_value(serde_json::json!({
+            "subject": "carol-subject",
+            "groups": ["admins"],
+            "auth_time": NOW,
+            "amr": ["pwd"],
+        }))
+        .unwrap();
+        assert_eq!(principal.username, None);
+        assert!(principal.is_admin());
     }
 
     fn session_for(groups: &[&str], amr: &[&str], auth_time: i64) -> Session {
@@ -708,14 +744,18 @@ mod tests {
             approver_auth_time: Some(NOW),
             approver_amr: Some("pwd,totp".to_owned()),
             approver_acr: None,
+            approver_username: Some("alice-<b>".to_owned()),
+            command_count: 0,
+            last_command_at: None,
         };
         let html = render_sessions(&[session], "tok123", NOW);
         assert!(html.contains("<th>Purpose"), "{html}");
         assert!(html.contains("<th>Approver"), "{html}");
-        assert!(
-            html.contains("approver-&lt;b&gt;1&lt;&#x2f;b&gt;"),
-            "{html}"
-        );
+        // Username wins over subject, escaped (#627).
+        assert!(html.contains("alice-&lt;b&gt;"), "{html}");
+        assert!(!html.contains("approver-&lt;b&gt;1"), "{html}");
+        assert!(html.contains("<th>Activity"), "{html}");
+        assert!(html.contains("no commands yet"), "{html}");
         assert!(
             html.contains("Check &lt;b&gt;uptime&lt;&#x2f;b&gt; before reboot."),
             "{html}"
@@ -744,6 +784,9 @@ mod tests {
             approver_auth_time: Some(NOW),
             approver_amr: Some("pwd,totp".to_owned()),
             approver_acr: None,
+            approver_username: None,
+            command_count: 0,
+            last_command_at: None,
         };
         let html = render_sessions(&[session], "tok123", NOW);
         assert!(html.contains("2023-11-14 22:13:20 UTC"), "{html}");
@@ -841,6 +884,9 @@ mod tests {
             approver_auth_time: None,
             approver_amr: None,
             approver_acr: None,
+            approver_username: None,
+            command_count: 0,
+            last_command_at: None,
         };
         let sessions = [
             session("jti-live", "active", NOW + 1800),

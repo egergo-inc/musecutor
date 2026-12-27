@@ -229,6 +229,11 @@ fn authorize_request(
         )
         .add_scope(Scope::new("profile".to_owned()))
         .add_scope(Scope::new("groups".to_owned()))
+        // `preferred_username` defaults to UserInfo at some
+        // providers (Authelia minimal ID token); request it in
+        // the ID token so the approver display name needs no
+        // deployment claims policy (#627).
+        .add_extra_param("claims", r#"{"id_token":{"preferred_username":null}}"#)
         .set_pkce_challenge(pkce_challenge);
     if fresh_second_factor {
         request =
@@ -411,6 +416,9 @@ pub fn exchange_code(
     let additional = claims.additional_claims();
     Ok(Principal {
         subject: claims.subject().to_string(),
+        username: claims
+            .preferred_username()
+            .map(|name| name.as_str().to_owned()),
         groups: additional
             .groups
             .clone()
@@ -546,6 +554,10 @@ mod tests {
             Base64UrlUnpadded::encode_string(&Sha256::digest(auth.code_verifier.as_bytes()))
         );
         assert!(!auth.authorize_url.contains(&auth.code_verifier));
+        assert_eq!(
+            params["claims"],
+            r#"{"id_token":{"preferred_username":null}}"#
+        );
         assert_eq!(params["prompt"], "login");
         assert_eq!(params["acr_values"], "urn:example:level:two_factor");
         assert_eq!(params["max_age"], "300");

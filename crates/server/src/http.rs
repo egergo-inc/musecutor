@@ -2437,6 +2437,9 @@ struct NextSessionSnapshot {
     sudo: bool,
     purpose: String,
     approver_subject: Option<String>,
+    approver_username: Option<String>,
+    command_count: i64,
+    last_command_at: Option<i64>,
     status: &'static str,
     issued_at: i64,
     expires_at: i64,
@@ -2601,6 +2604,9 @@ async fn next_sessions(
                         sudo: session.sudo,
                         purpose: session.purpose.clone(),
                         approver_subject: session.approver_subject.clone(),
+                        approver_username: session.approver_username.clone(),
+                        command_count: session.command_count,
+                        last_command_at: session.last_command_at,
                         status: match session.effective_status(server_time) {
                             "revoked" => "revoked",
                             "expired" => "expired",
@@ -4447,6 +4453,7 @@ pub(crate) mod tests {
             &seed,
             crate::ui::Principal {
                 subject: "admin".to_owned(),
+                username: Some("admin".to_owned()),
                 groups: std::collections::HashSet::from(["admins".to_owned()]),
                 auth_time: now(),
                 amr: std::collections::HashSet::from(["pwd".to_owned()]),
@@ -4586,6 +4593,7 @@ pub(crate) mod tests {
             &seed,
             crate::ui::Principal {
                 subject: "admin".to_owned(),
+                username: Some("admin".to_owned()),
                 groups: std::collections::HashSet::from(["admins".to_owned()]),
                 auth_time: now(),
                 amr: amr.iter().map(|a| (*a).to_owned()).collect(),
@@ -4902,9 +4910,10 @@ pub(crate) mod tests {
             approver_auth_time: at - 20,
             approver_amr: vec!["pwd".to_owned(), "totp".to_owned()],
             approver_acr: None,
+            approver_username: Some("alice".to_owned()),
         };
         let issuer = crate::issuer_signing_key("issuer-1", &[7; 32], &[9; 32]).unwrap();
-        let (_jti, token) = store
+        let (jti, token) = store
             .approve_and_mint(&config(), &intent, &issuer, "musecutor", at - 20, None)
             .unwrap();
         store
@@ -4934,7 +4943,7 @@ pub(crate) mod tests {
         store
             .record_audit(
                 "cmd-1",
-                "jti-1",
+                &jti,
                 "host-b",
                 "carol",
                 true,
@@ -4972,6 +4981,7 @@ pub(crate) mod tests {
             &seed,
             crate::ui::Principal {
                 subject: "admin".to_owned(),
+                username: Some("admin".to_owned()),
                 groups: std::collections::HashSet::from(["admins".to_owned()]),
                 auth_time: now(),
                 amr: std::collections::HashSet::from(["pwd".to_owned()]),
@@ -5012,6 +5022,9 @@ pub(crate) mod tests {
         assert_eq!(session["request_id"], "req-approved");
         assert_eq!(session["status"], "active");
         assert_eq!(session["approver_subject"], "approver-1");
+        assert_eq!(session["approver_username"], "alice");
+        assert_eq!(session["command_count"], 1);
+        assert!(session["last_command_at"].as_i64().is_some());
         assert_eq!(session["sudo"], true);
         let entry = &bodies["/ui/next/api/audit"]["entries"][0];
         assert_eq!(entry["command"], "uptime");
@@ -5566,6 +5579,7 @@ pub(crate) mod tests {
             approver_auth_time: wall,
             approver_amr: vec!["pwd".to_owned()],
             approver_acr: None,
+            approver_username: None,
         };
         let (jti, token) = store
             .approve_and_mint(

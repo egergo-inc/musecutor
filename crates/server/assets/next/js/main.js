@@ -18,6 +18,7 @@ import {
 import {
   fmtAgo,
   fmtDur,
+  fmtRel,
   fmtTTL,
   screenAudit,
   screenExecutors,
@@ -194,7 +195,9 @@ function render(force = false) {
     loadError,
     connected,
     data.pending.map((r) => r.id),
-    data.sessions.map((s) => s.jti + s.status),
+    data.sessions.map(
+      (s) => s.jti + s.status + s.approver + s.commandCount + s.lastCommandAt,
+    ),
     data.audit.map((a) => a.id),
     data.executors.map((e) => e.machine + e.lastSeenAt),
     ui.auditSearch,
@@ -295,6 +298,10 @@ function tickCountdowns() {
       if (label) label.textContent = "Re-authenticate & approve";
       delete el.dataset.freshUntil;
     }
+  });
+  $$("[data-rel]").forEach((el) => {
+    const prefix = el.dataset.relPrefix || "";
+    el.textContent = `${prefix}${fmtRel(Number(el.dataset.rel), now)}`;
   });
 }
 
