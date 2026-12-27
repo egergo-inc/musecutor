@@ -41,7 +41,6 @@
   - #711 server: make healthz agree with lock-poison recovery
   - #712 ci: time e2e denied-session wait from fresh-session create
   - #713 ci: fail llms dupes check on missing root or unknown arguments
-  - #714 docs: delete stale implementation spec blocks
   - #715 docs: scrub remaining deployment specifics from .llms spec
   - #716 docs: disclose ignored RUSTSEC-2023-0071 advisory
   - #717 ci: include LICENSE in release assets and check before attesting
