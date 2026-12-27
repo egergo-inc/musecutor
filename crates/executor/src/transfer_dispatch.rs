@@ -1009,6 +1009,11 @@ impl Transfers {
                         evicted.prepared.admitted.transfer_id
                     ));
                     let _ = tokio::fs::remove_file(temp).await;
+                    let sidecar = parent.join(format!(
+                        ".musecutor-upload-{}.mode",
+                        evicted.prepared.admitted.transfer_id
+                    ));
+                    let _ = tokio::fs::remove_file(sidecar).await;
                 }
             }
         }

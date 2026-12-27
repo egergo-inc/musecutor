@@ -1196,7 +1196,10 @@ frame variant, never by a signed field.
    (else it acks the received offset and stays active),
    verifies the whole-file SHA-384, rechecks the
    destination, fsyncs, applies the mode exactly (signed
-   mode, else captured umask mode), and lands atomically:
+   mode, else the umask mode captured at first attempt and
+   persisted in a `0600` sidecar beside the temp file, so a
+   resumed upload lands the captured mode rather than the
+   tightened temp `0600`), and lands atomically:
    rename over the destination with `overwrite`, otherwise
    hard-link plus unlink, so a destination that appeared
    meanwhile fails instead of being replaced. Parent
