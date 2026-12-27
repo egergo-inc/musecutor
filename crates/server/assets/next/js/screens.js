@@ -56,17 +56,31 @@ export function fmtTime(secs) {
 }
 
 /**
- * @param {Ctx} ctx
- * @param {number} secs
+ * Elapsed-time label, formatted like the expires-in countdown
+ * (fmtDur) so it can tick every second without coarse jumps.
+ * @param {number} elapsedSecs
  * @returns {string}
  */
-function rel(ctx, secs) {
-  if (!secs) return "—";
-  const s = Math.round(Date.now() / 1000 + ctx.skewSecs - secs);
+export function fmtAgo(elapsedSecs) {
+  const s = Math.max(0, Math.round(elapsedSecs));
   if (s < 5) return "just now";
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ago`;
+  if (s < 3600) return `${fmtDur(s)} ago`;
+  const h = Math.floor(s / 3600);
+  const m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const sec = String(s % 60).padStart(2, "0");
+  return `${h}h ${m}m ${sec}s ago`;
+}
+
+/**
+ * Elapsed-time span; main.js ticks [data-ago] once a second, updating
+ * textContent in place (no re-render, so the mascot animation and
+ * scroll/focus state are untouched).
+ * @param {number} secs unix seconds
+ * @returns {HTMLElement}
+ */
+function ago(secs) {
+  if (!secs) return h("span", {}, "—");
+  return h("span", { class: "ago", "data-ago": String(secs) }, "…");
 }
 
 /** @param {boolean} sudo @returns {HTMLElement} */
@@ -167,7 +181,7 @@ export function screenPending(ctx) {
           h("span", {}, "User ", h("b", {}, r.user)),
           h("span", {}, "TTL ", h("b", {}, fmtTTL(r.ttlSecs))),
           h("span", {}, "From ", h("b", { class: "mono" }, r.requestorIp)),
-          h("span", {}, "Created ", h("b", {}, rel(ctx, r.createdAt))),
+          h("span", {}, "Created ", h("b", {}, ago(r.createdAt))),
         ),
       ),
       h(
@@ -351,7 +365,8 @@ export function screenRequest(ctx, id) {
         { class: "muted small" },
         "Request expires in ",
         countdown(r.expiresAt),
-        ` · created ${rel(ctx, r.createdAt)}`,
+        " · created ",
+        ago(r.createdAt),
       ),
       sudoBanner,
       h(
@@ -485,7 +500,9 @@ export function screenSessions(ctx) {
           h(
             "span",
             { class: "muted small" },
-            `issued ${rel(ctx, s.issuedAt)} · ${fmtTime(s.issuedAt)}`,
+            "issued ",
+            ago(s.issuedAt),
+            ` · ${fmtTime(s.issuedAt)}`,
           ),
         ),
         h("td", { "data-k": "Scope" }, h("b", {}, s.machine), ` / ${s.user}`, h("br"), sudoPill(s.sudo)),
@@ -619,7 +636,7 @@ export function screenAudit(ctx) {
         { class: "row" },
         h("span", { class: `pill ${e.kind}` }, h("span", { class: "cdot" }), e.outcome),
         sudoPill(e.sudo),
-        h("span", { class: "muted small" }, `${rel(ctx, e.at)} · ${fmtTime(e.at)}`),
+        h("span", { class: "muted small" }, ago(e.at), ` · ${fmtTime(e.at)}`),
         h(
           "span",
           { class: "muted small spacer" },
@@ -758,11 +775,12 @@ export function screenExecutors(ctx) {
         h(
           "dd",
           {},
-          `${rel(ctx, e.connectedAt)} `,
+          ago(e.connectedAt),
+          " ",
           h("span", { class: "muted small" }, `(${fmtTime(e.connectedAt)})`),
         ),
         h("dt", {}, "Last seen"),
-        h("dd", {}, rel(ctx, e.lastSeenAt)),
+        h("dd", {}, ago(e.lastSeenAt)),
       ),
     ),
   );

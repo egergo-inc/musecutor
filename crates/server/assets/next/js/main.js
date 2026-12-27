@@ -1,5 +1,5 @@
 // Next-UI entry point: hash routing, snapshot state, live refetch on
-// WebSocket invalidation, one-second countdown ticking. Re-renders
+// WebSocket invalidation, one-second countdown/elapsed ticking. Re-renders
 // preserve scroll, focus, audit search/caret, expanded output and
 // in-progress approval edits.
 
@@ -15,6 +15,7 @@ import {
   revoke,
 } from "./api.js";
 import {
+  fmtAgo,
   fmtDur,
   fmtTTL,
   screenAudit,
@@ -213,6 +214,9 @@ function tickCountdowns() {
     const left = Number(el.dataset.countdown) - now;
     el.textContent = left <= 0 ? "expired" : fmtDur(left);
     el.classList.toggle("urgent", left > 0 && left < 180);
+  });
+  $$("[data-ago]").forEach((el) => {
+    el.textContent = fmtAgo(now - Number(el.dataset.ago));
   });
 }
 
