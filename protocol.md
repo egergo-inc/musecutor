@@ -932,7 +932,7 @@ expiry; in-memory store, lost on coordinator restart — API
 sessions persist). CSRF cookie `__Host-musecutor_csrf`
 (path `/`, Secure, HttpOnly, SameSite=Lax); every UI POST
 form carries the token (`csrf`, except revoke which uses
-`csrf_token`); a bad token is `401 bad csrf token`, checked
+`csrf_token`); a bad token is `403 bad csrf token` (authenticated but forbidden; JSON endpoints answer 403 `{"error":"csrf"}`), checked
 after the session (unauthenticated POSTs redirect to login
 regardless).
 
