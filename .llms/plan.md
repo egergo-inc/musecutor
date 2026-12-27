@@ -10,3 +10,25 @@
   - A remainder line is split into task issues before any part of it is claimed; the remainder issue itself is not claimable
   - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
   - Filing the PR releases the claim; the open PR then holds the task
+  - #679 docs: regenerate screenshots from sanitised fixtures
+  - #680 docs: state coordinator compromise levels accurately
+  - #681 ci: ignore default database, audit log, and transfer temp files
+  - #682 server: trust-check previous-issuer public key files
+  - #683 protocol: align nonce-burn semantics with code
+  - #684 executor: make transfer abort and resume retention exact
+  - #685 executor: report helper and spawn failures truthfully in audit
+  - #686 executor: close download filesystem races
+  - #687 server: report denial only when a request was denied
+  - #688 server: make upload-session removal identity-safe
+  - #689 server: re-check pending expiry when finishing approval
+  - #690 ci: guard release tag against workspace version
+  - #691 docs: correct false mitigations in security spec
+  - #692 docs: refresh or date the security review
+  - #693 executor: separate helper and executor audit-log defaults
+  - #694 server: bound coordinator shutdown drain
+  - #695 docs: correct security-mechanism statements in .llms spec
+  - #696 protocol: define AuditReport sudo field semantics
+  - #697 protocol: enforce proof age cap and issuer chain rules in types
+  - #698 executor: preserve captured mode on resumed upload
+  - #699 executor: bound download ack and trailer handling
+  - #700 client: align resume and error reporting with executor behaviour
