@@ -3496,6 +3496,10 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, &'static str) {
 pub fn router(state: AppState) -> Router {
     let session_store = state.session_store.clone();
     Router::new()
+        // The coordinator root is the human entry point (#659):
+        // redirect to the next UI's first screen. Approval links
+        // stay on the old UI; this changes no existing route.
+        .route("/", get(crate::next_ui::next_ui_root))
         .route("/healthz", get(healthz))
         .route(
             "/v1/session-requests",
@@ -5233,6 +5237,20 @@ pub(crate) mod tests {
             );
             assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn root_redirects_to_next_ui_pending() {
+        // #659: the coordinator root lands on the UI instead of
+        // 404ing; unauthenticated, the pending shell then
+        // redirects through login and back to that path.
+        let app = router(test_state(tower_sessions::MemoryStore::default()));
+        let response = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/ui/next/pending");
     }
 
     #[tokio::test]
