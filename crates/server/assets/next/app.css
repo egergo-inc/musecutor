@@ -55,7 +55,6 @@ a{color:var(--accent)}
 .dot.on{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 18%,transparent);animation:pulse 2.4s infinite}
 @keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--ok) 6%,transparent)}}
 .wrap{max-width:1120px;margin:0 auto;padding:26px clamp(14px,3vw,30px) 70px}
-.foot{max-width:1120px;margin:0 auto;padding:0 clamp(14px,3vw,30px) 34px;color:var(--faint);font-size:13px}
 .hero{display:flex;gap:22px;align-items:center;margin:6px 0 24px}
 .hero-mascot{flex:0 0 auto;width:118px;height:118px;display:grid;place-items:end center;
   background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);
