@@ -1180,6 +1180,7 @@ def main():
             if wait > 0:
                 time.sleep(wait)
             fresh_file = os.path.join(work, "fresh-session.json")
+            fresh_started = time.time()
             client = start_session(fresh_file, "E2E fresh session.")
             _, ping = stub.wait_message("E2E fresh session.")
             request_id = re.search(
@@ -1478,7 +1479,10 @@ def main():
             )
 
             # --- deny a second request (create rate limit 10s) ---
-            wait = create_started + 11 - time.time()
+            # The fresh-session create above is the most recent
+            # create consuming the rate-limit budget, so the wait
+            # is timed from it, not from the first create (#712).
+            wait = fresh_started + 11 - time.time()
             if wait > 0:
                 time.sleep(wait)
             denied_file = os.path.join(work, "denied.json")
