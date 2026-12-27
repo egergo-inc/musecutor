@@ -2052,8 +2052,9 @@ struct DenyForm {
 /// Why an approval did not land. `FreshAuthRequired` is the
 /// stale-second-factor sudo case, which each UI surface
 /// answers its own way: the form UI redirects through a
-/// fresh provider login (#430), the JSON API returns a 401
-/// carrying that redirect for the client to follow (#611).
+/// fresh provider login (#430), the JSON API returns a 428
+/// carrying that redirect for the client to follow (#611,
+/// #778).
 enum ApproveFailure {
     FreshAuthRequired,
     Error(ServerError),
@@ -2473,10 +2474,14 @@ async fn ui_revoke(
 /// failures are JSON with a stable machine-readable `error`
 /// code and never a redirect the client cannot act on:
 /// unauthenticated is 401 `unauthorized`, a bad token is 401
-/// `csrf`, and stale second factor on a sudo approval is 401
+/// `csrf`, and stale second factor on a sudo approval is 428
 /// `fresh_auth_required` carrying the fresh-login `redirect`
 /// (returning to the next UI's request page) for the client
-/// to navigate to.
+/// to navigate to. Fresh authentication is an expected step
+/// in a legitimate approval, not an authentication failure,
+/// so it must not answer 401: a fronting layer counting
+/// unauthorized responses toward bans would otherwise count
+/// the approver's own fresh-auth step against them (#778).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveJson {
@@ -2527,7 +2532,7 @@ async fn ui_next_approve(
     match approve_core(&state, &session, &request_id, body.ttl_secs, body.sudo) {
         Ok(()) => json_status("approved"),
         Err(ApproveFailure::FreshAuthRequired) => (
-            StatusCode::UNAUTHORIZED,
+            StatusCode::PRECONDITION_REQUIRED,
             Json(FreshAuthBody {
                 error: "fresh_auth_required",
                 redirect: format!("/ui/login?fresh=1&return_to=/ui/next/requests/{request_id}"),
@@ -5781,7 +5786,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn next_ui_sudo_approve_fresh_auth_gate() {
-        // Password-only session: 401 with the fresh-login redirect.
+        // Password-only session: 428 (not 401, #778) with the
+        // fresh-login redirect.
         let (app, cookie, csrf, store) = next_ui_app(&["pwd"], true, true).await;
         let (status, body) = post_json(
             &app,
@@ -5790,7 +5796,7 @@ pub(crate) mod tests {
             serde_json::json!({"csrf": csrf, "ttl_secs": 900, "sudo": true}),
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(
             body,
             serde_json::json!({

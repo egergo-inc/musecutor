@@ -725,11 +725,7 @@ export function connectEvents(hooks) {
         try {
           await getJson("/ui/next/api/pending");
         } catch (err) {
-          if (
-            err instanceof ApiError &&
-            err.status === 401 &&
-            err.code !== "fresh_auth_required"
-          ) {
+          if (err instanceof ApiError && err.status === 401) {
             if (!stopped) {
               stopped = true;
               hooks.onUnauthorized();

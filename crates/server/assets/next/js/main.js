@@ -638,12 +638,17 @@ async function refetch(changed = null) {
         loaded = true;
         loadError = "";
       } catch (err) {
+        if (
+          err instanceof ApiError &&
+          err.status === 428 &&
+          err.code === "fresh_auth_required" &&
+          err.redirect
+        ) {
+          location.href = err.redirect;
+          return;
+        }
         if (err instanceof ApiError && err.status === 401) {
-          if (err.code === "fresh_auth_required" && err.redirect) {
-            location.href = err.redirect;
-          } else {
-            enterUnauthorized();
-          }
+          enterUnauthorized();
           return;
         }
         if (!loaded) {
