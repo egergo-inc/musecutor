@@ -3,6 +3,9 @@
 // preserve scroll, focus, audit search/caret, expanded output and
 // in-progress approval edits. A non-fresh 401 stops every loop and
 // asks for reauthorization instead of retrying (#663).
+// in-progress approval edits. A hidden tab does no polling at all
+// (#662): no snapshot fetches and no ticker work while
+// document.hidden, one immediate resync when it becomes visible.
 
 import { $, $$, h } from "./dom.js";
 import { mascot } from "./mascot.js";
@@ -478,6 +481,9 @@ function restoreMascotPhase(root, phase) {
 }
 
 function tickCountdowns() {
+  // Nobody can see the labels in a hidden tab; the visibility
+  // handler ticks once on return so they are never stale on screen.
+  if (document.hidden) return;
   const now = Date.now() / 1000 + skewSecs;
   $$("[data-countdown]").forEach((el) => {
     const left = Number(el.dataset.countdown) - now;
@@ -528,6 +534,12 @@ function scopedKinds(changed) {
  */
 async function refetch(changed = null) {
   if (unauthorized) return;
+  if (document.hidden) {
+    // No polling in the background (#662). Nothing is queued:
+    // the visibility handler resyncs unconditionally on return,
+    // which covers every invalidation missed meanwhile.
+    return;
+  }
   if (refetching) {
     if (changed === null) queuedFull = true;
     else {
@@ -541,7 +553,7 @@ async function refetch(changed = null) {
   refetching = true;
   try {
     while (todo.size) {
-      if (unauthorized) {
+      if (unauthorized || document.hidden) {
         queuedFull = false;
         queuedKinds = null;
         break;
@@ -787,8 +799,16 @@ document.addEventListener("click", (event) => {
   else window.scrollTo(0, 0);
 });
 tickTimer = setInterval(tickCountdowns, 1000);
-// Safety net if an invalidation is ever missed.
+// Safety net if an invalidation is ever missed. Both timers are
+// inert while the tab is hidden (the callbacks check), so a
+// background tab issues no requests; becoming visible resyncs
+// at once instead of waiting for the next timer or invalidation.
 refetchTimer = setInterval(() => void refetch(), 30000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || unauthorized) return;
+  tickCountdowns();
+  void refetch();
+});
 
 stopEvents = connectEvents({
   onEvent: (event) => {

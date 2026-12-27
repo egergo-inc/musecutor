@@ -502,6 +502,18 @@ export function logout() {
  * never a retry storm.
  * @param {{onEvent: (event: UiEvent) => void, onState: (connected: boolean) => void,
  *          onUnauthorized: () => void}} hooks
+ *
+ * A hidden tab does no polling (#662): no ping frames and no
+ * reconnect attempts while document.hidden, and a tab that loads
+ * hidden does not connect at all until it is first shown. A socket
+ * that is already open when the tab hides is kept passively open
+ * rather than closed: it costs no client-initiated traffic without
+ * pings, invalidation frames arriving meanwhile fetch nothing
+ * (the caller defers the snapshot refetch while hidden),
+ * and if the fronting layer drops the idle socket the close is
+ * noticed and reconnecting is deferred until the tab is visible
+ * again. Closing on hide would instead force a fresh handshake
+ * (and its 401 risk on an expired session) on every tab switch.
  * @returns {() => void} stop function
  */
 export function connectEvents(hooks) {
@@ -515,14 +527,31 @@ export function connectEvents(hooks) {
   let ping = null;
 
   const scheduleReconnect = () => {
-    if (stopped) return;
+    if (stopped || document.hidden) return;
     attempt += 1;
     const delay = Math.min(15000, 500 * 2 ** Math.min(attempt, 5));
     timer = setTimeout(open, delay);
   };
+  const stopPing = () => {
+    if (ping) clearInterval(ping);
+    ping = null;
+  };
+  const startPing = () => {
+    stopPing();
+    ping = setInterval(() => {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send("ping");
+    }, 25000);
+  };
 
   const open = () => {
-    if (stopped) return;
+    if (stopped || document.hidden) return;
+    if (
+      socket &&
+      (socket.readyState === WebSocket.OPEN ||
+        socket.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${scheme}//${location.host}/ui/next/events`);
     socket = ws;
@@ -531,9 +560,7 @@ export function connectEvents(hooks) {
       opened = true;
       attempt = 0;
       hooks.onState(true);
-      ping = setInterval(() => {
-        if (socket && socket.readyState === WebSocket.OPEN) socket.send("ping");
-      }, 25000);
+      if (!document.hidden) startPing();
     });
     ws.addEventListener("message", (message) => {
       let frame = null;
@@ -552,14 +579,19 @@ export function connectEvents(hooks) {
       });
     });
     ws.addEventListener("close", (event) => {
-      if (ping) clearInterval(ping);
-      ping = null;
+      stopPing();
       if (socket === ws) socket = null;
       hooks.onState(false);
       if (stopped) return;
       if (event.reason.startsWith("ui session")) {
         stopped = true;
         hooks.onUnauthorized();
+        return;
+      }
+      if (document.hidden) {
+        // No probe or reconnect while hidden (#662); the
+        // visible resync refetch surfaces a dead session
+        // through the snapshot 401 path instead.
         return;
       }
       if (opened) {
@@ -591,11 +623,25 @@ export function connectEvents(hooks) {
       ws.close();
     });
   };
+
+  const onVisibility = () => {
+    if (stopped) return;
+    if (document.hidden) {
+      stopPing();
+      if (timer) clearTimeout(timer);
+      timer = null;
+      return;
+    }
+    if (socket && socket.readyState === WebSocket.OPEN) startPing();
+    else if (!socket) open();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
   open();
   return () => {
     stopped = true;
+    document.removeEventListener("visibilitychange", onVisibility);
     if (timer) clearTimeout(timer);
-    if (ping) clearInterval(ping);
+    stopPing();
     if (socket) socket.close();
   };
 }
