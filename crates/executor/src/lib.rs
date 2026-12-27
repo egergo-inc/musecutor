@@ -136,6 +136,12 @@ pub enum ExecutorError {
     /// The audit log could not be appended, so the command
     /// was refused before execution; carries the OS error.
     Audit(Box<str>),
+    /// The verified command could not be spawned (bad
+    /// `argv[0]`, missing cwd, pipe setup failure) after the
+    /// audit start entry; carries the OS error. Distinct
+    /// from verification failure so reporting stays truthful
+    /// (#685).
+    SpawnFailed(Box<str>),
 }
 
 /// One audit-log entry: who, what scope, which session, stated purpose.
@@ -257,6 +263,10 @@ pub struct AuditCompletion {
     /// gap ended the recorded prefix): recorded bytes are fewer
     /// than `stderr_bytes`.
     pub stderr_truncated: bool,
+    /// Why execution failed after the start entry (spawn
+    /// failure, #685); absent on a command that ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Encode the recorded prefix of one output stream for the
@@ -272,9 +282,6 @@ fn recorded_output(bytes: &[u8]) -> (String, bool) {
 }
 
 /// SHA-384 hex of `bytes`, matching the stream final frame.
-/// Test helper: production hashing is incremental in the
-/// streaming cores.
-#[cfg(test)]
 pub(crate) fn sha384_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha384};
     use std::fmt::Write as _;
@@ -507,7 +514,64 @@ impl PreparedCommand {
                 || u64::try_from(recorded_stdout.len()).unwrap_or(u64::MAX) < stdout_bytes,
             stderr_truncated: stderr_cut
                 || u64::try_from(recorded_stderr.len()).unwrap_or(u64::MAX) < stderr_bytes,
+            failure_reason: None,
         }
+    }
+
+    /// Completion record for a command that failed after the
+    /// audit start entry without running (#685): exit code
+    /// absent, zero bytes, and the accurate failure reason, so
+    /// every start entry has a matching completion record.
+    fn failure_completion_entry(&self, at: i64, reason: String) -> AuditCompletion {
+        let mut entry = self.completion_entry(
+            at,
+            None,
+            false,
+            false,
+            0,
+            0,
+            sha384_hex(b""),
+            sha384_hex(b""),
+            b"",
+            b"",
+        );
+        entry.failure_reason = Some(reason);
+        entry
+    }
+}
+
+/// Accurate audit/report reason for a post-audit-start
+/// execution failure (#685).
+fn execution_failure_reason(error: &ExecutorError) -> String {
+    match error {
+        ExecutorError::SpawnFailed(reason) => format!("spawn failed: {reason}"),
+        ExecutorError::Policy => "command spec refused after audit start".to_owned(),
+        ExecutorError::Unauthorized => "execution core failed after audit start".to_owned(),
+        ExecutorError::Audit(reason) => format!("audit failed: {reason}"),
+        ExecutorError::TransferRefused(reason) => format!("transfer refused: {reason:?}"),
+    }
+}
+
+/// Append the failure completion record for a command that
+/// failed after its audit start entry (#685); append failure
+/// is logged, matching the completion-append rule.
+fn append_failure_completion(
+    audit_path: &std::path::Path,
+    prepared: &PreparedCommand,
+    error: &ExecutorError,
+) {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(prepared.entry.at, |d| {
+            i64::try_from(d.as_secs()).unwrap_or(prepared.entry.at)
+        });
+    if append_audit_completion(
+        audit_path,
+        &prepared.failure_completion_entry(at, execution_failure_reason(error)),
+    )
+    .is_err()
+    {
+        eprintln!("audit failure completion append failed; start entry remains the record");
     }
 }
 
@@ -749,6 +813,11 @@ pub async fn handle_command_streaming(
     let stream_final = match stream_result {
         Ok(stream_final) => stream_final,
         Err(err) => {
+            // The start entry is durable; a matching failure
+            // completion record follows (#685) instead of
+            // leaving the start entry unmatched.
+            let _ = forwarder.await;
+            append_failure_completion(audit_path, &prepared, &err);
             log_command_timing("error", timing, started);
             return Err(err);
         }
@@ -874,6 +943,7 @@ pub fn handle_command_streaming_sync(
     let outcome = match outcome_result {
         Ok(outcome) => outcome,
         Err(err) => {
+            append_failure_completion(audit_path, &prepared, &err);
             log_command_timing("error", timing, started);
             return Err(err);
         }
@@ -2297,6 +2367,70 @@ mod tests {
         let _ = std::fs::remove_file(&audit_path);
     }
 
+    #[tokio::test]
+    async fn spawn_failure_audits_completion_with_reason() {
+        // #685: a bad argv[0] after the audit start entry is
+        // a spawn failure with a matching completion record,
+        // not a verification failure with no completion.
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let (me, mut request) = streaming_request();
+        request.command["argv"] = serde_json::json!(["/nonexistent/musecutor-no-such-program"]);
+        let body = serde_json::to_vec(&request.command).unwrap();
+        request.proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            "/v1/commands",
+            &body,
+            NOW,
+            &[44; 16],
+            "Stream a greeting.",
+        )
+        .unwrap();
+        let mut instance = policy(false);
+        instance.user = Some(me);
+        let audit_path = std::env::temp_dir().join(format!(
+            "musecutor-spawn-failure-handler-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let result = handle_command_streaming(
+            &instance,
+            &issuer().verifying_key(),
+            &audit_path,
+            &request,
+            NOW,
+            &std::sync::Mutex::new(
+                Box::new(MemoryNonceStore::default()) as Box<dyn NonceStore + Send>
+            ),
+            chunk_tx,
+            cancel_rx,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ExecutorError::SpawnFailed(_))),
+            "{result:?}"
+        );
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        let completion: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(completion["event"], "completion");
+        assert_eq!(completion["exit_code"], serde_json::Value::Null);
+        assert_eq!(completion["stdout_bytes"], 0);
+        assert!(
+            completion["failure_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("spawn failed:")),
+            "{logged}"
+        );
+        let _ = std::fs::remove_file(&audit_path);
+    }
+
     #[test]
     fn sync_streaming_handler_verifies_audits_and_streams() {
         use std::io::{BufRead, BufReader};
@@ -2852,7 +2986,9 @@ pub(crate) fn spawn_command(spec: &CommandSpec) -> Result<std::process::Child, E
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    command.spawn().map_err(|_| ExecutorError::Unauthorized)
+    command
+        .spawn()
+        .map_err(|err| ExecutorError::SpawnFailed(err.to_string().into_boxed_str()))
 }
 
 #[cfg(test)]

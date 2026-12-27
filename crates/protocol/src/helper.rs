@@ -50,6 +50,9 @@ pub enum HelperRequest {
 pub enum HelperRejectionReason {
     /// Verification or policy refused; nothing executed.
     Rejected,
+    /// Verified and audited, but the command could not be
+    /// spawned; nothing executed (#685).
+    SpawnFailed,
     /// Request line past the size cap.
     Oversized,
     /// Request line is not a well-formed helper request.

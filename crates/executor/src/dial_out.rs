@@ -274,6 +274,8 @@ fn forward_elevated_streaming_or_reject(
             && audit.rejection_reason.is_none()
         {
             Ok((stream_final, audit))
+        } else if forwarded.stdout_bytes + forwarded.stderr_bytes > 0 {
+            Err(crate::helper_client::HelperForwardError::PartialUnavailable)
         } else {
             Err(crate::helper_client::HelperForwardError::Unavailable)
         }
@@ -356,7 +358,7 @@ fn retain_stream_frame(buffer: &mut crate::result_buffer::ResultBuffer, frame: &
 /// stderr marker chunk, then a final with no exit code),
 /// never an `Err` the channel loop would drop, hanging the
 /// coordinator waiter until its timeout.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_streaming_or_reject(
     policy: &crate::Policy,
     issuer: &musecutor_protocol::jws::IssuerVerifyingKey,
@@ -426,6 +428,28 @@ async fn handle_streaming_or_reject(
                 false,
                 POLICY_STDERR,
                 "executor policy refused the command",
+                ForwardedOutput::default(),
+                false,
+            );
+            let _ = stream_tx
+                .send(ChannelFrame::Stream {
+                    command_id: command_id.to_owned(),
+                    chunk,
+                })
+                .await;
+            outcome
+        }
+        Err(crate::ExecutorError::SpawnFailed(reason)) => {
+            let stderr = format!(
+                "[musecutor: executor could not spawn the command; not executed: {reason}]"
+            );
+            let (chunk, outcome) = rejection_outcome(
+                policy,
+                request,
+                now,
+                false,
+                &stderr,
+                &format!("executor spawn failed: {reason}"),
                 ForwardedOutput::default(),
                 false,
             );
@@ -2413,7 +2437,7 @@ mod tests {
             assert_eq!(chunk.offset, offset);
             assert_eq!(chunk.data_bytes().unwrap(), text.as_bytes());
         }
-        let marker = b"[musecutor: root helper unavailable; elevated command not executed]";
+        let marker = b"[musecutor: root helper failed mid-stream; elevated command partially executed and output may be incomplete]";
         assert_eq!(marker_chunk(&mut stream_rx, "c9", 3), marker);
         assert_eq!(outcome.stream_final.exit_code, None);
         assert_eq!(outcome.stream_final.stdout_bytes, 3);
@@ -2430,6 +2454,11 @@ mod tests {
         assert_eq!(
             outcome.stream_final.stderr_sha384_hex,
             crate::sha384_hex(&stderr_all)
+        );
+        // The audit reason reports partial execution (#685).
+        assert_eq!(
+            outcome.audit.rejection_reason.as_deref(),
+            Some(std::str::from_utf8(marker).unwrap())
         );
     }
 

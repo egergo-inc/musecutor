@@ -12,7 +12,6 @@
   - Filing the PR releases the claim; the open PR then holds the task
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
-  - #685 executor: report helper and spawn failures truthfully in audit
   - #686 executor: close download filesystem races
   - #687 server: report denial only when a request was denied
   - #692 docs: refresh or date the security review

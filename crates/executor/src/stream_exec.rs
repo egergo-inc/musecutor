@@ -145,7 +145,7 @@ pub(crate) fn final_frame(
 /// # Errors
 ///
 /// Returns [`ExecutorError::Policy`] for an empty argv or a
-/// timeout above the cap, and [`ExecutorError::Unauthorized`]
+/// timeout above the cap, and [`ExecutorError::SpawnFailed`]
 /// when spawning fails. Nothing is queued on error.
 #[allow(clippy::too_many_lines)]
 pub async fn execute_streaming(
@@ -184,7 +184,9 @@ pub async fn execute_streaming(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|_| ExecutorError::Unauthorized)?;
+    let mut child = command
+        .spawn()
+        .map_err(|err| ExecutorError::SpawnFailed(err.to_string().into_boxed_str()))?;
     let mut guard = ProcessGroupGuard {
         pid: child.id().and_then(|id| i32::try_from(id).ok()),
     };
@@ -194,7 +196,9 @@ pub async fn execute_streaming(
         guard.kill_group();
         let _ = child.wait().await;
         guard.disarm();
-        return Err(ExecutorError::Unauthorized);
+        return Err(ExecutorError::SpawnFailed(
+            "output pipes unavailable after spawn".into(),
+        ));
     }
 
     let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
@@ -303,9 +307,12 @@ pub async fn execute_streaming(
                         grace_deadline = Some(Instant::now() + EXIT_DRAIN_GRACE);
                     }
                 } else {
+                    // Wait failure after partial output: end
+                    // with a final frame (no exit code) over
+                    // the bytes read, never an error that
+                    // discards the partial execution (#685).
                     guard.kill_group();
-                    guard.disarm();
-                    return Err(ExecutorError::Unauthorized);
+                    break;
                 }
             }
         }

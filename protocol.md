@@ -989,9 +989,12 @@ uid/gid; elevate: process uid/gid exactly 0/0).
 11.1) is appended and fsynced before spawn; if the append
 fails, nothing runs. A completion entry follows execution;
 its append failure is logged but does not discard the
-result. A spawn-core failure after the start entry (empty
-argv, spawn failure, pipe failure) can leave a start entry
-without a completion entry.
+result. A failure after the start entry without running
+(spawn failure, pipe setup failure) appends a completion
+entry with no exit code, zero bytes, and a `failure_reason`
+naming the spawn failure, so every start entry has a
+matching completion entry; the client marker and audit
+report name the spawn failure, never verification failure.
 
 Spawn: `argv[0]` is the program, remaining elements are
 arguments, environment per section 9.1, stdin null,
@@ -1052,6 +1055,10 @@ post-audit-start failures above).
 | `[musecutor: audit log write failed; command not executed: {reason}]` | `audit log write failed: {reason}` |
 | `[musecutor: no root helper configured; elevated command not executed]` | `no root helper configured` |
 | `[musecutor: root helper unavailable; elevated command not executed]` | same as marker |
+| `[musecutor: root helper failed mid-stream; elevated command partially executed and output may be incomplete]` | same as marker |
+| `[musecutor: root helper rejected after partial output; elevated command partially executed and output may be incomplete]` | same as marker |
+| `[musecutor: root helper could not spawn the elevated command; not executed]` | same as marker |
+| `[musecutor: executor could not spawn the command; not executed: {reason}]` | `executor spawn failed: {reason}` |
 | `[musecutor: root helper rejected the elevated command; not executed]` | same as marker |
 | `[musecutor: elevated command cancelled; output consumer went away]` | same as marker, `cancelled: true` |
 
@@ -1094,16 +1101,20 @@ many incomplete connections are pending.
 {"type": "stream_chunk", "chunk": StreamChunk}
 {"type": "stream_final", "stream_final": StreamFinal,
  "audit": AuditReport}
-{"type": "rejected", "reason": "rejected"|"oversized"|"malformed"}
+{"type": "rejected", "reason": "rejected"|"spawn_failed"|"oversized"|"malformed"}
 ```
 
 Execution answers zero or more `stream_chunk` replies then
 exactly one terminal reply: `stream_final`, or `rejected`
 before any chunk when verification or policy refuses (a
 `rejected` after chunks is a protocol violation the
-executor fails closed on as helper-unavailable). Reasons
-are the closed typed set above, coarse, with no oracle
-detail. Reply writes abandon the connection after 30 s
+executor reports as partial execution, never "not
+executed"; a helper failure after chunks were forwarded
+likewise reports partial execution in the marker and audit
+reason). `spawn_failed` means the helper verified and
+audited the command, appended the failure completion
+record, and could not spawn it. Reasons are the closed
+typed set above, coarse, with no oracle detail. Reply writes abandon the connection after 30 s
 without progress. Closing the connection before the final
 reply is cancellation: the process group is killed, the
 completion audit entry is still appended, and no final is
