@@ -65,6 +65,8 @@ pub struct AppState {
     /// Trusted proxies whose forwarded-IP headers are honoured
     /// for requestor-IP recording; empty trusts none.
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
+    /// Live invalidation feed for the next UI (#612).
+    pub ui_events: Arc<crate::ui_events::UiEvents>,
 }
 
 /// Maximum concurrent pre-registration channel handshakes.
@@ -281,7 +283,7 @@ pub(crate) fn now_unix() -> i64 {
     now()
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
@@ -380,6 +382,9 @@ async fn create(
     });
     match result {
         Ok(stored) => {
+            state
+                .ui_events
+                .bump(&[crate::ui_events::UiEventKind::Pending]);
             if resolved.malformed_forwarded_for {
                 eprintln!(
                     "malformed X-Forwarded-For from trusted peer {}; recording peer as requestor IP",
@@ -1881,6 +1886,10 @@ fn approve_core(
     let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token, now());
     match minted {
         Ok((jti, _token)) => {
+            state.ui_events.bump(&[
+                crate::ui_events::UiEventKind::Pending,
+                crate::ui_events::UiEventKind::Sessions,
+            ]);
             notify_mint(state, &jti, &prepared.request);
             Ok(())
         }
@@ -1952,6 +1961,9 @@ fn deny_core(state: &AppState, request_id: &str) -> Result<(), ServerError> {
     let mut store = lock_unpoisoned(&state.store);
     let request = store.get_request(request_id, now()).ok().flatten();
     crate::ui::deny(&mut store, request_id, now())?;
+    state
+        .ui_events
+        .bump(&[crate::ui_events::UiEventKind::Pending]);
     if let (Some(notifier), Some(request)) = (&state.notifier, request)
         && let Some(message_id) = &request.discord_message_id
     {
@@ -2164,6 +2176,9 @@ fn revoke_core(state: &AppState, jti: &str) -> Result<(), ServerError> {
     // this session can slip past the flip unregistered.
     // Cancelling is non-blocking queue sends only.
     let _ = cancel_in_flight(state, jti);
+    state
+        .ui_events
+        .bump(&[crate::ui_events::UiEventKind::Sessions]);
     Ok(())
 }
 
@@ -2743,7 +2758,7 @@ async fn handle_stream_frame(
                 {
                     completion.attach_recorded_output(recorded_stdout, recorded_stderr);
                 }
-                let _ = lock_unpoisoned(&state.store).record_audit(
+                let recorded = lock_unpoisoned(&state.store).record_audit(
                     &command_id,
                     &audit.jti,
                     &audit.machine,
@@ -2755,6 +2770,11 @@ async fn handle_stream_frame(
                     Some(&completion),
                     audit.rejection_reason.as_deref(),
                 );
+                if recorded.is_ok() {
+                    state
+                        .ui_events
+                        .bump(&[crate::ui_events::UiEventKind::Audit]);
+                }
             }
             Some(ChannelFrame::Ack { command_id })
         }
@@ -3073,8 +3093,11 @@ async fn handle_channel_socket(
     // allowlist identity, so the handshake slot frees for the
     // next reconnect (#399).
     drop(permit);
+    state
+        .ui_events
+        .bump(&[crate::ui_events::UiEventKind::Executors]);
     if superseded.is_some() {
-        let _ = lock_unpoisoned(&state.store).record_audit(
+        let recorded = lock_unpoisoned(&state.store).record_audit(
             "",
             "",
             &machine,
@@ -3086,6 +3109,11 @@ async fn handle_channel_socket(
             None,
             None,
         );
+        if recorded.is_ok() {
+            state
+                .ui_events
+                .bump(&[crate::ui_events::UiEventKind::Audit]);
+        }
     }
     // Pump dispatched frames out and executor frames in. The
     // queue drains unconditionally at the top of every
@@ -3225,6 +3253,9 @@ async fn handle_channel_socket(
     let was_current =
         lock_unpoisoned(&state.channel_registry).unregister(&machine, &user, generation);
     if was_current {
+        state
+            .ui_events
+            .bump(&[crate::ui_events::UiEventKind::Executors]);
         // This instance has no live connection now (#599).
         // Give a live executor its reconnect window to resume
         // in-flight relays (#68); if it is still absent after
@@ -3254,6 +3285,11 @@ async fn drain_expired_notifications(
 ) -> Response {
     let response = next.run(request).await;
     let expired = lock_unpoisoned(&state.store).take_expired_unnotified();
+    if !expired.is_empty() {
+        state
+            .ui_events
+            .bump(&[crate::ui_events::UiEventKind::Pending]);
+    }
     if let Some(notifier) = &state.notifier
         && !expired.is_empty()
     {
@@ -3444,6 +3480,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/next/api/sessions", get(next_sessions))
         .route("/ui/next/api/audit", get(next_audit))
         .route("/ui/next/api/executors", get(next_executors))
+        .route("/ui/next/events", get(crate::ui_events::events))
         .route("/ui/next", get(crate::next_ui::next_ui_root))
         .route("/ui/next/", get(crate::next_ui::next_ui_index))
         .route("/ui/next/app.css", get(crate::next_ui::next_ui_css))
@@ -4323,6 +4360,7 @@ pub(crate) mod tests {
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
+            ui_events: Arc::new(crate::ui_events::UiEvents::new()),
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
@@ -5262,6 +5300,7 @@ pub(crate) mod tests {
             upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
+            ui_events: Arc::new(crate::ui_events::UiEvents::new()),
         }
     }
 

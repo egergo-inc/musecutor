@@ -2915,6 +2915,8 @@ pub mod http;
 
 /// Embedded next-UI app shell and assets (#613).
 pub mod next_ui;
+/// Live invalidation feed for the next coordinator UI (#612).
+pub mod ui_events;
 
 /// Approval UI core: principal checks, sessions, CSRF, and actions.
 ///

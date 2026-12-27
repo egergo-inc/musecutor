@@ -812,7 +812,9 @@ def main():
             result = run_command("E2E echo check.", ["echo", "e2e-hello"])
             check(
                 result.returncode == 0 and "e2e-hello" in result.stdout,
-                f"run-command echo ({result.stdout.strip()[:200]})",
+                f"run-command echo (rc={result.returncode} "
+                f"stdout={result.stdout.strip()[:200]!r} "
+                f"stderr={result.stderr.strip()[:200]!r})",
             )
             check(
                 tls_proxy.versions
