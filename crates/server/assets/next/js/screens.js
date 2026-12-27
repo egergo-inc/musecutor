@@ -14,6 +14,7 @@ import { mascot } from "./mascot.js";
  * @typedef {Object} UiState
  * @property {string} auditSearch
  * @property {string} auditFilter
+ * @property {boolean} auditLoadingMore
  * @property {Set<string>} expanded
  * @property {string} sessionsFilter
  * @property {string | null} confirmRevoke
@@ -32,6 +33,7 @@ import { mascot } from "./mascot.js";
  * @property {(req: PendingRequest, ttl: number, sudo: boolean) => void} onApprove
  * @property {(req: PendingRequest) => void} onDeny
  * @property {(jti: string) => void} onRevoke
+ * @property {() => void} onLoadMoreAudit
  */
 
 /** @param {number} s @returns {string} */
@@ -808,7 +810,9 @@ export function screenAudit(ctx) {
       h(
         "span",
         { class: "muted small" },
-        `${list.length} of ${ctx.data.audit.length} shown · updates live`,
+        `${list.length} of ${ctx.data.audit.length} loaded shown · ` +
+          `${ctx.data.auditTotal.toLocaleString()} total · ` +
+          "search and filter apply to loaded entries · updates live",
       ),
     ),
     h(
@@ -818,8 +822,33 @@ export function screenAudit(ctx) {
         ? cards
         : emptyCard(
             "Nothing matches",
-            "No audit entries match that search. Try fewer words, or clear the outcome filter.",
+            ctx.data.auditNextBefore !== null
+              ? "No loaded entries match. Load older commands below to search further back, or clear the filter."
+              : "No audit entries match that search. Try fewer words, or clear the outcome filter.",
           ),
+    ),
+    h(
+      "div",
+      { class: "toolbar" },
+      ctx.data.auditNextBefore !== null
+        ? h(
+            "button",
+            {
+              class: "btn",
+              id: "auditLoadMore",
+              type: "button",
+              disabled: ctx.ui.auditLoadingMore,
+              onclick: () => ctx.onLoadMoreAudit(),
+            },
+            ctx.ui.auditLoadingMore ? "Loading…" : "Load older commands",
+          )
+        : ctx.data.auditTotal > 0
+          ? h(
+              "span",
+              { class: "muted small" },
+              `End of the audit log · ${ctx.data.auditTotal.toLocaleString()} entries, all loaded.`,
+            )
+          : null,
     ),
   ];
 }

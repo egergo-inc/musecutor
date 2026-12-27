@@ -794,6 +794,7 @@ mod tests {
         assert!(!html.contains(&NOW.to_string()), "{html}");
         let audit = render_audit(
             &[AuditRecord {
+                id: 1,
                 at: NOW,
                 jti: "jti-1".to_owned(),
                 machine: "host-a".to_owned(),
@@ -829,6 +830,7 @@ mod tests {
         let hash = "ab".repeat(48);
         let audit = render_audit(
             &[AuditRecord {
+                id: 1,
                 at: NOW,
                 jti: "jti-1".to_owned(),
                 machine: "host-a".to_owned(),

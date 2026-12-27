@@ -435,6 +435,9 @@ fn well_formed_sha384_hex(hash: &str) -> Option<String> {
 /// One server-side audit entry, as reported by an executor.
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditRecord {
+    /// Row identifier; monotonic, so it doubles as the
+    /// pagination cursor for audit history (#625).
+    pub id: i64,
     /// Token identifier.
     pub jti: String,
     /// Target machine.
@@ -1744,59 +1747,86 @@ impl Store {
     ///
     /// Returns [`ServerError::Store`] on database failure.
     pub fn recent_audit(&self, limit: i64) -> Result<Vec<AuditRecord>, ServerError> {
+        Ok(self.audit_page(None, limit)?.0)
+    }
+
+    /// One page of audit entries, newest first, plus the total
+    /// number retained. `before_id` is the cursor: only entries
+    /// older than that row id are returned, so entries recorded
+    /// while paging never shift the page boundary into
+    /// duplicates or gaps (#625). Audit rows are never pruned
+    /// by code, so the total is the whole history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Store`] on database failure.
+    pub fn audit_page(
+        &self,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<AuditRecord>, i64), ServerError> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM audit_entries", [], |row| row.get(0))
+            .map_err(|_| ServerError::Store)?;
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT jti, machine, user, sudo, purpose, command, at,
+                "SELECT id, jti, machine, user, sudo, purpose, command, at,
                         exit_code, timed_out, cancelled, stdout_bytes,
                         stderr_bytes, stdout_sha384_hex, stderr_sha384_hex,
                         rejection_reason, stdout_base64url, stderr_base64url,
                         stdout_truncated, stderr_truncated
-                 FROM audit_entries ORDER BY id DESC LIMIT ?1",
+                 FROM audit_entries
+                 WHERE (?1 IS NULL OR id < ?1)
+                 ORDER BY id DESC LIMIT ?2",
             )
             .map_err(|_| ServerError::Store)?;
         let rows = stmt
-            .query_map(params![limit], |row| {
+            .query_map(params![before_id, limit], |row| {
                 // Completion metadata is present exactly when
                 // the byte counts are: they are written together
                 // from one stream final, or not at all.
-                let stdout_bytes: Option<i64> = row.get(10)?;
-                let stderr_bytes: Option<i64> = row.get(11)?;
+                let stdout_bytes: Option<i64> = row.get(11)?;
+                let stderr_bytes: Option<i64> = row.get(12)?;
                 let completion = match (stdout_bytes, stderr_bytes) {
                     (Some(stdout_bytes), Some(stderr_bytes)) => Some(AuditCompletion {
-                        exit_code: row.get(7)?,
-                        timed_out: row.get::<_, Option<i64>>(8)?.is_some_and(|flag| flag != 0),
-                        cancelled: row.get::<_, Option<i64>>(9)?.is_some_and(|flag| flag != 0),
+                        exit_code: row.get(8)?,
+                        timed_out: row.get::<_, Option<i64>>(9)?.is_some_and(|flag| flag != 0),
+                        cancelled: row.get::<_, Option<i64>>(10)?.is_some_and(|flag| flag != 0),
                         stdout_bytes: u64::try_from(stdout_bytes).unwrap_or(0),
                         stderr_bytes: u64::try_from(stderr_bytes).unwrap_or(0),
-                        stdout_sha384_hex: row.get(12)?,
-                        stderr_sha384_hex: row.get(13)?,
-                        stdout_base64url: row.get(15)?,
-                        stderr_base64url: row.get(16)?,
+                        stdout_sha384_hex: row.get(13)?,
+                        stderr_sha384_hex: row.get(14)?,
+                        stdout_base64url: row.get(16)?,
+                        stderr_base64url: row.get(17)?,
                         stdout_truncated: row
-                            .get::<_, Option<i64>>(17)?
+                            .get::<_, Option<i64>>(18)?
                             .is_some_and(|flag| flag != 0),
                         stderr_truncated: row
-                            .get::<_, Option<i64>>(18)?
+                            .get::<_, Option<i64>>(19)?
                             .is_some_and(|flag| flag != 0),
                     }),
                     _ => None,
                 };
                 Ok(AuditRecord {
-                    jti: row.get(0)?,
-                    machine: row.get(1)?,
-                    user: row.get(2)?,
-                    sudo: row.get::<_, i64>(3)? != 0,
-                    purpose: row.get(4)?,
-                    command: row.get(5)?,
-                    at: row.get(6)?,
+                    id: row.get(0)?,
+                    jti: row.get(1)?,
+                    machine: row.get(2)?,
+                    user: row.get(3)?,
+                    sudo: row.get::<_, i64>(4)? != 0,
+                    purpose: row.get(5)?,
+                    command: row.get(6)?,
+                    at: row.get(7)?,
                     completion,
-                    rejection_reason: row.get(14)?,
+                    rejection_reason: row.get(15)?,
                 })
             })
             .map_err(|_| ServerError::Store)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ServerError::Store)
+        let entries = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ServerError::Store)?;
+        Ok((entries, total))
     }
 
     /// Record the Discord message identifier for status edits.
@@ -2346,6 +2376,53 @@ pub(crate) mod tests {
                 .iter()
                 .all(|entry| entry.completion.is_none())
         );
+    }
+
+    #[test]
+    fn audit_page_cursor_is_stable_under_live_inserts() {
+        let mut store = Store::in_memory().unwrap();
+        let record = |store: &mut Store, n: i64| {
+            store
+                .record_audit(
+                    &format!("cmd-{n}"),
+                    "jti-1",
+                    "host-a",
+                    "alice",
+                    false,
+                    "Check uptime.",
+                    &format!("cmd-{n}"),
+                    NOW + n,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        for n in 1..=5 {
+            assert!(record(&mut store, n));
+        }
+        let (page, total) = store.audit_page(None, 2).unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(
+            page.iter().map(|e| e.command.as_str()).collect::<Vec<_>>(),
+            ["cmd-5", "cmd-4"]
+        );
+        // A live insert between pages must not shift the cursor
+        // boundary: the next page continues exactly where the
+        // first stopped, with no duplicate and no gap.
+        assert!(record(&mut store, 6));
+        let (page, total) = store.audit_page(Some(page[1].id), 2).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(
+            page.iter().map(|e| e.command.as_str()).collect::<Vec<_>>(),
+            ["cmd-3", "cmd-2"]
+        );
+        let (page, _) = store.audit_page(Some(page[1].id), 2).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.command.as_str()).collect::<Vec<_>>(),
+            ["cmd-1"]
+        );
+        let (page, _) = store.audit_page(Some(page[0].id), 2).unwrap();
+        assert!(page.is_empty());
     }
 
     #[test]
