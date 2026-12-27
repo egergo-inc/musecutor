@@ -29,7 +29,10 @@
 //!   so a retained partial is never world-readable; with
 //!   no mode, the landed file carries the creation mode
 //!   the executor umask would have produced, captured
-//!   before the temp file is tightened.
+//!   before the temp file is tightened and persisted in a
+//!   `0600` sidecar beside the temp file (#698), so a
+//!   resumed upload lands with the first attempt's captured
+//!   mode instead of the tightened `0600`.
 //!
 //! Transfer IO is tokio (`tokio::fs`), per the #223 event-loop
 //! decision; the root helper never receives file chunks.
@@ -106,6 +109,10 @@ fn io<T>(result: std::io::Result<T>) -> Result<T, UploadError> {
 pub struct UploadReceiver {
     destination: PathBuf,
     temp_path: PathBuf,
+    /// Sidecar persisting the captured umask mode across
+    /// resume (#698); only written when the start body
+    /// names no mode.
+    mode_path: PathBuf,
     file: tokio::fs::File,
     size: u64,
     sha384: Vec<u8>,
@@ -169,12 +176,15 @@ impl UploadReceiver {
         }
         check_destination(&destination, admitted.overwrite).await?;
         let temp_path = parent.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
+        let mode_path = parent.join(format!(".musecutor-upload-{}.mode", admitted.transfer_id));
 
-        let (mut file, received, hasher, landed_mode) = open_upload_temp(&temp_path, size).await?;
+        let (mut file, received, hasher, landed_mode) =
+            open_upload_temp(&temp_path, &mode_path, size, admitted.mode.is_none()).await?;
         io(file.seek(std::io::SeekFrom::End(0)).await)?;
         Ok(Self {
             destination,
             temp_path,
+            mode_path,
             file,
             size,
             sha384,
@@ -274,6 +284,7 @@ impl UploadReceiver {
         }
         if self.hasher.clone().finalize().as_slice() != self.sha384.as_slice() {
             let _ = tokio::fs::remove_file(&self.temp_path).await;
+            let _ = tokio::fs::remove_file(&self.mode_path).await;
             self.finished = true;
             return Err(UploadError::HashMismatch);
         }
@@ -302,6 +313,12 @@ impl UploadReceiver {
             }
         }
         self.finished = true;
+        // The captured mode has been applied; the sidecar
+        // must not outlive the landing and name a later
+        // upload reusing this transfer ID (#698). A stale
+        // sidecar left by a failed removal is overwritten
+        // by the next fresh attempt, never applied to it.
+        let _ = tokio::fs::remove_file(&self.mode_path).await;
         // Make the landing itself durable, not just the bytes.
         if let Some(parent) = self.destination.parent()
             && let Ok(dir) = tokio::fs::File::open(parent).await
@@ -320,6 +337,7 @@ impl UploadReceiver {
     /// removed.
     pub async fn abort(mut self) -> Result<(), UploadError> {
         self.finished = true;
+        let _ = tokio::fs::remove_file(&self.mode_path).await;
         match tokio::fs::remove_file(&self.temp_path).await {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -344,7 +362,9 @@ impl UploadReceiver {
 /// never readable by anyone else.
 async fn open_upload_temp(
     temp_path: &Path,
+    mode_path: &Path,
     size: u64,
+    persist_mode: bool,
 ) -> Result<(tokio::fs::File, u64, Sha384, u32), UploadError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     match tokio::fs::symlink_metadata(temp_path).await {
@@ -367,10 +387,24 @@ async fn open_upload_temp(
             {
                 return Err(UploadError::Malformed);
             }
-            // A retained temp from before the 0600 rule
-            // carries its umask mode; remember it as the
-            // landed mode, then tighten.
-            let landed_mode = opened.permissions().mode() & 0o777;
+            // The retained temp is already tightened to
+            // 0600, so its mode is not the captured landed
+            // mode: read the sidecar the first attempt
+            // persisted (#698). A retained temp from before
+            // the sidecar existed has none; its current mode
+            // is the best record left, and persisting it now
+            // keeps later resumes stable.
+            let temp_mode = opened.permissions().mode() & 0o777;
+            let landed_mode = if persist_mode {
+                if let Some(mode) = read_mode_sidecar(mode_path).await? {
+                    mode
+                } else {
+                    write_mode_sidecar(mode_path, temp_mode).await?;
+                    temp_mode
+                }
+            } else {
+                temp_mode
+            };
             io(file
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
                 .await)?;
@@ -394,6 +428,15 @@ async fn open_upload_temp(
                 .open(temp_path)
                 .await)?;
             let landed_mode = io(file.metadata().await)?.permissions().mode() & 0o777;
+            if persist_mode {
+                // Persist before tightening (#698): after
+                // this the temp mode no longer records the
+                // captured umask result a resume must land.
+                // A stale sidecar from an earlier upload
+                // reusing this ID is overwritten, never
+                // applied to this attempt.
+                write_mode_sidecar(mode_path, landed_mode).await?;
+            }
             io(file
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
                 .await)?;
@@ -401,6 +444,72 @@ async fn open_upload_temp(
         }
         Err(_) => Err(UploadError::Io),
     }
+}
+
+/// Read the captured landed mode a previous attempt
+/// persisted beside the temp file (#698): one octal mode,
+/// `0600`, opened `O_NOFOLLOW | O_NONBLOCK` with the same
+/// identity checks as the temp file, so a planted symlink
+/// or foreign file is refused instead of naming the landed
+/// permissions. `None` when no sidecar exists.
+async fn read_mode_sidecar(mode_path: &Path) -> Result<Option<u32>, UploadError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = match tokio::fs::symlink_metadata(mode_path).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UploadError::Io),
+    };
+    if !meta.file_type().is_file() || meta.len() > 16 {
+        return Err(UploadError::Malformed);
+    }
+    let mut file = io(tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(mode_path)
+        .await)?;
+    let opened = io(file.metadata().await)?;
+    if !opened.is_file()
+        || opened.dev() != meta.dev()
+        || opened.ino() != meta.ino()
+        || opened.uid() != nix::unistd::geteuid().as_raw()
+        || opened.nlink() != 1
+    {
+        return Err(UploadError::Malformed);
+    }
+    let mut text = String::new();
+    io(file.read_to_string(&mut text).await)?;
+    let mode = u32::from_str_radix(text.trim(), 8).map_err(|_| UploadError::Malformed)?;
+    if mode > MAX_TRANSFER_MODE {
+        return Err(UploadError::Malformed);
+    }
+    Ok(Some(mode))
+}
+
+/// Persist the captured landed mode beside the temp file
+/// (#698), `0600` and fsynced before the temp is tightened,
+/// so a crash or drop between attempts cannot lose it. An
+/// existing sidecar is truncated in place through
+/// `O_NOFOLLOW` with identity checks, never followed.
+async fn write_mode_sidecar(mode_path: &Path, mode: u32) -> Result<(), UploadError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut options = tokio::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    let mut file = io(options.open(mode_path).await)?;
+    let opened = io(file.metadata().await)?;
+    if !opened.is_file() || opened.uid() != nix::unistd::geteuid().as_raw() || opened.nlink() != 1 {
+        return Err(UploadError::Malformed);
+    }
+    io(file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .await)?;
+    io(file.write_all(format!("{mode:o}\n").as_bytes()).await)?;
+    io(file.sync_all().await)?;
+    Ok(())
 }
 
 /// Refuse a destination that exists without explicit
@@ -610,6 +719,42 @@ mod tests {
             .unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), b"");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_no_mode_upload_lands_captured_umask_mode() {
+        // #698: the first attempt captures the umask mode
+        // (0o640 under umask 0o027), tightens the temp to
+        // 0600, and drops; the resumed attempt, under a
+        // different umask, must land the captured mode, not
+        // the tightened 0600 and not a recaptured mode.
+        let dir = temp_dir("resume-mode");
+        let contents = b"0123456789";
+        let mut admitted = upload_admitted(&dir, contents);
+        admitted.mode = None;
+        let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o027));
+        let opened = UploadReceiver::open(&admitted).await;
+        nix::sys::stat::umask(previous);
+        let mut receiver = opened.unwrap();
+        receiver.write_chunk(0, &contents[..4]).await.unwrap();
+        drop(receiver);
+        let temp = dir.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
+        assert_eq!(
+            std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
+        assert_eq!(receiver.received(), 4);
+        receiver.write_chunk(4, &contents[4..]).await.unwrap();
+        let landed = receiver.finish().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&landed).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // Sidecar does not outlive the landing.
+        let sidecar = dir.join(format!(".musecutor-upload-{}.mode", admitted.transfer_id));
+        assert!(!sidecar.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
