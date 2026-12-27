@@ -1260,15 +1260,25 @@ checked at open and again at finish.
    upload (fsync, exact mode, rename or hard-link, parent
    fsync).
 
-Resume, both directions: re-present the identical start
-body under a fresh proof (a fresh session is allowed) with
-the same `transfer_id`. Upload resume continues from the
-executor's retained temp length after rehashing it; download
-resume continues from the client's retained temp length. A
-changed body under the same id is `transfer_id_conflict`
-and keeps the retained temp for the original. An explicit
-abort deletes the retained temp; expiry and idle timeout
-keep it.
+Resume identity, both directions, is the `transfer_id`
+plus direction and path. Upload resume re-presents the
+identical body (size, SHA-384, mode, overwrite included)
+under a fresh proof, a fresh session and purpose allowed,
+and continues from the executor's retained temp length
+after rehashing it; a changed upload body under the same
+id is `transfer_id_conflict` and keeps the retained temp
+for the original. Download resume continues from the
+client's retained temp length under a fresh proof; the
+session, purpose, and offset may all differ from the
+original start, and no larger offset is required. Against
+an active download, an exact repeat start (same purpose,
+offset, and file size) keeps streaming without
+re-admitting, a changed purpose, offset, or file size
+supersedes the active stream with a re-admitted,
+re-audited start at the named offset, and a changed path
+or direction is `transfer_id_conflict`. An explicit abort
+deletes the retained temp; expiry and idle timeout keep
+it.
 
 ### 10.4 Admission, expiry, abort reasons
 
@@ -1278,8 +1288,10 @@ Without both, starts abort `transfers_not_configured`.
 `max_concurrent: 0` refuses executor startup;
 `max_file_bytes: 0` admits only empty files. Uploads are
 admitted on declared size; downloads are checked against
-the byte cap at open and cumulatively while streaming. A
-transfer id already holding a slot is not re-admitted.
+the byte cap at open and cumulatively while streaming. An exact repeat
+start for a transfer id already holding a slot is not
+re-admitted; a download repeat that changes purpose,
+offset, or file size supersedes its own slot (above).
 Upload start/chunk/complete handling runs inline in the
 executor channel loop; each download streams from its own
 task through the shared frame queue, parking under

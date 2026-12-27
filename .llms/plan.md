@@ -15,7 +15,6 @@
   - #686 executor: close download filesystem races
   - #696 protocol: define AuditReport sudo field semantics
   - #704 protocol: bound transfer identifier and path lengths
-  - #705 executor: define and enforce download resume identity
   - #707 server: bound coordinator dispatch queue
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race
