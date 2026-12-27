@@ -1,12 +1,14 @@
-//! Generate issuer key material and a master token.
+//! Generate issuer key material, a master token, and the
+//! VAPID private key for web-push.
 //!
 //! Usage: `musecutor-keygen <output-dir> <kid>` writes
 //! `issuer-ed25519.seed`, `issuer-ml-dsa-65.seed` (0600),
-//! `issuer-ed25519.pub`, `issuer-ml-dsa-65.pub`, and
-//! `master-token` (0600). Prints the kid, public-key SHA-384
-//! fingerprints, and the master-token hash hex for server
-//! configuration. The token itself never reaches the terminal.
-//! Refuses to overwrite.
+//! `issuer-ed25519.pub`, `issuer-ml-dsa-65.pub`,
+//! `master-token` (0600), and `vapid-private.key` (0600, raw
+//! 32-byte P-256 scalar). Prints the kid, public-key SHA-384
+//! fingerprints, the master-token hash hex, and the VAPID
+//! public key for server configuration. Private material
+//! never reaches the terminal. Refuses to overwrite.
 
 use std::process::ExitCode;
 
@@ -23,6 +25,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 const USAGE: &str = "usage: musecutor-keygen <output-dir> <kid>";
+
+fn generate_vapid() -> Option<([u8; 32], String)> {
+    musecutor_server::push_subscriptions::VapidKey::generate().ok()
+}
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -73,12 +79,17 @@ fn main() -> ExitCode {
     };
     let verifying = signing.verifying_key();
     let token = Base64UrlUnpadded::encode_string(&master);
-    let files: [(&str, &[u8], bool); 5] = [
+    let Some((vapid_private, vapid_public)) = generate_vapid() else {
+        eprintln!("random generation failed");
+        return ExitCode::FAILURE;
+    };
+    let files: [(&str, &[u8], bool); 6] = [
         ("issuer-ed25519.seed", &ed_seed, true),
         ("issuer-ml-dsa-65.seed", &ml_seed, true),
         ("issuer-ed25519.pub", verifying.ed25519.as_bytes(), false),
         ("issuer-ml-dsa-65.pub", &verifying.ml_dsa_65.encode(), false),
         ("master-token", token.as_bytes(), true),
+        ("vapid-private.key", &vapid_private, true),
     ];
     // Every file is fsynced as written and the directory after
     // the set (#544): a crash must not leave zero-filled seeds
@@ -118,5 +129,10 @@ fn main() -> ExitCode {
         "MUSECUTOR_MASTER_TOKEN_SHA384_HEX={}",
         hex(&Sha384::digest(token.as_bytes()))
     );
+    println!(
+        "vapid-private.key written (0600); set MUSECUTOR_VAPID_PRIVATE_KEY_FILE to it \
+         and MUSECUTOR_VAPID_SUBJECT to a mailto:/https: contact URI to enable web-push"
+    );
+    println!("vapid public key: {vapid_public}");
     ExitCode::SUCCESS
 }
