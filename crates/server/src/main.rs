@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use musecutor_protocol::allowlist::ExecutorAllowlist;
-use musecutor_protocol::key_file::read_owner_only;
+use musecutor_protocol::key_file::{read_owner_only, read_public_key_file};
 use musecutor_server::http::{AppState, router};
 use musecutor_server::notify::DiscordNotifier;
 use musecutor_server::{Config, Store, issuer_signing_key};
@@ -563,10 +563,10 @@ fn previous_issuer(
     match (kid, ed25519_public_key_file, ml_dsa_65_public_key_file) {
         (None, None, None) => None,
         (Some(kid), Some(ed_path), Some(ml_path)) => {
-            let ed_key =
-                std::fs::read(ed_path).expect("read previous issuer Ed25519 public key file");
-            let ml_key =
-                std::fs::read(ml_path).expect("read previous issuer ML-DSA-65 public key file");
+            let ed_key = read_public_key_file(ed_path, 32)
+                .expect("read previous issuer Ed25519 public key file");
+            let ml_key = read_public_key_file(ml_path, 1952)
+                .expect("read previous issuer ML-DSA-65 public key file");
             Some(
                 musecutor_protocol::jws::IssuerVerifyingKey::from_public_bytes(
                     kid, &ed_key, &ml_key,
@@ -1009,6 +1009,24 @@ mod tests {
             error.contains("MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE"),
             "{error}"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "read previous issuer Ed25519 public key file")]
+    fn group_writable_previous_issuer_key_refuses_startup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("musecutor-previous-issuer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ed = dir.join("previous-ed25519.pub");
+        let ml = dir.join("previous-ml-dsa-65.pub");
+        std::fs::write(&ed, [7_u8; 32]).unwrap();
+        std::fs::write(&ml, [7_u8; 1952]).unwrap();
+        std::fs::set_permissions(&ed, std::fs::Permissions::from_mode(0o664)).unwrap();
+        std::fs::set_permissions(&ml, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = super::previous_issuer(Some("old-kid"), Some(&ed), Some(&ml));
     }
 
     #[test]

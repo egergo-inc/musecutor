@@ -24,6 +24,7 @@ pub mod user_lookup;
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey as MlVerifyingKey};
 use musecutor_protocol::jws::{IssuerVerifyingKey, verify_claims};
+use musecutor_protocol::key_file::read_public_key_file;
 use musecutor_protocol::pop::{
     ExpectedProof, MAX_PROOF_AGE_SECS, NonceStore, ProofOfPossession, SessionVerifyingKey,
     verify_pop,
@@ -98,40 +99,6 @@ pub fn load_issuer_verifying_key(
         }
         _ => Err("previous issuer kid and both previous public key files must be set together"),
     }
-}
-
-/// Read one issuer public-key file with the trust checks its
-/// role demands (#555): the file decides whose tokens this
-/// process trusts, so a user-writable key file shared with
-/// the root helper would let the local user mint sudo
-/// tokens. The open is `O_NOFOLLOW | O_NONBLOCK`, so a
-/// symlink is refused and a FIFO cannot hang startup; the
-/// opened handle must be a regular file of exactly the
-/// expected size, owned by root or this process's euid, and
-/// not group- or other-writable.
-fn read_public_key_file(path: &Path, expected_len: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    let euid = nix::unistd::geteuid().as_raw();
-    if !metadata.is_file()
-        || metadata.len() != u64::try_from(expected_len).unwrap_or(u64::MAX)
-        || (metadata.uid() != 0 && metadata.uid() != euid)
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "issuer public key file fails ownership, mode, type, or size check",
-        ));
-    }
-    let mut bytes = vec![0_u8; expected_len];
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Local policy for one executor instance or the root helper.
