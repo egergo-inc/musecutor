@@ -564,7 +564,7 @@
   - Workflow also runs on a weekly schedule (Mondays 05:17 UTC) where only the audit job runs and check/end-to-end skip, so a new RUSTSEC advisory against an unchanged `main` surfaces without a code change (#561)
   - Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for Cargo dependencies and GitHub Actions; exact crypto pins therefore get a reviewable update signal instead of silent fixes (#561)
   - Check job runs `scripts/check-llms-dupes.py --self-test` before the duplicate-lines check and `scripts/ceremony-rehearsal.sh` after tests, so the key-ceremony rehearsal and the dupes self-test cannot rot unrun (#561)
-  - `.gitignore` covers `/target`, `/dist/`, end-to-end log directories, sqlite/database files with their journal/WAL sidecars, audit logs, session files, and key material (`master-token`, `*.seed`, `channel-private.key`), so a stray `git add -A` after local runs cannot commit credential material (#561)
+  - `.gitignore` covers `/target`, `/dist/`, end-to-end log directories, sqlite/database files (including the default `musecutor.sqlite3`) with their journal/WAL sidecars, audit logs (including the default `musecutor-audit.jsonl`), transfer temp files (`.musecutor-*.part`), session files, and key material (`master-token`, `*.seed`, `channel-private.key`), so a stray `git add -A` after local runs cannot commit credential material (#561)
 - ML-DSA implementation
   - Chosen crate is RustCrypto `ml-dsa`
   - Chosen version is pinned exactly as `=0.1.3`
