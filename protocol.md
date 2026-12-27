@@ -665,7 +665,7 @@ UploadRequest   = {"token": string, "proof": ProofOfPossession,
                    "session_ml_dsa_65_public_key": string}
 DownloadRequest = same shape, "body": DownloadStart
 StreamChunk     = {"stream": "stdout"|"stderr", "offset": u64,
-                   "data": "<base64url>"}
+                   "data": "<base64url, at most 18432 raw bytes>"}
 StreamFinal     = {"exit_code": i32|null, "timed_out": bool,
                    "cancelled": bool, "signal": i32|null,
                    "stdout_bytes": u64, "stderr_bytes": u64,
@@ -1001,7 +1001,10 @@ arguments, environment per section 9.1, stdin null,
 stdout/stderr piped, child is a process-group leader. No
 uid/gid switching occurs in the spawn core; identity must
 already match. Output streams as `stream` frames of at most
-18432 raw bytes per chunk, offset-tagged per stream, through
+18432 raw bytes per chunk (encoded length checked before
+decoding at every receiver, so an oversized chunk refuses
+explicitly instead of at the frame layer), offset-tagged
+per stream, through
 bounded queues (8/16/16/16/16) that backpressure the pipes:
 output is never intentionally dropped, and a command whose
 consumer stalls blocks on pipe write. Byte totals and

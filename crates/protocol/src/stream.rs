@@ -37,14 +37,27 @@ pub struct StreamChunk {
     pub stream: OutputStream,
     /// Byte offset of this chunk within its stream.
     pub offset: u64,
-    /// Chunk bytes, unpadded base64url (binary-safe).
+    /// Chunk bytes, unpadded base64url (binary-safe), at most
+    /// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes so the
+    /// enclosing channel frame fits the frame cap.
     pub data: String,
 }
 
 impl StreamChunk {
     /// Build a chunk from raw bytes at `offset` within `stream`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `data` exceeds the raw chunk cap: a chunk
+    /// that cannot fit the enclosing channel frame is a
+    /// programming error at construction, not a wire value
+    /// (#708).
     #[must_use]
     pub fn new(stream: OutputStream, offset: u64, data: &[u8]) -> Self {
+        assert!(
+            data.len() <= crate::chunking::CHUNK_RAW_BYTES,
+            "stream chunk exceeds the raw chunk cap"
+        );
         Self {
             stream,
             offset,
@@ -52,14 +65,27 @@ impl StreamChunk {
         }
     }
 
-    /// Decode the chunk bytes.
+    /// Decode the chunk bytes, refusing anything over the raw
+    /// chunk cap. The encoded-length check runs before
+    /// decoding (#708), so an oversized helper reply chunk is
+    /// refused explicitly at forwarding instead of failing at
+    /// the 32 KiB channel frame layer, and without allocating
+    /// its decode.
     ///
     /// # Errors
     ///
     /// Returns [`StreamError::MalformedData`] when `data` is not
-    /// unpadded base64url.
+    /// unpadded base64url or decodes past the chunk cap.
     pub fn data_bytes(&self) -> Result<Vec<u8>, StreamError> {
-        Base64UrlUnpadded::decode_vec(&self.data).map_err(|_| StreamError::MalformedData)
+        if self.data.len() > crate::chunking::MAX_CHUNK_DATA_CHARS {
+            return Err(StreamError::MalformedData);
+        }
+        let bytes =
+            Base64UrlUnpadded::decode_vec(&self.data).map_err(|_| StreamError::MalformedData)?;
+        if bytes.len() > crate::chunking::CHUNK_RAW_BYTES {
+            return Err(StreamError::MalformedData);
+        }
+        Ok(bytes)
     }
 
     /// Offset one past this chunk's last byte, or `None` when the
@@ -241,6 +267,56 @@ mod tests {
         assert!(json.contains(r#""offset":41"#), "{json}");
         let back: StreamChunk = serde_json::from_str(&json).unwrap();
         assert_eq!(back, chunk);
+    }
+
+    #[test]
+    #[should_panic(expected = "stream chunk exceeds the raw chunk cap")]
+    fn oversized_chunk_construction_panics() {
+        let _ = StreamChunk::new(
+            OutputStream::Stdout,
+            0,
+            &vec![0_u8; crate::chunking::CHUNK_RAW_BYTES + 1],
+        );
+    }
+
+    #[test]
+    fn oversized_chunk_data_is_refused_at_the_cap_boundary() {
+        use base64ct::{Base64UrlUnpadded, Encoding as _};
+        // At the cap exactly: accepted.
+        let at_cap = StreamChunk::new(
+            OutputStream::Stdout,
+            0,
+            &vec![0_u8; crate::chunking::CHUNK_RAW_BYTES],
+        );
+        assert_eq!(
+            at_cap.data_bytes().unwrap().len(),
+            crate::chunking::CHUNK_RAW_BYTES
+        );
+        // One raw byte past, as a wire value (an oversized
+        // helper reply chunk): refused explicitly, and the
+        // receiver classifies it malformed instead of the
+        // executor forwarding it into a frame it cannot fit.
+        let oversized = StreamChunk {
+            stream: OutputStream::Stdout,
+            offset: 0,
+            data: Base64UrlUnpadded::encode_string(&vec![
+                0_u8;
+                crate::chunking::CHUNK_RAW_BYTES + 1
+            ]),
+        };
+        assert_eq!(oversized.data_bytes(), Err(StreamError::MalformedData));
+        assert_eq!(oversized.next_offset(), None);
+        assert_eq!(
+            StreamReceiver::default().classify(&oversized),
+            ChunkOutcome::Malformed
+        );
+        // Encoded length past the cap refuses before decode.
+        let huge = StreamChunk {
+            stream: OutputStream::Stdout,
+            offset: 0,
+            data: "A".repeat(crate::chunking::MAX_CHUNK_DATA_CHARS + 4),
+        };
+        assert_eq!(huge.data_bytes(), Err(StreamError::MalformedData));
     }
 
     #[test]

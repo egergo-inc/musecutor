@@ -257,8 +257,19 @@ pub struct TransferChunk {
 
 impl TransferChunk {
     /// Build a chunk from raw bytes at `offset` within the file.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `data` exceeds the raw chunk cap: a chunk
+    /// that cannot fit the enclosing channel frame is a
+    /// programming error at construction, not a wire value
+    /// (#708).
     #[must_use]
     pub fn new(transfer_id: String, offset: u64, data: &[u8]) -> Self {
+        assert!(
+            data.len() <= crate::chunking::CHUNK_RAW_BYTES,
+            "transfer chunk exceeds the raw chunk cap"
+        );
         Self {
             transfer_id,
             offset,
@@ -275,6 +286,13 @@ impl TransferChunk {
     /// Returns [`TransferStartError::Malformed`] when `data` is
     /// not unpadded base64url or decodes past the chunk cap.
     pub fn data_bytes(&self) -> Result<Vec<u8>, TransferStartError> {
+        // Encoded-length check before decoding (#708): an
+        // oversized payload is refused without allocating its
+        // decode, so the cap is provided by this function and
+        // not by whatever frame or body cap carried it here.
+        if self.data.len() > crate::chunking::MAX_CHUNK_DATA_CHARS {
+            return Err(TransferStartError::Malformed);
+        }
         let bytes = unb64(&self.data)?;
         if bytes.len() > crate::chunking::CHUNK_RAW_BYTES {
             return Err(TransferStartError::Malformed);
@@ -733,14 +751,43 @@ mod tests {
     }
 
     #[test]
-    fn oversized_or_undecodable_chunk_data_is_refused() {
-        let oversized = TransferChunk::new(
+    #[should_panic(expected = "transfer chunk exceeds the raw chunk cap")]
+    fn oversized_chunk_construction_panics() {
+        let _ = TransferChunk::new(
             b64(&[7; 16]),
             0,
             &vec![0_u8; crate::chunking::CHUNK_RAW_BYTES + 1],
         );
+    }
+
+    #[test]
+    fn oversized_or_undecodable_chunk_data_is_refused() {
+        // At the cap exactly: accepted.
+        let at_cap = TransferChunk::new(
+            b64(&[7; 16]),
+            0,
+            &vec![0_u8; crate::chunking::CHUNK_RAW_BYTES],
+        );
+        assert_eq!(
+            at_cap.data_bytes().unwrap().len(),
+            crate::chunking::CHUNK_RAW_BYTES
+        );
+        // One raw byte past, as a wire value: refused.
+        let oversized = TransferChunk {
+            transfer_id: b64(&[7; 16]),
+            offset: 0,
+            data: b64(&vec![0_u8; crate::chunking::CHUNK_RAW_BYTES + 1]),
+        };
         assert_eq!(oversized.data_bytes(), Err(TransferStartError::Malformed));
         assert_eq!(oversized.next_offset(), None);
+        // Encoded length past the cap refuses before decode,
+        // however large the payload claims to be.
+        let huge = TransferChunk {
+            transfer_id: b64(&[7; 16]),
+            offset: 0,
+            data: "A".repeat(crate::chunking::MAX_CHUNK_DATA_CHARS + 4),
+        };
+        assert_eq!(huge.data_bytes(), Err(TransferStartError::Malformed));
 
         let undecodable = TransferChunk {
             transfer_id: b64(&[7; 16]),
