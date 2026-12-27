@@ -116,17 +116,13 @@ in [`protocol.md`](protocol.md).
 | Command stdin | Null. There is no interactive stdin |
 | File transfer as root | Refused |
 
-Longer work runs as a detached job: `run-command --detach`
-starts it past the 120-second cap and past session expiry,
-and `job-status`, `job-output --offset`, and `job-kill`
-reach it from any later approved session for the same
-machine and user. Jobs and their output live in the
-executor's memory only, so an executor restart loses them.
-Detached jobs are the explicit, visible,
-killable exception to revocation stopping work; sudo jobs
-are not detached, elevated work runs attached within the
-command cap. The
-complete limits table is in `protocol.md` §13.
+Longer work is started detached by the command itself
+(e.g. `nohup … >log 2>&1 &` or setsid) and polled with
+ordinary commands. The trade-off is audit visibility: the
+audit log records the starting command and each poll, not
+the detached process's own lifecycle, output, or exit, and
+revocation does not stop a process a command detached
+itself. The complete limits table is in `protocol.md` §13.
 
 ## Build
 
@@ -213,7 +209,7 @@ Subcommands:
 - `start-session [--sudo] [--ttl SECS] --session-file <path>
   <machine> <user> <purpose...>` — request and poll. Session
   file is created `0600`, never overwritten, no default path.
-- `run-command [--elevate] [--plain] [--detach]
+- `run-command [--elevate] [--plain]
   [--timeout-secs SECS]
   [--cwd PATH] [--env KEY=VALUE]... <session.json>
   <purpose...> -- <argv...>` — run one command. Default output
@@ -227,12 +223,6 @@ Subcommands:
   failure, 121 refused before execution, 122 incomplete
   output, 124 timeout, 125 cancelled/revoked, 126 executor
   refusal, 128+signal, 1 local failure.
-- `job-status <session.json> <purpose...> -- <job-id>`,
-  `job-output [--offset BYTES] ...`,
-  `job-kill [--force] ...` — poll, read stored
-  output from a byte offset, and signal a detached job
-  started by `run-command --detach`, which prints the job
-  record as JSON.
 - `curl-command [--elevate] [--timeout-secs SECS] [--cwd PATH]
   [--env KEY=VALUE]... <session.json> <purpose...> --
   <argv...>` — print the equivalent single-use curl command

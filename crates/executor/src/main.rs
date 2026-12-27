@@ -199,33 +199,6 @@ fn coordinator_keys(args: &Args) -> Option<Vec<[u8; 32]>> {
     }
 }
 
-/// Create the in-memory detached-job registry and install
-/// the job-exited audit hook (#671): the monitor appends to
-/// the same audit log as the dispatch. Infallible and
-/// filesystem-free (#788): jobs survive session expiry, not
-/// executor restart, and job support cannot fail startup.
-fn make_jobs(args: &Args) -> musecutor_executor::job_registry::JobRegistry {
-    let jobs = musecutor_executor::job_registry::JobRegistry::new(
-        musecutor_executor::job_registry::JobRegistryConfig::default(),
-    );
-    let audit_log = args.audit_log.clone();
-    let machine = args.machine.clone();
-    jobs.set_exit_hook(std::sync::Arc::new(move |record| {
-        let at = record.finished_at.unwrap_or(record.started_at);
-        let entry = musecutor_executor::AuditJobEvent::from_record(
-            "job_exited",
-            &record.session_id,
-            &machine,
-            at,
-            record,
-        );
-        if musecutor_executor::append_audit_job_event(&audit_log, &entry).is_err() {
-            eprintln!("audit job-exited append failed");
-        }
-    }));
-    jobs
-}
-
 fn main() -> ExitCode {
     // Both aws-lc-rs and ring rustls providers are enabled through
     // dependency feature unification, so rustls cannot pick a
@@ -255,7 +228,6 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let jobs = make_jobs(&args);
     let policy = Policy {
         machine: args.machine.clone(),
         user: Some(args.user),
@@ -321,7 +293,6 @@ fn main() -> ExitCode {
         audit_log: Arc::new(args.audit_log),
         helper_socket: args.helper_socket,
         transfer_policy,
-        jobs: Some(jobs),
     };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
@@ -500,8 +471,5 @@ mod tests {
         ] {
             assert!(help.contains(name), "help missing {name}");
         }
-        // Detached jobs are in-memory only (#788): no job
-        // directory is configured or needed at startup.
-        assert!(!help.contains("MUSECUTOR_JOB_DIR"));
     }
 }
