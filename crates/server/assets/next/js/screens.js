@@ -49,10 +49,24 @@ export function fmtTTL(s) {
   return `${s} sec`;
 }
 
+// Absolute timestamps render in the browser's local timezone, with the
+// zone named so the instant is unambiguous. One cached formatter;
+// undefined locale/timeZone means the viewer's own settings.
+const localTimeFormat = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+  timeZoneName: "short",
+});
+
 /** @param {number} secs @returns {string} */
 export function fmtTime(secs) {
   if (!secs) return "—";
-  return `${new Date(secs * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+  return localTimeFormat.format(new Date(secs * 1000));
 }
 
 /**
