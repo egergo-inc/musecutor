@@ -47,6 +47,7 @@ let data = {
   audit: [],
   auditTotal: 0,
   auditNextBefore: null,
+  running: [],
   executors: [],
 };
 // Older audit pages loaded on demand (#625), kept across live
@@ -82,6 +83,7 @@ const ui = {
   auditFilter: "",
   auditLoadingMore: false,
   expanded: new Set(),
+  collapsedRunning: new Set(),
   sessionsFilter: "all",
   confirmRevoke: null,
   approval: {},
@@ -183,7 +185,7 @@ function navigate(path, replace = false) {
     suppressNavFetch = false;
     return;
   }
-  void refetch([routeKind(parseRoute())]);
+  void refetch(routeKinds(parseRoute()));
 }
 
 /**
@@ -206,15 +208,18 @@ function translateHashRoute() {
 }
 
 /**
- * Snapshot kind a route displays.
+ * Snapshot kinds a route displays. Audit shows running cards
+ * above the finished entries and Executors lists each
+ * executor's running commands, so both display `running`
+ * beside their own kind (#624, #636).
  * @param {{name: string}} route
- * @returns {Kind}
+ * @returns {Kind[]}
  */
-function routeKind(route) {
-  if (route.name === "sessions") return "sessions";
-  if (route.name === "audit") return "audit";
-  if (route.name === "executors") return "executors";
-  return "pending";
+function routeKinds(route) {
+  if (route.name === "sessions") return ["sessions"];
+  if (route.name === "audit") return ["audit", "running"];
+  if (route.name === "executors") return ["executors", "running"];
+  return ["pending"];
 }
 
 /** @type {Ctx} */
@@ -288,6 +293,11 @@ function render(force = false) {
     badge.textContent = String(data.pending.length);
     badge.style.display = data.pending.length ? "" : "none";
   }
+  const runningBadge = $("#runningBadge");
+  if (runningBadge) {
+    runningBadge.textContent = String(data.running.length);
+    runningBadge.style.display = data.running.length ? "" : "none";
+  }
   const brand = $("#brandMascot");
   if (brand) {
     const node = mascot(
@@ -329,6 +339,9 @@ function render(force = false) {
       (s) => s.jti + s.status + s.approver + s.commandCount + s.lastCommandAt,
     ),
     data.audit.map((a) => a.id),
+    // Output growth re-renders the running card; elapsed
+    // time alone does not (the tick updates it in place).
+    data.running.map((r) => `${r.id}:${r.stdout.bytes}:${r.stderr.bytes}`),
     data.executors.map((e) => e.machine + e.lastSeenAt),
     ui.auditSearch,
     ui.auditFilter,
@@ -336,6 +349,7 @@ function render(force = false) {
     data.auditNextBefore,
     ui.auditLoadingMore,
     [...ui.expanded],
+    [...ui.collapsedRunning],
     ui.sessionsFilter,
     ui.confirmRevoke,
     ui.busy,
@@ -382,7 +396,7 @@ function render(force = false) {
         ),
       ),
     );
-  } else if (!loadedKinds.has(routeKind(route)) && !loadError) {
+  } else if (!routeKinds(route).every((kind) => loadedKinds.has(kind)) && !loadError) {
     app.replaceChildren(
       h(
         "div",
@@ -392,7 +406,7 @@ function render(force = false) {
         h("p", {}, "Loading this screen."),
       ),
     );
-  } else if (loadError && !loadedKinds.has(routeKind(route))) {
+  } else if (loadError && !routeKinds(route).every((kind) => loadedKinds.has(kind))) {
     app.replaceChildren(
       h(
         "div",
@@ -508,11 +522,14 @@ function tickCountdowns() {
     const prefix = el.dataset.relPrefix || "";
     el.textContent = `${prefix}${fmtRel(Number(el.dataset.rel), now)}`;
   });
+  $$("[data-elapsed]").forEach((el) => {
+    el.textContent = fmtDur(now - Number(el.dataset.elapsed));
+  });
 }
 
 /**
  * Kinds worth fetching now: what the current screen displays, plus
- * pending (the badge and mascot show it on every screen),
+ * pending and running (their badges show on every screen),
  * intersected with the kinds that changed. A null change set means
  * "everything this tab displays" (initial load, resync, safety net).
  * @param {Kind[] | null} changed
@@ -520,7 +537,7 @@ function tickCountdowns() {
  */
 function scopedKinds(changed) {
   /** @type {Set<Kind>} */
-  const wanted = new Set([routeKind(parseRoute()), "pending"]);
+  const wanted = new Set([...routeKinds(parseRoute()), "pending", "running"]);
   if (changed === null) return wanted;
   return new Set(changed.filter((kind) => wanted.has(kind)));
 }
@@ -615,7 +632,6 @@ async function refetch(changed = null) {
     }
   } finally {
     refetching = false;
-    render();
   }
 }
 
@@ -767,7 +783,7 @@ if (logoutBtn) {
 window.addEventListener("popstate", () => {
   render(true);
   // Navigating fetches the destination screen fresh.
-  void refetch([routeKind(parseRoute())]);
+  void refetch(routeKinds(parseRoute()));
 });
 window.addEventListener("hashchange", () => {
   translateHashRoute();
@@ -798,7 +814,18 @@ document.addEventListener("click", (event) => {
   if (url.pathname !== location.pathname) navigate(url.pathname);
   else window.scrollTo(0, 0);
 });
-tickTimer = setInterval(tickCountdowns, 1000);
+tickTimer = setInterval(() => {
+  tickCountdowns();
+  // While a command runs and its card is on screen, poll
+  // the running snapshot once a second (#624): it covers
+  // the server's output-bump coalescing trailing edge and
+  // any missed invalidation. Output bumps still arrive
+  // immediately over the socket. Both calls are inert
+  // while hidden or signed out (#662, #663).
+  if (data.running.length && parseRoute().name === "audit") {
+    void refetch(["running"]);
+  }
+}, 1000);
 // Safety net if an invalidation is ever missed. Both timers are
 // inert while the tab is hidden (the callbacks check), so a
 // background tab issues no requests; becoming visible resyncs

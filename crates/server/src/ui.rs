@@ -795,6 +795,7 @@ mod tests {
         let audit = render_audit(
             &[AuditRecord {
                 id: 1,
+                command_id: String::new(),
                 at: NOW,
                 jti: "jti-1".to_owned(),
                 machine: "host-a".to_owned(),
@@ -831,6 +832,7 @@ mod tests {
         let audit = render_audit(
             &[AuditRecord {
                 id: 1,
+                command_id: String::new(),
                 at: NOW,
                 jti: "jti-1".to_owned(),
                 machine: "host-a".to_owned(),

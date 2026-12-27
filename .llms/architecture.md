@@ -90,7 +90,7 @@
   - Every UI action POST (approve, deny, revoke, logout) requires an `axum_csrf` authenticity token verified against the `__Host-` CSRF cookie
   - The next UI acts through JSON endpoints under `/ui/next/api/` (approve, deny, revoke, logout) sharing the form endpoints' core logic, session cookie, and CSRF discipline, with the token in the JSON body; failures are JSON with a stable `error` code and never a redirect, and stale second factor on a sudo approval is 401 `fresh_auth_required` carrying the fresh-login redirect back to the next UI's request page (#611)
   - The form UI endpoints stay untouched beside the JSON ones until a separate cutover decision (#611)
-  - The next-UI invalidation feed (`/ui/next/events`, #612) is a WebSocket authenticated by the same session cookie plus a same-origin `Origin` check against `Host`, carrying only revision-counter invalidations and accepting no actions, so it adds no approval capability
+  - The next-UI invalidation feed (`/ui/next/events`, #612) is a WebSocket authenticated by the same session cookie plus a same-origin `Origin` check against `Host`, carrying only revision-counter invalidations (including `running` for in-flight commands, whose capped recorded output the UI refetches as a snapshot, #624) and accepting no actions, so it adds no approval capability
   - Sudo approval requires fresh second factor
   - Sudo approval checks fresh `auth_time`, bounded on both sides so a far-future `auth_time` fails closed (#423)
   - Sudo approval checks second-factor `amr` claims

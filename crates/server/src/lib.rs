@@ -449,6 +449,11 @@ pub struct AuditRecord {
     /// Row identifier; monotonic, so it doubles as the
     /// pagination cursor for audit history (#625).
     pub id: i64,
+    /// Coordinator command identifier; empty for entries
+    /// without one (channel-reconnect notices, pre-migration
+    /// rows). Lets the next UI keep one identity across the
+    /// running-to-audit transition (#624).
+    pub command_id: String,
     /// Token identifier.
     pub jti: String,
     /// Target machine.
@@ -1795,7 +1800,8 @@ impl Store {
                         exit_code, timed_out, cancelled, stdout_bytes,
                         stderr_bytes, stdout_sha384_hex, stderr_sha384_hex,
                         rejection_reason, stdout_base64url, stderr_base64url,
-                        stdout_truncated, stderr_truncated, duration_ms
+                        stdout_truncated, stderr_truncated, duration_ms,
+                        COALESCE(command_id, '')
                  FROM audit_entries
                  WHERE (?1 IS NULL OR id < ?1)
                  ORDER BY id DESC LIMIT ?2",
@@ -1840,6 +1846,7 @@ impl Store {
                     purpose: row.get(5)?,
                     command: row.get(6)?,
                     at: row.get(7)?,
+                    command_id: row.get(21)?,
                     completion,
                     rejection_reason: row.get(15)?,
                 })

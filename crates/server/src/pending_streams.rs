@@ -25,6 +25,15 @@
 //! (#181); the command route registers relays before
 //! dispatch and drains them incrementally over chunked
 //! NDJSON HTTP (#68).
+//!
+//! The registry is also the next UI's in-flight command
+//! list (#624): entries carry display metadata and the
+//! capped recorded-output prefix, the UI snapshot reads
+//! them without waiting on a relay offer, and mutations
+//! bump the `running` invalidation kind so tabs refetch
+//! that snapshot. Notification is a non-blocking broadcast
+//! send, coalesced per command for output chunks, so no
+//! tab can backpressure the relay or the client.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -62,8 +71,17 @@ pub const MAX_PENDING_STREAMS: usize = 64;
 pub const RELAY_OFFER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Recorded output cap per stream for coordinator audit
-/// (#405), matching the executor-local audit cap.
+/// (#405), matching the executor-local audit cap. The
+/// next UI's live output view shows exactly this prefix
+/// (#624), never more than audit will store.
 pub const AUDIT_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+/// Shortest gap between output-driven `running`
+/// invalidations for one command (#624). The first chunk
+/// notifies immediately; a burst coalesces to this rate,
+/// and the client's once-a-second running-snapshot poll
+/// while anything runs covers the trailing edge.
+pub const OUTPUT_NOTIFY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Why relay registration was refused (#396).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,12 +232,80 @@ pub struct RelaySession {
     pub user: String,
 }
 
+/// Display metadata for one in-flight command, recorded at
+/// registration so the next UI can show the command while
+/// it runs (#624). `sudo` is the session scope flag and
+/// `command` the argv joined with spaces, both matching
+/// the audit entry the command transitions into;
+/// `elevated` is this command's root-execution flag.
+#[derive(Clone, Debug)]
+pub struct RunningCommandInfo {
+    /// One-sentence purpose from the proof of possession.
+    pub purpose: String,
+    /// Command as presented, argv joined with spaces.
+    pub command: String,
+    /// Whether the session scope carries sudo.
+    pub sudo: bool,
+    /// Whether this command runs elevated as root.
+    pub elevated: bool,
+    /// Registration time, Unix seconds.
+    pub started_at: i64,
+}
+
+/// One in-flight command as the next-UI running snapshot
+/// serves it (#624): identity, display metadata, received
+/// byte totals, and the capped recorded prefix per stream.
+#[derive(Clone, Debug)]
+pub struct RunningCommand {
+    /// Coordinator command identifier, the same identifier
+    /// the audit entry carries on completion.
+    pub command_id: String,
+    /// Approved-session identifier.
+    pub jti: String,
+    /// Executor machine the command dispatched to.
+    pub machine: String,
+    /// Executor user the command dispatched to.
+    pub user: String,
+    /// Display metadata recorded at registration.
+    pub info: RunningCommandInfo,
+    /// Stdout bytes received from the executor so far.
+    pub stdout_bytes: u64,
+    /// Recorded stdout prefix, capped at
+    /// [`AUDIT_OUTPUT_CAP_BYTES`].
+    pub recorded_stdout: Vec<u8>,
+    /// Stderr bytes received from the executor so far.
+    pub stderr_bytes: u64,
+    /// Recorded stderr prefix, as stdout.
+    pub recorded_stderr: Vec<u8>,
+}
+
+/// Recorded output for one relay, behind a briefly-held
+/// synchronous mutex outside the async relay mutex so the
+/// UI snapshot never waits on a chunk offer suspended on
+/// a full relay queue (#624).
+#[derive(Default)]
+struct RecordedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    last_output_notify: Option<Instant>,
+}
+
 struct PendingStream {
     receiver: StreamReceiver,
     sender: mpsc::Sender<StreamEvent>,
-    recorded_stdout: Vec<u8>,
-    recorded_stderr: Vec<u8>,
 }
+
+/// The cloned handles one offer works with: admission
+/// session, registration stamp, recorded-output cell, and
+/// the relay itself.
+type EntryParts = (
+    Option<RelaySession>,
+    Instant,
+    Arc<Mutex<RecordedOutput>>,
+    Arc<tokio::sync::Mutex<PendingStream>>,
+);
 
 /// One registry entry: the relay queue plus the session it
 /// was admitted under, kept outside the async mutex so
@@ -229,6 +315,8 @@ struct StreamEntry {
     /// Registration stamp, immediately before dispatch, for
     /// the coordinator-measured audit duration (#622).
     started: Instant,
+    info: Option<RunningCommandInfo>,
+    recorded: Arc<Mutex<RecordedOutput>>,
     pending: Arc<tokio::sync::Mutex<PendingStream>>,
 }
 
@@ -238,6 +326,10 @@ struct StreamEntry {
 #[derive(Default)]
 pub struct PendingStreams {
     entries: Mutex<HashMap<String, StreamEntry>>,
+    /// Next-UI invalidation hub bumped on running-list
+    /// changes (#624); `None` in tests that do not watch
+    /// the feed, where bumps are simply dropped.
+    ui_events: Option<Arc<crate::ui_events::UiEvents>>,
     /// Commands whose relay was cancelled as stalled, so
     /// the relay task ending their client body can name
     /// `relay_stalled` instead of `session_revoked` (#547).
@@ -253,6 +345,27 @@ pub struct PendingStreams {
 }
 
 impl PendingStreams {
+    /// A registry whose running-list changes bump the
+    /// next-UI invalidation feed (#624). Production wiring
+    /// shares the one hub the feed serves.
+    #[must_use]
+    pub fn with_ui_events(ui_events: Arc<crate::ui_events::UiEvents>) -> Self {
+        Self {
+            ui_events: Some(ui_events),
+            ..Self::default()
+        }
+    }
+
+    /// Tell watching tabs the running list or its output
+    /// changed. Never blocks: the broadcast send drops the
+    /// event when no tab is connected, and a lagging tab
+    /// resyncs from the snapshot.
+    fn notify_running(&self) {
+        if let Some(events) = &self.ui_events {
+            events.bump(&[crate::ui_events::UiEventKind::Running]);
+        }
+    }
+
     /// Register a relay for `command_id` with the default
     /// queue capacity.
     ///
@@ -275,8 +388,14 @@ impl PendingStreams {
         &self,
         command_id: &str,
         session: RelaySession,
+        info: RunningCommandInfo,
     ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
-        self.register_inner(command_id, STREAM_RELAY_QUEUE_CAPACITY, Some(session))
+        self.register_inner(
+            command_id,
+            STREAM_RELAY_QUEUE_CAPACITY,
+            Some(session),
+            Some(info),
+        )
     }
 
     /// Register a relay with an explicit queue capacity.
@@ -292,7 +411,7 @@ impl PendingStreams {
         command_id: &str,
         capacity: usize,
     ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
-        self.register_inner(command_id, capacity, None)
+        self.register_inner(command_id, capacity, None, None)
     }
 
     fn register_inner(
@@ -300,16 +419,18 @@ impl PendingStreams {
         command_id: &str,
         capacity: usize,
         session: Option<RelaySession>,
+        info: Option<RunningCommandInfo>,
     ) -> Result<mpsc::Receiver<StreamEvent>, RegisterError> {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
+        let visible = info.is_some();
         let entry = StreamEntry {
             session,
             started: Instant::now(),
+            info,
+            recorded: Arc::new(Mutex::new(RecordedOutput::default())),
             pending: Arc::new(tokio::sync::Mutex::new(PendingStream {
                 receiver: StreamReceiver::default(),
                 sender,
-                recorded_stdout: Vec::new(),
-                recorded_stderr: Vec::new(),
             })),
         };
         let mut entries = crate::lock_unpoisoned(&self.entries);
@@ -320,7 +441,47 @@ impl PendingStreams {
             return Err(RegisterError::Full);
         }
         entries.insert(command_id.to_owned(), entry);
+        drop(entries);
+        if visible {
+            self.notify_running();
+        }
         Ok(receiver)
+    }
+
+    /// Every in-flight command with display metadata,
+    /// oldest first, for the next-UI running snapshot
+    /// (#624). Sessionless test relays carry no metadata
+    /// and never appear. Reads only briefly-held
+    /// synchronous locks, so a chunk offer suspended on a
+    /// full relay queue cannot stall the snapshot.
+    #[must_use]
+    pub fn running_snapshot(&self) -> Vec<RunningCommand> {
+        let entries = crate::lock_unpoisoned(&self.entries);
+        let mut running: Vec<RunningCommand> = entries
+            .iter()
+            .filter_map(|(command_id, entry)| {
+                let (session, info) = (entry.session.as_ref()?, entry.info.as_ref()?);
+                let recorded = crate::lock_unpoisoned(&entry.recorded);
+                Some(RunningCommand {
+                    command_id: command_id.clone(),
+                    jti: session.jti.clone(),
+                    machine: session.machine.clone(),
+                    user: session.user.clone(),
+                    info: info.clone(),
+                    stdout_bytes: recorded.stdout_bytes,
+                    recorded_stdout: recorded.stdout.clone(),
+                    stderr_bytes: recorded.stderr_bytes,
+                    recorded_stderr: recorded.stderr.clone(),
+                })
+            })
+            .collect();
+        running.sort_by(|a, b| {
+            a.info
+                .started_at
+                .cmp(&b.info.started_at)
+                .then_with(|| a.command_id.cmp(&b.command_id))
+        });
+        running
     }
 
     /// Drop the relay for `command_id`, closing its event
@@ -328,9 +489,11 @@ impl PendingStreams {
     /// sees the queue end without a final event.
     ///
     pub fn cancel(&self, command_id: &str) -> bool {
-        crate::lock_unpoisoned(&self.entries)
-            .remove(command_id)
-            .is_some()
+        let removed = crate::lock_unpoisoned(&self.entries).remove(command_id);
+        if removed.as_ref().is_some_and(|entry| entry.info.is_some()) {
+            self.notify_running();
+        }
+        removed.is_some()
     }
 
     /// Drop every relay admitted under session `jti`,
@@ -352,13 +515,19 @@ impl PendingStreams {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        ids.into_iter()
+        let cancelled: Vec<(String, RelaySession)> = ids
+            .into_iter()
             .filter_map(|id| {
                 entries
                     .remove(&id)
                     .and_then(|entry| entry.session.map(|session| (id, session)))
             })
-            .collect()
+            .collect();
+        drop(entries);
+        if !cancelled.is_empty() {
+            self.notify_running();
+        }
+        cancelled
     }
 
     /// Whether `command_id`'s relay was cancelled as
@@ -395,6 +564,11 @@ impl PendingStreams {
             entries.remove(id);
             disconnected.insert(id.clone());
         }
+        drop(disconnected);
+        drop(entries);
+        if !ids.is_empty() {
+            self.notify_running();
+        }
         ids
     }
 
@@ -408,20 +582,14 @@ impl PendingStreams {
         crate::lock_unpoisoned(&self.stalled).insert(command_id.to_owned());
     }
 
-    fn entry(
-        &self,
-        command_id: &str,
-    ) -> Option<(
-        Option<RelaySession>,
-        Instant,
-        Arc<tokio::sync::Mutex<PendingStream>>,
-    )> {
+    fn entry(&self, command_id: &str) -> Option<EntryParts> {
         crate::lock_unpoisoned(&self.entries)
             .get(command_id)
             .map(|entry| {
                 (
                     entry.session.clone(),
                     entry.started,
+                    Arc::clone(&entry.recorded),
                     Arc::clone(&entry.pending),
                 )
             })
@@ -436,13 +604,27 @@ impl PendingStreams {
             .is_none_or(|session| session.machine == source.machine && session.user == source.user)
     }
 
-    fn remove_if_same(&self, command_id: &str, entry: &Arc<tokio::sync::Mutex<PendingStream>>) {
+    /// Remove the entry if it is still this relay. `notify`
+    /// bumps `running` for removals with no audit entry
+    /// following; final-frame removals pass `false` because
+    /// the channel handler bumps `audit` and `running`
+    /// together once the audit row lands, so the card never
+    /// flickers out before its audit entry appears (#624).
+    fn remove_if_same(
+        &self,
+        command_id: &str,
+        entry: &Arc<tokio::sync::Mutex<PendingStream>>,
+        notify: bool,
+    ) {
         let mut entries = crate::lock_unpoisoned(&self.entries);
-        if entries
+        let removed = entries
             .get(command_id)
             .is_some_and(|current| Arc::ptr_eq(&current.pending, entry))
-        {
-            entries.remove(command_id);
+            .then(|| entries.remove(command_id))
+            .flatten();
+        drop(entries);
+        if notify && removed.as_ref().is_some_and(|entry| entry.info.is_some()) {
+            self.notify_running();
         }
     }
 
@@ -469,7 +651,7 @@ impl PendingStreams {
         chunk: StreamChunk,
         deadline: Duration,
     ) -> RelayOutcome {
-        let Some((session, _started, entry)) = self.entry(command_id) else {
+        let Some((session, _started, recorded, entry)) = self.entry(command_id) else {
             return RelayOutcome::UnknownCommand;
         };
         if !Self::source_admitted(session.as_ref(), source) {
@@ -489,12 +671,12 @@ impl PendingStreams {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => {
                         drop(pending);
-                        self.remove_if_same(command_id, &entry);
+                        self.remove_if_same(command_id, &entry, true);
                         return RelayOutcome::ReceiverGone;
                     }
                     Err(_elapsed) => {
                         drop(pending);
-                        self.remove_if_same(command_id, &entry);
+                        self.remove_if_same(command_id, &entry, true);
                         self.mark_stalled(command_id);
                         return RelayOutcome::ReceiverStalled;
                     }
@@ -502,18 +684,46 @@ impl PendingStreams {
                 let outcome = pending.receiver.accept(&chunk);
                 debug_assert_eq!(outcome, ChunkOutcome::Accepted);
                 // Record the capped prefix for coordinator
-                // audit (#405) from accepted chunks only, so
-                // duplicates and gaps never double-record.
-                if let Ok(bytes) = chunk.data_bytes() {
-                    let recorded = match chunk.stream {
-                        OutputStream::Stdout => &mut pending.recorded_stdout,
-                        OutputStream::Stderr => &mut pending.recorded_stderr,
-                    };
-                    let room = AUDIT_OUTPUT_CAP_BYTES.saturating_sub(recorded.len());
-                    recorded.extend_from_slice(&bytes[..bytes.len().min(room)]);
-                }
+                // audit (#405) and the live UI view (#624)
+                // from accepted chunks only, so duplicates
+                // and gaps never double-record. The UI bump
+                // is coalesced and non-blocking; the relay
+                // never waits on a watching tab.
+                let notify = {
+                    let mut recorded = crate::lock_unpoisoned(&recorded);
+                    match chunk.stream {
+                        OutputStream::Stdout => {
+                            recorded.stdout_bytes =
+                                pending.receiver.next_offset(OutputStream::Stdout);
+                        }
+                        OutputStream::Stderr => {
+                            recorded.stderr_bytes =
+                                pending.receiver.next_offset(OutputStream::Stderr);
+                        }
+                    }
+                    if let Ok(bytes) = chunk.data_bytes() {
+                        let prefix = match chunk.stream {
+                            OutputStream::Stdout => &mut recorded.stdout,
+                            OutputStream::Stderr => &mut recorded.stderr,
+                        };
+                        let room = AUDIT_OUTPUT_CAP_BYTES.saturating_sub(prefix.len());
+                        prefix.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    }
+                    let now = Instant::now();
+                    let due = recorded
+                        .last_output_notify
+                        .is_none_or(|last| now.duration_since(last) >= OUTPUT_NOTIFY_INTERVAL);
+                    if due {
+                        recorded.last_output_notify = Some(now);
+                    }
+                    due
+                };
                 let ack = pending.receiver.ack(chunk.stream);
                 permit.send(StreamEvent::Chunk(chunk));
+                drop(pending);
+                if notify {
+                    self.notify_running();
+                }
                 RelayOutcome::Queued { ack }
             }
         }
@@ -547,7 +757,7 @@ impl PendingStreams {
         audit: AuditReport,
         deadline: Duration,
     ) -> FinalOutcome {
-        let Some((session, started, entry)) = self.entry(command_id) else {
+        let Some((session, started, recorded, entry)) = self.entry(command_id) else {
             return FinalOutcome::UnknownCommand;
         };
         // The audit report must name the sending instance and,
@@ -566,7 +776,7 @@ impl PendingStreams {
         // stamped before the queue-space wait below so a
         // stalled client cannot inflate the recorded time.
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut pending = entry.lock().await;
+        let pending = entry.lock().await;
         let complete = pending.receiver.next_offset(OutputStream::Stdout)
             == stream_final.stdout_bytes
             && pending.receiver.next_offset(OutputStream::Stderr) == stream_final.stderr_bytes;
@@ -575,12 +785,12 @@ impl PendingStreams {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => {
                 drop(pending);
-                self.remove_if_same(command_id, &entry);
+                self.remove_if_same(command_id, &entry, false);
                 return FinalOutcome::ReceiverGone { duration_ms };
             }
             Err(_elapsed) => {
                 drop(pending);
-                self.remove_if_same(command_id, &entry);
+                self.remove_if_same(command_id, &entry, false);
                 self.mark_stalled(command_id);
                 return FinalOutcome::ReceiverStalled { duration_ms };
             }
@@ -590,10 +800,15 @@ impl PendingStreams {
             audit: Box::new(audit),
             complete,
         });
-        let recorded_stdout = std::mem::take(&mut pending.recorded_stdout);
-        let recorded_stderr = std::mem::take(&mut pending.recorded_stderr);
+        let (recorded_stdout, recorded_stderr) = {
+            let mut recorded = crate::lock_unpoisoned(&recorded);
+            (
+                std::mem::take(&mut recorded.stdout),
+                std::mem::take(&mut recorded.stderr),
+            )
+        };
         drop(pending);
-        self.remove_if_same(command_id, &entry);
+        self.remove_if_same(command_id, &entry, false);
         FinalOutcome::Queued {
             complete,
             recorded_stdout,
@@ -612,8 +827,18 @@ mod tests {
 
     use super::{
         FinalOutcome, MAX_PENDING_STREAMS, PendingStreams, RegisterError, RelayOutcome,
-        RelaySession, StreamEvent,
+        RelaySession, RunningCommandInfo, StreamEvent,
     };
+
+    fn info() -> RunningCommandInfo {
+        RunningCommandInfo {
+            purpose: "Test.".to_owned(),
+            command: "true".to_owned(),
+            sudo: false,
+            elevated: false,
+            started_at: 0,
+        }
+    }
 
     fn source() -> FrameSource {
         FrameSource {
@@ -967,10 +1192,10 @@ mod tests {
             user: "carol".to_owned(),
         };
         let mut dead = pending
-            .register_for_session("c1", session("host-a"))
+            .register_for_session("c1", session("host-a"), info())
             .unwrap();
         let mut live = pending
-            .register_for_session("c2", session("host-b"))
+            .register_for_session("c2", session("host-b"), info())
             .unwrap();
         assert_eq!(pending.cancel_instance("host-a", "carol"), vec!["c1"]);
         assert!(dead.recv().await.is_none());
@@ -1019,6 +1244,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_snapshot_tracks_output_and_notifies_coalesced() {
+        // #624: the registry is the UI's in-flight list.
+        // Registration and the first chunk bump the running
+        // invalidation; a burst inside the coalescing window
+        // does not, and the snapshot still carries every
+        // accepted byte up to the audit cap.
+        let events = std::sync::Arc::new(crate::ui_events::UiEvents::new());
+        let pending = PendingStreams::with_ui_events(std::sync::Arc::clone(&events));
+        let mut relay = pending
+            .register_for_session(
+                "c1",
+                RelaySession {
+                    jti: "j".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                RunningCommandInfo {
+                    purpose: "Watch the fictional log.".to_owned(),
+                    command: "tail -f fictional.log".to_owned(),
+                    sudo: true,
+                    elevated: false,
+                    started_at: 42,
+                },
+            )
+            .unwrap();
+        assert_eq!(events.revision(), 1, "registration bumps running");
+        let running = pending.running_snapshot();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].command_id, "c1");
+        assert_eq!(running[0].info.started_at, 42);
+        assert_eq!(running[0].stdout_bytes, 0);
+
+        pending
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 0, b"tick 1\n"),
+            )
+            .await;
+        assert_eq!(events.revision(), 2, "first chunk bumps running");
+        pending
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 7, b"tick 2\n"),
+            )
+            .await;
+        pending
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stderr, 0, b"warn\n"),
+            )
+            .await;
+        assert_eq!(events.revision(), 2, "burst coalesces inside the window");
+        let running = pending.running_snapshot();
+        assert_eq!(running[0].stdout_bytes, 14);
+        assert_eq!(running[0].recorded_stdout, b"tick 1\ntick 2\n");
+        assert_eq!(running[0].stderr_bytes, 5);
+        assert_eq!(running[0].recorded_stderr, b"warn\n");
+        while relay.try_recv().is_ok() {}
+
+        // Past the audit cap the prefix stops growing while
+        // the received total keeps counting.
+        let big = vec![b'x'; super::AUDIT_OUTPUT_CAP_BYTES + 10];
+        pending
+            .offer_chunk(
+                &source(),
+                "c1",
+                StreamChunk::new(OutputStream::Stdout, 14, &big),
+            )
+            .await;
+        let running = pending.running_snapshot();
+        assert_eq!(
+            running[0].recorded_stdout.len(),
+            super::AUDIT_OUTPUT_CAP_BYTES
+        );
+        assert_eq!(
+            running[0].stdout_bytes,
+            14 + u64::try_from(big.len()).unwrap()
+        );
+        while relay.try_recv().is_ok() {}
+
+        assert!(pending.cancel("c1"));
+        assert_eq!(events.revision(), 3, "removal bumps running");
+        assert!(pending.running_snapshot().is_empty());
+    }
+
+    #[tokio::test]
     async fn cross_instance_frames_are_refused_and_relay_untouched() {
         // #542: a relay admitted for host-a/carol refuses
         // chunks and finals from another allowlisted instance,
@@ -1033,6 +1347,7 @@ mod tests {
                     machine: "host-a".to_owned(),
                     user: "carol".to_owned(),
                 },
+                info(),
             )
             .unwrap();
         let intruder = FrameSource {
