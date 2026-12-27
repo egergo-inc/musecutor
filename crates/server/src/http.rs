@@ -3482,7 +3482,15 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/next/api/executors", get(next_executors))
         .route("/ui/next/events", get(crate::ui_events::events))
         .route("/ui/next", get(crate::next_ui::next_ui_root))
-        .route("/ui/next/", get(crate::next_ui::next_ui_index))
+        .route("/ui/next/", get(crate::next_ui::next_ui_root))
+        .route("/ui/next/pending", get(crate::next_ui::next_ui_index))
+        .route("/ui/next/sessions", get(crate::next_ui::next_ui_index))
+        .route("/ui/next/audit", get(crate::next_ui::next_ui_index))
+        .route("/ui/next/executors", get(crate::next_ui::next_ui_index))
+        .route(
+            "/ui/next/requests/{request_id}",
+            get(crate::next_ui::next_ui_index),
+        )
         .route("/ui/next/app.css", get(crate::next_ui::next_ui_css))
         .route("/ui/next/favicon.svg", get(crate::next_ui::next_ui_favicon))
         .route("/favicon.ico", get(crate::next_ui::next_ui_favicon))

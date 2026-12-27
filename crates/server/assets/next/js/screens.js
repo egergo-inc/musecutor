@@ -200,7 +200,7 @@ export function screenPending(ctx) {
       ),
       h(
         "a",
-        { class: "btn btn-primary", href: `#/request/${encodeURIComponent(r.id)}` },
+        { class: "btn btn-primary", href: `/ui/next/requests/${encodeURIComponent(r.id)}` },
         "Review",
       ),
     ),
@@ -242,7 +242,7 @@ export function screenRequest(ctx, id) {
         ["It may have expired, or someone already decided."],
         "sleepy",
       ),
-      h("p", {}, h("a", { class: "btn", href: "#/pending" }, "Back to pending")),
+      h("p", {}, h("a", { class: "btn", href: "/ui/next/pending" }, "Back to pending")),
     ];
   }
   const a = ctx.ui.approval[r.id] ?? { ttl: r.ttlSecs, sudo: r.sudo };
@@ -308,7 +308,7 @@ export function screenRequest(ctx, id) {
             h(
               "a",
               {
-                href: `/ui/login?fresh=1&return_to=${encodeURIComponent(`/ui/next/#/request/${r.id}`)}`,
+                href: `/ui/login?fresh=1&return_to=${encodeURIComponent(`/ui/next/requests/${r.id}`)}`,
               },
               "Re-authenticate for sudo approval",
             ),
@@ -359,7 +359,7 @@ export function screenRequest(ctx, id) {
     );
 
   return [
-    h("p", {}, h("a", { class: "back", href: "#/pending" }, "← Pending requests")),
+    h("p", {}, h("a", { class: "back", href: "/ui/next/pending" }, "← Pending requests")),
     hero(
       "Approve session",
       "Review this request",

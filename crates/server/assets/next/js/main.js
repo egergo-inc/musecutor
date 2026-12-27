@@ -1,4 +1,4 @@
-// Next-UI entry point: hash routing, snapshot state, live refetch on
+// Next-UI entry point: path routing, snapshot state, live refetch on
 // WebSocket invalidation, one-second countdown/elapsed ticking. Re-renders
 // preserve scroll, focus, audit search/caret, expanded output and
 // in-progress approval edits.
@@ -60,15 +60,74 @@ function toast(msg, kind = "") {
   setTimeout(() => el.remove(), 5200);
 }
 
+const APP_PREFIX = "/ui/next/";
+const SCREENS = ["pending", "sessions", "audit", "executors"];
+
+/**
+ * Route for an app-relative path (`pending`, `requests/{id}`), or
+ * null when it names no screen.
+ * @param {string} rel
+ * @returns {{name: string, id: string | null} | null}
+ */
+function routeFor(rel) {
+  const [name = "", id] = rel.split("/");
+  if (SCREENS.includes(name)) return { name, id: null };
+  if (name === "requests" && id) {
+    return { name: "request", id: decodeURIComponent(id) };
+  }
+  return null;
+}
+
 /** @returns {{name: string, id: string | null}} */
 function parseRoute() {
-  const hash = location.hash.replace(/^#\/?/, "");
-  const [name = "", id] = hash.split("/");
-  if (["pending", "sessions", "audit", "executors"].includes(name)) {
-    return { name, id: null };
-  }
-  if (name === "request") return { name, id: id ? decodeURIComponent(id) : null };
-  return { name: "pending", id: null };
+  const rel = location.pathname.startsWith(APP_PREFIX)
+    ? location.pathname.slice(APP_PREFIX.length)
+    : "";
+  return routeFor(rel) ?? { name: "pending", id: null };
+}
+
+/**
+ * Canonical app path for a route.
+ * @param {{name: string, id: string | null}} route
+ * @returns {string}
+ */
+function pathFor(route) {
+  return route.name === "request" && route.id
+    ? `${APP_PREFIX}requests/${encodeURIComponent(route.id)}`
+    : APP_PREFIX + route.name;
+}
+
+/**
+ * Client-side navigation: push (or replace) the path, start at
+ * the top, re-render. The server serves the shell for every app
+ * path, so refresh and direct loads land on the same screen.
+ * @param {string} path
+ * @param {boolean} [replace]
+ */
+function navigate(path, replace = false) {
+  if (replace) history.replaceState(null, "", path);
+  else history.pushState(null, "", path);
+  window.scrollTo(0, 0);
+  render(true);
+}
+
+/**
+ * Old hash links (`#/sessions`, `#/request/{id}`) translate to the
+ * equivalent path, replacing the history entry so Back does not
+ * return to the fragment form.
+ * @returns {boolean} whether a hash route was translated
+ */
+function translateHashRoute() {
+  const rel = location.hash.replace(/^#\/?/, "");
+  if (!rel) return false;
+  const [name = "", id] = rel.split("/");
+  const route =
+    name === "request" && id
+      ? { name: "request", id: decodeURIComponent(id) }
+      : routeFor(rel);
+  if (!route) return false;
+  navigate(pathFor(route), true);
+  return true;
 }
 
 /** @type {Ctx} */
@@ -233,7 +292,7 @@ async function refetch() {
     loadError = "";
   } catch (err) {
     if (err instanceof ApiError && err.status === 401 && !err.redirect) {
-      location.href = "/ui/login?return_to=/ui/next/";
+      location.href = `/ui/login?return_to=${encodeURIComponent(location.pathname)}`;
       return;
     }
     if (!loaded) {
@@ -254,16 +313,16 @@ async function refetch() {
  * @param {() => Promise<unknown>} action
  * @param {string} doneMsg
  * @param {string} [doneKind]
- * @param {string} [nextHash]
+ * @param {string} [nextPath]
  */
-async function runAction(action, doneMsg, doneKind = "", nextHash = "") {
+async function runAction(action, doneMsg, doneKind = "", nextPath = "") {
   if (ui.busy) return;
   ui.busy = true;
   render(true);
   try {
     await action();
     toast(doneMsg, doneKind);
-    if (nextHash) location.hash = nextHash;
+    if (nextPath) navigate(nextPath);
   } catch (err) {
     if (err instanceof ApiError && err.code === "fresh_auth_required" && err.redirect) {
       location.href = err.redirect;
@@ -290,7 +349,7 @@ function doApprove(req, ttl, sudo) {
     () => approve(req.id, ttl, sudo),
     `Approved: ${req.machine} / ${req.user}${sudo ? " with sudo" : ""} for ${fmtTTL(ttl)}.`,
     "",
-    "#/sessions",
+    "/ui/next/sessions",
   ).then(() => delete ui.approval[req.id]);
 }
 
@@ -300,7 +359,7 @@ function doDeny(req) {
     () => deny(req.id),
     `Denied the ${req.machine} / ${req.user} request. Nothing was granted.`,
     "bad",
-    "#/pending",
+    "/ui/next/pending",
   ).then(() => delete ui.approval[req.id]);
 }
 
@@ -331,9 +390,37 @@ if (logoutBtn) {
   });
 }
 
-window.addEventListener("hashchange", () => {
-  window.scrollTo(0, 0);
+window.addEventListener("popstate", () => {
   render(true);
+});
+window.addEventListener("hashchange", () => {
+  translateHashRoute();
+});
+// In-app links carry real paths (so modified clicks and new tabs
+// work); plain clicks navigate client-side without a reload.
+document.addEventListener("click", (event) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  const anchor =
+    event.target instanceof Element ? event.target.closest("a") : null;
+  if (!anchor || anchor.target) return;
+  const url = new URL(anchor.href, location.href);
+  if (url.origin !== location.origin) return;
+  const rel = url.pathname.startsWith(APP_PREFIX)
+    ? url.pathname.slice(APP_PREFIX.length)
+    : null;
+  if (rel === null || !routeFor(rel)) return;
+  event.preventDefault();
+  if (url.pathname !== location.pathname) navigate(url.pathname);
+  else window.scrollTo(0, 0);
 });
 setInterval(tickCountdowns, 1000);
 // Safety net if an invalidation is ever missed.
@@ -350,5 +437,14 @@ connectEvents({
   },
 });
 
+// Boot: translate an old hash link, or canonicalize the app root
+// (and any unknown path the shell was served for) to the screen
+// being shown, without adding a history entry.
+if (!translateHashRoute()) {
+  const canonical = pathFor(parseRoute());
+  if (location.pathname !== canonical) {
+    history.replaceState(null, "", canonical);
+  }
+}
 render(true);
 void refetch();
