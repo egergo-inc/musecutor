@@ -410,7 +410,7 @@
   - Executor config tests verify required-flag parsing with defaults, optional helper-socket and audit-log overrides, invalid coordinator hex rejection, and help listing every environment name
   - `crates/client` is package `musecutor-client`
   - `musecutor-client` is a library crate plus a client binary
-  - All packages share workspace version 1.0.0
+  - All packages share workspace version 1.1.0
   - All packages use Rust edition 2024
   - All packages declare rust-version 1.100
   - No package is publishable to crates.io
@@ -530,6 +530,7 @@
   - Immediately before publishing, the release job re-reads the `main` head and skips publishing when a newer commit has landed, so a slow older run cannot overwrite a newer commit's assets; a newer commit's run still has to pass the check, end-to-end, and audit jobs and rebuild before it can publish, so it cannot overtake a publish already past the re-check
   - Publishing replaces the release assets in place (`gh release upload --clobber`) before moving the `latest-main` tag to the published commit and updating the release title and notes to name that commit, so the release never names a commit whose binaries are not uploaded yet; the first publish creates the release as a prerelease targeted at that commit
   - A `v*` version tag publishes the real release under the tag (#602): same gates and packaging as a main build, not a prerelease, assets replaced in place on a workflow re-run, and its binaries are the only ones whose `--version` label is the bare tag without `pre-release`; the check job first runs `scripts/check-release-tag.sh` on tag builds and fails unless the tag equals `v<workspace version>`, so a mistyped tag publishes nothing and the rolling latest-main path is unaffected (#690)
+  - Immediately after tagging a release, the workspace version is bumped to the next planned release in a follow-up change (#748), so untagged main builds print the next version's `pre-release` label instead of naming the already-released version
   - Each release artifact and the rolling latest-main release contains `musecutor-server`, `musecutor-executor`, `musecutor-client`, `musecutor-keygen`, `musecutor-channel-keygen`, `musecutor-root-helper`, and `LICENSE` (#717)
   - Each release artifact and the rolling latest-main release contains `SHA256SUMS` with the SHA-256 of every binary and of `LICENSE` in it (#717)
   - Before attestation or upload, the release job verifies the package contents are exactly the six binaries, `LICENSE`, and `SHA256SUMS`, with `sha256sum -c` matching every entry (#717, replacing the unverified per-commit presence claim from #254); the rolling latest-main release carries the same set as its assets
