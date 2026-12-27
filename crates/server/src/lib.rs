@@ -460,7 +460,11 @@ pub struct AuditRecord {
     pub machine: String,
     /// Target Unix user.
     pub user: String,
-    /// Whether root execution was approved.
+    /// Whether this command ran (or, on a refusal, was
+    /// dispatched to run) as root: the proof elevate flag
+    /// (#696), not the session scope flag. An unflagged
+    /// command in a sudo session reports `false`; transfers
+    /// never elevate and always report `false`.
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,

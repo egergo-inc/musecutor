@@ -154,7 +154,11 @@ pub struct AuditEntry {
     pub machine: String,
     /// Target Unix user.
     pub user: String,
-    /// Whether root execution was approved.
+    /// Whether this command ran (or, on a refusal, was
+    /// dispatched to run) as root: the proof elevate flag
+    /// (#696), not the session scope flag. An unflagged
+    /// command in a sudo session reports `false`; transfers
+    /// never elevate and always report `false`.
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
@@ -214,7 +218,11 @@ pub struct AuditCompletion {
     pub machine: String,
     /// Target Unix user.
     pub user: String,
-    /// Whether root execution was approved.
+    /// Whether this command ran (or, on a refusal, was
+    /// dispatched to run) as root: the proof elevate flag
+    /// (#696), not the session scope flag. An unflagged
+    /// command in a sudo session reports `false`; transfers
+    /// never elevate and always report `false`.
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
@@ -350,8 +358,9 @@ pub struct AuditTransferOutcome {
     pub machine: String,
     /// Target Unix user.
     pub user: String,
-    /// Whether root execution was approved (always refused for
-    /// transfers in v1, recorded for shape parity).
+    /// Whether the transfer ran as root (#696): transfers
+    /// never elevate, so this is always `false`, recorded
+    /// for shape parity with command entries.
     pub sudo: bool,
     /// One-sentence purpose from the verified start.
     pub purpose: String,
@@ -636,7 +645,8 @@ fn prepare_command(
         jti: claims.jti.clone(),
         machine: claims.scope.machine.clone(),
         user: claims.scope.user.clone(),
-        sudo: claims.scope.sudo,
+        // Root execution, not session scope (#696).
+        sudo: request.proof.payload.elevate,
         purpose: request.proof.payload.purpose.clone(),
         command: spec.argv.join(" "),
         argv: spec.argv.clone(),
@@ -1248,7 +1258,8 @@ fn prepared_transfer(
         jti: claims.jti.clone(),
         machine: claims.scope.machine.clone(),
         user: claims.scope.user.clone(),
-        sudo: claims.scope.sudo,
+        // Transfers never elevate (#696).
+        sudo: false,
         purpose: admitted.purpose.clone(),
         command,
         argv: Vec::new(),
