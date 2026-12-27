@@ -1309,13 +1309,20 @@ mod tests {
         // Past the audit cap the prefix stops growing while
         // the received total keeps counting.
         let big = vec![b'x'; super::AUDIT_OUTPUT_CAP_BYTES + 10];
-        pending
-            .offer_chunk(
-                &source(),
-                "c1",
-                StreamChunk::new(OutputStream::Stdout, 14, &big),
-            )
-            .await;
+        // Offered in cap-sized pieces: one chunk past the raw
+        // chunk cap is not constructible (#708).
+        let mut offset = 14_u64;
+        for piece in big.chunks(musecutor_protocol::chunking::CHUNK_RAW_BYTES) {
+            pending
+                .offer_chunk(
+                    &source(),
+                    "c1",
+                    StreamChunk::new(OutputStream::Stdout, offset, piece),
+                )
+                .await;
+            offset += u64::try_from(piece.len()).unwrap();
+            while relay.try_recv().is_ok() {}
+        }
         let running = pending.running_snapshot();
         assert_eq!(
             running[0].recorded_stdout.len(),

@@ -32,7 +32,6 @@
   - #705 executor: define and enforce download resume identity
   - #706 helper: bound helper stall and enforce request deadline
   - #707 server: bound coordinator dispatch queue
-  - #708 protocol: enforce chunk size before decode
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race
   - #713 ci: fail llms dupes check on missing root or unknown arguments
