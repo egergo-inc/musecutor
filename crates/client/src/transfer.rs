@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 
 use base64ct::{Base64UrlUnpadded, Encoding as _};
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
-use musecutor_protocol::pop::sign_pop;
+use musecutor_protocol::pop::{PopError, sign_pop};
 use musecutor_protocol::transfer::{
     DownloadRequest, DownloadStart, MAX_TRANSFER_MODE, MIN_TRANSFER_ID_LEN, TRANSFER_START_PATH,
     TransferAbortReason, TransferAck, TransferChunk, TransferStartError, TransferTrailer,
@@ -392,13 +392,14 @@ pub fn prepare_upload(
 /// bytes decoded. The ID names retained temp files on
 /// both sides, so nothing path-like may pass.
 fn validate_transfer_id(id: &str) -> Result<(), DownloadReceiveError> {
-    let decoded = Base64UrlUnpadded::decode_vec(id).map_err(|_| DownloadReceiveError::Malformed)?;
+    let decoded =
+        Base64UrlUnpadded::decode_vec(id).map_err(|_| DownloadReceiveError::TransferIdInvalid)?;
     if decoded.len() < MIN_TRANSFER_ID_LEN
         || id
             .chars()
             .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
     {
-        return Err(DownloadReceiveError::Malformed);
+        return Err(DownloadReceiveError::TransferIdInvalid);
     }
     Ok(())
 }
@@ -506,6 +507,12 @@ pub enum DownloadReceiveError {
     /// Destination parent directory is missing or not a
     /// directory.
     ParentMissing,
+    /// Supplied transfer ID is not unpadded base64url for
+    /// at least 16 bytes, the shape a generated one has.
+    TransferIdInvalid,
+    /// A retained temp file exists but is not a regular
+    /// file with one link (a symlink is never followed).
+    RetainedTempInvalid,
     /// A chunk would cross the caller's `max_bytes` cap;
     /// the temp file was deleted.
     TooLarge,
@@ -528,7 +535,10 @@ impl std::fmt::Display for DownloadReceiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Random => write!(f, "random generation failed"),
-            Self::Malformed => write!(f, "malformed download"),
+            Self::Malformed => write!(
+                f,
+                "malformed: download start, chunk, or trailer is malformed"
+            ),
             Self::Exists => write!(
                 f,
                 "destination_exists: download destination exists; pass --overwrite to replace it"
@@ -553,8 +563,22 @@ impl std::fmt::Display for DownloadReceiveError {
                 f,
                 "parent_missing: destination parent directory does not exist; create it first, nothing creates directories"
             ),
-            Self::TooLarge => write!(f, "download exceeds the accepted size"),
-            Self::HashMismatch => write!(f, "download hash mismatch"),
+            Self::TransferIdInvalid => write!(
+                f,
+                "transfer_id_invalid: transfer ID must be unpadded base64url for at least 16 bytes, as printed by the failed run"
+            ),
+            Self::RetainedTempInvalid => write!(
+                f,
+                "retained_temp_invalid: retained temp file is not a regular file; remove it and start over"
+            ),
+            Self::TooLarge => write!(
+                f,
+                "too_large: download exceeds the accepted size; temp file deleted"
+            ),
+            Self::HashMismatch => write!(
+                f,
+                "hash_mismatch: received bytes do not match the trailer; temp file deleted"
+            ),
             Self::Incomplete { received, size } => {
                 write!(f, "download incomplete: {received} of {size} bytes")
             }
@@ -818,7 +842,7 @@ fn check_download_destination(
     match std::fs::symlink_metadata(destination) {
         Ok(meta) => {
             if !meta.file_type().is_file() {
-                return Err(DownloadReceiveError::Malformed);
+                return Err(DownloadReceiveError::PathInvalid);
             }
             if overwrite {
                 Ok(())
@@ -843,7 +867,7 @@ fn open_retained_download_temp(
         Err(_) => return Err(DownloadReceiveError::Io),
     };
     if !meta.file_type().is_file() {
-        return Err(DownloadReceiveError::Malformed);
+        return Err(DownloadReceiveError::RetainedTempInvalid);
     }
     if max_bytes.is_some_and(|max| meta.len() > max) {
         return Err(DownloadReceiveError::TooLarge);
@@ -866,7 +890,7 @@ fn open_retained_download_temp(
             || opened.ino() != meta.ino()
             || opened.nlink() != 1
         {
-            return Err(DownloadReceiveError::Malformed);
+            return Err(DownloadReceiveError::RetainedTempInvalid);
         }
     }
     // A retained temp from before the 0600 rule carries
@@ -893,6 +917,14 @@ fn open_retained_download_temp(
     Ok(Some((file, received, hasher, landed_mode)))
 }
 
+/// Whether an executor source path is not one absolute
+/// regular-file path, mirroring the start-body validation
+/// so the refusal names the path reason instead of a bare
+/// malformed body (#700).
+fn download_path_invalid(path: &str) -> bool {
+    !path.starts_with('/') || path == "/" || path.ends_with('/') || path.contains('\0')
+}
+
 /// Prepare one download: dual-sign the proof of possession
 /// over the start body with the session key and open the
 /// local receiver. Preparation refuses a malformed body, a
@@ -904,11 +936,13 @@ fn open_retained_download_temp(
 ///
 /// # Errors
 ///
-/// Returns [`DownloadReceiveError::Malformed`] for a
-/// malformed start body, purpose, transfer ID, or local
-/// mode, a
-/// missing destination parent, or a non-regular destination
-/// or retained temp file,
+/// Returns the enumerated refusal for each cause:
+/// [`DownloadReceiveError::PurposeInvalid`],
+/// [`DownloadReceiveError::PathInvalid`],
+/// [`DownloadReceiveError::TransferIdInvalid`],
+/// [`DownloadReceiveError::ModeInvalid`],
+/// [`DownloadReceiveError::ParentMissing`], and
+/// [`DownloadReceiveError::RetainedTempInvalid`],
 /// [`DownloadReceiveError::Exists`] when the destination
 /// exists without explicit overwrite,
 /// [`DownloadReceiveError::TooLarge`] when a retained temp
@@ -927,7 +961,7 @@ pub fn prepare_download(
     if params.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
         return Err(DownloadReceiveError::ModeInvalid);
     }
-    if params.destination.file_name().is_none() {
+    if params.destination.file_name().is_none() || download_path_invalid(params.path) {
         return Err(DownloadReceiveError::PathInvalid);
     }
     let transfer_id = match params.transfer_id {
@@ -964,7 +998,11 @@ pub fn prepare_download(
         path: params.path.to_owned(),
         offset: retained.as_ref().map_or(0, |(_, received, _, _)| *received),
     };
-    validate_download_start(&body).map_err(|_| DownloadReceiveError::Malformed)?;
+    validate_download_start(&body).map_err(|error| match error {
+        TransferStartError::PathInvalid => DownloadReceiveError::PathInvalid,
+        TransferStartError::ModeInvalid => DownloadReceiveError::ModeInvalid,
+        TransferStartError::Malformed => DownloadReceiveError::Malformed,
+    })?;
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| DownloadReceiveError::Random)?;
     let proof = sign_pop(
@@ -979,7 +1017,10 @@ pub fn prepare_download(
         &nonce,
         params.purpose,
     )
-    .map_err(|_| DownloadReceiveError::Malformed)?;
+    .map_err(|error| match error {
+        PopError::Purpose => DownloadReceiveError::PurposeInvalid,
+        _ => DownloadReceiveError::Malformed,
+    })?;
     let public = session.signing_key.verifying_key().public_key();
     let request = DownloadRequest {
         token: token.to_owned(),
@@ -1032,6 +1073,14 @@ pub fn prepare_download(
 /// never holds an unbounded request body, while still
 /// amortizing one HTTP request over many chunks.
 pub const UPLOAD_BATCH_CHUNKS: usize = 32;
+
+/// Regressed acknowledgements tolerated in one upload
+/// drive before erroring (#700): a regression restarts
+/// from the acknowledged offset when the executor lost its
+/// retained temp file, which is a once-per-drive event;
+/// an alternating advance/regress stream would otherwise
+/// loop forever without converging.
+pub const MAX_UPLOAD_ACK_REGRESSIONS: u32 = 3;
 
 /// One coordinator-to-client transfer record, one JSON
 /// object per NDJSON line on the transfer routes. The
@@ -1338,6 +1387,11 @@ pub fn drive_upload(
     };
     let path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
     let mut offset = initial_offset;
+    // Regressions are bounded (#700): one restart covers an
+    // executor that lost its retained temp file, but an
+    // alternating advance/regress acknowledgement stream
+    // must error instead of looping forever.
+    let mut regressions = 0_u32;
     loop {
         let chunks: Vec<TransferChunk> = prepared
             .chunks_from(offset)?
@@ -1389,12 +1443,49 @@ pub fn drive_upload(
                 // Advance to the acknowledged offset, resend
                 // a partially acknowledged remainder, or
                 // restart from a regressed offset when the
-                // executor lost its retained temp file. A
-                // repeated regression reaches the
-                // no-progress error above instead of looping.
+                // executor lost its retained temp file.
+                // Regressions are counted across the whole
+                // drive: past the cap the acknowledgement
+                // stream is alternating instead of
+                // converging, so error rather than loop.
+                if next < offset {
+                    regressions += 1;
+                    if regressions > MAX_UPLOAD_ACK_REGRESSIONS {
+                        return Err(ClientError::Transport(format!(
+                            "transfer acknowledgement regressed {regressions} times \
+                             (last to offset {next}); re-run the upload to resume"
+                        )));
+                    }
+                }
                 offset = next;
             }
         }
+    }
+}
+
+/// The one-line failure report for a download: names the
+/// transfer ID and the temp file's actual state (#700).
+/// A temp file still on disk is retained resume state and
+/// the report says how to resume it; a deleted temp file
+/// (abort, hash mismatch, size cap) is named as deleted,
+/// so no printed resume claim is false for the failure
+/// that printed it.
+#[must_use]
+pub fn download_failure_message(prepared: &PreparedDownload, error: &ClientError) -> String {
+    if prepared.temp_path().exists() {
+        format!(
+            "download failed (transfer_id {}, retained temp {}): {error}; \
+             re-run with --transfer-id {} to resume",
+            prepared.transfer_id(),
+            prepared.temp_path().display(),
+            prepared.transfer_id()
+        )
+    } else {
+        format!(
+            "download failed (transfer_id {}, temp deleted): {error}; \
+             re-running starts over",
+            prepared.transfer_id()
+        )
     }
 }
 
@@ -1693,6 +1784,29 @@ mod tests {
             prepare_download(&session, "token", &download(&destination, None)).err(),
             Some(DownloadReceiveError::Exists)
         );
+        // Bad purpose, bad source path, and a malformed
+        // transfer ID are enumerated reasons, never a bare
+        // malformed download (#700).
+        let fresh = dir.join("fresh.bin");
+        let mut bad_purpose = download(&fresh, None);
+        bad_purpose.purpose = "two\nlines";
+        assert_eq!(
+            prepare_download(&session, "token", &bad_purpose).err(),
+            Some(DownloadReceiveError::PurposeInvalid)
+        );
+        let mut bad_path = download(&fresh, None);
+        bad_path.path = "relative/report.bin";
+        assert_eq!(
+            prepare_download(&session, "token", &bad_path).err(),
+            Some(DownloadReceiveError::PathInvalid)
+        );
+        let mut bad_id = download(&fresh, None);
+        bad_id.transfer_id = Some("short");
+        assert_eq!(
+            prepare_download(&session, "token", &bad_id).err(),
+            Some(DownloadReceiveError::TransferIdInvalid)
+        );
+        assert!(!fresh.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2030,7 +2144,7 @@ mod tests {
                 "token",
                 &download_params(&other, "carol", Some("short")),
             ),
-            Err(DownloadReceiveError::Malformed)
+            Err(DownloadReceiveError::TransferIdInvalid)
         ));
         let mut params = download_params(&other, "carol", None);
         params.mode = Some(0o1000);
@@ -2418,6 +2532,113 @@ mod tests {
     }
 
     #[test]
+    fn download_failure_message_names_actual_temp_state() {
+        // #700: retained failures offer resume, deleted-temp
+        // failures say the temp is gone and re-running
+        // starts over; neither claim is printed for the
+        // other state.
+        let dir = temp_dir();
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+
+        // Truncation retains: message names the retained
+        // temp path and the resume flag.
+        let destination = dir.join("truncated.bin");
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        let body = chunk_record(&prepared, 0, b"hello");
+        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
+        let message = download_failure_message(&prepared, &err);
+        assert!(message.contains("retained temp"), "{message}");
+        assert!(message.contains("--transfer-id"), "{message}");
+        let temp_path = prepared.temp_path().to_path_buf();
+        drop(prepared);
+        std::fs::remove_file(&temp_path).unwrap();
+
+        // Abort deletes: message says temp deleted and
+        // offers no resume.
+        let destination = dir.join("aborted.bin");
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        let body = serde_json::json!({
+            "type": "abort",
+            "transfer_id": prepared.transfer_id(),
+            "reason": "policy",
+        })
+        .to_string();
+        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
+        let message = download_failure_message(&prepared, &err);
+        assert!(message.contains("temp deleted"), "{message}");
+        assert!(!message.contains("retained"), "{message}");
+        assert!(!message.contains("--transfer-id"), "{message}");
+
+        // Hash mismatch deletes too.
+        let destination = dir.join("mismatch.bin");
+        let mut prepared = prepare_download(
+            &session,
+            "token",
+            &download_params(&destination, "carol", None),
+        )
+        .unwrap();
+        prepared
+            .write_chunk(&chunk(&prepared, 0, b"hello"))
+            .unwrap();
+        let err = ClientError::Transport(
+            prepared
+                .finish(&trailer(&prepared, b"world"))
+                .unwrap_err()
+                .to_string(),
+        );
+        let message = download_failure_message(&prepared, &err);
+        assert!(message.contains("temp deleted"), "{message}");
+        assert!(message.contains("hash_mismatch:"), "{message}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drive_upload_bounds_alternating_regressed_acks() {
+        // #700: acknowledgements alternating advance/regress
+        // error after the regression cap instead of looping.
+        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 100)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let source = temp_source(&bytes);
+        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
+        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
+        let id = prepared.transfer_id().to_owned();
+        let mut calls = 0_usize;
+        let err = drive_upload(
+            &session,
+            "test-jti",
+            &prepared,
+            0,
+            || TRANSPORT_NOW,
+            |_envelope, consume| {
+                calls += 1;
+                // Advance to one chunk, regress to zero,
+                // repeat: never converges, never completes.
+                let next = if calls % 2 == 1 {
+                    CHUNK_RAW_BYTES as u64
+                } else {
+                    0
+                };
+                consume(&mut std::io::Cursor::new(ack_record(&id, next)))
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("regressed"), "{err}");
+        assert!(calls <= 12, "bounded calls, got {calls}");
+        std::fs::remove_file(&source).unwrap();
+    }
+
+    #[test]
     fn no_mode_download_temp_is_0600_until_landing_and_symlink_temp_refused() {
         // #555: without a local mode the partial is still
         // owner-only while bytes land.
@@ -2465,7 +2686,7 @@ mod tests {
                 "token",
                 &download_params(&destination, "carol", Some(&transfer_id)),
             ),
-            Err(DownloadReceiveError::Malformed)
+            Err(DownloadReceiveError::RetainedTempInvalid)
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }

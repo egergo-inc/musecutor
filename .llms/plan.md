@@ -14,7 +14,6 @@
   - #683 protocol: align nonce-burn semantics with code
   - #686 executor: close download filesystem races
   - #696 protocol: define AuditReport sudo field semantics
-  - #700 client: align resume and error reporting with executor behaviour
   - #704 protocol: bound transfer identifier and path lengths
   - #705 executor: define and enforce download resume identity
   - #707 server: bound coordinator dispatch queue

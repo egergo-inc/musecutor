@@ -24,12 +24,16 @@
 //! with the session key, and success prints non-secret JSON
 //! metadata only (transfer ID, size and hash, or the landed
 //! destination). Omitting `upload --transfer-id` starts a
-//! fresh transfer; supplying the transfer ID a failed run
-//! printed resumes that upload from a new process,
-//! re-presenting the identical body under the same ID so the
+//! fresh transfer in either direction; supplying the
+//! transfer ID a failed run printed resumes it from a new
+//! process under a fresh session and purpose: an upload
+//! re-presents the identical body under the same ID so the
 //! executor's retained offset is honoured and only the
-//! unacknowledged tail is sent. `download` starts a fresh
-//! transfer ID each run.
+//! unacknowledged tail is sent, and a download reopens its
+//! retained temp file and resumes from its length. Resume
+//! applies after an interruption, expiry, or channel drop;
+//! a terminal abort deletes the temp file, so re-running
+//! after one starts over.
 //!
 //! Configuration is one clap derive struct: `--base-url` or
 //! `MUSECUTOR_BASE_URL` names the coordinator, and the bearer
@@ -44,7 +48,9 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
+use musecutor_client::transfer::{
+    DownloadParams, UploadParams, download_failure_message, prepare_download, prepare_upload,
+};
 use musecutor_client::{
     PollFailure, Session, SessionMetadata, Transport, build_session_request, create_session_file,
     curl_command, error_exit_code, outcome_exit_code, poll_with_retry, read_session_file,
@@ -195,9 +201,12 @@ enum Command {
     /// prints the transfer ID, path, size, and SHA-384 as
     /// JSON; a transfer failure names the transfer ID, and
     /// supplying that ID with `--transfer-id` in a new
-    /// invocation, with the same session, purpose, source,
-    /// destination, mode, and overwrite, resumes the upload
-    /// from the executor's retained offset.
+    /// invocation, with the same source, destination, mode,
+    /// and overwrite (a fresh session and purpose are fine),
+    /// resumes the upload from the executor's retained
+    /// offset after an interruption or expiry. A terminal
+    /// abort deletes the retained temp file, so re-running
+    /// after one starts the upload over.
     Upload {
         /// Replace an existing destination file.
         #[arg(long)]
@@ -230,11 +239,14 @@ enum Command {
     /// is given. Bytes land only after the trailer size and
     /// SHA-384 verify. Success prints the transfer ID,
     /// destination, size, and SHA-384 as JSON; a transfer
-    /// failure names the transfer ID and the retained temp
-    /// file, and supplying that ID with `--transfer-id` in a
-    /// new invocation, with the same session, purpose,
-    /// source, and destination, resumes from the temp
-    /// file's length.
+    /// failure names the transfer ID and whether the temp
+    /// file was retained or deleted. When it was retained,
+    /// supplying that ID with `--transfer-id` in a new
+    /// invocation, with the same source and destination (a
+    /// fresh session and purpose are fine), resumes from
+    /// the temp file's length; an abort, hash mismatch, or
+    /// size-cap failure deletes the temp file, so re-running
+    /// after one starts the download over.
     Download {
         /// Replace an existing local destination file.
         #[arg(long)]
@@ -706,11 +718,7 @@ fn download_file(
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!(
-                "download failed (transfer_id {}, retained temp {}): {error}",
-                prepared.transfer_id(),
-                prepared.temp_path().display()
-            );
+            eprintln!("{}", download_failure_message(&prepared, &error));
             ExitCode::FAILURE
         }
     }
