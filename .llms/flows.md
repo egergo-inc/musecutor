@@ -1,9 +1,9 @@
 - Session request flow
   - Client generates an ephemeral hybrid session keypair
-  - Ephemeral private keys stay in the agent VM
+  - Ephemeral private keys stay on the client host
   - Ephemeral private seeds are not deleted at expiry: they remain in the session file until the file is removed, and the client refuses an expired session before sending anything, with coordinator and executor expiry verification authoritative for sessions the client lets through (#695)
   - Client sends `POST /v1/session-requests`
-  - Request carries the vault-substituted master token
+  - Request carries the master token as the bearer credential (a deployment may substitute it externally in transit; the client sends the value it was given)
   - Request body contains machine
   - Request body contains user
   - Request body contains sudo flag

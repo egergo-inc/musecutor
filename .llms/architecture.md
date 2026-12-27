@@ -1,7 +1,7 @@
 - Goal
   - Expose the coordinator publicly
-  - Remove the Tailscale requirement for executor access
-  - Make vault substitution usable by ensuring the standing credential cannot execute commands
+  - Require no private overlay network for executor access: executors dial out to the public coordinator
+  - Make external credential substitution usable by ensuring the standing credential cannot execute commands (#715)
 - Components
   - Coordinator server
     - Single Rust process
@@ -20,7 +20,7 @@
     - Command execution
     - Audit logging
   - Client
-    - Runs in the agent VM
+    - Runs wherever the requesting agent runs; no specific host or VM is assumed
     - Small Rust binary from the same workspace is the intended shape
     - Generates ephemeral session keypairs
     - Requests sessions
@@ -28,7 +28,7 @@
     - Sends commands with purpose summaries
     - Uploads and downloads single files over the transfer transport with purpose summaries (#346), resuming a failed upload or download from a new process by supplied transfer ID (#358, #549)
     - Writes token and session seeds only to a `0600` session file, printing metadata only
-    - Stays agnostic to Muse internals; credential acquisition is the caller's wrapper
+    - Stays agnostic to how the caller obtained the bearer credential; credential acquisition is external to the client
 - Topology
   - Coordinator server plus per-host executors
   - Coordinator does not SSH-jump to target hosts

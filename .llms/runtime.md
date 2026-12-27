@@ -54,9 +54,9 @@
   - The helper must be running before an elevate-flagged command arrives; the executor connects per command, so a helper restart needs no executor restart
 - Client configuration
   - The client needs a coordinator base URL (`--base-url` or `MUSECUTOR_BASE_URL`), `https://` except plaintext `http://` to loopback, and the environment-only `MUSECUTOR_BEARER_TOKEN`
-  - The bearer value the client sends is a vault surrogate; external vault substitution swaps it for the real master token only on approved egress to the registered public host over HTTPS with a publicly trusted certificate
+  - The bearer value the client sends is the value in its environment; a deployment may instead give the client a substitute that an external layer swaps for the real master token only on approved egress to the registered public host over HTTPS with a publicly trusted certificate, and that layer is deployment-owned, outside this repo (#715)
   - `start-session` needs a writable directory for the `0600` session file it creates and never overwrites
-  - The vault wrapper `scripts/musecutor-wrapped.py` needs `MUSECUTOR_CREDENTIAL_NAME` naming the vault credential and finds the client through `MUSECUTOR_CLIENT_BIN`, defaulting to `musecutor-client` on `PATH`
+  - The optional wrapper `scripts/musecutor-wrapped.py` needs `MUSECUTOR_CREDENTIAL_NAME` naming the external credential and finds the client through `MUSECUTOR_CLIENT_BIN`, defaulting to `musecutor-client` on `PATH`; its credential-source helper is supplied by the deployment, not this repo
 - Keys and secrets provisioning
   - `musecutor-keygen <output-dir> <kid>` writes `issuer-ed25519.seed`, `issuer-ml-dsa-65.seed`, and `master-token` as `0600` files plus `issuer-ed25519.pub` and `issuer-ml-dsa-65.pub` at the default file mode, refuses to overwrite, and prints public-key fingerprints and the master-token hash, never the token; the kid is non-empty, whitespace-free, and not flag-like (#703)
   - `musecutor-channel-keygen <output-dir>` writes `channel-private.key` (`0600`) and `channel-public.key` (default file mode) and prints the public key hex for pinning, refusing to overwrite; the coordinator and every executor instance each get their own channel keypair
@@ -64,7 +64,7 @@
   - Provisioning exchanges only public material: issuer public keys and the kid to every executor and helper, each executor channel public key into the coordinator allowlist, and the coordinator channel public key hex into every executor
   - The kid configured on the coordinator, every executor, and every helper is the same kid the issuer seeds were generated under
   - Private key files (issuer seeds, coordinator and executor channel keys) are regular files with no group or other permission bits, readable only by their process user; startup refuses looser files
-  - The master token goes into the vault and its SHA-384 hash into coordinator configuration; the plaintext token file is deleted after vaulting
+  - The master token goes to the client credential store (or external substitution layer) and its SHA-384 hash into coordinator configuration; the plaintext token file is deleted after provisioning
   - Issuer seeds live outside the repo, mode `0600`, readable only by the coordinator user; there is no deliberate seed backup and recovery from loss is rotation
   - Webhook URL and OIDC client secret are secret configuration, supplied through the environment only and never committed
 - Network and TLS
