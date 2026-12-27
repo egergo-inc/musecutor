@@ -39,11 +39,11 @@
   - Raw X25519 static keys are pinned directly; no certificates, no CA
   - Executor pins coordinator static key plus a backup pin
   - Executor identity is `(machine, user)`; two users on one host are two instances with separate Noise keys, state, and audit logs
-  - Coordinator allowlist maps `(machine, user)` instance to executor static keys, learned encrypted in the XK handshake; revocation and rotation are per instance
-  - Revocation deletes a pin; rotation is add-new, overlap, remove-old
+  - Coordinator allowlist maps `(machine, user)` instance to executor static keys configured as pins at coordinator startup (`MUSECUTOR_EXECUTOR_ALLOWLIST`); no key is learned or trusted on first use from the XK handshake, which only proves possession of a configured pin (#695)
+  - Revocation and rotation are per instance and are configuration changes: removing a pin or rotating (add-new, overlap, remove-old) takes effect on coordinator restart with the new configuration, not live in a running coordinator (#695)
   - Noise runs end to end through the proxy; outer TLS is an external transport and PQ-confidentiality layer only
   - Channel is identity only, never authorization
-  - Executor re-verifies JWT, proof of possession, nonce, and expiry on every command
+  - The executor re-verifies JWT, proof of possession, nonce, and expiry on every non-elevate-flagged command dispatch and transfer start; an elevate-flagged dispatch is forwarded unverified to the root helper, which re-verifies it itself, and continuation frames (stream chunks/finals, transfer chunks/acks/trailer/abort) carry no per-frame proof and are bound by the authenticated channel instance and the admitted relay instead (#695)
   - One live connection per `(machine, user)` instance; reconnect supersedes only that instance, is audit-logged, and actively terminates the superseded connection (#542)
   - Inbound stream and transfer frames are bound to the authenticated `(machine, user)` instance and current connection generation: a relay admitted for another instance refuses the frame unacknowledged, and a superseded generation injects nothing (#542)
   - Hello advertises machine, user, elevation availability (root helper configured), package version, and wire protocol version for the instance; Welcome advertises the coordinator package and protocol versions (#539)

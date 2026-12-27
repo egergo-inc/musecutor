@@ -1,7 +1,7 @@
 - Session request flow
   - Client generates an ephemeral hybrid session keypair
   - Ephemeral private keys stay in the agent VM
-  - Ephemeral private keys are deleted at expiry
+  - Ephemeral private seeds are not deleted at expiry: they remain in the session file until the file is removed, and the client refuses an expired session before sending anything, with coordinator and executor expiry verification authoritative for sessions the client lets through (#695)
   - Client sends `POST /v1/session-requests`
   - Request carries the vault-substituted master token
   - Request body contains machine
@@ -93,15 +93,15 @@
   - Elevate-flagged command whose helper forwarding fails (no socket, helper unreachable, helper rejection, or a non-streaming reply sequence) completes promptly with a streamed rejection naming the failure class and the client does not hang to the coordinator timeout (#279): a stderr marker chunk appended after any chunks already forwarded, then a final frame with no exit code whose totals cover the forwarded bytes plus the marker
   - Dispatch refused for executor concurrency limit, verification failure, or local policy likewise completes promptly with a streamed rejection naming the failure class; nothing executes (#279)
   - Command timeout is capped at 120 seconds end to end (#545): client, coordinator intake, and executor enforce the same protocol constant, the coordinator relay deadline is the cap plus 10 seconds grace, and work that runs longer is started as a background process on the executor and polled with later commands
+  - For a non-elevate-flagged command the executor appends the audit start entry and fsyncs it before spawning; an audit failure blocks execution and nothing runs (#695)
+  - For an elevate-flagged command the executor forwards the dispatch to the root helper without verifying, consuming the nonce, or auditing it itself; the helper verifies, appends and fsyncs its audit start entry before spawning, and owns the elevated audit records, so an audit failure there also blocks execution (#695)
   - Executor executes the command
   - Executor streams stdout/stderr chunks as produced, tagged by command, stream, and byte offset (#68), unflagged and elevate-flagged alike; the coordinator relays them incrementally to the client over a chunked HTTP response as NDJSON records with the same chunk framing, binary-safe, and the client receives line by line
   - A final frame reports exit status, timeout/cancellation state, and total bytes per stream after every chunk; the streaming handler appends an audit completion record with byte counts, output hash, and capped output content (#297)
   - Client disconnect makes the coordinator send the highest-priority cancel frame and the executor kills the command's process group (elevated commands drop the helper connection, its cancellation signal); the coordinator notices disconnect through the relay line channel closing and dispatches the cancel explicitly even while the command is silent, and its 130-second relay deadline dispatches the same cancel instead of only dropping the registration (#546); a channel drop resumes from the last acknowledged offset per stream, the executor retaining emitted chunks until a stream ack covers them and resending the unacknowledged remainder in emission order on reconnect (#68)
   - Root helper streams an `execute_streaming` elevated command's output as chunk replies as produced, then one final reply with audit, and closing the helper connection before the final reply cancels the command and kills its process group; dial-out forwards the chunks on the channel in order
   - A cancel signal shuts the executor's helper socket down immediately, so a silent elevated command is cancelled promptly instead of only when its next chunk arrives; the helper sees the close, kills the process group, and writes its completion audit (#546)
-  - Executor writes command to audit log
-  - Executor writes purpose to audit log
-  - Executor writes session `jti` to audit log
+  - The audit start entry (command, purpose, session `jti`) is already durable before spawn as above; after the command ends a completion record with exit status, byte counts, output hash, and capped output content is appended to the same log, by the executor for non-elevated commands and by the helper for elevated ones (#695)
 - File transfer flow (#58)
   - Client dual-signs a proof of possession over the upload `{transfer_id, path, size, sha384, mode, overwrite}` or download `{transfer_id, path, offset}` start body, with the ephemeral session keys and the one-sentence purpose inside both signatures (#549, #550)
   - Client sends `POST /v1/transfers` with a `kind`-discriminated JSON body (both directions the proof request); the capability token inside the request plus the proof are the authority (windowed-batch shape decided over full-duplex NDJSON, #337/#341)

@@ -24,7 +24,6 @@
   - #692 docs: refresh or date the security review
   - #693 executor: separate helper and executor audit-log defaults
   - #694 server: bound coordinator shutdown drain
-  - #695 docs: correct security-mechanism statements in .llms spec
   - #696 protocol: define AuditReport sudo field semantics
   - #697 protocol: enforce proof age cap and issuer chain rules in types
   - #698 executor: preserve captured mode on resumed upload
