@@ -20,7 +20,6 @@
   - #687 server: report denial only when a request was denied
   - #689 server: re-check pending expiry when finishing approval
   - #690 ci: guard release tag against workspace version
-  - #691 docs: correct false mitigations in security spec
   - #692 docs: refresh or date the security review
   - #693 executor: separate helper and executor audit-log defaults
   - #694 server: bound coordinator shutdown drain
