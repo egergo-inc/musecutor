@@ -6,16 +6,30 @@
 
 use std::process::ExitCode;
 
+const USAGE: &str = "usage: musecutor-channel-keygen <output-dir>";
+
 fn main() -> ExitCode {
-    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
-        println!(
-            "{}",
-            musecutor_protocol::version::version_line("musecutor-channel-keygen")
-        );
-        return ExitCode::SUCCESS;
-    }
-    let Some(dir) = std::env::args().nth(1) else {
-        eprintln!("usage: musecutor-channel-keygen <output-dir>");
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let positional = match musecutor_protocol::key_file::parse_keygen_args(&argv, 1) {
+        Ok(musecutor_protocol::key_file::KeygenArgs::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(musecutor_protocol::key_file::KeygenArgs::Version) => {
+            println!(
+                "{}",
+                musecutor_protocol::version::version_line("musecutor-channel-keygen")
+            );
+            return ExitCode::SUCCESS;
+        }
+        Ok(musecutor_protocol::key_file::KeygenArgs::Positional(positional)) => positional,
+        Err(reason) => {
+            eprintln!("{reason}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let [dir] = positional.as_slice() else {
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
     let dir = std::path::PathBuf::from(dir);

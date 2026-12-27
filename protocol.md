@@ -1387,23 +1387,37 @@ re-register automatically.
   group/other-writable, exact length (32 / 1952).
 - Key generation writes with `create_new` (refuses
   overwrite), mode `0600` for secrets, fsync per file and
-  of the directory after the set; on later failure,
-  already-written files of the set are removed.
+  of the directory after the set; on failure, the partial
+  file being written and already-written files of the set
+  are removed, so retry is never blocked by a partial set;
+  a pre-existing file is never touched.
 - Session seeds exist only in the client session file
   (section 12.2). All-zero issuer/session/channel seeds and
   low-order channel keys are refused at load (section 7.2).
 
 ### 11.4 Key ceremonies (offline tools)
 
-- `musecutor-keygen <output-dir> <kid>` writes issuer seeds,
-  issuer public keys, and a master token file (0600), prints
-  the `kid`, SHA-384 fingerprints (hex) of both public keys,
-  and the master-token SHA-384 hex for coordinator config.
-  Refuses to overwrite.
-- `musecutor-channel-keygen <output-dir>` writes a Noise
-  static keypair (private 0600) and prints the public key
-  hex for pinning (executor allowlist or coordinator pin).
-  Refuses to overwrite.
+- Both keygens parse arguments strictly: `--help`/`-h` and
+  `--version`/`-V` are accepted only as the sole argument
+  (usage/version printed, nothing written); unknown flags,
+  flag-like positionals, and missing or excess arguments
+  refuse before anything is written.
+- `musecutor-keygen <output-dir> <kid>` writes
+  `issuer-ed25519.seed` and `issuer-ml-dsa-65.seed` (raw
+  32-byte seeds, `0600`), `issuer-ed25519.pub` (32 bytes)
+  and `issuer-ml-dsa-65.pub` (1952 bytes) at the default
+  file mode, and `master-token` (`0600`, base64url token).
+  It prints the `kid`, SHA-384 fingerprints (hex) of both
+  public keys, and the master-token SHA-384 hex for
+  coordinator config, never the token. The `kid` must be
+  non-empty, contain no whitespace, and not start with `-`;
+  the same kid is configured on the coordinator, every
+  executor, and the helper. Refuses to overwrite.
+- `musecutor-channel-keygen <output-dir>` writes
+  `channel-private.key` (32 bytes, `0600`) and
+  `channel-public.key` (32 bytes, default file mode) and
+  prints the public key hex for pinning (executor allowlist
+  or coordinator pin). Refuses to overwrite.
 
 ## 12. Client behaviour
 
