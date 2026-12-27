@@ -58,9 +58,14 @@ pub fn command_intake_refusal(
         Some(secs) if (1..=MAX_COMMAND_TIMEOUT_SECS).contains(&secs) => {}
         _ => return Some("timeout_out_of_range"),
     }
-    // A malformed detached-job operation refuses here too,
-    // before the proof nonce is recorded (#671).
-    crate::job::job_intake_refusal(command)
+    // Detached jobs were removed (#793): a command carrying
+    // the old `job` field refuses explicitly here, before
+    // the proof nonce is recorded, instead of being silently
+    // ignored or executed as a plain attached command.
+    if command.get("job").is_some() {
+        return Some("job_unsupported");
+    }
+    None
 }
 
 const HYBRID_THUMBPRINT_DOMAIN: &[u8] = b"musecutor/hybrid-session-key/v1";
@@ -288,6 +293,23 @@ mod tests {
             command_intake_refusal(&bytes[..MAX_COMMAND_JSON_BYTES], &ok),
             None
         );
+        // Detached jobs were removed (#793): the old `job`
+        // field refuses explicitly, whatever its shape.
+        for job in [
+            serde_json::json!({"op": "start"}),
+            serde_json::json!({"op": "status", "id": "0123456789abcdef0123456789abcdef"}),
+            serde_json::json!(null),
+        ] {
+            let command = serde_json::json!({
+                "argv": ["true"], "timeout_secs": 120, "job": job,
+            });
+            let bytes = serde_json::to_vec(&command).unwrap();
+            assert_eq!(
+                command_intake_refusal(&bytes, &command),
+                Some("job_unsupported"),
+                "job {job}"
+            );
+        }
     }
 
     fn hybrid_key(ed_byte: u8, ml_byte: u8) -> HybridPublicKey {

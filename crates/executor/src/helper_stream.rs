@@ -418,94 +418,6 @@ pub fn execute_streaming_sync(
     })
 }
 
-/// Write one job-operation answer to the executor
-/// connection as chunk replies and return its outcome
-/// (#671): the same chunk/final shape an attached elevated
-/// command produces, without spawning anything. A write
-/// failure or stall past `stall_timeout` reports the peer
-/// gone, like the streaming core.
-#[must_use]
-pub fn write_job_outcome(
-    peer: &UnixStream,
-    stdout: &[u8],
-    stderr: &[u8],
-    exit_code: i32,
-    stall_timeout: Duration,
-) -> StreamedExecution {
-    let mut stdout_stats = StreamStats::new();
-    let mut stderr_stats = StreamStats::new();
-    stdout_stats.record(stdout);
-    stderr_stats.record(stderr);
-    let mut peer_gone = false;
-    for (stream, bytes) in [
-        (OutputStream::Stdout, stdout),
-        (OutputStream::Stderr, stderr),
-    ] {
-        let mut offset = 0_u64;
-        for slice in bytes.chunks(CHUNK_RAW_BYTES) {
-            let reply = HelperReply::StreamChunk {
-                chunk: StreamChunk::new(stream, offset, slice),
-            };
-            offset += u64::try_from(slice.len()).unwrap_or(u64::MAX);
-            let Ok(mut frame) = serde_json::to_vec(&reply) else {
-                peer_gone = true;
-                break;
-            };
-            frame.push(b'\n');
-            if !write_all_stall(peer, &frame, stall_timeout) {
-                peer_gone = true;
-                break;
-            }
-        }
-        if peer_gone {
-            break;
-        }
-    }
-    StreamedExecution {
-        stream_final: final_frame(
-            Some(exit_code),
-            None,
-            false,
-            false,
-            &stdout_stats,
-            &stderr_stats,
-        ),
-        peer_gone,
-        recorded_stdout: stdout[..stdout.len().min(AUDIT_OUTPUT_CAP_BYTES)].to_vec(),
-        recorded_stderr: stderr[..stderr.len().min(AUDIT_OUTPUT_CAP_BYTES)].to_vec(),
-    }
-}
-
-/// Write every byte to the nonblocking peer, polling for
-/// writability; false when the peer is gone or no write
-/// progress happens within `stall_timeout`.
-fn write_all_stall(peer: &UnixStream, bytes: &[u8], stall_timeout: Duration) -> bool {
-    let mut written = 0;
-    let mut last_progress = Instant::now();
-    let mut writer = peer;
-    while written < bytes.len() {
-        match writer.write(&bytes[written..]) {
-            Ok(count) if count > 0 => {
-                written += count;
-                last_progress = Instant::now();
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if last_progress.elapsed() > stall_timeout {
-                    return false;
-                }
-                let mut poll_fds = [PollFd::new(peer.as_fd(), PollFlags::POLLOUT)];
-                match poll(&mut poll_fds, PollTimeout::from(10_u16)) {
-                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-                    Err(_) => return false,
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
@@ -524,7 +436,6 @@ mod tests {
             cwd: None,
             env: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
-            job: None,
         }
     }
 

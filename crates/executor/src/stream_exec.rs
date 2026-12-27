@@ -351,7 +351,6 @@ mod tests {
             cwd: None,
             env: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
-            job: None,
         }
     }
 

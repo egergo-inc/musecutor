@@ -999,8 +999,12 @@ refusal reasons ride in the audit report and stderr marker
  "timeout_secs": 120}
 ```
 
-Exactly these four fields, plus the optional fifth `job`
-field for a detached-job operation (section 9.5). `argv` is exec-form, never a shell
+Exactly these four fields. A command object carrying the
+removed `job` field (detached jobs, removed in #793) is
+refused at coordinator intake as 400 `job_unsupported`
+before the proof nonce is recorded, and the executor's
+command-spec parse refuses the unknown field as well.
+`argv` is exec-form, never a shell
 string (a shell is available only by explicitly passing
 `["sh", "-c", …]`); empty `argv` is refused. `cwd: null`
 inherits the executor/helper working directory. `env` pairs
@@ -1086,12 +1090,13 @@ on the executor, bounded by the 120 s cap. Executor
 shutdown does not explicitly cancel transfers.
 
 One attached command runs at most 120 s, enforced by
-client, coordinator, and executor alike. Longer work runs
-as a detached job (section 9.5), started and polled through
-command-shaped proofs; a detached job is outside the
-timeout/cancel/revocation envelope once its start dispatch
-has returned, which is the explicit, visible, killable
-exception section 9.5 states.
+client, coordinator, and executor alike. Longer work is
+started detached by the command itself (e.g. nohup/setsid
+with output to a file) and polled with ordinary commands.
+The trade-off is audit visibility: the audit log records
+the starting command and each poll, not the detached
+process's own lifecycle, output, or exit, and revocation
+does not stop a process a command detached itself.
 
 ### 9.3 Refusals
 
@@ -1203,94 +1208,6 @@ of the request fails as unavailable: the bound is absolute,
 so a trickle of reply bytes cannot extend it, and a
 partitioned helper releases the elevated slot within 150 s
 at the command cap. Reply lines are capped at 1 MiB.
-
-### 9.5 Detached jobs
-
-A command object may carry a fifth field, `job`, naming one
-detached-job operation: `{"op": "start"}`,
-`{"op": "status", "id": …}`, `{"op": "output", "id": …,
-"offset": N}`, or `{"op": "kill", "id": …, "force": bool}`.
-The operation is command-shaped: same `POST /v1/commands`
-route, same proof over the canonical command JSON (the
-`job` field is inside the signed bytes), same coordinator
-token/registry/proof/nonce/purpose verification, same
-executor re-verification, and no scope widening beyond the
-approved machine, user, and sudo flag. A malformed `job`
-field (unknown operation or field, identifier not 32
-lowercase hex, `start` without a non-empty string argv, a
-polling operation carrying argv/cwd/env) is refused at
-coordinator intake as 400 `job_invalid` before the proof
-nonce is recorded, and again at the executor. No protocol
-version change: the channel frames are unchanged, and an
-executor predating the field refuses the unknown command
-field by name through its command-spec parse.
-
-`start` spawns `argv` detached in its own process group
-(stdin null, environment per section 9.1) with stdout and
-stderr captured into one capped in-memory buffer per job,
-held with the job record in the executor process only:
-nothing is persisted, no registry directory is configured
-or opened, and job support cannot fail executor startup.
-It answers immediately with the job record as JSON on
-stdout: identifier (32 lowercase hex), pid/pgid, argv, cwd,
-purpose, starting session `jti`, user, elevation, start
-time, and state. `timeout_secs` bounds only the start
-dispatch, never the job. Bounds: 16 concurrent jobs, a
-16 MiB output cap enforced by the capture reader, which
-kills the process group, appends a truncation marker, and
-marks the record, and at most 128 finished records retained
-in memory, oldest evicted first; every bound refuses with
-a named error on stderr and exit code 1 for the dispatch. A new session (`setsid`) would need
-`pre_exec`, which the workspace unsafe ban forbids, so jobs
-use a new process group like attached execution; whether a
-self-re-exec supervisor is needed for a true session is
-undecided, as is the exact log cap.
-
-`status` answers the current record; `output` answers
-`{job_id, offset, next_offset, log_len, state,
-data_base64url}` with at most 64 KiB of captured output
-from the requested offset, resuming exactly where a
-previous read stopped; `kill` signals the whole process
-group (`SIGTERM`, `SIGKILL` when `force`) and answers the
-record. Every operation requires the same Unix user and
-the same elevation the job was started with; a mismatch
-answers exactly like an unknown job (`no such job`, exit
-1), so one scope cannot probe another scope's identifiers.
-A fresh approved session for the same machine and user can
-poll, read, and kill, so jobs survive session expiry and
-revocation, but not executor restart: a restarted executor
-has no record of earlier jobs, and polling one answers
-`no such job`. Terminal states are `exited` (with exit
-code) and `signaled` (with signal), each observed from the
-held child handle and carrying the captured byte total and
-output SHA-384.
-
-Revocation and session expiry stop attached commands and
-transfers; detached jobs are the explicit exception: they
-keep running, stay visible through `status`/`output`, and
-stay killable from any later approved session in scope.
-Client disconnect and coordinator cancel frames cancel only
-the dispatch, never the job.
-
-Audit: each job dispatch writes the usual audit start and
-completion entries with the command rendered `job-start
-<argv>`, `job-status <id>`, `job-output <id>`, or `job-kill
-<id>`, so the coordinator audit entry for a detach start
-never reads as the work having finished. The executor audit
-log additionally records `job_started`, `job_killed`, and
-`job_exited` lifecycle entries (the last from the monitor
-when it observes the end, carrying exit code or signal,
-byte total, and output SHA-384).
-Sudo jobs are not detached (#672): an elevate-flagged job
-operation routes to the root helper exactly like an
-elevated command and refuses there by name
-(`detached sudo jobs are not supported; elevated commands
-run attached`, exit 1) before any registry is consulted,
-so no root process outlives its session or revocation.
-The client surface matches: `--detach` conflicts with
-`--elevate`, and the job subcommands take no `--elevate`.
-Elevated work runs attached within the 120-second command
-cap and the sudo session lifetime.
 
 ## 10. File transfer transactions
 
@@ -1705,15 +1622,9 @@ success `{"transfer_id", "destination", "size", "sha384"}`
 ```text
 musecutor-client start-session <machine> <user> [--sudo]
     [--ttl SECS] --session-file <path> <purpose...>
-musecutor-client run-command [--elevate] [--plain] [--detach]
+musecutor-client run-command [--elevate] [--plain]
     [--timeout-secs SECS] [--cwd PATH] [--env KEY=VALUE]...
     <session.json> <purpose...> -- <argv...>
-musecutor-client job-status [--elevate]
-    <session.json> <purpose...> -- <job-id>
-musecutor-client job-output [--elevate] [--offset BYTES]
-    <session.json> <purpose...> -- <job-id>
-musecutor-client job-kill [--elevate] [--force]
-    <session.json> <purpose...> -- <job-id>
 musecutor-client curl-command [--elevate] [--timeout-secs SECS]
     [--cwd PATH] [--env KEY=VALUE]...
     <session.json> <purpose...> -- <argv...>
@@ -1725,14 +1636,7 @@ musecutor-client download [--overwrite] [--mode OCTAL]
     <session.json> <purpose...> -- <absolute-source> <local-destination>
 ```
 
-`--timeout-secs` defaults to 120, range `1..=120`; with
-`--detach` it bounds only the start dispatch. `run-command
---detach` prints the job record as JSON; `job-status` and
-`job-kill` print the record as JSON; `job-output` writes
-the stored bytes exactly to stdout and the state,
-`next_offset`, and `log_len` to stderr. Job subcommands
-exit 0 on success and 1 on any failure, including a
-registry refusal.
+`--timeout-secs` defaults to 120, range `1..=120`.
 `--mode` is octal, at most `0o777`. `curl-command` prints
 the equivalent single-use `curl -sS -X POST …/v1/commands`
 invocation (contains token and a fresh proof, never the
@@ -1804,8 +1708,7 @@ re-invocation with `--transfer-id`.
 | Proof nonce | 16..=32 bytes (client sends 16) |
 | Purpose | at most 280 chars, one line |
 | Memory nonce store | 8192 entries, fail closed |
-| Command timeout | 1..=120 s, clamped to session remaining life; bounds a job dispatch, never the detached job |
-| Detached jobs | 16 concurrent, 16 MiB output cap, 64 KiB output reads, up to 128 finished records in memory; lost on executor restart |
+| Command timeout | 1..=120 s, clamped to session remaining life |
 | Command object JSON | at most 16384 bytes |
 | Concurrent commands per executor | 4 |
 | Concurrent transfers per executor | configured, no default |
