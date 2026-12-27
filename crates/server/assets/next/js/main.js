@@ -2,10 +2,13 @@
 // WebSocket invalidation, one-second countdown/elapsed ticking. Re-renders
 // preserve scroll, focus, audit search/caret, expanded output and
 // in-progress approval edits. A non-fresh 401 stops every loop and
-// asks for reauthorization instead of retrying (#663).
-// in-progress approval edits. A hidden tab does no polling at all
-// (#662): no snapshot fetches and no ticker work while
-// document.hidden, one immediate resync when it becomes visible.
+// asks for reauthorization instead of retrying (#663). A hidden tab
+// does no polling at all (#662): no snapshot fetches and no ticker
+// work while document.hidden. Becoming visible refreshes only what
+// could have changed untracked (#770): nothing when the events
+// socket stayed connected the whole hidden period and no
+// invalidation arrived, the invalidated kinds when some did, and a
+// scoped resync when socket continuity is broken or unknown.
 
 import { $, $$, h } from "./dom.js";
 import { mascot } from "./mascot.js";
@@ -76,6 +79,17 @@ let queuedKinds = null;
 let queuedFull = false;
 /** @type {number | null} last feed revision seen; null before first hello */
 let lastRevision = null;
+/**
+ * Hidden-period invalidation tracking (#770), non-null only while
+ * the tab is hidden. `continuous` means the events socket was
+ * connected at hide time, no fetch was in flight, and no socket
+ * state change has been seen since, so every invalidation in the
+ * hidden period was delivered and recorded in `kinds` (or `full`
+ * for an invalidation naming no kinds). Becoming visible then
+ * refreshes exactly that, and nothing when both are empty.
+ * @type {{continuous: boolean, kinds: Set<Kind>, full: boolean} | null}
+ */
+let hiddenTracking = null;
 let suppressNavFetch = false;
 
 /** @type {import("./screens.js").UiState} */
@@ -558,9 +572,14 @@ function scopedKinds(changed) {
 async function refetch(changed = null) {
   if (unauthorized) return;
   if (document.hidden) {
-    // No polling in the background (#662). Nothing is queued:
-    // the visibility handler resyncs unconditionally on return,
-    // which covers every invalidation missed meanwhile.
+    // No polling in the background (#662). The change is recorded
+    // instead (#770): the visibility handler refetches exactly the
+    // kinds invalidated while hidden, and nothing when the socket
+    // stayed connected and no invalidation arrived.
+    if (hiddenTracking) {
+      if (changed === null) hiddenTracking.full = true;
+      else changed.forEach((kind) => hiddenTracking?.kinds.add(kind));
+    }
     return;
   }
   if (refetching) {
@@ -577,6 +596,10 @@ async function refetch(changed = null) {
   try {
     while (todo.size) {
       if (unauthorized || document.hidden) {
+        // Queued changes dropped mid-flight: what the snapshot
+        // holds is no longer provably current, so the return
+        // resyncs instead of trusting invalidation tracking.
+        if (hiddenTracking) hiddenTracking.continuous = false;
         queuedFull = false;
         queuedKinds = null;
         break;
@@ -832,6 +855,7 @@ tickTimer = setInterval(() => {
   // immediately over the socket. Both calls are inert
   // while hidden or signed out (#662, #663).
   if (
+    !document.hidden &&
     (data.running.length || data.transfers.length) &&
     parseRoute().name === "audit"
   ) {
@@ -839,14 +863,39 @@ tickTimer = setInterval(() => {
   }
 }, 1000);
 // Safety net if an invalidation is ever missed. Both timers are
-// inert while the tab is hidden (the callbacks check), so a
-// background tab issues no requests; becoming visible resyncs
-// at once instead of waiting for the next timer or invalidation.
-refetchTimer = setInterval(() => void refetch(), 30000);
+// inert while the tab is hidden, so a background tab issues no
+// requests; the timers also stay out of the hidden-period
+// invalidation record (#770), which only real invalidations feed.
+refetchTimer = setInterval(() => {
+  if (!document.hidden) void refetch();
+}, 30000);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden || unauthorized) return;
+  if (unauthorized) return;
+  if (document.hidden) {
+    // Start tracking (#770). Continuity requires a connected
+    // socket, a loaded snapshot, and no fetch in flight whose
+    // result could land (or be dropped) unobserved.
+    hiddenTracking = {
+      continuous: connected && loaded && !refetching,
+      kinds: new Set(),
+      full: false,
+    };
+    return;
+  }
+  // Local rendering resumes either way; it is not a data refresh.
   tickCountdowns();
-  void refetch();
+  const tracking = hiddenTracking;
+  hiddenTracking = null;
+  if (!tracking || !tracking.continuous || tracking.full) {
+    // Socket continuity broken or unknown (disconnected,
+    // reconnected, never connected, loaded hidden), or an
+    // invalidation named no kinds: scoped resync as before.
+    void refetch();
+  } else if (tracking.kinds.size) {
+    void refetch([...tracking.kinds]);
+  }
+  // Continuous socket and no invalidation while hidden: the
+  // snapshot is provably current, so no fetch at all.
 });
 
 stopEvents = connectEvents({
@@ -858,6 +907,9 @@ stopEvents = connectEvents({
       // everything this tab displays.
       const resync = lastRevision !== null && event.revision !== lastRevision;
       lastRevision = event.revision;
+      // A hello means a (re)connect; while hidden that breaks
+      // socket continuity even at the same revision (#770).
+      if (hiddenTracking) hiddenTracking.continuous = false;
       if (resync) void refetch();
       return;
     }
@@ -874,6 +926,9 @@ stopEvents = connectEvents({
     }
     const was = connected;
     connected = state;
+    // Any socket state change while hidden breaks continuity:
+    // invalidations may have been missed in the gap (#770).
+    if (hiddenTracking && was !== state) hiddenTracking.continuous = false;
     if (was && !state) toast("Connection lost — reconnecting…", "bad");
     if (!was && state && loaded) toast("Reconnected. Everything is up to date.");
     render(true);
