@@ -22,7 +22,6 @@
   - `security.md` describes compromise levels, invariants, and rejected alternatives
   - `implementation.md` describes language, crates, client integration, and open implementation details
   - `runtime.md` describes what a deployment must provide: binaries, configuration, network, storage, and restart behaviour
-  - `plan.md` is the ordered remaining-work plan, every line issue-linked
   - `../protocol.md` at the repo root is the public wire-protocol specification, derived from source and kept in lockstep with wire changes
 - Worker coordination
   - Parallel workers claim a task before starting it; unclaimed "next task" selection duplicated work (#307 vs #308)
@@ -40,22 +39,25 @@
   - Filing the PR releases the claim with a `<!-- musecutor-release:v1 -->` comment naming the PR; the open PR is then the visible claim on the task
   - Follow-up work on an open PR (rebase, review comments, CI fix) claims the task issue again, naming the PR, and releases it when done
   - Abandoning a task releases its claim the same way, without a PR
-- Plan convention
-  - `plan.md` lines state what remains, each with its GitHub issue; a line ready to work names a task issue, and a remainder line is split into task issues before claiming
-  - `plan.md` holds one line per remaining item, naming exactly one item and its issue; a line never accumulates other items, landed work, or history
-  - A PR deletes only its own item line, or rewrites only that line to its remainder; it never edits another item line, so parallel PRs touch disjoint plan lines
-  - Partial progress rewrites the line to the remainder in the same PR
-  - Splitting a remainder happens in the same change that rewrites its line: every remaining detail becomes a concrete task issue with its own plan line, and landed-work or context detail moves into that task issue body, so no detail is deleted first and reconstructed later
-  - Finished lines leave the plan, close their issue, and become spec
+- Planning convention
+  - Remaining work lives in GitHub issues, not in a committed plan file; there is no `plan.md`, no plan PR, and no plan line to add or delete
+  - Every issue carries exactly one milestone naming its release: the next version, the version after, or `future` for unscoped or undecided work
+  - Every issue carries kind and area labels; labels never encode the version, the milestone does
+  - The work queue is the open issues in the current milestone; order within it is chosen when claiming, not recorded in the repo
+  - New work enters as an issue with milestone and labels before implementation; a remainder issue is split into task issues in the same milestone before any part is claimed, with every remaining detail moved into the task issue bodies so nothing is deleted first and reconstructed later
+  - Undecided issues sit in `future` and get no implementation tasks before the decision is recorded on the issue
+  - Partial progress rewrites the issue to its remainder, or splits the remainder into a new issue in the same milestone
+  - A finished issue closes and its behaviour becomes spec in the `.llms/` files
+  - A release is cut when its milestone has no open issues; the milestone then closes and the next milestone becomes the queue
 - Commit and PR messages
   - One template governs every commit message, PR title, and PR body; no other format is used
   - The PR title and the commit subject are the same line: `area: imperative summary (#task)`, where `#task` is the task issue the PR closes or references
-  - `area` is exactly one of `server`, `executor`, `client`, `protocol`, `helper`, `channel`, `security`, `plan`, `docs`, `ci`, `coordination`
+  - `area` is exactly one of `server`, `executor`, `client`, `protocol`, `helper`, `channel`, `security`, `docs`, `ci`, `coordination`
   - The summary is imperative mood, lowercase after the colon except proper names and identifiers, with no trailing period
   - The commit message is the title line, a blank line, then the PR body verbatim
   - The PR body is exactly four sections in this order, each a `##` heading: `## Why`, `## What`, `## Verification`, `## Closes`
   - `## Why` states the problem or finding that motivates the change, before any solution detail
-  - `## What` lists what changed, one dashed item per change, including `.llms/` and plan-line updates and any finding issues filed
+  - `## What` lists what changed, one dashed item per change, including `.llms/` updates and any finding issues filed
   - `## Verification` lists the exact checks run and their results, naming where they ran; a check not run or not waited on is stated as such, never implied
   - `## Closes` contains `Closes #task`, or `Refs #task` when the PR does not finish the task, plus any additional `Refs` lines
   - Nothing sits outside the four sections: no preamble before `## Why`, no sign-off after `## Closes`
