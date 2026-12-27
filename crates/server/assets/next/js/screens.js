@@ -86,7 +86,7 @@ function countdown(expiresAt) {
 /**
  * @param {string} eyebrow
  * @param {string} title
- * @param {string} lede
+ * @param {string | null} lede
  * @param {(string | Node)[]} bubble
  * @param {import("./mascot.js").MascotState} state
  * @returns {HTMLElement}
@@ -101,7 +101,7 @@ function hero(eyebrow, title, lede, bubble, state) {
       { class: "hero-copy" },
       h("p", { class: "eyebrow" }, eyebrow),
       h("h1", {}, title),
-      h("p", { class: "lede" }, lede),
+      lede ? h("p", { class: "lede" }, lede) : null,
       h("span", { class: "bubble" }, bubble),
     ),
   );
@@ -181,7 +181,7 @@ export function screenPending(ctx) {
     hero(
       "Approval queue",
       "Pending requests",
-      "Every session starts here. Nothing runs until you approve the exact scope: one machine, one user, sudo or not, for a stated purpose.",
+      null,
       bubble,
       state,
     ),
@@ -335,7 +335,7 @@ export function screenRequest(ctx, id) {
     hero(
       "Approve session",
       "Review this request",
-      "Check the purpose first, then the scope. You may narrow the TTL or drop sudo; widening is not possible.",
+      null,
       r.sudo
         ? ["Careful with this one — ", h("strong", {}, "sudo"), " is on the table."]
         : ["No sudo here. Still worth reading the purpose twice."],
@@ -511,7 +511,7 @@ export function screenSessions(ctx) {
     hero(
       "Approved sessions",
       "Sessions",
-      "Sessions you have approved, newest first. Revoking takes effect immediately; expired and revoked sessions stay listed for the record.",
+      null,
       active
         ? [
             h("strong", {}, `${active} active`),
@@ -701,7 +701,7 @@ export function screenAudit(ctx) {
     hero(
       "Audit log",
       "Audit",
-      "The 50 newest commands, newest first — each tied to the purpose its session was approved for, with recorded output and stream hashes.",
+      null,
       ["Everything that ran is written down here. ", h("strong", {}, "Search"), " it like you mean it."],
       !ctx.connected ? "droopy" : "idle",
     ),
@@ -770,7 +770,7 @@ export function screenExecutors(ctx) {
     hero(
       "Fleet",
       "Executors",
-      "Executors currently connected to the coordinator. A machine only appears here while its executor holds the channel open.",
+      null,
       list.length
         ? [
             h("strong", {}, `${list.length} executor${list.length > 1 ? "s" : ""}`),
