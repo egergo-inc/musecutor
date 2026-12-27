@@ -26,11 +26,17 @@
 //! offset}` (#549): the sender opens at the offset,
 //! rehashing the prefix without emitting it, so a download
 //! resumed after its task ended streams only the
-//! unacknowledged tail. A repeated download start for an
-//! active transfer under a fresh proof keeps streaming
-//! without re-admitting or re-auditing; a replayed proof is
-//! ignored while that download is active and refused
-//! otherwise.
+//! unacknowledged tail. Download resume identity (#705) is
+//! transfer ID, direction, and path: an exact repeat start
+//! (same purpose, offset, and file size) under a fresh proof
+//! keeps streaming without re-admitting or re-auditing, a
+//! changed purpose, offset, or file size supersedes the
+//! active stream with a re-admitted, re-audited start at the
+//! named offset, and a changed path or direction refuses
+//! `transfer_id_conflict`. A replayed proof is ignored while
+//! that download is active and refused otherwise. Resume
+//! needs neither a fresh session nor a larger offset: any
+//! verified start naming the identity decides.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -79,6 +85,14 @@ struct DownloadCancel {
 
 struct ActiveDownload {
     admitted: AdmittedTransfer,
+    /// Start offset this stream opened at (#705): a repeat
+    /// start naming another offset supersedes instead of
+    /// being silently ignored.
+    offset: u64,
+    /// File size when this stream opened (#705): a repeat
+    /// start after the file changed size supersedes, so the
+    /// trailer always covers the file the stream read.
+    size: u64,
     cancel: tokio::sync::watch::Sender<Option<DownloadCancel>>,
     sent: Arc<AtomicU64>,
     acknowledged: Arc<AtomicU64>,
@@ -125,6 +139,17 @@ fn same_upload_body(a: &AdmittedTransfer, b: &AdmittedTransfer) -> bool {
 struct RetainedUpload {
     prepared: PreparedTransfer,
     received: u64,
+}
+
+/// Whether a repeat download start names the active
+/// download's identity (#705): transfer ID, direction, and
+/// path must match. Purpose and offset may change: a fresh
+/// session re-authorizes under its own purpose, and the
+/// offset is the receiver's retained length, so either
+/// change supersedes the active stream instead of being
+/// silently ignored or refused as generic policy.
+fn same_download_identity(a: &AdmittedTransfer, b: &AdmittedTransfer) -> bool {
+    a.transfer_id == b.transfer_id && a.direction == b.direction && a.path == b.path
 }
 
 /// Transfers currently open on this executor instance, by
@@ -617,12 +642,16 @@ impl Transfers {
     /// entry, then stream from the body's offset. Answers
     /// no frame once streaming; refusals answer
     /// `TransferAbort` naming only the failure class and
-    /// open nothing. A repeated start for the active
-    /// download with the same path and purpose, under a
-    /// fresh proof, keeps streaming without re-admitting or
-    /// re-auditing; an unverifiable start naming the active
-    /// download is ignored rather than aborting the
-    /// originally authorized stream.
+    /// open nothing. Repeat-start identity is transfer ID,
+    /// direction, and path (#705): an exact repeat (same
+    /// purpose, offset, and file size) keeps streaming
+    /// without re-admitting or re-auditing; a changed
+    /// purpose, offset, or file size supersedes the active
+    /// stream and re-admits at the named offset; a changed
+    /// path or direction refuses `transfer_id_conflict`. An
+    /// unverifiable start naming the active download is
+    /// ignored rather than aborting the originally
+    /// authorized stream.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_download_start(
         &mut self,
@@ -675,12 +704,35 @@ impl Transfers {
             }
         };
         if let Some(active) = self.active.get(&transfer_id) {
-            return match active {
-                ActiveTransfer::Download(download) if download.admitted == prepared.admitted => {
-                    None
+            let exact_repeat = match active {
+                ActiveTransfer::Download(download)
+                    if same_download_identity(&download.admitted, &prepared.admitted) =>
+                {
+                    let current_size = std::fs::metadata(&prepared.admitted.path)
+                        .map(|metadata| metadata.len())
+                        .ok();
+                    download.admitted.purpose == prepared.admitted.purpose
+                        && download.offset == request.body.offset
+                        && current_size == Some(download.size)
                 }
-                _ => Some(abort(&transfer_id, TransferAbortReason::Policy)),
+                _ => {
+                    return Some(abort(&transfer_id, TransferAbortReason::TransferIdConflict));
+                }
             };
+            if exact_repeat {
+                return None;
+            }
+            // Supersede: cancel the active stream (its abort
+            // outcome is audited, no abort frame answers the
+            // repeat start) and fall through to re-admit at
+            // the named offset under the new purpose.
+            if let Some(ActiveTransfer::Download(old)) = self.active.remove(&transfer_id) {
+                let _ = old.cancel.send(Some(DownloadCancel {
+                    reason: TransferAbortReason::Cancelled,
+                    report: false,
+                }));
+                let _ = old.task.await;
+            }
         }
         let Some(limits) = limits else {
             return Some(abort(
@@ -749,6 +801,7 @@ impl Transfers {
             return Some(abort(&transfer_id, TransferAbortReason::SizeCapExceeded));
         }
         let admitted = prepared.admitted.clone();
+        let size = sender.size();
         let expires_at = prepared.claims.exp;
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         let sent = Arc::new(AtomicU64::new(resume_offset));
@@ -769,6 +822,8 @@ impl Transfers {
             transfer_id,
             ActiveTransfer::Download(Box::new(ActiveDownload {
                 admitted,
+                offset: resume_offset,
+                size,
                 cancel: cancel_tx,
                 sent,
                 acknowledged,
@@ -1196,10 +1251,29 @@ mod tests {
         nonce: u8,
         exp: i64,
     ) -> (DownloadRequest, Policy) {
+        make_download_request_full(
+            dir,
+            offset,
+            nonce,
+            exp,
+            dir.join("report.txt").to_str().unwrap(),
+            "Move the report for review.",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_download_request_full(
+        dir: &std::path::Path,
+        offset: u64,
+        nonce: u8,
+        exp: i64,
+        path: &str,
+        purpose: &str,
+    ) -> (DownloadRequest, Policy) {
         let (upload, policy) = make_upload_request_full(dir, 99, "jti-1", NOW, exp, CONTENTS);
         let body = DownloadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
-            path: dir.join("report.txt").to_str().unwrap().to_owned(),
+            path: path.to_owned(),
             offset,
         };
         let proof = sign_pop(
@@ -1210,7 +1284,7 @@ mod tests {
             &body.canonical_bytes().unwrap(),
             NOW,
             &[nonce; 16],
-            "Move the report for review.",
+            purpose,
         )
         .unwrap();
         (
@@ -1697,6 +1771,200 @@ mod tests {
             "{logged}"
         );
         assert!(logged.contains("\"direction\":\"download\""), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn repeat_start(
+        transfers: &mut Transfers,
+        request: &DownloadRequest,
+        policy: &Policy,
+        audit: &std::path::Path,
+        limits: &TransferPolicy,
+        nonces: &Arc<std::sync::Mutex<Box<dyn NonceStore + Send>>>,
+        frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    ) -> Option<ChannelFrame> {
+        transfers
+            .handle_download_start(
+                policy,
+                &issuer().verifying_key(),
+                audit,
+                Some(limits),
+                request,
+                nonces,
+                frame_tx,
+                NOW,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn download_repeat_start_identity_supersedes_or_conflicts() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-transfer-dispatch-repeat-identity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
+        std::fs::write(dir.join("other.txt"), CONTENTS).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let limits = limits();
+        let nonces = nonce_store();
+        let mut transfers = Transfers::default();
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(16);
+        let path = dir.join("report.txt").to_str().unwrap().to_owned();
+        // Initial start at offset 0.
+        let (request, policy) = make_download_request(&dir, 0, 61);
+        assert!(
+            repeat_start(
+                &mut transfers,
+                &request,
+                &policy,
+                &audit,
+                &limits,
+                &nonces,
+                &frame_tx
+            )
+            .await
+            .is_none()
+        );
+        // Changed path under the same ID conflicts, enumerated,
+        // and the active stream is untouched.
+        let other = dir.join("other.txt").to_str().unwrap().to_owned();
+        let (request, policy) = make_download_request_full(
+            &dir,
+            0,
+            62,
+            NOW + 900,
+            &other,
+            "Move the report for review.",
+        );
+        let frame = repeat_start(
+            &mut transfers,
+            &request,
+            &policy,
+            &audit,
+            &limits,
+            &nonces,
+            &frame_tx,
+        )
+        .await
+        .expect("conflict frame");
+        assert!(matches!(
+            frame,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::TransferIdConflict,
+                ..
+            }
+        ));
+        assert_eq!(transfers.active_count(), 1);
+        // Changed purpose supersedes and re-audits instead of a
+        // generic policy refusal.
+        let (request, policy) = make_download_request_full(
+            &dir,
+            0,
+            63,
+            NOW + 900,
+            &path,
+            "Move the report for the audit.",
+        );
+        assert!(
+            repeat_start(
+                &mut transfers,
+                &request,
+                &policy,
+                &audit,
+                &limits,
+                &nonces,
+                &frame_tx
+            )
+            .await
+            .is_none()
+        );
+        // Changed offset supersedes: the tail streams from the
+        // named offset, never silently ignored.
+        let (request, policy) = make_download_request_full(
+            &dir,
+            5,
+            64,
+            NOW + 900,
+            &path,
+            "Move the report for the audit.",
+        );
+        assert!(
+            repeat_start(
+                &mut transfers,
+                &request,
+                &policy,
+                &audit,
+                &limits,
+                &nonces,
+                &frame_tx
+            )
+            .await
+            .is_none()
+        );
+        // Changed file size supersedes even at the same offset
+        // and purpose, so the trailer covers the current file.
+        let mut grown = CONTENTS.to_vec();
+        grown.extend_from_slice(b"more\n");
+        std::fs::write(dir.join("report.txt"), &grown).unwrap();
+        let (request, policy) = make_download_request_full(
+            &dir,
+            5,
+            65,
+            NOW + 900,
+            &path,
+            "Move the report for the audit.",
+        );
+        assert!(
+            repeat_start(
+                &mut transfers,
+                &request,
+                &policy,
+                &audit,
+                &limits,
+                &nonces,
+                &frame_tx
+            )
+            .await
+            .is_none()
+        );
+        // Drain: last chunk is the grown tail at offset 5 and
+        // the trailer names the grown size.
+        let mut last_chunk = None;
+        let mut trailer = None;
+        for _ in 0..100 {
+            while let Ok(frame) = frame_rx.try_recv() {
+                match frame {
+                    ChannelFrame::TransferChunk { chunk } => last_chunk = Some(chunk),
+                    ChannelFrame::TransferComplete { trailer: done } => trailer = Some(done),
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+            if trailer.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let chunk = last_chunk.expect("chunk frame");
+        assert_eq!(chunk.offset, 5);
+        assert_eq!(chunk.data_bytes().unwrap(), &grown[5..]);
+        let trailer = trailer.expect("trailer frame");
+        assert_eq!(trailer.size, u64::try_from(grown.len()).unwrap());
+        assert_eq!(
+            trailer.sha384,
+            Base64UrlUnpadded::encode_string(&Sha384::digest(&grown))
+        );
+        // Every supersede re-audited a start; exact repeats do
+        // not (covered by the streaming test above).
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(logged.matches("\"argv\":[]").count(), 4, "{logged}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2194,6 +2462,8 @@ mod tests {
                 overwrite: false,
                 purpose: "Move the report for review.".to_owned(),
             },
+            offset: 0,
+            size: 15,
             cancel,
             sent: Arc::new(AtomicU64::new(15)),
             acknowledged: Arc::new(AtomicU64::new(0)),
