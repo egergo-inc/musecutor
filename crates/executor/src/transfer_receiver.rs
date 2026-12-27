@@ -25,12 +25,13 @@
 //!   abort deletes it too; dropping the receiver without
 //!   finishing retains it for resume.
 //! - The start-body mode is applied exactly at finish. The
-//!   temp file is always `0o600` while bytes land (#555),
-//!   so a retained partial is never world-readable; with
-//!   no mode, the landed file carries the creation mode
-//!   the executor umask would have produced, captured
-//!   before the temp file is tightened and persisted in a
-//!   `0600` sidecar beside the temp file (#698), so a
+//!   temp file is created `0o600` from the start (#555,
+//!   #686), so a retained partial is never world-readable
+//!   and no readable window exists; with no mode, the
+//!   landed file carries the creation mode the executor
+//!   umask would have produced, read from the process
+//!   umask without creating a readable file and persisted
+//!   in a `0600` sidecar beside the temp file (#698), so a
 //!   resumed upload lands with the first attempt's captured
 //!   mode instead of the tightened `0600`.
 //!
@@ -118,7 +119,7 @@ pub struct UploadReceiver {
     sha384: Vec<u8>,
     mode: Option<u32>,
     /// Landed mode when the start body names none: the
-    /// umask result captured at temp creation.
+    /// umask landed mode read at temp creation (#686).
     landed_mode: u32,
     overwrite: bool,
     received: u64,
@@ -355,11 +356,13 @@ impl UploadReceiver {
 /// with device/inode/owner/single-link identity checked on
 /// the handle (#555), so the file checked is the file
 /// opened and a symlink swapped in after the path check is
-/// refused. A fresh temp is created `0o666` so the kernel
-/// umask decides the landed mode, captured from the empty
-/// file before tightening. Either way the temp is `0600`
-/// before any new byte lands, so a retained partial is
-/// never readable by anyone else.
+/// refused. A fresh temp is created `0o600` from the start
+/// (#686): there is no window where it is group/other
+/// readable and an fd opened in that window stays usable;
+/// the landed mode is the umask mode read without creating
+/// a readable file. Either way the temp is `0600` before
+/// any new byte lands, so a retained partial is never
+/// readable by anyone else.
 async fn open_upload_temp(
     temp_path: &Path,
     mode_path: &Path,
@@ -424,19 +427,20 @@ async fn open_upload_temp(
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .mode(0o666)
+                .mode(0o600)
                 .open(temp_path)
                 .await)?;
-            let landed_mode = io(file.metadata().await)?.permissions().mode() & 0o777;
+            let landed_mode = musecutor_protocol::transfer::umask_landed_mode();
             if persist_mode {
-                // Persist before tightening (#698): after
-                // this the temp mode no longer records the
-                // captured umask result a resume must land.
-                // A stale sidecar from an earlier upload
-                // reusing this ID is overwritten, never
+                // Persist the captured umask mode (#698) so a
+                // resume lands it instead of the tightened
+                // `0600`. A stale sidecar from an earlier
+                // upload reusing this ID is overwritten, never
                 // applied to this attempt.
                 write_mode_sidecar(mode_path, landed_mode).await?;
             }
+            // Umask may only narrow 0o600 further; tighten
+            // back to exactly 0o600 on the handle.
             io(file
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
                 .await)?;

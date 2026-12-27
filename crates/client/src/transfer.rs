@@ -925,6 +925,31 @@ fn download_path_invalid(path: &str) -> bool {
     !path.starts_with('/') || path == "/" || path.ends_with('/') || path.contains('\0')
 }
 
+/// Create a fresh download temp `0o600` from the start
+/// (#686): no window where it is group/other readable and
+/// an fd opened in that window stays usable. The landed
+/// mode is the umask mode read without creating a readable
+/// file; the partial is never readable by anyone else.
+fn create_download_temp(
+    temp_path: &Path,
+) -> Result<(File, u64, Sha384, u32), DownloadReceiveError> {
+    let file = download_io(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temp_path),
+    )?;
+    download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
+    Ok((
+        file,
+        0,
+        Sha384::new(),
+        musecutor_protocol::transfer::umask_landed_mode(),
+    ))
+}
+
 /// Prepare one download: dual-sign the proof of possession
 /// over the start body with the session key and open the
 /// local receiver. Preparation refuses a malformed body, a
@@ -1030,25 +1055,9 @@ pub fn prepare_download(
         session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
     };
 
-    let (mut file, received, hasher, landed_mode) = if let Some(retained) = retained {
-        retained
-    } else {
-        // Create with 0o666 so the kernel umask decides
-        // the landed mode, capture that mode from the empty
-        // file, then tighten to 0600 before any byte lands
-        // (#555): the partial is never readable by anyone
-        // else, retained or not.
-        let file = download_io(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o666)
-                .open(&temp_path),
-        )?;
-        let landed_mode = download_io(file.metadata())?.permissions().mode() & 0o777;
-        download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
-        (file, 0, Sha384::new(), landed_mode)
+    let (mut file, received, hasher, landed_mode) = match retained {
+        Some(retained) => retained,
+        None => create_download_temp(&temp_path)?,
     };
     download_io(file.seek(SeekFrom::End(0)))?;
     Ok(PreparedDownload {

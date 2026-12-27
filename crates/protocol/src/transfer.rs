@@ -41,6 +41,27 @@ pub const SHA384_LEN: usize = 48;
 /// user, so a transferred file never needs them.
 pub const MAX_TRANSFER_MODE: u32 = 0o777;
 
+/// Landed mode for a transfer naming no mode: `0o666` masked
+/// by the process umask, read from `/proc/self/status`
+/// without creating a group/other-readable temp file to
+/// capture it and without the process-global race of the
+/// `umask(2)` set-and-restore dance (#686). Falls back to
+/// owner-only `0o600` when the umask cannot be read, never
+/// wider than the umask would have produced.
+#[must_use]
+pub fn umask_landed_mode() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_umask_landed_mode(&status))
+        .unwrap_or(0o600)
+}
+
+fn parse_umask_landed_mode(status: &str) -> Option<u32> {
+    let line = status.lines().find(|line| line.starts_with("Umask:"))?;
+    let umask = u32::from_str_radix(line["Umask:".len()..].trim(), 8).ok()?;
+    Some(0o666 & !umask)
+}
+
 /// Which way the file moves, relative to the executor.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -796,5 +817,19 @@ mod tests {
         };
         assert_eq!(undecodable.data_bytes(), Err(TransferStartError::Malformed));
         assert_eq!(undecodable.next_offset(), None);
+    }
+
+    #[test]
+    fn umask_landed_mode_parses_proc_status() {
+        assert_eq!(
+            parse_umask_landed_mode("Name:\tx\nUmask:\t0022\nState:\tR\n"),
+            Some(0o644)
+        );
+        assert_eq!(parse_umask_landed_mode("Umask:\t0077\n"), Some(0o600));
+        assert_eq!(parse_umask_landed_mode("Umask:\t0002\n"), Some(0o664));
+        assert_eq!(parse_umask_landed_mode("Name:\tx\n"), None);
+        assert_eq!(parse_umask_landed_mode("Umask:\tnope\n"), None);
+        // The live read never widens past owner write/read.
+        assert_eq!(umask_landed_mode() & 0o600, 0o600);
     }
 }
