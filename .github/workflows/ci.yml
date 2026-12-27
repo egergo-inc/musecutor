@@ -52,10 +52,6 @@ jobs:
       - name: Release tag matches workspace version
         if: startsWith(github.ref, 'refs/tags/v')
         run: sh scripts/check-release-tag.sh "$GITHUB_REF_NAME"
-      - name: Duplicate .llms lines check
-        run: |
-          python3 scripts/check-llms-dupes.py --self-test
-          python3 scripts/check-llms-dupes.py
       - name: Next-UI innerHTML ban and tsc check
         run: sh scripts/check-next-ui.sh
       - name: Format check

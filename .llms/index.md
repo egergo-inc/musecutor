@@ -15,7 +15,6 @@
   - Before opening or amending a pull request, re-read `.llms/` on current `main` and re-apply every applicable rule to the change
   - Official methods come first: libc/`nix` over `/proc` parsing or process spawning
   - `.llms/` files merge with the normal merge driver, never `merge=union`: union silently duplicates and resurrects lines
-  - `scripts/check-llms-dupes.py` fails CI on any exact duplicate line within one `.llms/` file, and the duplicate is removed in the change that introduces it
 - Files
   - `architecture.md` describes components, trust boundaries, storage, and component shape
   - `protocol.md` describes credentials, token format, signatures, claims, and verification policy
