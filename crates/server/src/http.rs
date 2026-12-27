@@ -1266,8 +1266,12 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 if !same_body || !same_scope {
                     return error_response(ServerError::Duplicate);
                 }
-                lock_unpoisoned(&state.upload_sessions).remove(&transfer_id);
-                state.pending_transfers.cancel(&transfer_id);
+                if !remove_upload_session(&state, &transfer_id, &held) {
+                    // A newer attempt replaced the checked
+                    // session between the body check and the
+                    // removal; it owns the transfer ID now.
+                    return error_response(ServerError::Duplicate);
+                }
             }
         }
         // Register the relay before dispatch, like the command
@@ -1356,7 +1360,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     let TransferStartBody::Upload { request } = start else {
         return error_response(ServerError::Malformed);
     };
-    let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
+    let session_arc = Arc::new(tokio::sync::Mutex::new(UploadSession {
         relay: relay.clone(),
         events,
         jti: claims.jti.clone(),
@@ -1367,8 +1371,13 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         acked: 0,
         expires_at: claims.exp,
     }));
-    lock_unpoisoned(&state.upload_sessions).insert(transfer_id.clone(), Arc::clone(&session));
-    let mut session = session.lock().await;
+    // Lock before inserting (#688): a replacement start
+    // must never observe a held session whose owning start
+    // has not locked it yet, or it would replace this
+    // attempt and this attempt's terminal cleanup could
+    // then delete the replacement.
+    let mut session = session_arc.lock().await;
+    lock_unpoisoned(&state.upload_sessions).insert(transfer_id.clone(), Arc::clone(&session_arc));
     // Bounded start-acknowledgement wait (#547): a silent
     // executor must not hold the session lock and the HTTP
     // request forever.
@@ -1382,27 +1391,58 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
         }
         Some(Some(event @ crate::pending_transfers::TransferEvent::Abort { .. })) => {
             drop(session);
-            remove_upload_session(&state, &transfer_id);
+            remove_upload_session(&state, &transfer_id, &session_arc);
             ndjson_lines_response(vec![transfer_event_line(&event)])
         }
         None => {
             relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Cancelled);
             drop(session);
-            remove_upload_session(&state, &transfer_id);
+            remove_upload_session(&state, &transfer_id, &session_arc);
             ndjson_lines_response(vec![transfer_error_line("ack_timeout", &transfer_id)])
         }
         _ => {
             relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Policy);
             drop(session);
-            remove_upload_session(&state, &transfer_id);
+            remove_upload_session(&state, &transfer_id, &session_arc);
             ndjson_lines_response(vec![transfer_error_line("malformed", &transfer_id)])
         }
     }
 }
 
-fn remove_upload_session(state: &AppState, transfer_id: &str) {
-    lock_unpoisoned(&state.upload_sessions).remove(transfer_id);
-    state.pending_transfers.cancel(transfer_id);
+/// Remove the held upload only when the map still holds
+/// the exact session instance the caller owns (#688): a
+/// finishing start or batch must not delete, or cancel the
+/// relay of, a newer session that replaced it under the
+/// same transfer ID. Returns whether this call removed
+/// (and cancelled) the session.
+fn remove_upload_session(
+    state: &AppState,
+    transfer_id: &str,
+    session: &Arc<tokio::sync::Mutex<UploadSession>>,
+) -> bool {
+    if remove_if_current(&state.upload_sessions, transfer_id, session) {
+        state.pending_transfers.cancel(transfer_id);
+        true
+    } else {
+        false
+    }
+}
+
+/// Identity-checked removal from an ID-keyed map of shared
+/// instances: removes and returns `true` only when the
+/// stored instance is the caller's (`Arc::ptr_eq`).
+fn remove_if_current<T>(
+    map: &Mutex<std::collections::HashMap<String, Arc<T>>>,
+    id: &str,
+    instance: &Arc<T>,
+) -> bool {
+    let mut map = lock_unpoisoned(map);
+    if map.get(id).is_some_and(|held| Arc::ptr_eq(held, instance)) {
+        map.remove(id);
+        true
+    } else {
+        false
+    }
 }
 
 /// Relay one dispatched download to the client: chunk,
@@ -1519,7 +1559,7 @@ async fn transfer_chunks(
     use musecutor_protocol::transfer::TransferAbortReason;
 
     sweep_expired_uploads(&state);
-    let Some(session) = lock_unpoisoned(&state.upload_sessions)
+    let Some(session_arc) = lock_unpoisoned(&state.upload_sessions)
         .get(&transfer_id)
         .cloned()
     else {
@@ -1568,7 +1608,21 @@ async fn transfer_chunks(
         )
             .into_response();
     }
-    let mut session = session.lock().await;
+    let mut session = session_arc.lock().await;
+    // A replacement start may have replaced this session
+    // while the batch waited for its lock (#688); a stale
+    // batch must not dispatch on the replaced relay or
+    // delete the replacement at its terminal cleanup.
+    if !lock_unpoisoned(&state.upload_sessions)
+        .get(&transfer_id)
+        .is_some_and(|held| Arc::ptr_eq(held, &session_arc))
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_transfer"})),
+        )
+            .into_response();
+    }
     let path = format!("/v1/transfers/{transfer_id}/chunks");
     // Signature verification runs outside the store lock
     // (#552); the proxy locks only for registry lookup, the
@@ -1762,7 +1816,7 @@ async fn transfer_chunks(
     }
     if terminal {
         drop(session);
-        remove_upload_session(&state, &transfer_id);
+        remove_upload_session(&state, &transfer_id, &session_arc);
     }
     ndjson_lines_response(lines)
 }
@@ -3859,6 +3913,31 @@ pub(crate) mod tests {
                 .await
                 .is_some_and(|event| event.is_none())
         );
+    }
+
+    #[test]
+    fn upload_session_removal_is_identity_safe() {
+        // #688: a finishing attempt must not delete the
+        // newer session that replaced it under the same
+        // transfer ID; only the owning instance removes.
+        let map: Mutex<std::collections::HashMap<String, Arc<i32>>> =
+            Mutex::new(std::collections::HashMap::new());
+        let first = Arc::new(1);
+        let replacement = Arc::new(2);
+        lock_unpoisoned(&map).insert("t1".to_owned(), Arc::clone(&first));
+        // Replacement start swaps in the newer instance.
+        lock_unpoisoned(&map).insert("t1".to_owned(), Arc::clone(&replacement));
+        assert!(
+            !super::remove_if_current(&map, "t1", &first),
+            "stale attempt removed its replacement"
+        );
+        assert!(Arc::ptr_eq(
+            lock_unpoisoned(&map).get("t1").unwrap(),
+            &replacement
+        ));
+        assert!(super::remove_if_current(&map, "t1", &replacement));
+        assert!(lock_unpoisoned(&map).is_empty());
+        assert!(!super::remove_if_current(&map, "t1", &replacement));
     }
 
     #[tokio::test]
