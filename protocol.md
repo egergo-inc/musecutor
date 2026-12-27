@@ -1280,10 +1280,16 @@ log additionally records `job_started`, `job_killed`, and
 when it observes the end, carrying exit code or signal,
 byte total, and log SHA-384; an adopted job whose end no
 monitor observed gets no fabricated exit record).
-Elevated job operations route to the root helper exactly
-like elevated commands; a helper without a job registry
-configured answers the named refusal instead of executing
-anything attached.
+Sudo jobs are not detached (#672): an elevate-flagged job
+operation routes to the root helper exactly like an
+elevated command and refuses there by name
+(`detached sudo jobs are not supported; elevated commands
+run attached`, exit 1) before any registry is consulted,
+so no root process outlives its session or revocation.
+The client surface matches: `--detach` conflicts with
+`--elevate`, and the job subcommands take no `--elevate`.
+Elevated work runs attached within the 120-second command
+cap and the sudo session lifetime.
 
 ## 10. File transfer transactions
 

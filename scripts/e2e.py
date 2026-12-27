@@ -1648,6 +1648,25 @@ def main():
             )
             print("ok: elevated command through root helper")
 
+            # Sudo jobs are not detached (#672): the client
+            # refuses --detach with --elevate and --elevate
+            # on the job subcommands at parse time.
+            for argv in (
+                ["run-command", "--detach", "--elevate", sudo_file,
+                 "E2E elevated detach refusal check.", "--",
+                 "sleep", "60"],
+                ["job-status", "--elevate", sudo_file,
+                 "E2E elevated job-status refusal check.", "--",
+                 job_id],
+            ):
+                result = run(client_bin, argv, env=client_env, timeout=60)
+                check(
+                    result.returncode != 0,
+                    f"elevated detach surface refused {argv[:3]} "
+                    f"({result.returncode} {result.stderr.strip()[:200]})",
+                )
+            print("ok: sudo jobs are not detached")
+
 
             # --- next-UI smoke: the assembled app surface ---
             # Fresh browser: shell requires login, login returns
