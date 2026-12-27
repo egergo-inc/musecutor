@@ -50,7 +50,7 @@
   - Upgrades are lockstep-only (#539): `PROTOCOL_VERSION` in the protocol crate is separate from the package version, and a peer announcing a different protocol version is refused by name — coordinator logs expected vs actual and answers a `refused` frame, executor logs the mismatch on every reconnect attempt instead of retrying silently
   - A peer predating protocol versioning announces no version field, parses as protocol 0, and gets the same named refusal; allowlist refusal stays silent
   - The UI executors page shows each connected instance's protocol and package version
-  - Command dispatch routes by `(claims.machine, claims.user)` and fails fast when no matching instance is connected
+  - Command dispatch routes by `(claims.machine, claims.user)` and fails fast when no matching instance is connected; the per-instance dispatch queue is bounded at 256 frames plus a 256-frame pump outbound backlog, past which dispatch refuses `dispatch_queue_full` instead of accumulating behind a stalled executor (#707)
   - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
