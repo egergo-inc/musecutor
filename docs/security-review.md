@@ -78,8 +78,10 @@ review on 2026-12-26 filed the v1.0 task list as issues
   - Fixed in #362: responses carried no security headers;
     every response now sends `nosniff`, `no-referrer`, frame
     denial, and `Cache-Control: no-store`.
-  - Open: provider second-factor enrollment unverified (#9
-    remainder, external).
+  - Disposition (#718): provider second-factor enrollment is
+    a deployment-owned verification, accepted as such; the
+    requirement, fail-closed behaviour without it, and the
+    residual are recorded once in `.llms/security.md`.
   - Fixed in #423: a far-future `auth_time` read as a negative
     age and counted as fresh; sudo approval now bounds
     `auth_time` on both sides (-60s skew allowance to the
