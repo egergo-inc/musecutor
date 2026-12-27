@@ -163,10 +163,12 @@ pub trait NonceStore {
     /// Return `true` and record the nonce if it is new for this `jti`;
     /// return `false` if it was already recorded (or, for a bounded
     /// store, if it is full: failing closed beats evicting a live
-    /// entry and reopening its replay). `now` and `max_age_secs` are
-    /// the verifier's freshness parameters, so the store can prune
-    /// entries no verifier would still accept a proof for.
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64, max_age_secs: i64) -> bool;
+    /// entry and reopening its replay). `now` is the verifier's
+    /// freshness clock, so the store can prune entries no
+    /// verifier would still accept a proof for; the age cap is
+    /// [`MAX_PROOF_AGE_SECS`] inside the store, never a
+    /// caller-supplied parameter (#697).
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64) -> bool;
 }
 
 /// In-memory [`NonceStore`]: tests, and the executor and root
@@ -198,13 +200,13 @@ impl MemoryNonceStore {
 }
 
 impl NonceStore for MemoryNonceStore {
-    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64, max_age_secs: i64) -> bool {
+    fn check_and_record(&mut self, jti: &str, nonce: &[u8], now: i64) -> bool {
         // A proof recorded at `t` carries `iat <= t + skew` and is
         // accepted while `iat >= now - max_age`, so it can still
         // replay until `now = t + max_age + skew`. Prune only
         // entries strictly older than that horizon.
         let horizon = now
-            .saturating_sub(max_age_secs)
+            .saturating_sub(MAX_PROOF_AGE_SECS)
             .saturating_sub(MAX_CLOCK_SKEW_SECS);
         self.seen.retain(|_, recorded_at| *recorded_at >= horizon);
         let key = (jti.to_owned(), nonce.to_vec());
@@ -334,7 +336,8 @@ pub fn sign_pop_elevated(
 /// context, freshness, both signatures, body hash, and finally
 /// nonce replay. The nonce is recorded only after every other
 /// check passes, so a forged or cross-context proof cannot burn
-/// a nonce.
+/// a nonce. Freshness is [`MAX_PROOF_AGE_SECS`] enforced here,
+/// never a caller-supplied cap a caller could widen (#697).
 ///
 /// # Errors
 ///
@@ -345,7 +348,6 @@ pub fn verify_pop(
     expected: &ExpectedProof<'_>,
     body: &[u8],
     now: i64,
-    max_age_secs: i64,
     nonce_store: &mut dyn NonceStore,
 ) -> Result<(), PopError> {
     let nonce = validate_payload(&proof.payload)?;
@@ -355,7 +357,8 @@ pub fn verify_pop(
     {
         return Err(PopError::ContextMismatch);
     }
-    if proof.payload.iat < now - max_age_secs || proof.payload.iat > now + MAX_CLOCK_SKEW_SECS {
+    if proof.payload.iat < now - MAX_PROOF_AGE_SECS || proof.payload.iat > now + MAX_CLOCK_SKEW_SECS
+    {
         return Err(PopError::Stale);
     }
     if unb64(&proof.payload.body_sha384)? != Sha384::digest(body).as_slice() {
@@ -381,7 +384,7 @@ pub fn verify_pop(
         return Err(PopError::Signature);
     }
 
-    if !nonce_store.check_and_record(&proof.payload.jti, &nonce, now, max_age_secs) {
+    if !nonce_store.check_and_record(&proof.payload.jti, &nonce, now) {
         return Err(PopError::Replay);
     }
     Ok(())
@@ -429,7 +432,6 @@ mod tests {
         proof: &ProofOfPossession,
         body: &[u8],
         now: i64,
-        max_age_secs: i64,
         nonce_store: &mut dyn NonceStore,
     ) -> Result<(), PopError> {
         verify_pop(
@@ -442,7 +444,6 @@ mod tests {
             },
             body,
             now,
-            max_age_secs,
             nonce_store,
         )
     }
@@ -458,12 +459,9 @@ mod tests {
     fn round_trip_and_replay_rejection() {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
+        assert_eq!(verify(&key, &proof(), BODY, NOW, &mut store), Ok(()));
         assert_eq!(
-            verify(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
-            Ok(())
-        );
-        assert_eq!(
-            verify(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
+            verify(&key, &proof(), BODY, NOW, &mut store),
             Err(PopError::Replay)
         );
     }
@@ -489,14 +487,7 @@ mod tests {
         tampered.payload.purpose = "A different purpose entirely.".to_owned();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify(
-                &session().verifying_key(),
-                &tampered,
-                BODY,
-                NOW,
-                MAX_PROOF_AGE_SECS,
-                &mut store,
-            ),
+            verify(&session().verifying_key(), &tampered, BODY, NOW, &mut store,),
             Err(PopError::Signature)
         );
     }
@@ -506,14 +497,7 @@ mod tests {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify(
-                &key,
-                &proof(),
-                b"other body",
-                NOW,
-                MAX_PROOF_AGE_SECS,
-                &mut store
-            ),
+            verify(&key, &proof(), b"other body", NOW, &mut store),
             Err(PopError::Signature)
         );
         assert_eq!(
@@ -522,16 +506,26 @@ mod tests {
                 &proof(),
                 BODY,
                 NOW + MAX_PROOF_AGE_SECS + 1,
-                MAX_PROOF_AGE_SECS,
                 &mut store
             ),
             Err(PopError::Stale)
         );
-        // Neither failure recorded the nonce.
+        // Exactly at the cap the proof is still fresh; the
+        // cap is the verifier's constant, not a parameter a
+        // caller could widen to accept the stale proof above
+        // (#697).
         assert_eq!(
-            verify(&key, &proof(), BODY, NOW, MAX_PROOF_AGE_SECS, &mut store),
+            verify(
+                &key,
+                &proof(),
+                BODY,
+                NOW + MAX_PROOF_AGE_SECS,
+                &mut MemoryNonceStore::default()
+            ),
             Ok(())
         );
+        // Neither failure recorded the nonce.
+        assert_eq!(verify(&key, &proof(), BODY, NOW, &mut store), Ok(()));
     }
 
     #[test]
@@ -551,14 +545,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify(
-                &key,
-                &signed,
-                BODY,
-                NOW,
-                300,
-                &mut MemoryNonceStore::default()
-            ),
+            verify(&key, &signed, BODY, NOW, &mut MemoryNonceStore::default()),
             Ok(())
         );
         assert_eq!(
@@ -586,14 +573,7 @@ mod tests {
             let mut tampered = proof();
             tampered.payload.purpose = purpose;
             assert_eq!(
-                verify(
-                    &key,
-                    &tampered,
-                    BODY,
-                    NOW,
-                    300,
-                    &mut MemoryNonceStore::default(),
-                ),
+                verify(&key, &tampered, BODY, NOW, &mut MemoryNonceStore::default(),),
                 Err(PopError::Purpose)
             );
         }
@@ -607,14 +587,16 @@ mod tests {
     fn freshness_window_edges_are_inclusive() {
         let key = session().verifying_key();
         // Exactly max-age old and exactly the skew allowance ahead pass.
-        for (iat, nonce) in [(NOW - 300, [7; 16]), (NOW + MAX_CLOCK_SKEW_SECS, [8; 16])] {
+        for (iat, nonce) in [
+            (NOW - MAX_PROOF_AGE_SECS, [7; 16]),
+            (NOW + MAX_CLOCK_SKEW_SECS, [8; 16]),
+        ] {
             assert_eq!(
                 verify(
                     &key,
                     &proof_at(iat, &nonce),
                     BODY,
                     NOW,
-                    300,
                     &mut MemoryNonceStore::default(),
                 ),
                 Ok(())
@@ -622,14 +604,14 @@ mod tests {
         }
         // One second beyond either edge is stale, and the refusal
         // does not burn the nonce: the same proof passes in-window.
-        for iat in [NOW - 301, NOW + MAX_CLOCK_SKEW_SECS + 1] {
+        for iat in [NOW - MAX_PROOF_AGE_SECS - 1, NOW + MAX_CLOCK_SKEW_SECS + 1] {
             let proof = proof_at(iat, &[9; 16]);
             let mut store = MemoryNonceStore::default();
             assert_eq!(
-                verify(&key, &proof, BODY, NOW, 300, &mut store),
+                verify(&key, &proof, BODY, NOW, &mut store),
                 Err(PopError::Stale)
             );
-            assert_eq!(verify(&key, &proof, BODY, iat, 300, &mut store), Ok(()));
+            assert_eq!(verify(&key, &proof, BODY, iat, &mut store), Ok(()));
         }
     }
 
@@ -647,7 +629,6 @@ mod tests {
                 &rebound,
                 other_body,
                 NOW,
-                300,
                 &mut MemoryNonceStore::default(),
             ),
             Err(PopError::Signature)
@@ -683,14 +664,7 @@ mod tests {
             de_elevated,
         ] {
             assert_eq!(
-                verify(
-                    &key,
-                    &proof,
-                    BODY,
-                    NOW,
-                    300,
-                    &mut MemoryNonceStore::default(),
-                ),
+                verify(&key, &proof, BODY, NOW, &mut MemoryNonceStore::default(),),
                 Err(PopError::Signature)
             );
         }
@@ -715,15 +689,12 @@ mod tests {
         let mut store = MemoryNonceStore::default();
         for key in &wrong_keys {
             assert_eq!(
-                verify(key, &proof(), BODY, NOW, 300, &mut store),
+                verify(key, &proof(), BODY, NOW, &mut store),
                 Err(PopError::Signature)
             );
         }
         // Forged-key attempts did not burn the nonce.
-        assert_eq!(
-            verify(&correct, &proof(), BODY, NOW, 300, &mut store),
-            Ok(())
-        );
+        assert_eq!(verify(&correct, &proof(), BODY, NOW, &mut store), Ok(()));
     }
 
     #[test]
@@ -757,14 +728,14 @@ mod tests {
                     tampered.ml_dsa_65_signature = signature;
                 }
                 assert_eq!(
-                    verify(&key, &tampered, BODY, NOW, 300, &mut store),
+                    verify(&key, &tampered, BODY, NOW, &mut store),
                     Err(PopError::Signature),
                     "half={half}"
                 );
             }
         }
         // None of the refused attempts burned the nonce.
-        assert_eq!(verify(&key, &proof(), BODY, NOW, 300, &mut store), Ok(()));
+        assert_eq!(verify(&key, &proof(), BODY, NOW, &mut store), Ok(()));
     }
 
     #[test]
@@ -777,14 +748,7 @@ mod tests {
             &mut swapped.ml_dsa_65_signature,
         );
         assert_eq!(
-            verify(
-                &key,
-                &swapped,
-                BODY,
-                NOW,
-                300,
-                &mut MemoryNonceStore::default()
-            ),
+            verify(&key, &swapped, BODY, NOW, &mut MemoryNonceStore::default()),
             Err(PopError::Signature)
         );
         // One half transplanted from a proof over the identical
@@ -807,14 +771,7 @@ mod tests {
         ml_transplanted.ml_dsa_65_signature = foreign.ml_dsa_65_signature;
         for tampered in [ed_transplanted, ml_transplanted] {
             assert_eq!(
-                verify(
-                    &key,
-                    &tampered,
-                    BODY,
-                    NOW,
-                    300,
-                    &mut MemoryNonceStore::default()
-                ),
+                verify(&key, &tampered, BODY, NOW, &mut MemoryNonceStore::default()),
                 Err(PopError::Signature)
             );
         }
@@ -824,7 +781,7 @@ mod tests {
     fn nonce_replay_is_scoped_to_jti() {
         let key = session().verifying_key();
         let mut store = MemoryNonceStore::default();
-        assert_eq!(verify(&key, &proof(), BODY, NOW, 300, &mut store), Ok(()));
+        assert_eq!(verify(&key, &proof(), BODY, NOW, &mut store), Ok(()));
         // A different, validly signed proof reusing the nonce under
         // the same jti is still a replay.
         let reused = sign_pop(
@@ -839,7 +796,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify(&key, &reused, b"other body", NOW, 300, &mut store),
+            verify(&key, &reused, b"other body", NOW, &mut store),
             Err(PopError::Replay)
         );
         // The same nonce under a different jti is a different
@@ -855,7 +812,7 @@ mod tests {
             "Check host-b uptime before deciding on a reboot.",
         )
         .unwrap();
-        assert_eq!(verify(&key, &other_jti, BODY, NOW, 300, &mut store), Ok(()));
+        assert_eq!(verify(&key, &other_jti, BODY, NOW, &mut store), Ok(()));
     }
 
     #[test]
@@ -886,7 +843,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                verify_pop(&key, &foreign, &command, BODY, NOW, 300, &mut store),
+                verify_pop(&key, &foreign, &command, BODY, NOW, &mut store),
                 Err(PopError::ContextMismatch),
                 "path={path}"
             );
@@ -902,14 +859,14 @@ mod tests {
             },
         ] {
             assert_eq!(
-                verify_pop(&key, &proof(), &expected, BODY, NOW, 300, &mut store),
+                verify_pop(&key, &proof(), &expected, BODY, NOW, &mut store),
                 Err(PopError::ContextMismatch)
             );
         }
         // The genuine command proof still verifies: no refusal
         // above recorded its nonce.
         assert_eq!(
-            verify_pop(&key, &proof(), &command, BODY, NOW, 300, &mut store),
+            verify_pop(&key, &proof(), &command, BODY, NOW, &mut store),
             Ok(())
         );
     }
@@ -929,14 +886,7 @@ mod tests {
         let at_cap = proof_at(NOW, &[5; MAX_NONCE_LEN]);
         let mut store = MemoryNonceStore::default();
         assert_eq!(
-            verify(
-                &session().verifying_key(),
-                &at_cap,
-                BODY,
-                NOW,
-                MAX_PROOF_AGE_SECS,
-                &mut store
-            ),
+            verify(&session().verifying_key(), &at_cap, BODY, NOW, &mut store),
             Ok(())
         );
         assert_eq!(
@@ -960,7 +910,6 @@ mod tests {
                 &oversized,
                 BODY,
                 NOW,
-                MAX_PROOF_AGE_SECS,
                 &mut store
             ),
             Err(PopError::Malformed)
@@ -971,22 +920,22 @@ mod tests {
     #[test]
     fn memory_nonce_store_prunes_past_freshness_window() {
         let mut store = MemoryNonceStore::default();
-        assert!(store.check_and_record("jti-1", &[5; 16], NOW, MAX_PROOF_AGE_SECS));
+        assert!(store.check_and_record("jti-1", &[5; 16], NOW));
         // Replay refused for the whole window a proof recorded now
         // could still be fresh: max age plus the skew allowance.
         let horizon = NOW + MAX_PROOF_AGE_SECS + MAX_CLOCK_SKEW_SECS;
-        assert!(!store.check_and_record("jti-1", &[5; 16], horizon, MAX_PROOF_AGE_SECS));
+        assert!(!store.check_and_record("jti-1", &[5; 16], horizon));
         assert_eq!(store.len(), 1);
         // One second past the horizon the entry prunes: the proof
         // is stale by then, so recording again guards nothing.
-        assert!(store.check_and_record("jti-1", &[5; 16], horizon + 1, MAX_PROOF_AGE_SECS));
+        assert!(store.check_and_record("jti-1", &[5; 16], horizon + 1));
         assert_eq!(store.len(), 1);
         // Pruning also drops other stale entries on the same call,
         // so a long-lived store does not accumulate (#551).
-        assert!(store.check_and_record("jti-2", &[6; 16], horizon + 1, MAX_PROOF_AGE_SECS));
+        assert!(store.check_and_record("jti-2", &[6; 16], horizon + 1));
         assert_eq!(store.len(), 2);
         let later = horizon + 2 + MAX_PROOF_AGE_SECS + MAX_CLOCK_SKEW_SECS;
-        assert!(store.check_and_record("jti-3", &[7; 16], later, MAX_PROOF_AGE_SECS));
+        assert!(store.check_and_record("jti-3", &[7; 16], later));
         assert_eq!(
             store.len(),
             1,
@@ -1000,16 +949,16 @@ mod tests {
         for i in 0..MAX_MEMORY_NONCES {
             let mut nonce = [0_u8; 16];
             nonce[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
-            assert!(store.check_and_record("jti-1", &nonce, NOW, MAX_PROOF_AGE_SECS));
+            assert!(store.check_and_record("jti-1", &nonce, NOW));
         }
         assert_eq!(store.len(), MAX_MEMORY_NONCES);
         // A fresh nonce at the cap fails closed instead of evicting
         // a live entry and reopening its replay.
-        assert!(!store.check_and_record("jti-1", &[9; 16], NOW, MAX_PROOF_AGE_SECS));
+        assert!(!store.check_and_record("jti-1", &[9; 16], NOW));
         assert_eq!(store.len(), MAX_MEMORY_NONCES);
         // After the window passes, pruning frees the store again.
         let later = NOW + MAX_PROOF_AGE_SECS + MAX_CLOCK_SKEW_SECS + 1;
-        assert!(store.check_and_record("jti-1", &[9; 16], later, MAX_PROOF_AGE_SECS));
+        assert!(store.check_and_record("jti-1", &[9; 16], later));
         assert_eq!(store.len(), 1);
     }
 }

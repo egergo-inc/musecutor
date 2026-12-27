@@ -1193,7 +1193,6 @@ fn verify_transfer_start(
         },
         canonical_body,
         now,
-        POP_MAX_AGE_SECS,
         nonces,
     )
     .map_err(|_| ExecutorError::Unauthorized)?;
@@ -1447,7 +1446,6 @@ pub fn verify_command(
         },
         body,
         now,
-        POP_MAX_AGE_SECS,
         nonces,
     )
     .map_err(|_| ExecutorError::Unauthorized)?;

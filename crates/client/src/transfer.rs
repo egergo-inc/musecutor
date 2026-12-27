@@ -1552,7 +1552,6 @@ mod tests {
             },
             &body.canonical_bytes().unwrap(),
             1_700_000_000,
-            300,
             &mut nonces,
         )
         .unwrap();
@@ -1866,7 +1865,6 @@ mod tests {
             },
             &request.body.canonical_bytes().unwrap(),
             1_800_000_000,
-            60,
             &mut musecutor_protocol::pop::MemoryNonceStore::default(),
         )
         .unwrap();
@@ -2152,9 +2150,7 @@ mod tests {
 
     #[test]
     fn drive_upload_streams_batches_with_verified_proofs() {
-        use musecutor_protocol::pop::{
-            ExpectedProof, MAX_PROOF_AGE_SECS, MemoryNonceStore, verify_pop,
-        };
+        use musecutor_protocol::pop::{ExpectedProof, MemoryNonceStore, verify_pop};
 
         // Past one batch window, so batching, per-batch
         // proofs, and reassembly are all exercised.
@@ -2194,7 +2190,6 @@ mod tests {
                     },
                     &serde_json::to_vec(&envelope["batch"]).unwrap(),
                     TRANSPORT_NOW,
-                    MAX_PROOF_AGE_SECS,
                     &mut nonces,
                 )
                 .unwrap();

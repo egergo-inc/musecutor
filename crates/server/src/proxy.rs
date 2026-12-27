@@ -12,7 +12,7 @@ use musecutor_protocol::transfer::{
 };
 use musecutor_protocol::types::Claims;
 
-use crate::{POP_MAX_AGE_SECS, RegistryRecord, ServerError, Store, lock_unpoisoned};
+use crate::{RegistryRecord, ServerError, Store, lock_unpoisoned};
 
 /// One command request as presented to the proxy.
 pub struct CommandRequest<'a> {
@@ -115,7 +115,6 @@ pub fn verify_command_timed(
         },
         request.body,
         now,
-        POP_MAX_AGE_SECS,
         &mut throwaway,
     );
     if verified.is_err() {
@@ -307,7 +306,6 @@ pub fn verify_upload(
         },
         &canonical,
         now,
-        POP_MAX_AGE_SECS,
         &mut throwaway,
     )
     .map_err(|_| ServerError::Unauthorized)?;
@@ -375,7 +373,6 @@ pub fn verify_download(
         },
         &canonical,
         now,
-        POP_MAX_AGE_SECS,
         &mut throwaway,
     )
     .map_err(|_| ServerError::Unauthorized)?;
@@ -448,7 +445,6 @@ pub fn verify_transfer_batch(
         },
         batch_bytes,
         now,
-        POP_MAX_AGE_SECS,
         &mut throwaway,
     )
     .map_err(|_| ServerError::Unauthorized)?;
