@@ -268,13 +268,15 @@ is a separate decision, taken only after the new UI has
 proven itself in daily use; until then both are maintained
 and neither may drift in approval behavior.
 
-![Pending session requests](docs/screenshots/pending.png)
+The next UI, from sanitised fixture data:
 
-![Sessions](docs/screenshots/sessions.png)
+![Pending session requests](docs/screenshots/next-ui/01-pending-dark.png)
 
-![Connected executors](docs/screenshots/executors.png)
+![Sessions](docs/screenshots/next-ui/03-sessions-dark.png)
 
-![Audit log](docs/screenshots/audit.png)
+![Connected executors](docs/screenshots/next-ui/05-executors-dark.png)
+
+![Audit log](docs/screenshots/next-ui/04-audit-dark.png)
 
 ## Documentation
 
