@@ -2823,7 +2823,13 @@ async fn handle_stream_frame(
                 // recorded output prefixes accumulated from
                 // relayed chunks (#405) land in the coordinator
                 // audit entry beside the executor's report.
+                // Duration is coordinator-measured by the relay
+                // (#622), registration to final receipt; a
+                // rejection ran no process, so it records none.
                 let mut completion = crate::AuditCompletion::from(&stream_final);
+                if audit.rejection_reason.is_none() {
+                    completion.duration_ms = outcome.duration_ms();
+                }
                 if let FinalOutcome::Queued {
                     recorded_stdout,
                     recorded_stderr,
@@ -5024,6 +5030,7 @@ pub(crate) mod tests {
             stderr_base64url: None,
             stdout_truncated: false,
             stderr_truncated: false,
+            duration_ms: Some(1240),
         };
         completion.attach_recorded_output(b"hello", b"");
         store
@@ -5121,6 +5128,7 @@ pub(crate) mod tests {
         assert_eq!(entry["completion"]["exit_code"], 0);
         assert_eq!(entry["completion"]["stdout_bytes"], 5);
         assert_eq!(entry["completion"]["stdout_base64url"], "aGVsbG8");
+        assert_eq!(entry["completion"]["duration_ms"], 1240);
         let executor = &bodies["/ui/next/api/executors"]["executors"][0];
         assert_eq!(executor["machine"], "host-b");
         assert_eq!(executor["elevation_available"], true);

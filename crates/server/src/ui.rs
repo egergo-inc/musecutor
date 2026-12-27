@@ -851,6 +851,7 @@ mod tests {
                     stderr_base64url: None,
                     stdout_truncated: true,
                     stderr_truncated: false,
+                    duration_ms: Some(1240),
                 }),
             }],
             "tok123",

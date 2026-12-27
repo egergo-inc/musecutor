@@ -688,6 +688,19 @@ function streamBlock(name, st) {
   ].filter((node) => node !== null);
 }
 
+/** Human command duration (#622): 240ms, 1.24s, 3m 12s, 1h 5m. @param {number} ms @returns {string} */
+function fmtDuration(ms) {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(secs < 10 ? 2 : 1)}s`;
+  const total = Math.round(secs);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return s ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+}
+
 /** @param {Ctx} ctx @returns {Node[]} */
 export function screenAudit(ctx) {
   const q = ctx.ui.auditSearch.trim().toLowerCase();
@@ -755,6 +768,9 @@ export function screenAudit(ctx) {
       h(
         "div",
         { class: "meta meta-top" },
+        e.durationMs !== null
+          ? h("span", {}, "ran ", h("b", {}, fmtDuration(e.durationMs)))
+          : null,
         h("span", {}, "stdout ", h("b", {}, summary(e.stdout))),
         h("span", {}, "stderr ", h("b", {}, summary(e.stderr))),
       ),

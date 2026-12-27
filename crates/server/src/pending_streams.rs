@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use musecutor_protocol::channel::AuditReport;
 use musecutor_protocol::stream::{
@@ -144,6 +144,14 @@ pub enum RelayOutcome {
 }
 
 /// Outcome of offering the final frame to the relay.
+///
+/// Every outcome that completes an admitted relay carries
+/// `duration_ms`: the coordinator-measured runtime (#622),
+/// from relay registration (immediately before dispatch) to
+/// this final frame's receipt, taken before any wait for
+/// relay queue space so client backpressure never inflates
+/// it. It includes channel transit and executor scheduling;
+/// it is not pure process spawn-to-reap.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FinalOutcome {
     /// Final event queued and the entry removed.
@@ -155,6 +163,8 @@ pub enum FinalOutcome {
         recorded_stdout: Vec<u8>,
         /// Recorded stderr prefix, as stdout.
         recorded_stderr: Vec<u8>,
+        /// Coordinator-measured runtime in milliseconds.
+        duration_ms: u64,
     },
     /// No relay is registered for this command.
     UnknownCommand,
@@ -164,11 +174,32 @@ pub enum FinalOutcome {
     /// untouched (#542).
     WrongInstance,
     /// The relay consumer is gone; the entry is removed.
-    ReceiverGone,
+    ReceiverGone {
+        /// Coordinator-measured runtime in milliseconds.
+        duration_ms: u64,
+    },
     /// The relay queue stayed full for
     /// [`RELAY_OFFER_DEADLINE`]; the entry is removed and
     /// its queue closes after the buffered events (#547).
-    ReceiverStalled,
+    ReceiverStalled {
+        /// Coordinator-measured runtime in milliseconds.
+        duration_ms: u64,
+    },
+}
+
+impl FinalOutcome {
+    /// Coordinator-measured runtime for outcomes that
+    /// completed an admitted relay; `None` when no relay
+    /// completed, so no audit duration may be recorded.
+    #[must_use]
+    pub fn duration_ms(&self) -> Option<u64> {
+        match self {
+            Self::Queued { duration_ms, .. }
+            | Self::ReceiverGone { duration_ms }
+            | Self::ReceiverStalled { duration_ms } => Some(*duration_ms),
+            Self::UnknownCommand | Self::WrongInstance => None,
+        }
+    }
 }
 
 /// Session a relay was admitted under, so revoking that
@@ -195,6 +226,9 @@ struct PendingStream {
 /// revocation can match it without waiting on a chunk offer.
 struct StreamEntry {
     session: Option<RelaySession>,
+    /// Registration stamp, immediately before dispatch, for
+    /// the coordinator-measured audit duration (#622).
+    started: Instant,
     pending: Arc<tokio::sync::Mutex<PendingStream>>,
 }
 
@@ -270,6 +304,7 @@ impl PendingStreams {
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let entry = StreamEntry {
             session,
+            started: Instant::now(),
             pending: Arc::new(tokio::sync::Mutex::new(PendingStream {
                 receiver: StreamReceiver::default(),
                 sender,
@@ -376,10 +411,20 @@ impl PendingStreams {
     fn entry(
         &self,
         command_id: &str,
-    ) -> Option<(Option<RelaySession>, Arc<tokio::sync::Mutex<PendingStream>>)> {
+    ) -> Option<(
+        Option<RelaySession>,
+        Instant,
+        Arc<tokio::sync::Mutex<PendingStream>>,
+    )> {
         crate::lock_unpoisoned(&self.entries)
             .get(command_id)
-            .map(|entry| (entry.session.clone(), Arc::clone(&entry.pending)))
+            .map(|entry| {
+                (
+                    entry.session.clone(),
+                    entry.started,
+                    Arc::clone(&entry.pending),
+                )
+            })
     }
 
     /// Whether `source` may feed a relay admitted under
@@ -424,7 +469,7 @@ impl PendingStreams {
         chunk: StreamChunk,
         deadline: Duration,
     ) -> RelayOutcome {
-        let Some((session, entry)) = self.entry(command_id) else {
+        let Some((session, _started, entry)) = self.entry(command_id) else {
             return RelayOutcome::UnknownCommand;
         };
         if !Self::source_admitted(session.as_ref(), source) {
@@ -502,7 +547,7 @@ impl PendingStreams {
         audit: AuditReport,
         deadline: Duration,
     ) -> FinalOutcome {
-        let Some((session, entry)) = self.entry(command_id) else {
+        let Some((session, started, entry)) = self.entry(command_id) else {
             return FinalOutcome::UnknownCommand;
         };
         // The audit report must name the sending instance and,
@@ -516,6 +561,11 @@ impl PendingStreams {
         if !Self::source_admitted(session.as_ref(), source) || !audit_admitted {
             return FinalOutcome::WrongInstance;
         }
+        // Coordinator-measured runtime (#622): registration
+        // (immediately before dispatch) to final receipt,
+        // stamped before the queue-space wait below so a
+        // stalled client cannot inflate the recorded time.
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut pending = entry.lock().await;
         let complete = pending.receiver.next_offset(OutputStream::Stdout)
             == stream_final.stdout_bytes
@@ -526,13 +576,13 @@ impl PendingStreams {
             Ok(Err(_)) => {
                 drop(pending);
                 self.remove_if_same(command_id, &entry);
-                return FinalOutcome::ReceiverGone;
+                return FinalOutcome::ReceiverGone { duration_ms };
             }
             Err(_elapsed) => {
                 drop(pending);
                 self.remove_if_same(command_id, &entry);
                 self.mark_stalled(command_id);
-                return FinalOutcome::ReceiverStalled;
+                return FinalOutcome::ReceiverStalled { duration_ms };
             }
         };
         permit.send(StreamEvent::Final {
@@ -548,6 +598,7 @@ impl PendingStreams {
             complete,
             recorded_stdout,
             recorded_stderr,
+            duration_ms,
         }
     }
 }
@@ -661,16 +712,21 @@ mod tests {
                 StreamChunk::new(OutputStream::Stdout, 0, b"hello"),
             )
             .await;
-        assert_eq!(
-            pending
-                .offer_final(&source(), "c1", final_frame(5, 0), audit())
-                .await,
-            FinalOutcome::Queued {
-                complete: true,
-                recorded_stdout: b"hello".to_vec(),
-                recorded_stderr: Vec::new(),
-            }
-        );
+        let FinalOutcome::Queued {
+            complete,
+            recorded_stdout,
+            recorded_stderr,
+            duration_ms,
+        } = pending
+            .offer_final(&source(), "c1", final_frame(5, 0), audit())
+            .await
+        else {
+            panic!("final queued");
+        };
+        assert!(complete);
+        assert_eq!(recorded_stdout, b"hello".to_vec());
+        assert_eq!(recorded_stderr, [] as [u8; 0]);
+        assert!(duration_ms < 60_000, "duration {duration_ms}ms implausible");
         assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
         let Some(StreamEvent::Final { complete, .. }) = events.recv().await else {
             panic!("final event");
@@ -695,21 +751,45 @@ mod tests {
                 StreamChunk::new(OutputStream::Stdout, 0, b"hi"),
             )
             .await;
-        assert_eq!(
-            pending
-                .offer_final(&source(), "c2", final_frame(9, 0), audit())
-                .await,
-            FinalOutcome::Queued {
-                complete: false,
-                recorded_stdout: b"hi".to_vec(),
-                recorded_stderr: Vec::new(),
-            }
-        );
+        let FinalOutcome::Queued {
+            complete,
+            recorded_stdout,
+            recorded_stderr,
+            ..
+        } = pending
+            .offer_final(&source(), "c2", final_frame(9, 0), audit())
+            .await
+        else {
+            panic!("final queued");
+        };
+        assert!(!complete);
+        assert_eq!(recorded_stdout, b"hi".to_vec());
+        assert_eq!(recorded_stderr, [] as [u8; 0]);
         events.recv().await;
         let Some(StreamEvent::Final { complete, .. }) = events.recv().await else {
             panic!("final event");
         };
         assert!(!complete);
+    }
+
+    #[tokio::test]
+    async fn final_reports_coordinator_measured_duration() {
+        // #622: duration is registration-to-final on the
+        // coordinator, so time between registering the relay
+        // (immediately before dispatch) and the final frame
+        // arriving is what the audit records.
+        let pending = PendingStreams::default();
+        let _events = pending.register("c1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let outcome = pending
+            .offer_final(&source(), "c1", final_frame(0, 0), audit())
+            .await;
+        let duration_ms = outcome.duration_ms().expect("duration measured");
+        assert!(duration_ms >= 20, "duration {duration_ms}ms < sleep");
+        assert!(duration_ms < 10_000, "duration {duration_ms}ms implausible");
+        // No completed relay, no duration to record.
+        assert_eq!(FinalOutcome::UnknownCommand.duration_ms(), None);
+        assert_eq!(FinalOutcome::WrongInstance.duration_ms(), None);
     }
 
     #[tokio::test]
@@ -861,12 +941,12 @@ mod tests {
                 StreamChunk::new(OutputStream::Stdout, 0, b"a"),
             )
             .await;
-        assert_eq!(
+        assert!(matches!(
             pending
                 .offer_final_with_deadline(&source(), "c3", final_frame(1, 0), audit(), short)
                 .await,
-            FinalOutcome::ReceiverStalled
-        );
+            FinalOutcome::ReceiverStalled { .. }
+        ));
         assert!(matches!(
             final_events.recv().await,
             Some(StreamEvent::Chunk(_))
