@@ -74,15 +74,21 @@ Topology facts:
 - **Session token.** A dual-signed capability (section 4)
   scoped to exactly `{machine, user, sudo}` with a short
   lifetime. Possession of the token alone is not enough: every
-  use needs a proof of possession of the session signing keys
-  bound into the token (section 5), and the coordinator checks
-  its server-side registry on every use, so revocation is
-  immediate at the coordinator.
+  command, transfer start, and upload batch needs a proof of
+  possession of the session signing keys bound into the token
+  (section 5; a batch presents the proof without the token,
+  section 6.4), and the coordinator checks its server-side
+  registry on each of those uses, so revocation is immediate
+  at the coordinator. Continuation frames after admission
+  carry no per-frame proof.
 - **Coordinator.** Trusted to relay faithfully and to enforce
   approval/registry policy, but *not* trusted with execution
-  authority: executors and the helper re-verify the issuer
-  signatures, claims, session-key binding, and proof
-  themselves. Compromise is level-dependent. A relay-only
+  authority: the executor re-verifies the issuer signatures,
+  claims, session-key binding, and proof itself for
+  non-elevated dispatches and transfer starts, and the helper
+  does so for elevate-flagged commands, which the executor
+  forwards unverified; continuation frames carry no
+  per-frame proof. Compromise is level-dependent. A relay-only
   compromise without the issuer signing seeds cannot forge a
   session and cannot alter a command, purpose, or transfer
   body without invalidating the proof hash the executor
@@ -100,8 +106,10 @@ Topology facts:
 - **Executor.** Trusted for its `(machine, user)` identity:
   its Noise static key is pinned in the coordinator allowlist
   (section 7.2). Channel identity is never authorization;
-  every dispatch is authorized by token + proof, not by which
-  channel it arrived on. The executor refuses to run as uid 0
+  every command and transfer-start dispatch is authorized by
+  token + proof, not by which channel it arrived on;
+  continuation frames are bound to the admitted relay and
+  authenticated instance, with no per-frame proof. The executor refuses to run as uid 0
   and refuses if its configured user does not match its
   process uid/gid.
 - **Root helper.** The only component that runs commands as
@@ -249,12 +257,17 @@ hybrid_thumbprint = SHA-384(
 ```
 
 encoded unpadded base64url (64 chars) in
-`cnf.hybrid_thumbprint`. Every command/transfer dispatch
-carries the session public keys alongside the token; each
-verifier recomputes the thumbprint and requires equality
-before checking the proof. The coordinator additionally
-requires the presented keys to equal the registry keys and
-forwards the registry keys, never the caller's.
+`cnf.hybrid_thumbprint`. Who presents the session public
+keys depends on the route. A transfer start presents them
+alongside the token, and the coordinator requires the
+presented keys to equal the registry keys and forwards the
+registry keys, never the caller's, in the dispatch. A
+command presents no session keys: the coordinator takes
+them from the registry record and forwards those in the
+dispatch. An upload batch presents neither token nor keys
+(section 6.4). Each verifier that receives keys recomputes
+the thumbprint and requires equality with `cnf` before
+checking the proof.
 
 ### 4.4 Issuer keys and rotation
 
@@ -412,18 +425,31 @@ be approved.
 
 ### 6.4 Registry verification on every use
 
-For each command, transfer start, and upload batch the
-coordinator verifies: both issuer signatures; claims
-validity at `now`; a registry row exists and matches exactly
-(`status: "active"`, machine, user, sudo,
-`cnf_thumbprint`, `expires_at` equal to the claims); the
-presented session keys thumbprint to `cnf`; the proof
-(section 5). The registry is re-checked under lock together
-with nonce recording and again across relay registration and
-dispatch, so a revocation racing verification or dispatch
-refuses the request and does not burn the nonce. Any failure
-is `401 {"error":"unauthorized"}` unless a more specific
-code applies (section 8.7).
+Verification differs by route; there is no single uniform
+check. For a command and a transfer start, which both
+present the token, the coordinator verifies: both issuer
+signatures; claims validity at `now`; a registry row exists
+and matches exactly (`status: "active"`, machine, user,
+sudo, `cnf_thumbprint`, `expires_at` equal to the claims);
+the session-key binding, from the registry keys for a
+command (which presents no session keys) and additionally
+requiring the presented keys to equal the registry keys for
+a transfer start; and the proof (section 5) against the
+registry keys. For an upload batch, which presents no
+token and no session keys, the coordinator instead takes
+the `jti`, purpose, and session keys from the held upload
+admitted at start and verifies: a registry row for that
+`jti` is still `active` and unexpired, the registry keys
+thumbprint to the row's `cnf_thumbprint`, and a fresh proof
+bound to that `jti`, the chunks route, and the start
+purpose, with elevation refused. In each case the registry
+is re-checked under lock together with nonce recording,
+and for command and transfer starts again across relay
+registration and dispatch, so a revocation racing
+verification or dispatch refuses the request and does not
+burn the nonce. Any failure is
+`401 {"error":"unauthorized"}` unless a more specific code
+applies (section 8.7).
 
 ### 6.5 Revocation and expiry
 
@@ -491,10 +517,15 @@ encrypted in message 3, after responder authentication).
 
 Identity is the allowlist: the coordinator maps
 `(machine, user)` to one or more pinned executor static keys
-(config format `machine/user=hexkey,hexkey;...`, keys 64 hex
-chars). The same key may not appear twice for one instance
-or for two instances; distinct keys per instance are the
-rotation overlap (add new, overlap, remove old). After the
+configured at startup (config format
+`machine/user=hexkey,hexkey;...`, keys 64 hex chars); the
+handshake only proves possession of a configured pin and no
+key is learned or trusted on first use. The same key may not
+appear twice for one instance or for two instances; distinct
+keys per instance are the rotation overlap (add new,
+overlap, remove old). Revoking or rotating a pin is a
+configuration change that takes effect on coordinator
+restart, not live in a running coordinator. After the
 handshake the executor sends `hello` (section 7.4); the
 coordinator checks `(machine, user, remote_static_key)`
 against the allowlist. Allowlist failure drops the socket
