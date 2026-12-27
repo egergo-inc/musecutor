@@ -200,6 +200,33 @@ const ctx = {
   onLoadMoreAudit: () => void loadMoreAudit(),
 };
 
+/**
+ * Per-screen tab title, with a pending-count badge: tabs sit open, and
+ * a waiting approval is the one thing worth noticing from another tab.
+ * @param {{name: string, id: string | null}} route
+ */
+function updateTitle(route) {
+  let screen;
+  if (route.name === "request") {
+    const req = data.pending.find((r) => r.id === route.id);
+    screen = req
+      ? `Approve ${req.machine} / ${req.user}${req.sudo ? " (sudo)" : ""}`
+      : "Approval";
+  } else {
+    screen =
+      route.name === "sessions"
+        ? "Sessions"
+        : route.name === "audit"
+          ? "Audit"
+          : route.name === "executors"
+            ? "Executors"
+            : "Pending";
+  }
+  const badge = data.pending.length ? `(${data.pending.length}) ` : "";
+  const title = `${badge}${screen} · musecutor`;
+  if (document.title !== title) document.title = title;
+}
+
 let lastSig = "";
 
 /**
@@ -207,6 +234,7 @@ let lastSig = "";
  */
 function render(force = false) {
   const route = parseRoute();
+  updateTitle(route);
   $$("[data-nav]").forEach((a) => {
     const on =
       a.dataset.nav === route.name ||
