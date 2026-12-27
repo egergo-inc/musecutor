@@ -1,7 +1,8 @@
 // Snapshot/action client for /ui/next/api/ plus the invalidation
-// WebSocket. Snapshots are authoritative; socket events only say
-// "something changed, refetch". Field access tolerates snake_case and
-// camelCase so the client does not depend on serialization details.
+// WebSocket. Snapshots are authoritative; socket events say which
+// kinds changed so the client refetches only what it displays.
+// Field access tolerates snake_case and camelCase so the client
+// does not depend on serialization details.
 
 /**
  * @typedef {Object} PendingRequest
@@ -66,6 +67,8 @@
  * @property {number} connectedAt
  * @property {number} lastSeenAt
  */
+
+/** @typedef {"pending" | "sessions" | "audit" | "executors"} Kind */
 
 /**
  * @typedef {Object} Snapshot
@@ -333,27 +336,48 @@ async function getJson(path) {
   return payload;
 }
 
+/** @type {Record<Kind, {path: string, keys: string[], row: (r: Record<string, unknown>) => unknown}>} */
+const KIND_ENDPOINTS = {
+  pending: { path: "/ui/next/api/pending", keys: ["pending", "requests", "items"], row: pendingRow },
+  sessions: { path: "/ui/next/api/sessions", keys: ["sessions", "items"], row: sessionRow },
+  audit: { path: "/ui/next/api/audit", keys: ["audit", "entries", "items"], row: auditRow },
+  executors: { path: "/ui/next/api/executors", keys: ["executors", "items"], row: executorRow },
+};
+
 /**
- * Fetch every snapshot the screens need.
+ * Fetch only the named snapshot kinds; the result is a partial
+ * Snapshot carrying just those lists plus serverNow.
+ * @param {Kind[]} kinds
+ * @returns {Promise<Partial<Snapshot> & {serverNow: number}>}
+ */
+export async function fetchKinds(kinds) {
+  const payloads = await Promise.all(
+    kinds.map((kind) => getJson(KIND_ENDPOINTS[kind].path)),
+  );
+  /** @type {Record<string, unknown>} */
+  const partial = { serverNow: 0 };
+  kinds.forEach((kind, i) => {
+    const endpoint = KIND_ENDPOINTS[kind];
+    partial.serverNow = partial.serverNow || serverNow(payloads[i]);
+    partial[kind] = rows(payloads[i], ...endpoint.keys).map(endpoint.row);
+    if (kind === "pending") {
+      // The sudo freshness deadline rides the pending payload
+      // (#629); a scoped refetch must not drop it, or the
+      // approve button would always signal re-authentication.
+      const freshUntil = pick(obj(payloads[i]), "sudo_fresh_until", "sudoFreshUntil");
+      partial.sudoFreshUntil = freshUntil === undefined ? null : secs(freshUntil);
+    }
+  });
+  return /** @type {Partial<Snapshot> & {serverNow: number}} */ (partial);
+}
+
+/**
+ * Fetch every snapshot kind.
  * @returns {Promise<Snapshot>}
  */
 export async function fetchSnapshot() {
-  const [pending, sessions, audit, executors] = await Promise.all([
-    getJson("/ui/next/api/pending"),
-    getJson("/ui/next/api/sessions"),
-    getJson("/ui/next/api/audit"),
-    getJson("/ui/next/api/executors"),
-  ]);
-  const freshUntil = pick(obj(pending), "sudo_fresh_until", "sudoFreshUntil");
-  return {
-    serverNow:
-      serverNow(pending) || serverNow(sessions) || serverNow(audit) || serverNow(executors),
-    sudoFreshUntil: freshUntil === undefined ? null : secs(freshUntil),
-    pending: rows(pending, "pending", "requests", "items").map(pendingRow),
-    sessions: rows(sessions, "sessions", "items").map(sessionRow),
-    audit: rows(audit, "audit", "entries", "items").map(auditRow),
-    executors: rows(executors, "executors", "items").map(executorRow),
-  };
+  const partial = await fetchKinds(["pending", "sessions", "audit", "executors"]);
+  return /** @type {Snapshot} */ (partial);
 }
 
 /**
@@ -413,9 +437,17 @@ export function logout() {
 }
 
 /**
+ * @typedef {Object} UiEvent
+ * @property {string} type  "hello" | "invalidate" | "pong"
+ * @property {number} revision
+ * @property {Kind[]} kinds  touched kinds (invalidate only)
+ */
+
+/**
  * Invalidation socket with reconnect backoff. The client sends only
- * ping frames; every server message means "refetch the snapshot".
- * @param {{onEvent: () => void, onState: (connected: boolean) => void}} hooks
+ * ping frames; server frames are parsed and handed to onEvent so
+ * the caller can refetch only the kinds that changed.
+ * @param {{onEvent: (event: UiEvent) => void, onState: (connected: boolean) => void}} hooks
  * @returns {() => void} stop function
  */
 export function connectEvents(hooks) {
@@ -435,12 +467,26 @@ export function connectEvents(hooks) {
     socket.addEventListener("open", () => {
       attempt = 0;
       hooks.onState(true);
-      hooks.onEvent();
       ping = setInterval(() => {
         if (socket && socket.readyState === WebSocket.OPEN) socket.send("ping");
       }, 25000);
     });
-    socket.addEventListener("message", () => hooks.onEvent());
+    socket.addEventListener("message", (message) => {
+      let frame = null;
+      try {
+        frame = JSON.parse(String(message.data));
+      } catch {
+        frame = null;
+      }
+      const kinds = Array.isArray(frame?.kinds)
+        ? frame.kinds.filter((/** @type {string} */ kind) => kind in KIND_ENDPOINTS)
+        : [];
+      hooks.onEvent({
+        type: typeof frame?.type === "string" ? frame.type : "invalidate",
+        revision: num(frame?.revision),
+        kinds,
+      });
+    });
     socket.addEventListener("close", () => {
       if (ping) clearInterval(ping);
       ping = null;
