@@ -121,7 +121,9 @@ starts it past the 120-second cap and past session expiry,
 and `job-status`, `job-output --offset`, and `job-kill`
 reach it from any later approved session for the same
 machine and user. Detached jobs are the explicit, visible,
-killable exception to revocation stopping work. The
+killable exception to revocation stopping work; sudo jobs
+are not detached, elevated work runs attached within the
+command cap. The
 complete limits table is in `protocol.md` §13.
 
 ## Build
@@ -223,9 +225,9 @@ Subcommands:
   failure, 121 refused before execution, 122 incomplete
   output, 124 timeout, 125 cancelled/revoked, 126 executor
   refusal, 128+signal, 1 local failure.
-- `job-status [--elevate] <session.json> <purpose...> --
-  <job-id>`, `job-output [--elevate] [--offset BYTES] ...`,
-  `job-kill [--elevate] [--force] ...` — poll, read stored
+- `job-status <session.json> <purpose...> -- <job-id>`,
+  `job-output [--offset BYTES] ...`,
+  `job-kill [--force] ...` — poll, read stored
   output from a byte offset, and signal a detached job
   started by `run-command --detach`, which prints the job
   record as JSON.

@@ -132,8 +132,10 @@ enum Command {
         /// bounds only the start dispatch, never the job.
         /// Conflicts with `--plain`: a detached start prints
         /// the job record as JSON, there is no attached
-        /// output stream to print plainly.
-        #[arg(long, conflicts_with = "plain")]
+        /// output stream to print plainly. Conflicts with
+        /// `--elevate`: sudo jobs are not detached, elevated
+        /// work runs attached within the command cap (#672).
+        #[arg(long, conflicts_with_all = ["plain", "elevate"])]
         detach: bool,
         /// Command timeout in seconds, at most the 120-second
         /// protocol cap; longer work runs as a detached job
@@ -209,11 +211,6 @@ enum Command {
     /// Report one detached job's recorded state as JSON.
     #[command(name = "job-status")]
     JobStatus {
-        /// Reach an elevated job through the root helper;
-        /// requires a session approved with sudo capability,
-        /// exactly as `run-command --elevate`.
-        #[arg(long)]
-        elevate: bool,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -229,10 +226,6 @@ enum Command {
     /// read stopped.
     #[command(name = "job-output")]
     JobOutput {
-        /// Reach an elevated job through the root helper;
-        /// requires a session approved with sudo capability.
-        #[arg(long)]
-        elevate: bool,
         /// Byte offset to resume from.
         #[arg(long, value_name = "BYTES", default_value_t = 0)]
         offset: u64,
@@ -249,10 +242,6 @@ enum Command {
     /// Signal one detached job's process group.
     #[command(name = "job-kill")]
     JobKill {
-        /// Reach an elevated job through the root helper;
-        /// requires a session approved with sudo capability.
-        #[arg(long)]
-        elevate: bool,
         /// Send `SIGKILL` instead of `SIGTERM`.
         #[arg(long)]
         force: bool,
@@ -550,7 +539,8 @@ fn command_within_intake_cap(command: &serde_json::Value) -> bool {
 /// Dispatch one detached-job operation and print its answer
 /// (#671): the job record as JSON for start/status/kill, the
 /// stored bytes exactly for output. The dispatch itself is
-/// an ordinary command-shaped proof; a registry refusal
+/// an ordinary command-shaped proof, never elevate-flagged:
+/// sudo jobs are not detached (#672). A registry refusal
 /// (unknown job, wrong scope, bound reached) exits 1 with
 /// the executor's error line.
 #[allow(clippy::too_many_arguments)]
@@ -562,7 +552,6 @@ fn run_job_operation(
     argv: &[String],
     cwd: Option<&str>,
     env: &[(String, String)],
-    elevate: bool,
 ) -> ExitCode {
     use base64ct::{Base64UrlUnpadded, Encoding as _};
     use std::io::Write as _;
@@ -596,7 +585,7 @@ fn run_job_operation(
         &command,
         &purpose,
         now(),
-        elevate,
+        false,
     ) {
         Ok(response) => response,
         Err(error) => {
@@ -662,6 +651,8 @@ fn run_command(
     env: &[(String, String)],
 ) -> ExitCode {
     if detach {
+        // `--detach` conflicts with `--elevate` at parse
+        // time: sudo jobs are not detached (#672).
         return run_job_operation(
             base_url,
             session_file_path,
@@ -670,7 +661,6 @@ fn run_command(
             argv,
             cwd,
             env,
-            elevate,
         );
     }
     let (session, token, metadata) = match load_session(session_file_path) {
@@ -973,7 +963,6 @@ fn main() -> ExitCode {
             &env,
         ),
         Command::JobStatus {
-            elevate,
             session_file,
             purpose,
             job_id,
@@ -987,10 +976,8 @@ fn main() -> ExitCode {
             &[],
             None,
             &[],
-            elevate,
         ),
         Command::JobOutput {
-            elevate,
             offset,
             session_file,
             purpose,
@@ -1006,10 +993,8 @@ fn main() -> ExitCode {
             &[],
             None,
             &[],
-            elevate,
         ),
         Command::JobKill {
-            elevate,
             force,
             session_file,
             purpose,
@@ -1025,7 +1010,6 @@ fn main() -> ExitCode {
             &[],
             None,
             &[],
-            elevate,
         ),
         Command::PrintCurl {
             elevate,
@@ -1390,6 +1374,41 @@ mod tests {
         assert_eq!(argv, ["df", "-h", "/"]);
         assert_eq!(cwd, None);
         assert_eq!(env.len(), 0);
+    }
+
+    #[test]
+    fn sudo_jobs_are_not_detached() {
+        // #672: --detach conflicts with --elevate, and the
+        // job subcommands take no --elevate at all.
+        assert!(
+            parse_args_from([
+                "musecutor-client",
+                "run-command",
+                "--detach",
+                "--elevate",
+                "session.json",
+                "Detach as root.",
+                "--",
+                "sleep",
+                "60",
+            ])
+            .is_err()
+        );
+        for subcommand in ["job-status", "job-output", "job-kill"] {
+            assert!(
+                parse_args_from([
+                    "musecutor-client",
+                    subcommand,
+                    "--elevate",
+                    "session.json",
+                    "Reach a job as root.",
+                    "--",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ])
+                .is_err(),
+                "{subcommand} --elevate must refuse"
+            );
+        }
     }
 
     #[test]

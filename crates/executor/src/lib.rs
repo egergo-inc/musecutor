@@ -945,6 +945,14 @@ fn run_job_operation(
     let Some(operation) = &prepared.spec.job else {
         return job_error("not a job operation");
     };
+    // Sudo jobs are not detached (#672): an elevate-flagged
+    // job operation refuses by name in the helper, before
+    // any registry is consulted, so no root process ever
+    // outlives its session or revocation. Elevated work
+    // runs attached within the command cap.
+    if prepared.elevate {
+        return job_error("detached sudo jobs are not supported; elevated commands run attached");
+    }
     let Some(jobs) = jobs else {
         return job_error("detached jobs are not configured on this executor");
     };
@@ -2596,6 +2604,76 @@ mod tests {
         // No registry configured: named refusal, nothing runs.
         let outcome = run_job_operation(&start, None, &audit_path);
         assert_eq!(outcome.exit_code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevated_job_operations_refuse_by_name() {
+        // #672: sudo jobs are not detached. Every
+        // elevate-flagged job operation refuses before any
+        // registry is consulted, with or without one
+        // configured, and nothing spawns or is recorded as
+        // started.
+        use musecutor_protocol::job::JobOperation;
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-elevated-job-refusal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let jobs = job_registry::JobRegistry::open(
+            &dir.join("jobs"),
+            job_registry::JobRegistryConfig::default(),
+        )
+        .unwrap();
+        let audit_path = dir.join("audit.jsonl");
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        for operation in [
+            JobOperation::Start,
+            JobOperation::Status { id: id.clone() },
+            JobOperation::Output {
+                id: id.clone(),
+                offset: 0,
+            },
+            JobOperation::Kill { id, force: false },
+        ] {
+            let prepared = PreparedCommand {
+                spec: CommandSpec {
+                    argv: vec!["sleep".to_owned(), "30".to_owned()],
+                    cwd: None,
+                    env: Vec::new(),
+                    timeout_secs: 120,
+                    job: Some(operation),
+                },
+                entry: AuditEntry {
+                    jti: "jti-1".to_owned(),
+                    machine: "host-b".to_owned(),
+                    user: "carol".to_owned(),
+                    sudo: true,
+                    purpose: "Detach as root.".to_owned(),
+                    command: "job".to_owned(),
+                    argv: Vec::new(),
+                    cwd: None,
+                    env: Vec::new(),
+                    at: NOW,
+                },
+                elevate: true,
+            };
+            for registry in [Some(&jobs), None] {
+                let outcome = run_job_operation(&prepared, registry, &audit_path);
+                assert_eq!(outcome.exit_code, 1);
+                assert!(
+                    String::from_utf8_lossy(&outcome.stderr)
+                        .contains("detached sudo jobs are not supported"),
+                    "{}",
+                    String::from_utf8_lossy(&outcome.stderr)
+                );
+            }
+        }
+        assert_eq!(jobs.list().len(), 0);
+        assert!(!audit_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
