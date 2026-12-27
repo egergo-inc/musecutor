@@ -568,7 +568,12 @@ that later pings do not extend; any inbound pong, ping, or
 decrypted frame clears it; expiry enters reconnect backoff.
 Channel `ping`/`pong` frames (section 7.4) are answered in
 kind. There is no coordinator-side idle deadline after
-registration.
+registration. Each pump socket send is bounded at 30 s and
+observes the supersede close signal during the send, so a
+dead peer cannot park the pump; a frame that fails to
+encode is dropped loudly with its real cause (serialization
+failure versus frame cap), and a dropped control frame
+(cancel, abort, ack) is logged as such, never silent.
 
 Reconnect uses exponential backoff: 1 s doubling to a 60 s
 cap, no jitter; a default-route change (polled every 5 s)
@@ -578,9 +583,14 @@ transfers (a channel drop alone cancels neither), the cancel
 registry, the nonce store, retained unacknowledged chunks
 and finals. On reconnect, before normal traffic, the
 executor resends, in order: outcomes finished while
-disconnected, retained unacknowledged stream chunks in
-original emission order, stream frames queued while
-disconnected, and retained unacknowledged stream finals.
+disconnected (at most 16 drained), retained unacknowledged
+stream chunks in original emission order, stream frames
+queued while disconnected (at most 64 drained, the
+retained-chunk cap), and retained unacknowledged stream
+finals; anything past those bounds goes through the normal
+channel loop, so a refilling producer cannot starve the
+finals resend or delay loop entry. Executor writer sends
+are likewise bounded at 30 s per frame.
 Coordinator-side, a command relay waits at most the command
 cap plus 10 s (130 s) for its final, then ends the client
 stream with `accepted_no_result` and sends `cancel`.

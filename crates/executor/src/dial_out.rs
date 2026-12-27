@@ -534,6 +534,14 @@ const PONG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 /// the bound sits well under [`PONG_DEADLINE`].
 const OUTBOUND_QUEUE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Longest one priority-writer socket send may block on a
+/// dead peer before the writer ends and the channel loop
+/// reconnects (#709). Without it the writer could park
+/// inside a send indefinitely; the loop's queue deadline
+/// would still fire, but the writer task itself never
+/// released the sink.
+const WRITER_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Keepalive liveness state for one connected channel: the
 /// instant by which a ping must be answered, if one is
 /// outstanding.
@@ -1180,7 +1188,13 @@ async fn connect_once(
     );
     // Commands that finished while disconnected queued their
     // outcomes; buffer them so the resend below carries them.
-    while let Ok((command_id, handled)) = outcome_rx.try_recv() {
+    // Bounded (#709): producers refilling the queue cannot
+    // delay channel-loop entry or the finals resend without
+    // limit; the rest go through the loop's outcome arm.
+    for _ in 0..OUTCOME_QUEUE_CAPACITY {
+        let Ok((command_id, handled)) = outcome_rx.try_recv() else {
+            break;
+        };
         let _ = apply_outcome(buffer, command_id, handled);
     }
     // Retained unacknowledged chunks resend first, in
@@ -1200,8 +1214,15 @@ async fn connect_once(
     // command that finished while disconnected queued its
     // chunks ahead of its outcome, and the relay must see the
     // chunks before the final or it declares them lost. Each
-    // is retained before sending, like a live chunk.
-    while let Ok(frame) = stream_rx.try_recv() {
+    // is retained before sending, like a live chunk. Bounded
+    // at the retained-chunk cap (#709): a producer refilling
+    // the queue cannot starve the finals resend or delay
+    // channel-loop entry without limit; frames past the cap
+    // go through the loop's stream arm.
+    for _ in 0..MAX_UNACKED_STREAM_CHUNKS {
+        let Ok(frame) = stream_rx.try_recv() else {
+            break;
+        };
         retain_stream_frame(buffer, &frame);
         send_frame(&mut socket, &mut transport, &frame).await?;
     }
@@ -1332,14 +1353,12 @@ async fn writer_task(
         let Some(item) = queue.pop() else { continue };
         let sent = match item {
             Outbound::Frame(frame) => send_frame_sink(&mut sink, &transport, &frame).await,
-            Outbound::WsPong(payload) => sink
-                .send(Message::Pong(payload.into()))
-                .await
-                .map_err(|err| err.to_string()),
-            Outbound::WsPing => sink
-                .send(Message::Ping(Vec::new().into()))
-                .await
-                .map_err(|err| err.to_string()),
+            Outbound::WsPong(payload) => {
+                bounded_sink_send(&mut sink, Message::Pong(payload.into())).await
+            }
+            Outbound::WsPing => {
+                bounded_sink_send(&mut sink, Message::Ping(Vec::new().into())).await
+            }
         };
         if sent.is_err() {
             return;
@@ -1546,9 +1565,10 @@ async fn channel_loop(
                         // streaming command to stop; an
                         // unflagged command's process group
                         // dies and it answers with a cancelled
-                        // final, an elevated command drops its
-                        // helper connection when the next chunk
-                        // arrives. Unknown or already-finished
+                        // final, an elevated command's watcher
+                        // shuts its helper socket down at once
+                        // (#546), cancelling even a silent
+                        // command. Unknown or already-finished
                         // commands have no entry and are
                         // ignored.
                         let sender = cancels
@@ -1682,9 +1702,20 @@ async fn send_frame_sink(
         let mut transport = transport.lock().await;
         noise::encrypt_frame(&mut transport, &json).map_err(|_| "encrypt failed")?
     };
-    sink.send(Message::Binary(ciphertext.into()))
-        .await
-        .map_err(|err| err.to_string())
+    bounded_sink_send(sink, Message::Binary(ciphertext.into())).await
+}
+
+/// One writer socket send bounded by [`WRITER_SEND_DEADLINE`]
+/// (#709): a dead peer cannot park the writer inside a send.
+async fn bounded_sink_send(
+    sink: &mut futures_util::stream::SplitSink<Socket, Message>,
+    message: Message,
+) -> Result<(), String> {
+    match tokio::time::timeout(WRITER_SEND_DEADLINE, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_elapsed) => Err("channel send stalled; reconnecting".to_owned()),
+    }
 }
 
 type Socket =

@@ -114,6 +114,11 @@ pub const TRANSFER_ACK_DEADLINE: Duration = Duration::from_secs(30);
 /// promptly instead of waiting out the 130-second relay
 /// deadline.
 pub const EXECUTOR_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
+/// Bound on one channel-pump socket send (#709): a dead peer
+/// that stops reading cannot park the pump past this, and the
+/// supersede close signal is observed during the send, not
+/// only while the pump is idle.
+pub const CHANNEL_SEND_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Fail every in-flight relay of an executor instance that
 /// disconnected and did not reconnect within
@@ -3045,6 +3050,55 @@ fn push_outbound(queue: &mut PriorityQueue<ChannelFrame>, frame: ChannelFrame) {
     }
 }
 
+/// Encode one outbound channel frame, naming the real cause
+/// on failure (#709): serialization failure and the frame
+/// cap are different causes and the log must not assert one
+/// for the other.
+fn encode_channel_frame(
+    transport: &mut musecutor_protocol::noise_channel::TransportState,
+    frame: &ChannelFrame,
+) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(frame)
+        .map_err(|err| format!("channel frame serialization failed: {err}"))?;
+    let len = json.len();
+    musecutor_protocol::noise_channel::encrypt_frame(transport, &json).map_err(|_| {
+        format!(
+            "channel frame encode failed: {len} bytes over the {}-byte frame cap",
+            musecutor_protocol::noise_channel::MAX_FRAME_BYTES
+        )
+    })
+}
+
+/// Whether a frame is a control frame whose silent drop
+/// would lose a cancellation, abort, or acknowledgement
+/// (#709).
+fn is_control_frame(frame: &ChannelFrame) -> bool {
+    matches!(
+        frame,
+        ChannelFrame::Cancel { .. }
+            | ChannelFrame::TransferAbort { .. }
+            | ChannelFrame::Ack { .. }
+            | ChannelFrame::StreamAck { .. }
+            | ChannelFrame::TransferAck { .. }
+    )
+}
+
+/// Run one pump send bounded by `deadline` and the supersede
+/// close signal (#709): neither a dead peer nor a superseded
+/// connection can park the pump inside a send. Returns false
+/// when the pump should exit.
+async fn bounded_pump_send<F>(send: F, close: &tokio::sync::Notify, deadline: Duration) -> bool
+where
+    F: std::future::Future<Output = Result<(), axum::Error>>,
+{
+    tokio::select! {
+        () = close.notified() => false,
+        result = tokio::time::timeout(deadline, send) => {
+            matches!(result, Ok(Ok(())))
+        }
+    }
+}
+
 /// Offer one executor stream frame to the pending-stream relay
 /// and return the frame to send back, if any (#68/#181).
 ///
@@ -3530,50 +3584,50 @@ async fn handle_channel_socket(
     'pump: loop {
         drain_dispatch(&mut outbound, &receiver);
         while let Some(frame) = outbound.pop() {
-            let encoded = serde_json::to_vec(&frame).ok().and_then(|json| {
-                let len = json.len();
-                noise::encrypt_frame(&mut transport, &json)
-                    .ok()
-                    .map(|ciphertext| (len, ciphertext))
-                    .or_else(|| {
-                        eprintln!(
-                            "channel frame encode failed: {len} bytes over \
-                                 the {}-byte frame cap; failing its relay",
-                            noise::MAX_FRAME_BYTES
-                        );
-                        None
-                    })
-            });
-            let Some((_len, ciphertext)) = encoded else {
-                // Never silently drop a frame its relay is
-                // waiting on (#545): cancel the relay so the
-                // client fails fast instead of waiting out a
-                // deadline.
-                match &frame {
-                    ChannelFrame::Dispatch { command_id, .. } => {
-                        state.pending_streams.cancel(command_id);
+            let encoded = encode_channel_frame(&mut transport, &frame);
+            let ciphertext = match encoded {
+                Ok(ciphertext) => ciphertext,
+                Err(cause) => {
+                    // Dropped frames are never silent (#709):
+                    // the log names the real cause, and a
+                    // dropped control frame says so.
+                    if is_control_frame(&frame) {
+                        eprintln!("{cause}; dropped control frame {frame:?}");
+                    } else {
+                        eprintln!("{cause}; failing its relay");
                     }
-                    ChannelFrame::TransferChunk { chunk } => {
-                        state.pending_transfers.cancel(&chunk.transfer_id);
+                    // Never silently drop a frame its relay is
+                    // waiting on (#545): cancel the relay so the
+                    // client fails fast instead of waiting out a
+                    // deadline.
+                    match &frame {
+                        ChannelFrame::Dispatch { command_id, .. } => {
+                            state.pending_streams.cancel(command_id);
+                        }
+                        ChannelFrame::TransferChunk { chunk } => {
+                            state.pending_transfers.cancel(&chunk.transfer_id);
+                        }
+                        ChannelFrame::TransferComplete { trailer } => {
+                            state.pending_transfers.cancel(&trailer.transfer_id);
+                        }
+                        ChannelFrame::UploadStart { request } => {
+                            state.pending_transfers.cancel(&request.body.transfer_id);
+                        }
+                        ChannelFrame::DownloadStart { request } => {
+                            state.pending_transfers.cancel(&request.body.transfer_id);
+                        }
+                        _ => {}
                     }
-                    ChannelFrame::TransferComplete { trailer } => {
-                        state.pending_transfers.cancel(&trailer.transfer_id);
-                    }
-                    ChannelFrame::UploadStart { request } => {
-                        state.pending_transfers.cancel(&request.body.transfer_id);
-                    }
-                    ChannelFrame::DownloadStart { request } => {
-                        state.pending_transfers.cancel(&request.body.transfer_id);
-                    }
-                    _ => {}
+                    drain_dispatch(&mut outbound, &receiver);
+                    continue;
                 }
-                drain_dispatch(&mut outbound, &receiver);
-                continue;
             };
-            if socket
-                .send(Message::Binary(ciphertext.into()))
-                .await
-                .is_err()
+            if !bounded_pump_send(
+                socket.send(Message::Binary(ciphertext.into())),
+                &close,
+                CHANNEL_SEND_DEADLINE,
+            )
+            .await
             {
                 break 'pump;
             }
@@ -3635,7 +3689,13 @@ async fn handle_channel_socket(
                 // Answer executor keepalive pings so neither
                 // direction of the channel idles out at a
                 // reverse proxy.
-                if socket.send(Message::Pong(payload)).await.is_err() {
+                if !bounded_pump_send(
+                    socket.send(Message::Pong(payload)),
+                    &close,
+                    CHANNEL_SEND_DEADLINE,
+                )
+                .await
+                {
                     break;
                 }
             }
@@ -4099,6 +4159,65 @@ pub(crate) mod tests {
         assert!(matches!(queue.pop(), Some(ChannelFrame::Ping { .. })));
         assert!(matches!(queue.pop(), Some(ChannelFrame::Stream { .. })));
         assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pump_send_is_bounded_by_deadline_and_close() {
+        // #709: a send to a dead peer ends at the deadline,
+        // and the supersede close signal interrupts a send
+        // instead of being observed only while idle.
+        let close = tokio::sync::Notify::new();
+        let started = std::time::Instant::now();
+        assert!(
+            !super::bounded_pump_send(
+                std::future::pending::<Result<(), axum::Error>>(),
+                &close,
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let close = std::sync::Arc::new(tokio::sync::Notify::new());
+        let closer = std::sync::Arc::clone(&close);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            closer.notify_one();
+        });
+        let started = std::time::Instant::now();
+        assert!(
+            !super::bounded_pump_send(
+                std::future::pending::<Result<(), axum::Error>>(),
+                &close,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // A completed send reports success.
+        assert!(
+            super::bounded_pump_send(
+                std::future::ready(Ok::<(), axum::Error>(())),
+                &close,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        );
+    }
+
+    #[test]
+    fn control_frames_are_classified_for_loud_drops() {
+        assert!(super::is_control_frame(&ChannelFrame::Cancel {
+            command_id: "c1".to_owned(),
+        }));
+        assert!(super::is_control_frame(&ChannelFrame::TransferAck {
+            ack: musecutor_protocol::transfer::TransferAck {
+                transfer_id: "t".to_owned(),
+                next_offset: 0,
+            },
+        }));
+        assert!(!super::is_control_frame(&ChannelFrame::Ping {
+            sequence: 1,
+        }));
     }
 
     #[tokio::test]
