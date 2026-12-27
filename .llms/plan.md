@@ -16,7 +16,6 @@
   - #685 executor: report helper and spawn failures truthfully in audit
   - #686 executor: close download filesystem races
   - #687 server: report denial only when a request was denied
-  - #692 docs: refresh or date the security review
   - #694 server: bound coordinator shutdown drain
   - #696 protocol: define AuditReport sudo field semantics
   - #698 executor: preserve captured mode on resumed upload

@@ -3,10 +3,13 @@
 First pass performed 2026-12-24 against the implementation;
 channel authentication (#15/#100), sudo mechanism (#14),
 streaming (#68), and file transfer (#58) have since landed and
-the entries below were refreshed 2026-12-26. Current invariants
+the entries below were refreshed 2026-12-26, with stale claims
+corrected 2026-12-27 (#692). Current invariants
 live in `.llms/security.md`; this file is the review evidence
-trail. A full five-area code review on 2026-12-26 filed the
-v1.0 task list as issues #539-#564.
+trail, and entries describe the state at their review date
+unless a later correction is noted. A full five-area code
+review on 2026-12-26 filed the v1.0 task list as issues
+#539-#564.
 
 - Token verification: exactly two signatures, expected kid, no
   unprotected headers, claims read only after both verify, both
@@ -63,7 +66,8 @@ v1.0 task list as issues #539-#564.
     default trusts none, spoofed headers from untrusted peers
     ignored, malformed headers fail safe to the peer); it does
     not add a per-IP failed-authentication limit.
-    Reverse-proxy rate limiting remains a deployment choice;
+    Per-IP rate limiting of the unauthenticated routes at the
+    fronting layer is a required deployment duty (#553);
     approval spam stays bounded by the post-auth create limit.
     Reasoning recorded in `.llms/security.md`.
 - Approval UI: OIDC state/nonce/PKCE, admins group, CSRF, cookie
@@ -96,20 +100,29 @@ v1.0 task list as issues #539-#564.
     wired (#430), approver attribution not recorded (#431),
     accepted `amr` vocabulary decision (#432), approver subject
     allowlist decision (#433), unused duplicate ID-token claims
-    validation (#434).
+    validation (#434). Since landed: stale-sudo re-authentication
+    redirects through a fresh provider login and back to the
+    pending request (#430), and approver attribution (subject,
+    `auth_time`, sorted `amr`, `acr`, provider username when
+    asserted) is recorded atomically with the registry record
+    (#431, #627).
   - Fixed in #356: the unauthenticated login route inserted one
     in-flight pending-auth entry per hit with no size cap, so a
     login flood inside one 10-minute expiry window grew
     coordinator memory without bound and amplified into a
-    provider discovery fetch per hit. Live entries are now capped
-    at 64, the route refuses with 503 before discovery when full,
-    and existing in-flight logins are never evicted.
+    provider discovery fetch per hit. Live entries were capped
+    at 64 with refusal when full; the current bound (#553) is
+    256 live entries with evict-oldest past the cap, so a flood
+    can at worst evict an in-flight login the approver retries
+    and cannot lock the approver out.
 - Executor: local policy independence, audit-before-execute,
   environment clearing, timeout kill, path handling in file
   receiver (traversal, symlink, overwrite).
   - Verified: identity/policy checked before audit append,
     audit append failure blocks execution, environment cleared
-    plus minimal PATH, timeout kills the child.
+    plus a minimal default PATH that caller-supplied `--env`
+    pairs can override (they are applied after the default),
+    timeout kills the child.
   - Fixed in this pass: buffered `execute()` read pipes only
     after exit, deadlocking on output beyond the pipe buffer
     until the timeout kill. Reader threads now drain both
@@ -136,10 +149,11 @@ v1.0 task list as issues #539-#564.
     tearing down the channel and resend-looping (#202). The
     captured-output path is deleted; streaming (#68) is the
     only output mode, with bounded queues and backpressure.
-  - File transfer is wired end to end (#58): signed manifest,
-    windowed-batch upload, offset download with trailer
-    size/SHA-384 verification, and file transfer as root is
-    refused.
+  - File transfer is wired end to end (#58): command-shaped
+    proof starts in both directions (the signed transfer
+    manifest was deleted, #549/#550), windowed-batch upload,
+    offset download with trailer size/SHA-384 verification,
+    and file transfer as root is refused.
 - Channel: authentication both directions, executor-initiated
   reconnect, coordinator compromise blast radius.
   - Verified: Noise XK with pinned static keys both ways,
@@ -168,18 +182,26 @@ v1.0 task list as issues #539-#564.
     AEAD tag; message and frame size are now capped at that
     bound on the coordinator upgrade and the executor
     dial-out.
-- Request size: small-route body limits, streaming routes
-  uncapped by the router.
+- Request size: body limits on every body-bearing route.
   - Fixed in #363: create/poll and UI form posts accepted
     the 2 MiB extractor default although legitimate bodies
-    are a few KiB; they now cap at 32 KiB and 4 KiB, with
-    command/transfer/channel routes unchanged per the #58
-    no-global-limit constraint.
+    are a few KiB; they now cap at 32 KiB and 4 KiB.
+  - Since capped (#384): command and transfer-start signed
+    envelopes cap at 128 KiB and one windowed upload chunk
+    batch at 1 MiB; the channel WebSocket route carries its
+    own wire-frame caps. No body-bearing route is uncapped.
 - Runtime environment: process hardening, seed file permissions,
-  backup encryption, Discord webhook secrecy, log contents (no tokens).
+  backup encryption, Discord webhook secrecy, log contents.
   - Repo states requirements only; deployment is external.
-  - Verified: log lines carry no tokens or secrets; webhook
-    URL is runtime configuration, never committed.
+  - Corrected (#692): audit records deliberately carry
+    unredacted command `argv`, `cwd`, and `env` pairs and
+    capped recorded output content, so secrets a command
+    prints or receives in its environment persist in the
+    executor-local audit log by design, mitigated by
+    owner-only log permissions; the coordinator audit keeps
+    only the lossy command rendering without `env`. Tokens
+    and seeds are never logged. Webhook URL is runtime
+    configuration, never committed.
 - Dependencies: ml-dsa unaudited status, cargo audit, pinned
   versions.
   - Verified: exact pins, cargo-audit in CI, ML-DSA risk and
