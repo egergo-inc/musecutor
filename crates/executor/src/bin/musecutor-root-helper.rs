@@ -62,11 +62,14 @@ struct Args {
     /// Previous issuer ML-DSA-65 public key file.
     #[arg(long, env = "MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE")]
     previous_issuer_ml_dsa_65_public_key_file: Option<PathBuf>,
-    /// Audit log path, appended as JSON lines.
+    /// Audit log path, appended as JSON lines. Distinct
+    /// env name and default from the executor's (#693), so a
+    /// default-configured pair never appends root-owned and
+    /// user-owned records to one file.
     #[arg(
         long,
-        env = "MUSECUTOR_AUDIT_LOG",
-        default_value = "musecutor-audit.jsonl"
+        env = "MUSECUTOR_HELPER_AUDIT_LOG",
+        default_value = "musecutor-helper-audit.jsonl"
     )]
     audit_log: PathBuf,
     /// Unix socket path to bind.
@@ -303,10 +306,39 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::bind_helper_socket;
+    use super::{Args, bind_helper_socket};
+    use clap::{CommandFactory, Parser};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn audit_log_default_is_distinct_from_executor() {
+        // #693: a default-configured executor/helper pair
+        // must not share one audit file, and the helper env
+        // name must not collide with the executor's.
+        let args = Args::try_parse_from([
+            "musecutor-root-helper",
+            "--machine",
+            "host-a",
+            "--sudo-allowed-users",
+            "carol",
+            "--issuer-kid",
+            "issuer-1",
+            "--issuer-ed25519-public-key-file",
+            "issuer-ed25519.pub",
+            "--issuer-ml-dsa-65-public-key-file",
+            "issuer-ml-dsa-65.pub",
+        ])
+        .expect("required flags parse");
+        assert_eq!(
+            args.audit_log,
+            PathBuf::from("musecutor-helper-audit.jsonl")
+        );
+        assert_ne!(args.audit_log, PathBuf::from("musecutor-audit.jsonl"));
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("MUSECUTOR_HELPER_AUDIT_LOG"), "{help}");
+    }
 
     fn temp_socket_path(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
