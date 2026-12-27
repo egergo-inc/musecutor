@@ -197,6 +197,8 @@
   - Proof future clock-skew allowance is 60 seconds
   - Nonce is recorded only after purpose, expected context, freshness, body, and both signatures pass
   - Forged proofs cannot burn a nonce
+  - Nonce-burn semantics (#683): an invalid proof and any refusal decided before nonce recording (intake limits, shape and presented-key checks, duplicate session-create request ID, the still-active re-check sharing the recording lock) never burn the nonce; recording is the replay gate before dispatch, so the enumerated post-recording refusals do burn it and a retry needs a fresh proof: command second still-active re-check, full or duplicate relay registration, and `dispatch_queue_full`/`executor_offline`/`elevation_unavailable` dispatch refusals; transfer-start second still-active re-check, held-upload `transfer_id_conflict`/`duplicate`, full relay registry, and dispatch refusals; upload-batch whole-batch shape validation after batch proof verification and per-chunk dispatch refusals
+  - Tests pin nonce-burn semantics for duplicate session-create (refused without burning, nonce still recordable) and for a command dispatch refusal (replaying the same proof then refuses 401) (#683)
 - File-transfer start authentication (#58, #549, #550)
   - Implemented behaviour: upload and download start body and request types and structural validation in `musecutor_protocol::transfer`; no signed manifest type remains, token and proof are the only signed objects (#550)
   - Implemented behaviour: executor upload receiver temp-write, offset dedup, hash-check, and atomic rename in `crates/executor/src/transfer_receiver.rs`

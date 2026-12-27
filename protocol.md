@@ -24,8 +24,10 @@ Conventions used below:
   arrays of byte numbers in coordinator request records).
 - Times are Unix seconds (`i64`) unless stated otherwise.
 - "Refused" means the request is rejected before the protected
-  action runs; refusals never execute anything and, where a
-  nonce is involved, a refused proof never burns its nonce
+  action runs; refusals never execute anything. Where a
+  nonce is involved, a proof that fails verification never
+  burns its nonce; a valid proof refused after verification
+  burns it only in the enumerated post-recording cases
   (section 5).
 
 ## 1. Actors and topology
@@ -334,8 +336,27 @@ Verification order at each verifier: payload shape and
 purpose validation; exact match of `jti`, `method`, and
 `path` against the expected context for the route (table
 below); freshness; body-hash equality; both signatures; and
-only then nonce check-and-record. A forged or refused proof
-therefore never burns a nonce. Nonce stores: the coordinator
+only then nonce check-and-record. A forged or otherwise
+invalid proof therefore never burns a nonce, and neither
+does a refusal decided before recording (intake limits,
+shape and presented-key checks, a duplicate session-create
+request ID, and the still-active re-check that shares the
+recording lock). Recording is the replay gate, so it
+precedes dispatch: a valid proof refused after recording
+has burned its nonce and a retry needs a fresh proof. The
+post-recording refusals are exactly: on the command route,
+the second still-active re-check across relay registration,
+a full or duplicate relay registration, and dispatch
+refusals (`dispatch_queue_full`, `executor_offline`,
+`elevation_unavailable`); on a transfer start, the second
+still-active re-check, a held-upload conflict or duplicate
+(`transfer_id_conflict`, `duplicate`), a full relay
+registry, and dispatch refusals (`dispatch_queue_full`,
+`executor_offline`); on an upload batch, whole-batch shape
+validation after batch proof verification and per-chunk
+dispatch refusals. Executor and helper nonce recording is
+a second gate behind the coordinator's, so a refusal there
+likewise consumes the already-recorded proof. Nonce stores: the coordinator
 persists nonces in SQLite; executor and helper keep
 memory-only stores capped at 8192 entries, failing closed at
 the cap with no eviction (a restart forgets, bounded by the
@@ -446,8 +467,10 @@ purpose, with elevation refused. In each case the registry
 is re-checked under lock together with nonce recording,
 and for command and transfer starts again across relay
 registration and dispatch, so a revocation racing
-verification or dispatch refuses the request and does not
-burn the nonce. Any failure is
+verification or dispatch refuses the request; the first
+re-check refuses before recording and does not burn the
+nonce, the second is a post-recording refusal and does
+(section 5). Any failure is
 `401 {"error":"unauthorized"}` unless a more specific code
 applies (section 8.7).
 
@@ -828,8 +851,9 @@ queue, an offline executor, or missing elevation is 503
 `{"verified": true, "executed": false,
 "error": "dispatch_queue_full"|"executor_offline"|
 "elevation_unavailable", "message": "<code>: <remedy>",
-"machine": string, "jti": string}`. Intake refusal happens
-before nonce recording.
+"machine": string, "jti": string}`. The 400 intake
+refusals happen before nonce recording; the 503 dispatch
+refusals are post-recording and burn the nonce (section 5).
 
 Success is 200 `application/x-ndjson` with
 `x-accel-buffering: no`, one JSON record per line:
@@ -1878,8 +1902,9 @@ sequenceDiagram
    verify; unknown fields are rejected at every layer.
 5. Every execution request carries a single-use,
    route-pinned, body-hashed, purpose-bearing proof;
-   refused proofs never burn nonces, and replay is scoped
-   to `(jti, nonce)`.
+   invalid proofs never burn nonces, valid proofs refused
+   after recording burn theirs only in the cases enumerated
+   in section 5, and replay is scoped to `(jti, nonce)`.
 6. The coordinator registry is checked on every use, so
    revocation and expiry take effect immediately at the
    coordinator; in-flight work is cancelled on revocation.

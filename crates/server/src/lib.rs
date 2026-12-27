@@ -1062,12 +1062,13 @@ impl Store {
         })
     }
 
-    /// Second half of [`Store::create_request`]: record the
-    /// proof nonce and insert the pending row. Runs under
-    /// the store mutex after lock-free proof verification
-    /// (#552); the nonce records before the insert, so a
-    /// duplicate request identifier still burns the nonce,
-    /// as the unsplit path did.
+    /// Second half of [`Store::create_request`]: refuse a
+    /// duplicate request identifier, record the proof nonce,
+    /// and insert the pending row. Runs under the store
+    /// mutex after lock-free proof verification (#552); the
+    /// duplicate check sits before nonce recording under the
+    /// same lock, so a duplicate identifier refuses without
+    /// burning the nonce (#683).
     ///
     /// # Errors
     ///
@@ -1081,6 +1082,17 @@ impl Store {
         peer_ip: Option<&str>,
         now: i64,
     ) -> Result<StoredRequest, ServerError> {
+        let duplicate: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_requests WHERE request_id = ?1)",
+                params![request.body.request_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ServerError::Store)?;
+        if duplicate {
+            return Err(ServerError::Duplicate);
+        }
         self.record_nonce(&request.proof, now)?;
 
         let body = &request.body;
@@ -2141,6 +2153,45 @@ pub(crate) mod tests {
             HashSet::from(["host-b".to_owned()]),
             HashSet::from(["carol".to_owned()]),
         )
+    }
+
+    #[test]
+    fn duplicate_create_refuses_without_burning_the_nonce() {
+        // #683: the duplicate-identifier refusal sits before
+        // nonce recording under the store lock, so the fresh
+        // proof's nonce stays usable afterwards.
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        let mut duplicate = request(false, None);
+        let body_json = serde_json::to_vec(&duplicate.body).unwrap();
+        duplicate.proof = sign_pop(
+            &session(),
+            &duplicate.body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW + CREATE_RATE_LIMIT_SECS,
+            &[6; 16],
+            &duplicate.body.purpose,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.create_request(
+                &config(),
+                TOKEN,
+                &duplicate,
+                None,
+                None,
+                NOW + CREATE_RATE_LIMIT_SECS,
+            ),
+            Err(ServerError::Duplicate)
+        ));
+        assert!(
+            store.check_and_record_nonce_at("req-1", &[6; 16], NOW + CREATE_RATE_LIMIT_SECS),
+            "duplicate refusal must not burn the nonce"
+        );
     }
 
     #[test]
