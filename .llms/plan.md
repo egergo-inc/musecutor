@@ -35,7 +35,6 @@
   - #708 protocol: enforce chunk size before decode
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race
-  - #712 ci: time e2e denied-session wait from fresh-session create
   - #713 ci: fail llms dupes check on missing root or unknown arguments
   - #715 docs: scrub remaining deployment specifics from .llms spec
   - #716 docs: disclose ignored RUSTSEC-2023-0071 advisory
