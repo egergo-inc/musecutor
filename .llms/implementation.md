@@ -514,6 +514,7 @@
   - Workflow installs `cargo-audit` from source with `--locked` only on a cache miss
   - Workflow saves the installed `cargo-audit` binary with `actions/cache/save` (SHA-pinned) before auditing, so a failing audit does not discard the cache
   - Workflow runs `cargo audit` unchanged after restoring or installing `cargo-audit`
+  - Cargo-audit policy (#716): plain `cargo audit`, no `--deny warnings`, so vulnerability advisories gate CI and release publishing while warning-class findings only print; the one ignored advisory, RUSTSEC-2023-0071 (`rsa` via `openidconnect`, private-key decryption timing, no RSA private key held here), is disclosed with its acceptance and revisit trigger in `security.md` and ignored in `.cargo/audit.toml`
   - Release binaries are stored by a separate release job in the same workflow, not a separate workflow
   - Release job needs the check, end-to-end, and audit jobs (`needs: [check, e2e, audit]`), so release binaries are built, stored, and published only after format, Clippy, tests, end-to-end, and `cargo audit` all pass; a failing or still-running e2e or audit job cannot race a publish (#561)
   - Check and release jobs share one Rust cache through the toolchain action's `cache-shared-key: check-release`; the release job restores the cache the check job saved
