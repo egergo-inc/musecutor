@@ -184,6 +184,12 @@ v1.0 task list as issues #539-#564.
   versions.
   - Verified: exact pins, cargo-audit in CI, ML-DSA risk and
     hybrid bound recorded in `.llms/`.
+  - Disclosed (#716): RUSTSEC-2023-0071 (`rsa` via
+    `openidconnect`) is ignored in `.cargo/audit.toml`; no RSA
+    private key is held and `rsa` only verifies provider
+    signatures, with the acceptance and revisit trigger in
+    `.llms/security.md`. Cargo-audit warnings do not gate CI;
+    vulnerability advisories do.
 - Database write: registry, pending-request, nonce, and audit
   integrity against a writer who has no issuer keys.
   - Verified (#420): an inserted or tampered registry record

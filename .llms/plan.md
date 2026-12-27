@@ -30,5 +30,4 @@
   - #709 channel: bound channel pump sends and reconnect drain
   - #710 server: close expect_ack registration race
   - #713 ci: fail llms dupes check on missing root or unknown arguments
-  - #716 docs: disclose ignored RUSTSEC-2023-0071 advisory
   - #718 docs: record provider second-factor requirement or acceptance

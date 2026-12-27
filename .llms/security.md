@@ -262,6 +262,11 @@
   - That audit predates the pinned 0.10.3, so changes after the audited revision are not covered by it; no later audit is recorded upstream
   - The exact version pin prevents silent implementation changes, and CI cargo-audit covers published advisories against the pinned version
   - Accepted residual risk: a flaw in `snow` affects channel confidentiality and channel identity only; every non-elevated command and transfer start still re-verifies the hybrid-signed token, proof of possession, nonce, and expiry at the executor (registry state is coordinator-side), an elevate-flagged command re-verifies at the helper, and continuation frames carry no per-frame proof, so channel compromise alone does not authorize a new execution (#695)
+- Ignored dependency advisory RUSTSEC-2023-0071 (#716)
+  - `rsa` 0.9.10, pulled in transitively by `openidconnect` for provider ID-token verification, carries RUSTSEC-2023-0071 (the Marvin timing attack on RSA decryption with a private key), ignored in `.cargo/audit.toml` so the CI audit job passes with it present
+  - Accepted because no component holds an RSA private key or decrypts with RSA: `openidconnect` uses `rsa` only to verify provider ID-token signatures with public keys, so the private-key decryption timing oracle the advisory describes has no key to recover here
+  - Revisit when `openidconnect` moves to `rsa` >= 0.10 (then the ignore is removed), or immediately if any RSA private-key operation is ever added, which would void the acceptance
+  - Cargo-audit gating policy: CI runs plain `cargo audit` with no `--deny warnings`, so vulnerability advisories fail the audit job (and block release publishing through `needs`), while warning-class findings (unmaintained, unsound, yanked) print in the job log but do not gate; an ignored advisory is therefore a recorded acceptance in this file plus the `.cargo/audit.toml` entry, never a silent config-only exception
 - Residual classical links (#426)
   - Decision rule: execution authorization rests on the dual hybrid signatures, the approved-session registry, and human approval; every classical or symmetric link below is transport, intake, notification, or approval authentication, and is accepted or mitigated on the basis that no one of them alone mints a token or forges a proof of possession
   - Public TLS certificate authentication (public CA)
