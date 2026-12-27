@@ -35,6 +35,7 @@ import { mascot } from "./mascot.js";
  * @property {Snapshot} data
  * @property {UiState} ui
  * @property {boolean} connected
+ * @property {boolean} unauthorized
  * @property {number} skewSecs  serverNow - clientNow at last snapshot
  * @property {() => void} rerender
  * @property {(msg: string, kind?: string) => void} toast
@@ -217,11 +218,13 @@ export function screenPending(ctx) {
   const list = ctx.data.pending;
   const n = list.length;
   const state = !ctx.connected ? "droopy" : n ? "wave" : "sleepy";
-  const bubble = !ctx.connected
-    ? ["I lost the coordinator for a moment — reconnecting…"]
-    : n
-      ? [h("strong", {}, `${n} request${n > 1 ? "s" : ""}`), " waiting for your decision."]
-      : ["All quiet. Nothing needs your approval right now."];
+  const bubble = ctx.unauthorized
+    ? ["You are signed out — sign in again and I will catch up."]
+    : !ctx.connected
+      ? ["I lost the coordinator for a moment — reconnecting…"]
+      : n
+        ? [h("strong", {}, `${n} request${n > 1 ? "s" : ""}`), " waiting for your decision."]
+        : ["All quiet. Nothing needs your approval right now."];
   const cards = list.map((r) =>
     h(
       "article",
