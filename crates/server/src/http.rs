@@ -346,6 +346,46 @@ fn error_response(err: ServerError) -> Response {
     (status, Json(ErrorBody { error })).into_response()
 }
 
+/// Fan one web-push payload out to every stored subscription
+/// on a blocking task (#675, #771): subscriptions are listed
+/// under the store lock, sends run outside it, and endpoints
+/// the push service reports gone (404/410) are pruned.
+/// Failure never blocks the caller — request creation,
+/// approval, denial, and expiry all proceed regardless.
+fn spawn_push(state: &AppState, payload: Vec<u8>, ttl_secs: i64) {
+    let Some(vapid) = &state.vapid else {
+        return;
+    };
+    let vapid = Arc::clone(vapid);
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let subscriptions = lock_unpoisoned(&store)
+            .list_push_subscriptions()
+            .unwrap_or_default();
+        crate::push_send::deliver(
+            &subscriptions,
+            |subscription| {
+                crate::push_send::send_one(&vapid, subscription, &payload, ttl_secs, now())
+            },
+            |endpoint| {
+                let _ = lock_unpoisoned(&store).prune_push_subscription(endpoint);
+            },
+        );
+    });
+}
+
+/// Resolve push (#771): tell every subscription the request
+/// resolved so the service worker closes its pending
+/// notification even with no tab open. The payload carries
+/// only the request identifier and a resolved marker.
+fn spawn_resolved_push(state: &AppState, request_id: &str) {
+    spawn_push(
+        state,
+        crate::push_send::resolved_payload(request_id),
+        crate::push_send::RESOLVED_PUSH_TTL_SECS,
+    );
+}
+
 async fn create(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
@@ -415,28 +455,12 @@ async fn create(
                     }
                 });
             }
-            if let Some(vapid) = &state.vapid {
-                // Web-push (#675) beside the Discord ping: list
-                // subscriptions under the lock, send outside it
-                // on a blocking task, prune gone endpoints.
-                // Failure never blocks request creation.
-                let vapid = Arc::clone(vapid);
-                let store = Arc::clone(&state.store);
-                let payload = crate::push_send::pending_payload(&stored);
-                tokio::task::spawn_blocking(move || {
-                    let subscriptions = lock_unpoisoned(&store)
-                        .list_push_subscriptions()
-                        .unwrap_or_default();
-                    for subscription in subscriptions {
-                        if crate::push_send::send_one(&vapid, &subscription, &payload, now())
-                            == crate::push_send::PushOutcome::Gone
-                        {
-                            let _ = lock_unpoisoned(&store)
-                                .prune_push_subscription(&subscription.endpoint);
-                        }
-                    }
-                });
-            }
+            // Web-push (#675) beside the Discord ping.
+            spawn_push(
+                &state,
+                crate::push_send::pending_payload(&stored),
+                crate::push_send::PUSH_TTL_SECS,
+            );
             (StatusCode::CREATED, Json(stored)).into_response()
         }
         Err(err) => error_response(err),
@@ -2085,6 +2109,8 @@ fn approve_core(
                 crate::ui_events::UiEventKind::Sessions,
             ]);
             notify_mint(state, &jti, &prepared.request);
+            // Close the pending push notification (#771).
+            spawn_resolved_push(state, request_id);
             Ok(())
         }
         Err(err) => Err(ApproveFailure::Error(err)),
@@ -2166,6 +2192,8 @@ fn deny_core(state: &AppState, request_id: &str) -> Result<bool, ServerError> {
     state
         .ui_events
         .bump(&[crate::ui_events::UiEventKind::Pending]);
+    // Close the pending push notification (#771).
+    spawn_resolved_push(state, request_id);
     if let (Some(notifier), Some(request)) = (&state.notifier, request)
         && let Some(message_id) = &request.discord_message_id
     {
@@ -3970,10 +3998,12 @@ async fn handle_channel_socket(
 }
 
 /// Drain newly expired session requests after each HTTP
-/// request and edit their Discord messages to the expired
-/// status (#288), mirroring the approval and denial edits.
-/// Expiry is lazy, so the edit fires on the first request that
-/// applies it; edit failure never affects the response.
+/// request, edit their Discord messages to the expired
+/// status (#288), and send the resolve push that closes
+/// their pending notifications (#771), mirroring the
+/// approval and denial paths. Expiry is lazy, so both fire
+/// on the first request that applies it; failure never
+/// affects the response.
 async fn drain_expired_notifications(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -3985,6 +4015,9 @@ async fn drain_expired_notifications(
         state
             .ui_events
             .bump(&[crate::ui_events::UiEventKind::Pending]);
+        for request in &expired {
+            spawn_resolved_push(&state, &request.request_id);
+        }
     }
     if let Some(notifier) = &state.notifier
         && !expired.is_empty()

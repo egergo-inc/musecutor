@@ -183,6 +183,22 @@ mod tests {
     }
 
     #[test]
+    fn sw_closes_notification_on_resolve_push() {
+        // Resolve push (#771): the worker branches on the
+        // resolved marker, looks the pending notification up
+        // by its dedupe tag, and closes it instead of showing
+        // a new notification.
+        assert!(SERVICE_WORKER.contains("payload.resolved === true"));
+        assert!(SERVICE_WORKER.contains("getNotifications"));
+        assert!(SERVICE_WORKER.contains("notification.close()"));
+        // The close branch returns before the show path, so a
+        // resolve push shows nothing new.
+        let resolved_at = SERVICE_WORKER.find("payload.resolved").unwrap();
+        let show_at = SERVICE_WORKER.find("showNotification").unwrap();
+        assert!(resolved_at < show_at);
+    }
+
+    #[test]
     fn index_links_favicon_and_asset_is_svg() {
         assert!(INDEX_HTML.contains(r#"<link rel="icon" href="/ui/next/favicon.svg""#));
         assert!(FAVICON_SVG.starts_with("<svg "));

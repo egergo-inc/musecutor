@@ -24,6 +24,7 @@
   - Server allows one pending request at a time
   - Pending request expires after approximately 5 minutes
   - Expiry edits the Discord request message to the expired status, fired when lazy expiry is first applied; edit failure never blocks the triggering request (#288)
+  - Approval, denial, and expiry each send a web-push resolve message carrying only the request identifier and a resolved marker, and the service worker closes the pending notification by its `musecutor-request-{id}` tag showing nothing new, so a push notification shown with no tab open does not outlive the request; expiry's resolve push fires when lazy expiry is first applied, like the Discord expiry edit, and send failure never blocks approval, denial, or the triggering request (#771)
   - Server stores the pending request
   - Server sends the Discord request ping
 - Approval flow
