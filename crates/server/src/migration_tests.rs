@@ -7,7 +7,7 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     // v7 indexes seen_nonces by seen_at for the prune scan (#397).
     let nonce_index: i64 = conn
         .query_row(
@@ -41,6 +41,17 @@ fn migrations_apply_and_are_idempotent() {
         )
         .unwrap();
     assert_eq!(output_columns, 4);
+    // v13 adds the web-push subscription table (#673).
+    let push_columns: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('push_subscriptions')
+             WHERE name IN ('endpoint', 'identity', 'p256dh', 'auth',
+                            'created_at', 'last_seen_at')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(push_columns, 6);
     // Reopening an up-to-date database is a no-op.
     migrate(&mut conn).unwrap();
     let tables: i64 = conn
@@ -50,7 +61,7 @@ fn migrations_apply_and_are_idempotent() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 5);
+    assert_eq!(tables, 6);
 }
 
 /// Apply only the first `count` migrations, the way a binary of
