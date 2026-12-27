@@ -246,6 +246,54 @@ impl Store {
     }
 }
 
+/// VAPID keypair held by the coordinator (#674): the private
+/// key is a raw 32-byte P-256 scalar in an owner-only file,
+/// read through the same key-file discipline as the issuer
+/// seeds; the public key is derived and served to the UI as
+/// the `applicationServerKey`. Rotation is replacing the file
+/// and restarting, after which browsers re-subscribe against
+/// the new public key. No key material is logged.
+pub struct VapidKey {
+    signing_key: p256::ecdsa::SigningKey,
+    public_key_base64url: String,
+}
+
+impl VapidKey {
+    /// Build from the raw 32-byte private scalar. Zero and
+    /// out-of-range scalars are refused by the curve library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Malformed`] for a wrong-length or
+    /// invalid scalar.
+    pub fn from_private_bytes(bytes: &[u8]) -> Result<Self, ServerError> {
+        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        if bytes.len() != 32 {
+            return Err(ServerError::Malformed);
+        }
+        let secret = p256::SecretKey::from_slice(bytes).map_err(|_| ServerError::Malformed)?;
+        let public = secret.public_key().to_sec1_point(false);
+        Ok(Self {
+            signing_key: p256::ecdsa::SigningKey::from(secret),
+            public_key_base64url: Base64UrlUnpadded::encode_string(public.as_bytes()),
+        })
+    }
+
+    /// Public key as unpadded base64url of the 65-byte
+    /// uncompressed point, the form `pushManager.subscribe`
+    /// takes as `applicationServerKey` after decoding.
+    #[must_use]
+    pub fn public_key_base64url(&self) -> &str {
+        &self.public_key_base64url
+    }
+
+    /// Signing key for the VAPID JWT in the sender task.
+    #[must_use]
+    pub fn signing_key(&self) -> &p256::ecdsa::SigningKey {
+        &self.signing_key
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +306,16 @@ mod tests {
 
     fn auth() -> String {
         Base64UrlUnpadded::encode_string(&[9_u8; 16])
+    }
+
+    #[test]
+    fn vapid_public_key_derives_from_private_scalar() {
+        let key = VapidKey::from_private_bytes(&[7_u8; 32]).unwrap();
+        let decoded = Base64UrlUnpadded::decode_vec(key.public_key_base64url()).unwrap();
+        assert_eq!(decoded.len(), 65);
+        assert_eq!(decoded[0], 0x04);
+        assert!(VapidKey::from_private_bytes(&[0_u8; 32]).is_err());
+        assert!(VapidKey::from_private_bytes(&[7_u8; 31]).is_err());
     }
 
     #[test]

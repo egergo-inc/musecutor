@@ -514,6 +514,40 @@ export function logout() {
 }
 
 /**
+ * Web-push opt-in state (#674): whether the coordinator holds
+ * a VAPID keypair, and its public key.
+ * @returns {Promise<{enabled: boolean, publicKey: string}>}
+ */
+export async function fetchPushConfig() {
+  const body = obj(await getJson("/ui/next/api/push"));
+  return {
+    enabled: body.enabled === true,
+    publicKey: str(pick(body, "public_key", "publicKey")),
+  };
+}
+
+/**
+ * @param {string} endpoint
+ * @param {string} p256dh
+ * @param {string} auth
+ * @returns {Promise<unknown>}
+ */
+export function pushSubscribe(endpoint, p256dh, auth) {
+  return postJson("/ui/next/api/push/subscribe", {
+    endpoint,
+    keys: { p256dh, auth },
+  });
+}
+
+/**
+ * @param {string} endpoint
+ * @returns {Promise<unknown>}
+ */
+export function pushUnsubscribe(endpoint) {
+  return postJson("/ui/next/api/push/unsubscribe", { endpoint });
+}
+
+/**
  * @typedef {Object} UiEvent
  * @property {string} type  "hello" | "invalidate" | "pong"
  * @property {number} revision

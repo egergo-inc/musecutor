@@ -25,6 +25,7 @@ const JS_DOM: &str = include_str!("../assets/next/js/dom.js");
 const JS_NOTIFY: &str = include_str!("../assets/next/js/notify.js");
 const JS_MASCOT: &str = include_str!("../assets/next/js/mascot.js");
 const JS_SCREENS: &str = include_str!("../assets/next/js/screens.js");
+const SERVICE_WORKER: &str = include_str!("../assets/next/sw.js");
 
 /// Placeholder in the embedded index replaced with the per-session
 /// CSRF authenticity token at serve time.
@@ -35,7 +36,8 @@ const CSRF_PLACEHOLDER: &str = "__CSRF_TOKEN__";
 /// middleware to `/ui/next/` paths.
 pub const NEXT_UI_CSP: &str = "default-src 'self'; script-src 'self'; \
     style-src 'self'; img-src 'self' data:; connect-src 'self'; \
-    base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    worker-src 'self'; base-uri 'none'; form-action 'self'; \
+    frame-ancestors 'none'";
 
 /// Whether a request path belongs to the next UI.
 #[must_use]
@@ -113,6 +115,25 @@ pub async fn next_ui_js(Path(name): Path<String>) -> Response {
         .into_response()
 }
 
+/// Web-push service worker (#674), served same-origin at
+/// `/ui/next/sw.js` so its scope covers the next UI. Static,
+/// no session data; registration happens only after explicit
+/// opt-in in the UI. `Service-Worker-Allowed` pins the scope
+/// to the next-UI prefix.
+pub async fn next_ui_service_worker() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (
+                axum::http::HeaderName::from_static("service-worker-allowed"),
+                "/ui/next/",
+            ),
+        ],
+        SERVICE_WORKER,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +159,7 @@ mod tests {
             ("mascot.js", JS_MASCOT),
             ("notify.js", JS_NOTIFY),
             ("screens.js", JS_SCREENS),
+            ("sw.js", SERVICE_WORKER),
         ] {
             assert!(!body.contains("innerHTML"), "{name} uses innerHTML");
             assert!(!body.contains("outerHTML"), "{name} uses outerHTML");
@@ -150,6 +172,14 @@ mod tests {
                 "{name} uses document.write"
             );
         }
+    }
+
+    #[test]
+    fn csp_allows_same_origin_worker_and_sw_handles_push() {
+        assert!(NEXT_UI_CSP.contains("worker-src 'self'"));
+        assert!(SERVICE_WORKER.contains("addEventListener(\"push\""));
+        assert!(SERVICE_WORKER.contains("notificationclick"));
+        assert!(SERVICE_WORKER.contains("musecutor-request-"));
     }
 
     #[test]

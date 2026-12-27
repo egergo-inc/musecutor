@@ -67,6 +67,9 @@ pub struct AppState {
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
     /// Live invalidation feed for the next UI (#612).
     pub ui_events: Arc<crate::ui_events::UiEvents>,
+    /// VAPID keypair for web-push subscriptions (#674), once
+    /// configured; without it push opt-in is unavailable.
+    pub vapid: Option<Arc<crate::push_subscriptions::VapidKey>>,
 }
 
 /// Maximum concurrent pre-registration channel handshakes.
@@ -2435,6 +2438,108 @@ async fn ui_next_logout(
     json_status("logged_out")
 }
 
+/// Web-push opt-in state for the next UI (#674): whether the
+/// coordinator holds a VAPID keypair, and its public key for
+/// `pushManager.subscribe`. Authenticated like every snapshot;
+/// the private key never leaves the server.
+#[derive(Serialize)]
+struct PushConfigBody {
+    enabled: bool,
+    public_key: Option<String>,
+}
+
+async fn next_push_config(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+) -> Response {
+    if !next_ui_authenticated(&ui_session).await {
+        return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    Json(PushConfigBody {
+        enabled: state.vapid.is_some(),
+        public_key: state
+            .vapid
+            .as_ref()
+            .map(|key| key.public_key_base64url().to_owned()),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushSubscribeJson {
+    csrf: String,
+    endpoint: String,
+    keys: PushKeysJson,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushKeysJson {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushUnsubscribeJson {
+    csrf: String,
+    endpoint: String,
+}
+
+/// Subscribe this browser/device to web-push notifications
+/// (#674). Any identity that can log into the UI may
+/// subscribe, matching the approver set; the subscription is
+/// recorded under the principal subject. Store validation
+/// refusals surface as their coded errors.
+async fn ui_next_push_subscribe(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+    Json(body): Json<PushSubscribeJson>,
+) -> Response {
+    let Some(session) = crate::ui::load_session(&ui_session, now()).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if !csrf_ok(&csrf, &body.csrf) {
+        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+    }
+    if state.vapid.is_none() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "push_not_configured");
+    }
+    match lock_unpoisoned(&state.store).upsert_push_subscription(
+        &session.principal.subject,
+        &body.endpoint,
+        &body.keys.p256dh,
+        &body.keys.auth,
+        now(),
+    ) {
+        Ok(()) => json_status("subscribed"),
+        Err(err) => error_response(err),
+    }
+}
+
+/// Unsubscribe one endpoint (#674). Deleting an endpoint that
+/// is not stored still succeeds: the caller's goal state is
+/// reached either way.
+async fn ui_next_push_unsubscribe(
+    State(state): State<AppState>,
+    ui_session: tower_sessions::Session,
+    csrf: CsrfToken,
+    Json(body): Json<PushUnsubscribeJson>,
+) -> Response {
+    let Some(_session) = crate::ui::load_session(&ui_session, now()).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if !csrf_ok(&csrf, &body.csrf) {
+        return json_error(StatusCode::UNAUTHORIZED, "csrf");
+    }
+    match lock_unpoisoned(&state.store).delete_push_subscription(&body.endpoint) {
+        Ok(_) => json_status("unsubscribed"),
+        Err(err) => error_response(err),
+    }
+}
+
 async fn ui_audit(
     State(state): State<AppState>,
     ui_session: tower_sessions::Session,
@@ -3714,6 +3819,42 @@ fn next_snapshot_routes() -> Router<AppState> {
         .route("/ui/next/api/audit", get(next_audit))
         .route("/ui/next/api/running", get(next_running))
         .route("/ui/next/api/executors", get(next_executors))
+        .route("/ui/next/api/push", get(next_push_config))
+}
+
+/// Next-UI JSON action routes (#611, #674), split out of
+/// [`router`] so the route table stays under the clippy line
+/// cap.
+fn next_action_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/ui/next/api/requests/{request_id}/approve",
+            post(ui_next_approve).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/requests/{request_id}/deny",
+            post(ui_next_deny).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/sessions/{jti}/revoke",
+            post(ui_next_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/logout",
+            post(ui_next_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/push/subscribe",
+            post(ui_next_push_subscribe).layer(DefaultBodyLimit::max(SMALL_JSON_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/api/push/unsubscribe",
+            post(ui_next_push_unsubscribe).layer(DefaultBodyLimit::max(SMALL_JSON_BODY_LIMIT)),
+        )
+        .route(
+            "/ui/next/sw.js",
+            get(crate::next_ui::next_ui_service_worker),
+        )
 }
 
 /// Build the public API router. No route can mint a token or assert
@@ -3770,22 +3911,7 @@ pub fn router(state: AppState) -> Router {
             "/ui/sessions/{jti}/revoke",
             post(ui_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
         )
-        .route(
-            "/ui/next/api/requests/{request_id}/approve",
-            post(ui_next_approve).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
-        .route(
-            "/ui/next/api/requests/{request_id}/deny",
-            post(ui_next_deny).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
-        .route(
-            "/ui/next/api/sessions/{jti}/revoke",
-            post(ui_next_revoke).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
-        .route(
-            "/ui/next/api/logout",
-            post(ui_next_logout).layer(DefaultBodyLimit::max(UI_FORM_BODY_LIMIT)),
-        )
+        .merge(next_action_routes())
         .merge(next_snapshot_routes())
         .route("/ui/next/events", get(crate::ui_events::events))
         .route("/ui/next", get(crate::next_ui::next_ui_root))
@@ -4762,6 +4888,7 @@ pub(crate) mod tests {
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
             ui_events,
+            vapid: None,
         };
         let app = router(state);
         let body = serde_json::to_string(&request(false, None)).unwrap();
@@ -4908,6 +5035,7 @@ pub(crate) mod tests {
     /// with the given elevation availability, and a logged-in
     /// UI session whose CSRF cookie and authenticity token are
     /// harvested from a page GET, as a browser would hold them.
+    #[allow(clippy::too_many_lines)]
     async fn next_ui_app(
         amr: &[&str],
         sudo_request: bool,
@@ -4917,6 +5045,9 @@ pub(crate) mod tests {
         let mut state = test_state(session_store.clone());
         state.issuer_signing = Some(Arc::new(
             crate::issuer_signing_key("kid", &[7_u8; 32], &[8_u8; 32]).unwrap(),
+        ));
+        state.vapid = Some(Arc::new(
+            crate::push_subscriptions::VapidKey::from_private_bytes(&[9_u8; 32]).unwrap(),
         ));
         let store = Arc::clone(&state.store);
         {
@@ -5224,6 +5355,123 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({"status": "logged_out"}));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn next_ui_push_subscribe_unsubscribe_and_gates() {
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
+        let mut point = vec![0x04_u8];
+        point.extend_from_slice(&[7_u8; 64]);
+        let p256dh = Base64UrlUnpadded::encode_string(&point);
+        let auth = Base64UrlUnpadded::encode_string(&[9_u8; 16]);
+        let subscribe = |csrf_value: String, endpoint: &str| {
+            serde_json::json!({
+                "csrf": csrf_value,
+                "endpoint": endpoint,
+                "keys": {"p256dh": p256dh, "auth": auth},
+            })
+        };
+        // Bad CSRF and no session are JSON 401s, nothing stored.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/push/subscribe",
+            &cookie,
+            subscribe("wrong".to_owned(), "https://push.example.test/send/abc"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, serde_json::json!({"error": "csrf"}));
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/push/subscribe",
+            "",
+            subscribe(csrf.clone(), "https://push.example.test/send/abc"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, serde_json::json!({"error": "unauthorized"}));
+        // Validation refusal surfaces its coded error.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/push/subscribe",
+            &cookie,
+            subscribe(csrf.clone(), "http://push.example.test/send/abc"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, serde_json::json!({"error": "push_endpoint_invalid"}));
+        assert_eq!(store.lock().unwrap().list_push_subscriptions().unwrap(), []);
+        // Config serves the derived public key to a session.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/ui/next/api/push")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(config["enabled"], true);
+        assert_eq!(
+            Base64UrlUnpadded::decode_vec(config["public_key"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            65
+        );
+        // Subscribe records under the principal subject;
+        // unsubscribe removes it.
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/push/subscribe",
+            &cookie,
+            subscribe(csrf.clone(), "https://push.example.test/send/abc"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "subscribed"}));
+        let listed = store.lock().unwrap().list_push_subscriptions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].identity, "admin");
+        let (status, body) = post_json(
+            &app,
+            "/ui/next/api/push/unsubscribe",
+            &cookie,
+            serde_json::json!({
+                "csrf": csrf,
+                "endpoint": "https://push.example.test/send/abc",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"status": "unsubscribed"}));
+        assert_eq!(store.lock().unwrap().list_push_subscriptions().unwrap(), []);
+        // Service worker is served same-origin with the scope
+        // header and the strict CSP allowing worker-src 'self'.
+        let response = app
+            .oneshot(Request::get("/ui/next/sw.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("service-worker-allowed").unwrap(),
+            "/ui/next/"
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("worker-src 'self'")
+        );
     }
 
     fn next_ui_seed_request(
@@ -5818,6 +6066,7 @@ pub(crate) mod tests {
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
             ui_events,
+            vapid: None,
         }
     }
 
