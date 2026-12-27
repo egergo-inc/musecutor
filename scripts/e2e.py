@@ -1563,11 +1563,22 @@ def main():
             # the real JSON endpoints and invalidation socket the
             # embedded app uses, not the form surface.
             nb = Browser()
+            # Path routing (#632): the app root canonicalizes to
+            # the first screen before any login redirect.
             status, location, _ = nb.request("GET", f"{base}/ui/next/")
             check(
                 status in (302, 303)
                 and location
-                and "return_to=/ui/next/" in location,
+                and location.endswith("/ui/next/pending"),
+                f"next-UI root canonicalizes to pending ({status})",
+            )
+            status, location, _ = nb.request(
+                "GET", f"{base}/ui/next/pending"
+            )
+            check(
+                status in (302, 303)
+                and location
+                and "return_to=/ui/next/pending" in location,
                 f"next-UI shell unauthenticated redirects to login ({status})",
             )
             if location.startswith("/"):
@@ -1584,7 +1595,7 @@ def main():
                 status in (302, 303),
                 "next-UI login callback establishes the session",
             )
-            status, _, shell = nb.request("GET", f"{base}/ui/next/")
+            status, _, shell = nb.request("GET", f"{base}/ui/next/pending")
             csrf_match = re.search(
                 r'name="csrf-token" content="([^"]+)"', shell
             )
