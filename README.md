@@ -235,7 +235,19 @@ Subcommands:
 ## Approval UI
 
 Pending requests, live sessions with revocation, connected
-executors, and the audit log:
+executors, and the audit log. Two UIs run in parallel behind
+the same login: the server-rendered pages under `/ui/`
+(pending, approval detail, sessions, audit, executors), which
+stay canonical — approval links in notifications land there —
+and a hand-rolled single-page app under `/ui/next/` with the
+same screens, live updates over a WebSocket invalidation feed
+(`/ui/next/events`), and JSON snapshots/actions under
+`/ui/next/api/`. The new UI adds no capabilities; it is the
+same approval surface with auto-updating screens. Cutover
+(making `/ui/next/` canonical and deleting the old templates)
+is a separate decision, taken only after the new UI has
+proven itself in daily use; until then both are maintained
+and neither may drift in approval behavior.
 
 ![Pending session requests](docs/screenshots/pending.png)
 

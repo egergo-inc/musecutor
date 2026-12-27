@@ -351,7 +351,7 @@ class Browser:
     def __init__(self):
         self.cookies = {}
 
-    def request(self, method, url, form=None):
+    def request(self, method, url, form=None, json_body=None):
         parsed = urllib.parse.urlparse(url)
         body = None
         headers = {}
@@ -362,6 +362,9 @@ class Browser:
         if form is not None:
             body = urllib.parse.urlencode(form).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if json_body is not None:
+            body = json.dumps(json_body).encode()
+            headers["Content-Type"] = "application/json"
         conn = http.client.HTTPConnection(
             parsed.hostname, parsed.port, timeout=30
         )
@@ -381,6 +384,82 @@ class Browser:
         location = response.getheader("Location")
         conn.close()
         return response.status, location, data
+
+
+class WsClient:
+    """Minimal WebSocket client for the next-UI invalidation feed.
+
+    Stdlib only: raw HTTP upgrade, then unmasked server frames.
+    Client frames are masked as the protocol requires.
+    """
+
+    def __init__(self, base, cookies):
+        parsed = urllib.parse.urlparse(base)
+        self.sock = socket.create_connection(
+            (parsed.hostname, parsed.port), timeout=30
+        )
+        self.buf = b""
+        key = base64.b64encode(os.urandom(16)).decode()
+        cookie = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        self.sock.sendall((
+            "GET /ui/next/events HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            f"Origin: {base}\r\nCookie: {cookie}\r\n\r\n"
+        ).encode())
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            check(bool(chunk), "next-UI events upgrade answers")
+            self.buf += chunk
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        check(
+            b" 101 " in head.split(b"\r\n", 1)[0],
+            f"next-UI events upgrade is 101 ({head[:80]!r})",
+        )
+
+    def _read(self, count):
+        while len(self.buf) < count:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise AssertionError("next-UI events socket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:count], self.buf[count:]
+        return out
+
+    def recv_json(self, timeout=30):
+        self.sock.settimeout(timeout)
+        while True:
+            first, second = self._read(2)
+            opcode = first & 0x0F
+            length = second & 0x7F
+            if length == 126:
+                length = int.from_bytes(self._read(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self._read(8), "big")
+            payload = self._read(length) if length else b""
+            if opcode == 1:
+                return json.loads(payload)
+            if opcode == 8:
+                raise AssertionError("next-UI events socket closed by server")
+            # Ping/pong/control frames carry no event; keep reading.
+
+    def wait_invalidate(self, kind, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            event = self.recv_json(timeout=max(1, deadline - time.time()))
+            if event.get("type") == "invalidate" and kind in event.get(
+                "kinds", []
+            ):
+                return event
+        raise AssertionError(f"no {kind} invalidation over the socket")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 def free_port():
@@ -1444,6 +1523,238 @@ def main():
                 "helper audit log records elevated command purpose",
             )
             print("ok: elevated command through root helper")
+
+
+            # --- next-UI smoke: the assembled app surface ---
+            # Fresh browser: shell requires login, login returns
+            # to the shell, and every action below goes through
+            # the real JSON endpoints and invalidation socket the
+            # embedded app uses, not the form surface.
+            nb = Browser()
+            status, location, _ = nb.request("GET", f"{base}/ui/next/")
+            check(
+                status in (302, 303)
+                and location
+                and "return_to=/ui/next/" in location,
+                f"next-UI shell unauthenticated redirects to login ({status})",
+            )
+            if location.startswith("/"):
+                location = base + location
+            status, location, _ = nb.request("GET", location)
+            check(
+                status in (302, 303) and location
+                and location.startswith(f"{stub_base}/authorize"),
+                "next-UI login reaches the provider",
+            )
+            status, location, _ = nb.request("GET", location)
+            status, location, _ = nb.request("GET", location)
+            check(
+                status in (302, 303),
+                "next-UI login callback establishes the session",
+            )
+            status, _, shell = nb.request("GET", f"{base}/ui/next/")
+            csrf_match = re.search(
+                r'name="csrf-token" content="([^"]+)"', shell
+            )
+            check(
+                status == 200 and csrf_match is not None
+                and "__CSRF_TOKEN__" not in shell,
+                "next-UI shell serves with CSRF token substituted",
+            )
+            next_csrf = html.unescape(csrf_match.group(1))
+            for asset in ("app.css", "js/main.js", "js/api.js",
+                          "js/dom.js", "js/mascot.js", "js/screens.js"):
+                status, _, _ = nb.request(
+                    "GET", f"{base}/ui/next/{asset}"
+                )
+                check(status == 200, f"next-UI asset {asset} serves")
+            # The /ui/next/requests/{id} deep link (fresh-auth
+            # return target) is covered by the regression test
+            # in #655, not here: this smoke must pass without
+            # that fix.
+
+            events = WsClient(base, nb.cookies)
+            hello = events.recv_json()
+            check(
+                hello.get("type") == "hello"
+                and isinstance(hello.get("revision"), int),
+                "next-UI events hello carries the revision",
+            )
+
+            # Sudo request arrives live over the socket, then is
+            # approved narrowed (TTL cut, sudo dropped) as JSON.
+            time.sleep(11)  # session-request create rate limit
+            next_file = os.path.join(work, "next-session.json")
+            next_started = time.time()
+            client = start_session(
+                next_file, "E2E next-UI session.", sudo=True
+            )
+            _, ping = stub.wait_message("E2E next-UI session.")
+            next_request = re.search(
+                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+            ).group(1)
+            check(
+                "/ui/next/" not in ping,
+                "approval link stays on the canonical old UI",
+            )
+            events.wait_invalidate("pending")
+            print("ok: next-UI pending invalidation arrives live")
+            status, _, body = nb.request(
+                "GET", f"{base}/ui/next/api/pending"
+            )
+            pending = json.loads(body).get("requests", [])
+            check(
+                any(
+                    entry.get("request_id") == next_request
+                    and entry.get("sudo") is True
+                    for entry in pending
+                ),
+                "next-UI pending snapshot lists the sudo request",
+            )
+            status, _, body = nb.request(
+                "POST",
+                f"{base}/ui/next/api/requests/{next_request}/approve",
+                json_body={
+                    "csrf": next_csrf, "ttl_secs": 900, "sudo": False,
+                },
+            )
+            check(
+                status == 200
+                and json.loads(body).get("status") == "approved",
+                f"next-UI narrowed approve succeeds ({status} {body})",
+            )
+            stdout, stderr = client.communicate(timeout=60)
+            check(
+                client.returncode == 0,
+                f"next-UI start-session completes ({stderr.strip()})",
+            )
+            metadata = json.loads(stdout)
+            check(
+                metadata["sudo"] is False
+                and metadata["remaining_secs"] <= 900,
+                "next-UI approval narrowed TTL and dropped sudo",
+            )
+            stub.wait_message("session minted")
+
+            # A command in the first moments after minting can
+            # transiently 401 while the executor channel settles
+            # (observed in #611); retry briefly.
+            for _ in range(10):
+                result = run_command(
+                    "E2E next-UI echo check.",
+                    ["echo", "next-ui-smoke-output"],
+                    session=next_file,
+                )
+                if result.returncode == 0:
+                    break
+                time.sleep(1)
+            check(
+                result.returncode == 0
+                and "next-ui-smoke-output" in result.stdout,
+                "next-UI approved session runs a command",
+            )
+            # Audit expansion data: recorded output decodes from
+            # the snapshot exactly as the app renders it.
+            deadline = time.time() + 30
+            while True:
+                status, _, body = nb.request(
+                    "GET", f"{base}/ui/next/api/audit"
+                )
+                entries = json.loads(body).get("entries", [])
+                recorded = [
+                    entry for entry in entries
+                    if entry.get("purpose") == "E2E next-UI echo check."
+                    and (entry.get("completion") or {}).get(
+                        "stdout_base64url"
+                    )
+                ]
+                if recorded:
+                    break
+                check(
+                    time.time() < deadline,
+                    "next-UI audit snapshot records the command",
+                )
+                time.sleep(0.2)
+            encoded = recorded[0]["completion"]["stdout_base64url"]
+            decoded = base64.urlsafe_b64decode(
+                encoded + "=" * (-len(encoded) % 4)
+            ).decode(errors="replace")
+            check(
+                "next-ui-smoke-output" in decoded,
+                "next-UI audit recorded output decodes",
+            )
+
+            # Revoke through JSON; the next command is refused.
+            status, _, body = nb.request(
+                "POST",
+                f"{base}/ui/next/api/sessions/{metadata['jti']}/revoke",
+                json_body={"csrf": next_csrf},
+            )
+            check(
+                status == 200
+                and json.loads(body).get("status") == "revoked",
+                f"next-UI revoke succeeds ({status} {body})",
+            )
+            time.sleep(1.1)
+            result = run_command(
+                "E2E next-UI after revoke.",
+                ["echo", "nope"],
+                session=next_file,
+            )
+            check(
+                result.returncode != 0 or "nope" not in result.stdout,
+                "command after next-UI revoke refused",
+            )
+
+            # Deny through JSON; the waiting client fails.
+            wait = next_started + 11 - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            deny_file = os.path.join(work, "next-denied.json")
+            client = start_session(deny_file, "E2E next-UI denied.")
+            _, ping = stub.wait_message("E2E next-UI denied.")
+            deny_request = re.search(
+                r"/ui/requests/([A-Za-z0-9_-]+)", ping
+            ).group(1)
+            events.wait_invalidate("pending")
+            print("ok: next-UI second pending invalidation arrives live")
+            status, _, body = nb.request(
+                "POST",
+                f"{base}/ui/next/api/requests/{deny_request}/deny",
+                json_body={"csrf": next_csrf},
+            )
+            check(
+                status == 200
+                and json.loads(body).get("status") == "denied",
+                f"next-UI deny succeeds ({status} {body})",
+            )
+            _, stderr = client.communicate(timeout=60)
+            check(
+                client.returncode != 0
+                and not os.path.exists(deny_file),
+                "next-UI denied start-session fails and discards file",
+            )
+
+            # Logout through JSON ends the UI session.
+            status, _, body = nb.request(
+                "POST", f"{base}/ui/next/api/logout",
+                json_body={"csrf": next_csrf},
+            )
+            check(
+                status == 200
+                and json.loads(body).get("status") == "logged_out",
+                f"next-UI logout succeeds ({status} {body})",
+            )
+            status, _, body = nb.request(
+                "GET", f"{base}/ui/next/api/pending"
+            )
+            check(
+                status == 401
+                and json.loads(body).get("error") == "unauthorized",
+                "next-UI snapshot after logout is JSON 401",
+            )
+            events.close()
+            print("ok: next-UI smoke")
 
             print("E2E PASSED")
     except BaseException:
