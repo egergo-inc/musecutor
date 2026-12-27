@@ -13,7 +13,6 @@
   - #679 docs: regenerate screenshots from sanitised fixtures
   - #683 protocol: align nonce-burn semantics with code
   - #696 protocol: define AuditReport sudo field semantics
-  - #709 channel: bound channel pump sends and reconnect drain
   - #713 ci: fail llms dupes check on missing root or unknown arguments
   - #661 server: show in-flight uploads and downloads in next-UI audit
   - #670 executor: detached job registry core with capped log, status, output, and kill
