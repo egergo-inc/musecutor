@@ -227,3 +227,5 @@ pre.out{background:#0a0c12;color:#d7e0f2;border:1px solid var(--line);border-rad
   border:1px solid color-mix(in srgb,var(--bad) 60%,var(--line));
   background:color-mix(in srgb,var(--bad) 12%,var(--panel));box-shadow:var(--shadow)}
 .auth-banner[hidden]{display:none}
+.app-footer{max-width:1120px;margin:0 auto;padding:4px 18px 22px;color:var(--faint);
+  font-size:12.5px;font-family:var(--mono);text-align:center}

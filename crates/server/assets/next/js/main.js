@@ -44,6 +44,7 @@ import {
 /** @type {Snapshot} */
 let data = {
   serverNow: 0,
+  build: null,
   sudoFreshUntil: null,
   pending: [],
   sessions: [],
@@ -345,6 +346,16 @@ function render(force = false) {
   if (banner) banner.hidden = !unauthorized;
   const bannerLink = $("#authBannerLink");
   if (bannerLink) bannerLink.setAttribute("href", loginUrl());
+  // Footer build identity (#781): version, commit, and date
+  // from the snapshot envelope, as text only. Empty until the
+  // first snapshot lands; the footer itself is on every screen.
+  const buildInfo = $("#buildInfo");
+  if (buildInfo) {
+    const build = data.build;
+    buildInfo.textContent = build
+      ? `musecutor ${build.version} · ${build.commit} · ${build.date}`
+      : "";
+  }
 
   const sig = JSON.stringify([
     route,

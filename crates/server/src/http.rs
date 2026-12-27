@@ -12,6 +12,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use musecutor_protocol::channel::{ChannelFrame, PROTOCOL_VERSION};
 use musecutor_protocol::pop::ProofOfPossession;
 use musecutor_protocol::priority::{PriorityQueue, frame_priority};
+use musecutor_protocol::version::{GIT_COMMIT_DATE, GIT_HASH, VERSION_LABEL};
 use serde::{Deserialize, Serialize};
 
 use crate::channel_registry::FrameSource;
@@ -2853,13 +2854,42 @@ struct NextExecutorSnapshot {
     last_seen_at: i64,
 }
 
+/// Coordinator build identity in every snapshot envelope
+/// (#781): the same version label, git hash, and commit date
+/// `--version` prints, embedded at build time, so the next-UI
+/// footer can name the running build without an extra request
+/// or a runtime-clock date. A build that did not supply the
+/// hash/date reports `unknown` for them, as `--version` does.
+#[derive(Serialize)]
+struct NextBuildSnapshot {
+    version: &'static str,
+    commit: &'static str,
+    date: &'static str,
+}
+
 /// Snapshot envelope: `server_time` (Unix seconds) lets the
-/// client render countdowns without trusting its own clock.
+/// client render countdowns without trusting its own clock,
+/// and `build` carries the coordinator build identity (#781).
 #[derive(Serialize)]
 struct NextSnapshot<T> {
     server_time: i64,
+    build: NextBuildSnapshot,
     #[serde(flatten)]
     body: T,
+}
+
+impl<T> NextSnapshot<T> {
+    fn new(server_time: i64, body: T) -> Self {
+        Self {
+            server_time,
+            build: NextBuildSnapshot {
+                version: VERSION_LABEL,
+                commit: GIT_HASH,
+                date: GIT_COMMIT_DATE,
+            },
+            body,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2930,13 +2960,13 @@ async fn next_pending(
     };
     let server_time = now();
     match lock_unpoisoned(&state.store).list_pending(server_time) {
-        Ok(requests) => Json(NextSnapshot {
+        Ok(requests) => Json(NextSnapshot::new(
             server_time,
-            body: NextPendingBody {
+            NextPendingBody {
                 requests: requests.iter().map(NextRequestSnapshot::from).collect(),
                 sudo_fresh_until: next_sudo_fresh_until(&state, &session, server_time),
             },
-        })
+        ))
         .into_response(),
         Err(err) => error_response(err),
     }
@@ -2952,13 +2982,13 @@ async fn next_request(
     };
     let server_time = now();
     match lock_unpoisoned(&state.store).get_request(&request_id, server_time) {
-        Ok(Some(request)) => Json(NextSnapshot {
+        Ok(Some(request)) => Json(NextSnapshot::new(
             server_time,
-            body: NextRequestBody {
+            NextRequestBody {
                 request: NextRequestSnapshot::from(&request),
                 sudo_fresh_until: next_sudo_fresh_until(&state, &session, server_time),
             },
-        })
+        ))
         .into_response(),
         Ok(None) => next_json_error(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => error_response(err),
@@ -2974,9 +3004,9 @@ async fn next_sessions(
     }
     let server_time = now();
     match lock_unpoisoned(&state.store).list_sessions(200) {
-        Ok(sessions) => Json(NextSnapshot {
+        Ok(sessions) => Json(NextSnapshot::new(
             server_time,
-            body: NextSessionsBody {
+            NextSessionsBody {
                 sessions: sessions
                     .iter()
                     .map(|session| NextSessionSnapshot {
@@ -3000,7 +3030,7 @@ async fn next_sessions(
                     })
                     .collect(),
             },
-        })
+        ))
         .into_response(),
         Err(err) => error_response(err),
     }
@@ -3049,9 +3079,9 @@ async fn next_audit(
             let next_before = has_older
                 .then(|| entries.last().map(|entry| entry.id))
                 .flatten();
-            Json(NextSnapshot {
+            Json(NextSnapshot::new(
                 server_time,
-                body: NextAuditBody {
+                NextAuditBody {
                     entries: entries
                         .into_iter()
                         .map(|entry| NextAuditSnapshot {
@@ -3071,7 +3101,7 @@ async fn next_audit(
                     total,
                     next_before,
                 },
-            })
+            ))
             .into_response()
         }
         Err(err) => error_response(err),
@@ -3145,9 +3175,9 @@ async fn next_running(
         |bytes: &[u8]| (!bytes.is_empty()).then(|| Base64UrlUnpadded::encode_string(bytes));
     let truncated =
         |recorded: &[u8], total: u64| u64::try_from(recorded.len()).unwrap_or(u64::MAX) < total;
-    Json(NextSnapshot {
-        server_time: now(),
-        body: NextRunningBody {
+    Json(NextSnapshot::new(
+        now(),
+        NextRunningBody {
             running: state
                 .pending_streams
                 .running_snapshot()
@@ -3193,7 +3223,7 @@ async fn next_running(
                 })
                 .collect(),
         },
-    })
+    ))
     .into_response()
 }
 
@@ -3277,9 +3307,9 @@ async fn next_executors(
         return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let executors = lock_unpoisoned(&state.channel_registry).connected();
-    Json(NextSnapshot {
-        server_time: now(),
-        body: NextExecutorsBody {
+    Json(NextSnapshot::new(
+        now(),
+        NextExecutorsBody {
             executors: executors
                 .into_iter()
                 .map(|executor| NextExecutorSnapshot {
@@ -3293,7 +3323,7 @@ async fn next_executors(
                 })
                 .collect(),
         },
-    })
+    ))
     .into_response()
 }
 
@@ -6234,6 +6264,24 @@ pub(crate) mod tests {
     fn assert_next_ui_snapshot_shapes(bodies: &std::collections::HashMap<&str, serde_json::Value>) {
         for (path, json) in bodies {
             assert!(json["server_time"].as_i64().is_some(), "{path} server_time");
+            // Every snapshot envelope carries the coordinator
+            // build identity for the footer (#781): the same
+            // label, hash, and commit date `--version` prints.
+            assert_eq!(
+                json["build"]["version"],
+                musecutor_protocol::version::VERSION_LABEL,
+                "{path} build version"
+            );
+            assert_eq!(
+                json["build"]["commit"],
+                musecutor_protocol::version::GIT_HASH,
+                "{path} build commit"
+            );
+            assert_eq!(
+                json["build"]["date"],
+                musecutor_protocol::version::GIT_COMMIT_DATE,
+                "{path} build date"
+            );
         }
         let pending = &bodies["/ui/next/api/pending"]["requests"][0];
         assert_eq!(pending["request_id"], "req-pending");
