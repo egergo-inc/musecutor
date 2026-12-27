@@ -1960,7 +1960,10 @@ fn approve_core(
         Ok(token) => token,
         Err(err) => return Err(ApproveFailure::Error(err)),
     };
-    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token);
+    // Fresh clock sample at finish (#689): a pending
+    // expiry that passed during lock-free signing must
+    // refuse the mint inside the finish transaction.
+    let minted = lock_unpoisoned(&state.store).finish_approve(&intent, &prepared, token, now());
     match minted {
         Ok((jti, _token)) => {
             state.ui_events.bump(&[

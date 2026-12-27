@@ -1358,7 +1358,7 @@ impl Store {
     ) -> Result<(String, String), ServerError> {
         let prepared = self.prepare_approve(config, intent, iss, now)?;
         let token = prepared.sign(issuer)?;
-        let (jti, token) = self.finish_approve(intent, &prepared, token)?;
+        let (jti, token) = self.finish_approve(intent, &prepared, token, now)?;
         if let Some(notifier) = notifier {
             if let Ok(Some(record)) = self.registry_record(&jti) {
                 let _ = notifier.send(&crate::notify::mint_message(&record));
@@ -1438,10 +1438,11 @@ impl Store {
     /// Second half of [`Store::approve_and_mint`]: registry
     /// insertion and the pending-to-approved flip in one
     /// transaction. The flip still requires the request to
-    /// be pending (#552), so a denial or expiry that landed
-    /// during lock-free signing rolls the insertion back and
-    /// no token is handed out; notifications are the
-    /// caller's job, outside the lock.
+    /// be pending and unexpired at `now` (#552, #689), so a
+    /// denial, or a pending expiry that passed during
+    /// lock-free signing, rolls the insertion back and no
+    /// token is handed out; notifications are the caller's
+    /// job, outside the lock.
     ///
     /// # Errors
     ///
@@ -1452,6 +1453,7 @@ impl Store {
         intent: &crate::ui::ApprovalIntent,
         prepared: &PreparedApprove,
         token: String,
+        now: i64,
     ) -> Result<(String, String), ServerError> {
         let request = &prepared.request;
         let request_hash =
@@ -1497,8 +1499,9 @@ impl Store {
         let changed = tx
             .execute(
                 "UPDATE session_requests SET status = 'approved'
-                 WHERE request_id = ?1 AND status = 'pending'",
-                params![request.request_id],
+                 WHERE request_id = ?1 AND status = 'pending'
+                   AND expires_at > ?2",
+                params![request.request_id, now],
             )
             .map_err(|_| ServerError::Store)?;
         if changed != 1 {
@@ -2322,10 +2325,56 @@ pub(crate) mod tests {
             .prepare_approve(&config(), &intent, "musecutor", NOW)
             .unwrap();
         let token = prepared.sign(&issuer).unwrap();
-        let (jti, _token) = store.finish_approve(&intent, &prepared, token).unwrap();
+        let (jti, _token) = store
+            .finish_approve(&intent, &prepared, token, NOW)
+            .unwrap();
         let record = store.registry_record(&jti).unwrap().unwrap();
         assert_eq!(record.issued_at, NOW);
         assert_eq!(record.expires_at, NOW + 900);
+    }
+
+    #[test]
+    fn finish_approve_refuses_request_expired_during_signing() {
+        // #689: prepare runs while the request is pending,
+        // signing runs lock-free, and the pending expiry
+        // passes before finish. The finish transaction must
+        // refuse, hand out no token, and leave no registry
+        // row behind.
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        let intent = crate::ui::ApprovalIntent {
+            request_id: "req-1".to_owned(),
+            ttl_secs: 900,
+            sudo: false,
+            approver_subject: "approver-1".to_owned(),
+            approver_username: None,
+            approver_auth_time: NOW,
+            approver_amr: vec!["pwd".to_owned()],
+            approver_acr: None,
+        };
+        let issuer = IssuerSigningKey {
+            kid: "issuer-1".to_owned(),
+            ed25519: EdSigningKey::from_bytes(&[7; 32]),
+            ml_dsa_65: MlSigningKey::<musecutor_protocol::ml_dsa::MlDsa65>::from_seed(&Seed::from(
+                [9; 32],
+            )),
+        };
+        let prepared = store
+            .prepare_approve(&config(), &intent, "musecutor", NOW)
+            .unwrap();
+        let token = prepared.sign(&issuer).unwrap();
+        // Pending expiry boundary: expires_at == now is expired.
+        let expired_at = NOW + PENDING_EXPIRY_SECS;
+        let result = store.finish_approve(&intent, &prepared, token, expired_at);
+        assert!(matches!(result, Err(ServerError::Policy)), "{result:?}");
+        assert!(
+            store.registry_record(&prepared.jti).unwrap().is_none(),
+            "expired approval left a registry row"
+        );
+        let request = store.get_request("req-1", expired_at).unwrap().unwrap();
+        assert_eq!(request.status, RequestStatus::Expired);
     }
 
     #[test]
