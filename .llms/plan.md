@@ -16,7 +16,6 @@
   - #687 server: report denial only when a request was denied
   - #694 server: bound coordinator shutdown drain
   - #696 protocol: define AuditReport sudo field semantics
-  - #699 executor: bound download ack and trailer handling
   - #700 client: align resume and error reporting with executor behaviour
   - #704 protocol: bound transfer identifier and path lengths
   - #705 executor: define and enforce download resume identity

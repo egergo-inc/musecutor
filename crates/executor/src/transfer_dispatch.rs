@@ -212,6 +212,28 @@ fn cancel_value(
     })
 }
 
+/// Queue one frame without parking past `deadline` (#699):
+/// the send races the deadline, and at or past it only a
+/// non-blocking attempt is made, so a trailer or abort
+/// behind a full queue cannot hold the transfer permit past
+/// session expiry. Returns whether the frame queued; a
+/// dropped abort is best-effort like a channel drop, and
+/// the coordinator ends the relay on its own expiry.
+async fn send_bounded(
+    frame_tx: &tokio::sync::mpsc::Sender<ChannelFrame>,
+    frame: ChannelFrame,
+    deadline: tokio::time::Instant,
+) -> bool {
+    if tokio::time::Instant::now() >= deadline {
+        frame_tx.try_send(frame).is_ok()
+    } else {
+        matches!(
+            tokio::time::timeout_at(deadline, frame_tx.send(frame)).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
 /// Stream one admitted download to completion, abort, or
 /// cancellation. Chunks and the trailer go through the
 /// bounded frame queue, so a slow or dropped channel parks
@@ -361,7 +383,7 @@ async fn run_download(
                         &prepared.abort_entry(now, cancel.reason, sent_offset),
                     );
                     if cancel.report {
-                        let _ = frame_tx.send(abort(&transfer_id, cancel.reason)).await;
+                        send_bounded(&frame_tx, abort(&transfer_id, cancel.reason), expiry).await;
                     }
                 }
                 () = tokio::time::sleep_until(expiry) => {
@@ -369,12 +391,15 @@ async fn run_download(
                         &audit_log,
                         &prepared.abort_entry(now, TransferAbortReason::Policy, sent_offset),
                     );
-                    let _ = frame_tx
-                        .send(abort(&transfer_id, TransferAbortReason::Policy))
-                        .await;
+                    send_bounded(
+                        &frame_tx,
+                        abort(&transfer_id, TransferAbortReason::Policy),
+                        expiry,
+                    )
+                    .await;
                 }
-                sent_frame = frame_tx.send(frame) => {
-                    if sent_frame.is_ok() {
+                sent_frame = send_bounded(&frame_tx, frame, expiry) => {
+                    if sent_frame {
                         if let Ok(entry) = prepared.completion_entry(now, &trailer) {
                             record_outcome(&audit_log, &entry);
                         }
@@ -390,7 +415,7 @@ async fn run_download(
         Err((reason, report)) => {
             record_outcome(&audit_log, &prepared.abort_entry(now, reason, sent_offset));
             if report {
-                let _ = frame_tx.send(abort(&transfer_id, reason)).await;
+                send_bounded(&frame_tx, abort(&transfer_id, reason), expiry).await;
             }
         }
     }
@@ -773,10 +798,15 @@ impl Transfers {
             }
             let sent = download.sent.load(Ordering::Relaxed);
             if ack.next_offset <= sent {
-                download
+                let previous = download
                     .acknowledged
                     .fetch_max(ack.next_offset, Ordering::Relaxed);
-                download.last_activity.store(now, Ordering::Relaxed);
+                // Only forward progress is activity (#699):
+                // a regressed or duplicate acknowledgement
+                // must not keep a stalled transfer alive.
+                if ack.next_offset > previous {
+                    download.last_activity.store(now, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -816,6 +846,15 @@ impl Transfers {
             self.cancel_download(&chunk.transfer_id, TransferAbortReason::Policy, false);
             return abort(&chunk.transfer_id, TransferAbortReason::Policy);
         }
+        // Deadline before decode (#699): an undecodable
+        // chunk arriving past expiry or the idle cap must
+        // retain the temp file for resume, not delete it
+        // through the malformed-chunk termination below.
+        if let Some(ActiveTransfer::Upload(active)) = self.active.get(&chunk.transfer_id)
+            && past_deadline(active.prepared.claims.exp, active.last_activity, now)
+        {
+            return self.retain_upload(audit_log, &chunk.transfer_id, now).await;
+        }
         let Ok(data) = chunk.data_bytes() else {
             return self
                 .terminate_upload(
@@ -829,9 +868,6 @@ impl Transfers {
         let Some(ActiveTransfer::Upload(active)) = self.active.get_mut(&chunk.transfer_id) else {
             return abort(&chunk.transfer_id, TransferAbortReason::Policy);
         };
-        if past_deadline(active.prepared.claims.exp, active.last_activity, now) {
-            return self.retain_upload(audit_log, &chunk.transfer_id, now).await;
-        }
         active.last_activity = now;
         match active.receiver.write_chunk(chunk.offset, &data).await {
             Ok(
@@ -2142,6 +2178,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regressed_and_duplicate_acks_do_not_refresh_activity() {
+        // #699: only forward progress refreshes the idle
+        // clock; regressed and duplicate acks leave it, so a
+        // stalled download still expires on schedule.
+        let (cancel, _cancel_rx) = tokio::sync::watch::channel(None);
+        let download = ActiveDownload {
+            admitted: AdmittedTransfer {
+                transfer_id: "t1".to_owned(),
+                direction: musecutor_protocol::transfer::TransferDirection::Download,
+                path: "/tmp/report.txt".to_owned(),
+                size: None,
+                sha384: None,
+                mode: None,
+                overwrite: false,
+                purpose: "Move the report for review.".to_owned(),
+            },
+            cancel,
+            sent: Arc::new(AtomicU64::new(15)),
+            acknowledged: Arc::new(AtomicU64::new(0)),
+            expires_at: NOW + 900,
+            last_activity: Arc::new(AtomicI64::new(NOW)),
+            task: tokio::spawn(async {}),
+        };
+        let activity = Arc::clone(&download.last_activity);
+        let mut transfers = Transfers::default();
+        transfers.active.insert(
+            "t1".to_owned(),
+            ActiveTransfer::Download(Box::new(download)),
+        );
+        let ack_at = |next_offset, now, transfers: &mut Transfers| {
+            transfers.handle_ack(
+                &TransferAck {
+                    transfer_id: "t1".to_owned(),
+                    next_offset,
+                },
+                now,
+            );
+        };
+        ack_at(10, NOW + 100, &mut transfers);
+        assert_eq!(activity.load(Ordering::Relaxed), NOW + 100);
+        ack_at(5, NOW + 200, &mut transfers);
+        assert_eq!(activity.load(Ordering::Relaxed), NOW + 100);
+        ack_at(10, NOW + 250, &mut transfers);
+        assert_eq!(activity.load(Ordering::Relaxed), NOW + 100);
+        ack_at(15, NOW + 260, &mut transfers);
+        assert_eq!(activity.load(Ordering::Relaxed), NOW + 260);
+    }
+
+    #[tokio::test]
+    async fn undecodable_chunk_past_deadline_retains_temp() {
+        // #699: decode happens after the deadline check, so
+        // garbage arriving past expiry retains the temp file
+        // for fresh-session resume instead of deleting it.
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-transfer-dispatch-undecodable-expiry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let issuer = issuer().verifying_key();
+        let (request, policy) = make_upload_request(&dir, 61);
+        let id = request.body.transfer_id.clone();
+        let limits = limits();
+        let nonces = nonce_store();
+        let mut transfers = Transfers::default();
+        let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(16);
+        transfers
+            .handle_upload_start(
+                &policy,
+                &issuer,
+                &audit,
+                Some(&limits),
+                &request,
+                &nonces,
+                &frame_tx,
+                NOW,
+            )
+            .await
+            .expect("ack frame");
+        let first = TransferChunk::new(id.clone(), 0, &CONTENTS[..5]);
+        assert_eq!(
+            ack_offset(&transfers.handle_chunk(&audit, &first, NOW).await),
+            5
+        );
+        let garbage = TransferChunk {
+            transfer_id: id.clone(),
+            offset: 5,
+            data: "!!!not-base64!!!".to_owned(),
+        };
+        let frame = transfers.handle_chunk(&audit, &garbage, NOW + 901).await;
+        assert!(matches!(
+            frame,
+            ChannelFrame::TransferAbort {
+                reason: TransferAbortReason::Policy,
+                ..
+            }
+        ));
+        let temp = dir.join(format!(".musecutor-upload-{id}.part"));
+        assert_eq!(std::fs::read(&temp).unwrap(), &CONTENTS[..5]);
+        assert_eq!(transfers.active_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn abort_of_retained_upload_deletes_temp_audits_and_restarts_clean() {
         if nix::unistd::getuid().is_root() {
             return;
@@ -2265,19 +2409,16 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         let chunk = frame_rx.recv().await.expect("chunk frame");
         assert!(matches!(chunk, ChannelFrame::TransferChunk { .. }));
-        // No trailer: an abort frame answers instead, the
-        // abort audits, and the permit releases.
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), frame_rx.recv())
-            .await
-            .expect("abort within deadline")
-            .expect("abort frame");
-        assert!(matches!(
-            frame,
-            ChannelFrame::TransferAbort {
-                reason: TransferAbortReason::Policy,
-                ..
-            }
-        ));
+        // No trailer queues past expiry, and the abort send
+        // does not park behind the full queue holding the
+        // permit (#699): it is best-effort at the deadline,
+        // so no frame follows the chunk here. The abort
+        // still audits and the permit releases below.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), frame_rx.recv())
+                .await
+                .is_err()
+        );
         for _ in 0..100 {
             if limits.active_count() == 0 {
                 break;
