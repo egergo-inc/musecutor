@@ -27,19 +27,19 @@
   - Server stores the pending request
   - Server sends the Discord request ping
 - Approval flow
-  - Gergo opens the approval link
-  - UI authenticates Gergo through OIDC
+  - The operator opens the approval link
+  - UI authenticates the operator through OIDC
   - UI shows machine
   - UI shows user
   - UI shows sudo flag
   - UI shows TTL
   - UI shows one-sentence purpose
   - UI shows session-key fingerprint
-  - Gergo can approve as requested
-  - Gergo can narrow TTL
-  - Gergo can turn sudo off
+  - The operator can approve as requested
+  - The operator can narrow TTL
+  - The operator can turn sudo off
   - Widening TTL or enabling sudo at approval is rejected
-  - Gergo can deny
+  - The operator can deny
   - Widening scope requires a new request
   - Sudo approval requires fresh second factor
   - Stale sudo second factor redirects the approver through a fresh provider login (`prompt=login`, configured `acr_values`, `max_age=300`) and back to the same pending request; the return path is validated as an internal UI path only (#430)
@@ -114,7 +114,7 @@
   - The executor independently bounds every active transfer by its session expiry and a 300s idle cap (#548): chunk, completion, and acknowledgement frames past either deadline end the transfer, a download task aborts mid-stream at expiry or after 300s without a queued chunk or acknowledgement, and a sweep on the channel keepalive tick ends abandoned transfers so the local-policy permit releases without executor restart; expiry and idle ends retain the upload temp file and admitted body (bounded, oldest evicted) for fresh-session resume and append the transfer abort audit entry, while an explicit abort deletes the temp file (#550)
   - Client CLI `upload` drives the prepared-upload library and `Transport::transfer_upload` with jti/user from the session token metadata; omitting `--transfer-id` starts fresh, and supplying the transfer ID a failed run printed re-presents the identical body under that ID in a new process, fresh session included, so the start acknowledgement names the executor retained offset and only the unacknowledged tail is sent (#358, #550); client CLI `download` drives the prepared-download library and `Transport::transfer_download` the same way, supplying the printed transfer ID reopening the retained temp file beside the destination and signing a fresh proof at its length, and a download failure names the transfer ID and the retained temp path (#549)
 - Revocation flow
-  - Gergo revokes a session in the UI
+  - The operator revokes a session in the UI
   - Server flips the registry record status to revoked
   - Revocation cancels in-flight work admitted under that `jti` (#428): a `Cancel` frame for each running command relay (the executor kills its process group; elevated commands drop the helper connection), a cancelled transfer abort for each in-flight download and upload relay, and held uploads unregister so no later batch dispatches; the command response body ends promptly with a `session_revoked` error record and the download body ends through its closed relay
   - Executor channel disconnect starts a 15-second reconnect grace (#599): a live executor reconnects after its 1-second initial backoff and resumes unacknowledged chunks, superseding its old connection; an instance still absent after the grace is treated as dead, its in-flight command bodies end promptly with an `executor_disconnected` error record and its transfer bodies end through their closed relays, instead of waiting out the 130-second relay deadline; held uploads stay resumable under a fresh session; each disconnect owns its full grace, so a recovered drop's timer never truncates a later absence's resume window (#607)
