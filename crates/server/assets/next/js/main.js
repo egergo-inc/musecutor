@@ -31,7 +31,14 @@ import {
 /** @typedef {import("./api.js").PendingRequest} PendingRequest */
 
 /** @type {Snapshot} */
-let data = { serverNow: 0, pending: [], sessions: [], audit: [], executors: [] };
+let data = {
+  serverNow: 0,
+  sudoFreshUntil: null,
+  pending: [],
+  sessions: [],
+  audit: [],
+  executors: [],
+};
 let connected = false;
 let loaded = false;
 let loadError = "";
@@ -277,6 +284,17 @@ function tickCountdowns() {
   });
   $$("[data-ago]").forEach((el) => {
     el.textContent = fmtAgo(now - Number(el.dataset.ago));
+  });
+  // The approve button flips to its re-auth form the second
+  // the second factor stops being fresh (#629), instead of
+  // waiting for the next snapshot refetch to notice.
+  $$("[data-fresh-until]").forEach((el) => {
+    if (now > Number(el.dataset.freshUntil)) {
+      el.classList.add("btn-reauth");
+      const label = el.querySelector(".btn-label");
+      if (label) label.textContent = "Re-authenticate & approve";
+      delete el.dataset.freshUntil;
+    }
   });
 }
 

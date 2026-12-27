@@ -74,12 +74,29 @@ impl Principal {
     /// hijacked application session or password-only login, not
     /// a compromised provider (#423).
     fn has_fresh_second_factor(&self, now: i64, required_acr: Option<&str>) -> bool {
-        (-SUDO_AUTH_TIME_FUTURE_SKEW_SECS..=SUDO_FRESH_AUTH_SECS)
-            .contains(&now.saturating_sub(self.auth_time))
-            && (self.amr.contains("totp")
-                || self.amr.contains("webauthn")
-                || self.amr.contains("mfa"))
-            && required_acr.is_none_or(|required| self.acr.as_deref() == Some(required))
+        self.sudo_fresh_until(now, required_acr)
+            .is_some_and(|until| now <= until)
+    }
+
+    /// Unix second through which this principal's second
+    /// factor counts as fresh for sudo approval, or `None`
+    /// when no second factor was asserted (or the configured
+    /// `acr` does not match, or `auth_time` is implausibly
+    /// far in the future) so re-authentication is required
+    /// regardless of the clock. The next UI shows this so
+    /// its approve button can signal a coming re-auth
+    /// before the click instead of after it (#629); the
+    /// approval gate itself stays `has_fresh_second_factor`.
+    pub(crate) fn sudo_fresh_until(&self, now: i64, required_acr: Option<&str>) -> Option<i64> {
+        let second_factor =
+            self.amr.contains("totp") || self.amr.contains("webauthn") || self.amr.contains("mfa");
+        if !second_factor
+            || required_acr.is_some_and(|required| self.acr.as_deref() != Some(required))
+            || self.auth_time > now.saturating_add(SUDO_AUTH_TIME_FUTURE_SKEW_SECS)
+        {
+            return None;
+        }
+        Some(self.auth_time.saturating_add(SUDO_FRESH_AUTH_SECS))
     }
 }
 
@@ -624,6 +641,38 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn sudo_fresh_until_matches_the_approval_gate() {
+        // Fresh second factor: fresh through auth_time + window.
+        let fresh = principal(&["admins"], &["pwd", "totp"], NOW - 60);
+        assert_eq!(
+            fresh.sudo_fresh_until(NOW, None),
+            Some(NOW - 60 + SUDO_FRESH_AUTH_SECS)
+        );
+        assert!(fresh.has_fresh_second_factor(NOW, None));
+        // Stale second factor: the deadline is in the past,
+        // so the UI can still tell it apart from never-fresh.
+        let stale = principal(
+            &["admins"],
+            &["pwd", "totp"],
+            NOW - SUDO_FRESH_AUTH_SECS - 1,
+        );
+        assert_eq!(stale.sudo_fresh_until(NOW, None), Some(NOW - 1));
+        assert!(!stale.has_fresh_second_factor(NOW, None));
+        // Password-only, wrong acr, and far-future auth_time
+        // have no freshness deadline at all.
+        let pwd = principal(&["admins"], &["pwd"], NOW);
+        assert_eq!(pwd.sudo_fresh_until(NOW, None), None);
+        assert_eq!(fresh.sudo_fresh_until(NOW, Some("urn:2fa")), None);
+        let future = principal(
+            &["admins"],
+            &["pwd", "totp"],
+            NOW + SUDO_AUTH_TIME_FUTURE_SKEW_SECS + 1,
+        );
+        assert_eq!(future.sudo_fresh_until(NOW, None), None);
+        assert!(!future.has_fresh_second_factor(NOW, None));
     }
 
     #[test]

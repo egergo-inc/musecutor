@@ -2484,11 +2484,20 @@ struct NextSnapshot<T> {
 #[derive(Serialize)]
 struct NextPendingBody {
     requests: Vec<NextRequestSnapshot>,
+    /// Unix second through which the caller's second factor
+    /// counts as fresh for sudo approval, `null` when
+    /// re-authentication is required regardless (#629). A
+    /// deadline, not a boolean, so the client can flip its
+    /// approve button the moment freshness lapses without
+    /// refetching. No claim values leave the server.
+    sudo_fresh_until: Option<i64>,
 }
 
 #[derive(Serialize)]
 struct NextRequestBody {
     request: NextRequestSnapshot,
+    /// Same freshness deadline as the pending snapshot.
+    sudo_fresh_until: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -2513,19 +2522,33 @@ async fn next_ui_authenticated(ui_session: &tower_sessions::Session) -> bool {
     crate::ui::load_session(ui_session, now()).await.is_some()
 }
 
+/// The caller's sudo freshness deadline for a snapshot
+/// (#629), from the same principal claims and configured
+/// `acr` the approval gate checks.
+fn next_sudo_fresh_until(state: &AppState, session: &crate::ui::Session, now: i64) -> Option<i64> {
+    session.principal.sudo_fresh_until(
+        now,
+        state
+            .oidc
+            .as_ref()
+            .and_then(|config| config.two_factor_acr.as_deref()),
+    )
+}
+
 async fn next_pending(
     State(state): State<AppState>,
     ui_session: tower_sessions::Session,
 ) -> Response {
-    if !next_ui_authenticated(&ui_session).await {
+    let Some(session) = crate::ui::load_session(&ui_session, now()).await else {
         return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+    };
     let server_time = now();
     match lock_unpoisoned(&state.store).list_pending(server_time) {
         Ok(requests) => Json(NextSnapshot {
             server_time,
             body: NextPendingBody {
                 requests: requests.iter().map(NextRequestSnapshot::from).collect(),
+                sudo_fresh_until: next_sudo_fresh_until(&state, &session, server_time),
             },
         })
         .into_response(),
@@ -2538,15 +2561,16 @@ async fn next_request(
     Path(request_id): Path<String>,
     ui_session: tower_sessions::Session,
 ) -> Response {
-    if !next_ui_authenticated(&ui_session).await {
+    let Some(session) = crate::ui::load_session(&ui_session, now()).await else {
         return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+    };
     let server_time = now();
     match lock_unpoisoned(&state.store).get_request(&request_id, server_time) {
         Ok(Some(request)) => Json(NextSnapshot {
             server_time,
             body: NextRequestBody {
                 request: NextRequestSnapshot::from(&request),
+                sudo_fresh_until: next_sudo_fresh_until(&state, &session, server_time),
             },
         })
         .into_response(),
@@ -4980,6 +5004,10 @@ pub(crate) mod tests {
         let request = &bodies["/ui/next/api/requests/req-pending"]["request"];
         assert_eq!(request["request_id"], "req-pending");
         assert_eq!(request["ttl_secs"], 1800);
+        // The seeded UI session is password-only, so both
+        // snapshots say re-authentication is required (#629).
+        assert!(bodies["/ui/next/api/pending"]["sudo_fresh_until"].is_null());
+        assert!(bodies["/ui/next/api/requests/req-pending"]["sudo_fresh_until"].is_null());
         let session = &bodies["/ui/next/api/sessions"]["sessions"][0];
         assert_eq!(session["request_id"], "req-approved");
         assert_eq!(session["status"], "active");

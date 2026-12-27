@@ -68,6 +68,9 @@
 /**
  * @typedef {Object} Snapshot
  * @property {number} serverNow  unix seconds, for countdown skew
+ * @property {number | null} sudoFreshUntil  unix seconds through which
+ *   the approver's second factor is fresh for sudo approval, null when
+ *   re-authentication is required regardless (#629)
  * @property {PendingRequest[]} pending
  * @property {SessionRow[]} sessions
  * @property {AuditRow[]} audit
@@ -334,9 +337,11 @@ export async function fetchSnapshot() {
     getJson("/ui/next/api/audit"),
     getJson("/ui/next/api/executors"),
   ]);
+  const freshUntil = pick(obj(pending), "sudo_fresh_until", "sudoFreshUntil");
   return {
     serverNow:
       serverNow(pending) || serverNow(sessions) || serverNow(audit) || serverNow(executors),
+    sudoFreshUntil: freshUntil === undefined ? null : secs(freshUntil),
     pending: rows(pending, "pending", "requests", "items").map(pendingRow),
     sessions: rows(sessions, "sessions", "items").map(sessionRow),
     audit: rows(audit, "audit", "entries", "items").map(auditRow),

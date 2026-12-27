@@ -291,6 +291,15 @@ export function screenRequest(ctx, id) {
     ttlInput.value = String(a.ttl);
   });
 
+  // Freshness is a server-computed deadline (#629): the
+  // button and banner say up front whether approving with
+  // sudo goes straight through or detours through
+  // re-authentication first. Narrowing sudo off removes
+  // the requirement entirely.
+  const serverNow = Date.now() / 1000 + ctx.skewSecs;
+  const freshUntil = ctx.data.sudoFreshUntil;
+  const sudoFresh = freshUntil !== null && serverNow <= freshUntil;
+  const needsReauth = a.sudo && !sudoFresh;
   const sudoBanner = r.sudo
     ? h(
         "div",
@@ -304,15 +313,10 @@ export function screenRequest(ctx, id) {
           h(
             "span",
             { class: "muted" },
-            "Approving with sudo needs a fresh second factor. ",
-            h(
-              "a",
-              {
-                href: `/ui/login?fresh=1&return_to=${encodeURIComponent(`/ui/next/requests/${r.id}`)}`,
-              },
-              "Re-authenticate for sudo approval",
-            ),
-            " if yours has gone stale. You can also narrow sudo off below — you can never widen it on.",
+            sudoFresh
+              ? "Your second factor is fresh, so approving with sudo goes straight through. "
+              : "Your second factor is not fresh, so approving with sudo sends you through re-authentication first, then back here. ",
+            "You can also narrow sudo off below — you can never widen it on.",
           ),
         ),
       )
@@ -340,7 +344,9 @@ export function screenRequest(ctx, id) {
           "span",
           { class: "muted small" },
           a.sudo
-            ? "As requested. Fresh second factor required."
+            ? sudoFresh
+              ? "As requested. Your second factor is fresh."
+              : "As requested. Re-authentication required to approve."
             : "Narrowed off — session will have no sudo.",
         ),
       )
@@ -434,13 +440,22 @@ export function screenRequest(ctx, id) {
         h(
           "button",
           {
-            class: "btn btn-approve",
+            class: needsReauth ? "btn btn-approve btn-reauth" : "btn btn-approve",
             id: "approveBtn",
             type: "button",
             disabled: ctx.ui.busy,
+            // While freshness still holds, main.js flips the
+            // button to its re-auth form the second it lapses.
+            ...(a.sudo && sudoFresh && freshUntil !== null
+              ? { "data-fresh-until": String(freshUntil) }
+              : {}),
             onclick: () => ctx.onApprove(r, a.ttl, a.sudo),
           },
-          "Approve session",
+          h(
+            "span",
+            { class: "btn-label" },
+            needsReauth ? "Re-authenticate & approve" : "Approve session",
+          ),
         ),
       ),
     ),
