@@ -22,9 +22,14 @@
 //! [`PendingTransfers::expire_idle`] removes stale
 //! entries and hands incomplete ones to the caller for
 //! the aborted/expired audit record. A completed entry
-//! leaves the running snapshot at the last byte; an
-//! upload's completed entry stays until expiry so a
-//! retried final chunk reconciles as landed.
+//! leaves the running snapshot at the last byte. An
+//! upload closes on the executor's landed
+//! acknowledgement (#825): the route relaying it drops
+//! the entry at once, and only an acknowledgement that
+//! arrived after its chunk request timed out leaves a
+//! completed entry behind, which answers the retried
+//! final chunk as landed and drops then — the executor
+//! slot is already free either way.
 //!
 //! The registry is also the next UI's in-flight transfer
 //! list: progress mutations bump the `running`
@@ -519,6 +524,28 @@ impl PendingTransfers {
         Some(entry.running(transfer_id))
     }
 
+    /// Release one landed upload (#825): removes the
+    /// entry only when it is an upload whose landed
+    /// acknowledgement already arrived, and returns the
+    /// running row when this release is the first
+    /// terminal outcome, so the caller records completion
+    /// exactly once. `None` when the transfer is unknown,
+    /// a download, not yet landed, or already audited —
+    /// the entry is removed in the already-audited case
+    /// too, so a second release finds nothing.
+    pub fn release_landed_upload(&self, transfer_id: &str) -> Option<RunningTransfer> {
+        let mut entries = crate::lock_unpoisoned(&self.entries);
+        let entry = entries.get(transfer_id)?;
+        if entry.info.direction != TransferDirection::Upload || !entry.complete {
+            return None;
+        }
+        let entry = entries.remove(transfer_id)?;
+        let running = (!entry.audit_done).then(|| entry.running(transfer_id));
+        drop(entries);
+        self.notify_running();
+        running
+    }
+
     /// Release one completed download on the client's
     /// completion signal (#811): removes the entry only
     /// when it is a download admitted under `jti` whose
@@ -898,10 +925,14 @@ mod tests {
                 .expire_idle(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
                 .is_empty()
         );
-        // Uploads never release on the download signal.
+        // Uploads never release on the download signal;
+        // they release on the landed acknowledgement
+        // (#825), exactly once.
         pending
             .register("t2", session(), info(TransferDirection::Upload))
             .unwrap();
+        assert!(pending.release_landed_upload("t2").is_none());
+        assert!(pending.state("t2").is_some());
         pending.offer_ack(
             &source(),
             TransferAck {
@@ -912,6 +943,34 @@ mod tests {
         );
         assert!(pending.release_completed("t2", "jti-1").is_none());
         assert!(pending.state("t2").is_some());
+        let running = pending.release_landed_upload("t2").unwrap();
+        assert_eq!(running.bytes, 10);
+        assert!(pending.state("t2").is_none());
+        assert!(pending.release_landed_upload("t2").is_none());
+        assert!(
+            pending
+                .expire_idle(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
+                .is_empty()
+        );
+        // A download never releases on the landed path.
+        pending
+            .register("t3", session(), info(TransferDirection::Download))
+            .unwrap();
+        pending.offer_started(&source(), {
+            let mut started = started(10);
+            started.transfer_id = "t3".to_owned();
+            started
+        });
+        pending.offer_ack(
+            &source(),
+            TransferAck {
+                transfer_id: "t3".to_owned(),
+                next_offset: 10,
+                landed: false,
+            },
+        );
+        assert!(pending.release_landed_upload("t3").is_none());
+        assert!(pending.state("t3").is_some());
     }
 
     #[tokio::test]

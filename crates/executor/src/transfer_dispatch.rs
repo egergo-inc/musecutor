@@ -23,9 +23,12 @@
 //! download's state is dropped on the client's explicit
 //! completion signal (#811), releasing its concurrency
 //! slot at once; without a signal the idle timeout
-//! releases it. A completed upload's state is kept until
-//! idle expiry so a retried final chunk reconciles
-//! instead of failing.
+//! releases it. An upload needs no signal: landing is
+//! authoritative here, so the final byte stored, hash
+//! verified, and file landed drops the state and
+//! releases the slot immediately (#825), and the idle
+//! timeout is only the fallback for an upload that
+//! never completes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -52,15 +55,11 @@ pub const TRANSFER_IDLE_SECS: i64 = TRANSFER_IDLE_TIMEOUT_SECS;
 
 struct ActiveUpload {
     prepared: PreparedTransfer,
-    /// `None` once the file has landed; the entry then
-    /// only reconciles retried final chunks until expiry.
-    receiver: Option<UploadReceiver>,
+    receiver: UploadReceiver,
     /// Next offset the executor wants (pushback value).
     expected: u64,
     /// Bytes still to arrive in the accepted client chunk.
     offer_remaining: u64,
-    landed: bool,
-    audit_done: bool,
     last_activity: i64,
     _permit: TransferPermit,
 }
@@ -105,7 +104,10 @@ impl ActiveTransfer {
 
     fn audit_done(&self) -> bool {
         match self {
-            Self::Upload(upload) => upload.audit_done,
+            // An upload audits completion as it lands and
+            // its state drops in the same step (#825), so
+            // a live upload never has a recorded outcome.
+            Self::Upload(_) => false,
             Self::Download(download) => download.audit_done,
         }
     }
@@ -230,8 +232,9 @@ fn record_outcome(audit_log: &std::path::Path, entry: &crate::AuditTransferOutco
 }
 
 impl Transfers {
-    /// Transfers currently holding state (completed ones
-    /// included, until idle expiry).
+    /// Transfers currently holding state (a landed
+    /// upload and a signalled download have already
+    /// dropped theirs).
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.active.len()
@@ -352,9 +355,7 @@ impl Transfers {
             let audit_done = active.audit_done();
             match active {
                 ActiveTransfer::Upload(upload) => {
-                    if let Some(receiver) = upload.receiver {
-                        let _ = receiver.abort().await;
-                    }
+                    let _ = upload.receiver.abort().await;
                     if !audit_done {
                         record_outcome(audit_log, &upload.prepared.abort_entry(now, reason, bytes));
                     }
@@ -475,11 +476,9 @@ impl Transfers {
             transfer_id.clone(),
             ActiveTransfer::Upload(Box::new(ActiveUpload {
                 prepared,
-                receiver: Some(receiver),
+                receiver,
                 expected: 0,
                 offer_remaining: 0,
-                landed: false,
-                audit_done: false,
                 last_activity: now,
                 _permit: permit,
             })),
@@ -636,8 +635,11 @@ impl Transfers {
     /// naming the offered offset; pieces follow) or push
     /// back with the wanted offset (no pieces flow, the
     /// client adjusts). Uploads are never empty, so every
-    /// offer is non-empty. A retried offer after landing
-    /// pushes back the size with `landed` set.
+    /// offer is non-empty. An offer naming a landed
+    /// upload finds no state — landing dropped it
+    /// (#825) — and aborts `policy` like any unknown
+    /// transfer; the coordinator answers a retried final
+    /// chunk from its completed entry instead.
     pub async fn handle_offer(
         &mut self,
         audit_log: &std::path::Path,
@@ -654,9 +656,6 @@ impl Transfers {
         };
         upload.last_activity = now;
         let size = upload.prepared.admitted.size.unwrap_or(0);
-        if upload.landed {
-            return Some(ack(transfer_id, size, true));
-        }
         if length > MAX_CLIENT_CHUNK_BYTES {
             self.end(
                 audit_log,
@@ -717,8 +716,7 @@ impl Transfers {
         };
         upload.last_activity = now;
         let piece_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        if upload.landed
-            || upload.offer_remaining == 0
+        if upload.offer_remaining == 0
             || chunk.offset != upload.expected
             || piece_len > upload.offer_remaining
         {
@@ -726,10 +724,7 @@ impl Transfers {
                 .await;
             return Some(abort(&transfer_id, TransferAbortReason::Policy));
         }
-        let Some(receiver) = upload.receiver.as_mut() else {
-            return Some(abort(&transfer_id, TransferAbortReason::Policy));
-        };
-        match receiver.write_piece(chunk.offset, &data).await {
+        match upload.receiver.write_piece(chunk.offset, &data).await {
             Ok(_) => {}
             Err(error) => {
                 let reason = upload_reason(error);
@@ -752,41 +747,39 @@ impl Transfers {
         Some(ack(&transfer_id, upload.expected, false))
     }
 
-    /// Land a fully received upload: verify the whole-file
-    /// hash and rename atomically through the receiver,
-    /// audit completion, and answer the landed
-    /// acknowledgement. Failure aborts and deletes the
-    /// temp. The state stays until idle expiry so a
-    /// retried final chunk reconciles.
+    /// Land a fully received upload (#825): take the
+    /// state out first so the concurrency permit drops
+    /// with it the moment landing resolves, verify the
+    /// whole-file hash and rename atomically through the
+    /// receiver, audit completion exactly once, and
+    /// answer the landed acknowledgement. Failure audits
+    /// the abort, deletes the temp, and answers the
+    /// abort. Either way nothing lingers for the idle
+    /// timeout: the upload is done on the last byte
+    /// stored, not 60 seconds later.
     async fn finish_upload(
         &mut self,
         audit_log: &std::path::Path,
         transfer_id: &str,
         now: i64,
     ) -> ChannelFrame {
-        let Some(ActiveTransfer::Upload(upload)) = self.active.get_mut(transfer_id) else {
+        let Some(ActiveTransfer::Upload(mut upload)) = self.active.remove(transfer_id) else {
             return abort(transfer_id, TransferAbortReason::Policy);
         };
-        let Some(receiver) = upload.receiver.as_mut() else {
-            return abort(transfer_id, TransferAbortReason::Policy);
-        };
-        match receiver.finish().await {
+        match upload.receiver.finish().await {
             Ok(_) => {
                 let size = upload.prepared.admitted.size.unwrap_or(0);
                 let sha384 = upload.prepared.admitted.sha384.clone().unwrap_or_default();
                 if let Ok(entry) = upload.prepared.completion_entry(now, size, &sha384) {
                     record_outcome(audit_log, &entry);
                 }
-                upload.receiver = None;
-                upload.landed = true;
-                upload.audit_done = true;
-                upload.expected = size;
-                upload.offer_remaining = 0;
                 ack(transfer_id, size, true)
             }
             Err(error) => {
                 let reason = upload_reason(error);
-                self.end(audit_log, transfer_id, reason, now).await;
+                let bytes = upload.expected;
+                let _ = upload.receiver.abort().await;
+                record_outcome(audit_log, &upload.prepared.abort_entry(now, reason, bytes));
                 abort(transfer_id, reason)
             }
         }
@@ -1110,8 +1103,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ack_of(&frame), (6, false));
-        // Final chunk lands, hash-verified, and audits
-        // completion; a retried offer reconciles as landed.
+        // Final chunk lands, hash-verified, audits
+        // completion, and drops the state at once (#825).
         let frame = transfers
             .handle_offer(&audit, &id, 6, CONTENTS.len() as u64 - 6, NOW)
             .await
@@ -1127,19 +1120,21 @@ mod tests {
             .unwrap();
         assert_eq!(ack_of(&frame), (CONTENTS.len() as u64, true));
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), CONTENTS);
+        assert_eq!(transfers.active_count(), 0, "landing releases the slot");
+        // A retried offer after landing finds no state.
         let frame = transfers
             .handle_offer(&audit, &id, 6, CONTENTS.len() as u64 - 6, NOW)
             .await
             .unwrap();
-        assert_eq!(ack_of(&frame), (CONTENTS.len() as u64, true));
+        assert_eq!(abort_reason(&frame), TransferAbortReason::Policy);
         let logged = std::fs::read_to_string(&audit).unwrap();
         assert!(
             logged.contains("\"event\":\"transfer_completion\""),
             "{logged}"
         );
         assert!(logged.contains("Move the report for review."), "{logged}");
-        // Expiry after completion removes state silently and
-        // records no second outcome.
+        // Expiry after landing finds nothing and records
+        // no second outcome.
         transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS + 1).await;
         assert_eq!(transfers.active_count(), 0);
         assert_eq!(std::fs::read_to_string(&audit).unwrap(), logged);
@@ -1310,6 +1305,85 @@ mod tests {
         assert_eq!(logged.matches("transfer_completion").count(), 1, "{logged}");
         transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS + 1).await;
         assert_eq!(transfers.active_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_landing_releases_slot_for_successive_uploads_beyond_cap() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = temp_dir("upload-slot");
+        let audit = dir.join("audit.jsonl");
+        let one_slot = TransferPolicy::new(TransferLimits {
+            max_file_bytes: 1024 * 1024,
+            max_concurrent: 1,
+        })
+        .unwrap();
+        let mut transfers = Transfers::default();
+        // Three uploads back to back against a one-slot
+        // cap, with no idle wait between them (#825):
+        // each landing frees the slot for the next start,
+        // where lingering state would refuse the second
+        // start with `concurrency_limit`.
+        for index in 0..3_u8 {
+            let (mut request, policy) = upload_request(&dir, CONTENTS, 31 + index);
+            request.body.transfer_id = Base64UrlUnpadded::encode_string(&[8 + index; 16]);
+            request.body.path = dir
+                .join(format!("report{index}.txt"))
+                .to_str()
+                .unwrap()
+                .to_owned();
+            request.proof = sign_pop(
+                &session(),
+                "jti-1",
+                "POST",
+                TRANSFER_START_PATH,
+                &request.body.canonical_bytes().unwrap(),
+                NOW,
+                &[31 + index; 16],
+                "Move the report for review.",
+            )
+            .unwrap();
+            let id = request.body.transfer_id.clone();
+            let frame = transfers
+                .handle_upload_start(
+                    &policy,
+                    &issuer().verifying_key(),
+                    &audit,
+                    Some(&one_slot),
+                    &request,
+                    &nonce_store(),
+                    NOW,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(frame, ChannelFrame::TransferStarted { .. }),
+                "upload {index} admitted: {frame:?}"
+            );
+            let frame = transfers
+                .handle_offer(&audit, &id, 0, CONTENTS.len() as u64, NOW)
+                .await
+                .unwrap();
+            assert_eq!(ack_of(&frame), (0, false));
+            let frame = transfers
+                .handle_piece(&audit, &TransferChunk::new(id.clone(), 0, CONTENTS), NOW)
+                .await
+                .unwrap();
+            assert_eq!(ack_of(&frame), (CONTENTS.len() as u64, true));
+            assert_eq!(transfers.active_count(), 0);
+            assert_eq!(
+                std::fs::read(dir.join(format!("report{index}.txt"))).unwrap(),
+                CONTENTS
+            );
+        }
+        // Completion audited exactly once per upload,
+        // across landing and later expiry.
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(logged.matches("transfer_completion").count(), 3, "{logged}");
+        transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS + 1).await;
+        assert_eq!(std::fs::read_to_string(&audit).unwrap(), logged);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
