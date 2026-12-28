@@ -1256,13 +1256,16 @@ an executor refusal instead.
 ### 10.2 Chunks
 
 `POST /v1/transfers/{transfer_id}/chunks` carries one
-client chunk: `{"proof": ProofOfPossession, "chunk": …}`.
-The proof is dual-signed fresh per chunk, bound to the
-admitting session `jti`, this route path, and the start
-purpose, over the canonical chunk metadata: download
-`{"transfer_id", "offset", "length"}`, upload
+client chunk. The proof is dual-signed fresh per chunk,
+bound to the admitting session `jti`, this route path,
+and the start purpose, over the canonical chunk metadata:
+download `{"transfer_id", "offset", "length"}`, upload
 `{"transfer_id", "offset", "length", "sha384"}` where the
-hash covers the chunk bytes in `chunk.data` (base64url).
+hash covers the raw chunk bytes. Download chunks present
+proof and metadata as a JSON body
+`{"proof": ProofOfPossession, "chunk": …}`; upload chunks
+present one length-prefixed envelope JSON segment then
+the raw bytes as the body (below).
 A chunk over 4 MiB refuses `400 chunk_too_large` before
 proof verification, so the nonce is not burned; an
 out-of-file range refuses `400 range_invalid`; an
@@ -1287,8 +1290,36 @@ and reassembles internal Noise-channel pieces (18 KiB
 raw `transfer_chunk` frames); that framing is invisible
 to the client.
 
-Upload: the client offers a chunk at an offset
-(`transfer_offer` internally). The executor accepts the
+Upload: the client offers a chunk at an offset as an
+`application/octet-stream` body (#821) framed byte-exactly
+as `[u32 big-endian envelope length][envelope JSON][raw
+chunk bytes]` — a 4 MiB chunk is 4 MiB of chunk bytes
+with no base64 expansion. The envelope is exactly
+`{"proof": ProofOfPossession, "chunk": {"transfer_id",
+"offset", "length", "sha384"}}`, the same envelope shape
+as every other signed request minus the token the chunk
+route never carried, at most 17 KiB; a prefix naming
+more, a truncated segment, or an envelope that does not
+parse with exactly those fields refuses `400 malformed`
+before proof verification, so the nonce is not burned.
+The proof signs the canonical chunk metadata bytes —
+`body_sha384` is the SHA-384 of that canonical metadata
+JSON only, identical construction to other requests —
+and the signed metadata `sha384` (unpadded base64url)
+covers the raw chunk bytes, so hash, offset, and length
+are covered by the signature while the data bytes are
+bound through the signed hash, not signed directly. A
+transfer ID not matching the route, a `length` not equal
+to the remaining raw byte count, or a `sha384` not
+covering those bytes refuses `400 malformed` before
+proof verification; tampered metadata fails the proof
+itself with `401`. The only headers are content type and
+an explicit `Content-Length` of exactly the framed body
+length (4 prefix bytes + envelope JSON + chunk bytes);
+the proof, carrying a 3,309-byte ML-DSA-65 signature,
+rides in the body framing, never a multi-KB header that
+proxy header buffers could refuse.
+The executor accepts the
 expected offset or pushes back the wanted offset; the
 answer is one `{"type": "ack", "ack": TransferAck}`
 record naming the wanted offset, with `"landed": true`
@@ -1830,7 +1861,7 @@ sequenceDiagram
     E-->>S: transfer_started {size, sha384, next_offset 0}
     S-->>C: {"type":"started",…}
     loop sequential chunks of at most 4 MiB
-        C->>S: POST /v1/transfers/{id}/chunks {proof, chunk{offset, data}}
+        C->>S: POST /v1/transfers/{id}/chunks framed envelope + raw bytes
         S->>S: registry + fresh chunk proof re-verified
         S->>E: transfer_offer {offset, length}
         E-->>S: transfer_ack {wanted offset} (pushback or accept)

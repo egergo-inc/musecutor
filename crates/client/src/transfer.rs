@@ -34,8 +34,9 @@ use musecutor_protocol::pop::{PopError, sign_pop};
 use musecutor_protocol::transfer::{
     DownloadChunkRequest, DownloadRequest, DownloadStart, MAX_CLIENT_CHUNK_BYTES,
     MAX_TRANSFER_BYTES, MAX_TRANSFER_MODE, TRANSFER_IDLE_TIMEOUT_SECS, TRANSFER_START_PATH,
-    TransferAbortReason, TransferAck, TransferStartError, TransferStarted, UploadChunkMeta,
-    UploadRequest, UploadStart, validate_download_start, validate_upload_start,
+    TransferAbortReason, TransferAck, TransferStartError, TransferStarted,
+    UPLOAD_CHUNK_CONTENT_TYPE, UPLOAD_CHUNK_PREFIX_LEN_BYTES, UploadChunkMeta, UploadRequest,
+    UploadStart, validate_download_start, validate_upload_start,
 };
 use sha2::{Digest as _, Sha384};
 
@@ -555,6 +556,31 @@ pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
     serde_json::json!({"kind": "download", "request": request})
 }
 
+/// One coordinator transfer request (#821): a JSON body
+/// for start, download chunk, and completion signal, or
+/// the raw chunk bytes of an upload with metadata and
+/// proof in headers. The transport sends `content_type`,
+/// every header, and an explicit content length of
+/// exactly the body length.
+pub struct Post<'a> {
+    /// Request content type.
+    pub content_type: &'a str,
+    /// Extra request headers, name and value.
+    pub headers: Vec<(&'static str, String)>,
+    /// Request body bytes, exactly as sent.
+    pub body: &'a [u8],
+}
+
+impl<'a> Post<'a> {
+    fn json(body: &'a [u8]) -> Self {
+        Self {
+            content_type: "application/json",
+            headers: Vec::new(),
+            body,
+        }
+    }
+}
+
 /// One coordinator transfer answer (#808): a JSON record
 /// for start, ack, abort, and error answers, or the raw
 /// range bytes of a successful download chunk, told apart
@@ -721,8 +747,10 @@ fn transfer_proof(
 /// Drive one upload: start, then sequential chunks
 /// following pushback, retrying offline/timeout answers
 /// with backoff until the idle timeout. `post` sends one
-/// JSON body to a path and returns the answer: a JSON
+/// request to a path and returns the answer: a JSON
 /// record, or raw chunk bytes for a download range (#808).
+/// Upload chunks are raw bodies with header metadata
+/// (#821); every other request is a JSON body.
 ///
 /// # Errors
 /// Abort reasons and non-retryable errors are terminal;
@@ -734,12 +762,12 @@ pub fn drive_upload(
     jti: &str,
     prepared: &PreparedUpload,
     now_secs: impl Fn() -> i64,
-    mut post: impl FnMut(&str, &[u8]) -> Result<Answer, ClientError>,
+    mut post: impl FnMut(&str, &Post<'_>) -> Result<Answer, ClientError>,
 ) -> Result<TransferStarted, ClientError> {
     let transfer_id = prepared.transfer_id().to_owned();
     let body = serde_json::to_vec(&upload_start_body(prepared.request()))
         .map_err(|_| ClientError::Serialize)?;
-    let started = match parse_answer(post("/v1/transfers", &body)?, &transfer_id)? {
+    let started = match parse_answer(post("/v1/transfers", &Post::json(&body))?, &transfer_id)? {
         Record::Started(started) => started,
         Record::Abort(reason) => {
             return Err(ClientError::Refused(reason.message().to_owned()));
@@ -779,16 +807,25 @@ pub fn drive_upload(
             &meta.canonical_bytes().map_err(|_| ClientError::Invalid)?,
             now_secs(),
         )?;
-        let envelope = serde_json::json!({
-            "proof": proof,
-            "chunk": {
-                "transfer_id": transfer_id,
-                "offset": offset,
-                "data": Base64UrlUnpadded::encode_string(&data),
-            },
-        });
-        let body = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
-        let answer = match post(&chunks_path, &body) {
+        // Raw chunk body (#821): length-prefixed envelope
+        // JSON (proof + chunk metadata, the same envelope
+        // shape as other requests), then exactly the chunk
+        // bytes. No metadata headers.
+        let envelope = serde_json::json!({"proof": proof, "chunk": meta});
+        let envelope_json = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
+        let envelope_len =
+            u32::try_from(envelope_json.len()).map_err(|_| ClientError::Serialize)?;
+        let mut framed =
+            Vec::with_capacity(UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_json.len() + data.len());
+        framed.extend_from_slice(&envelope_len.to_be_bytes());
+        framed.extend_from_slice(&envelope_json);
+        framed.extend_from_slice(&data);
+        let request = Post {
+            content_type: UPLOAD_CHUNK_CONTENT_TYPE,
+            headers: Vec::new(),
+            body: &framed,
+        };
+        let answer = match post(&chunks_path, &request) {
             Ok(value) => parse_answer(value, &transfer_id)?,
             Err(error) if error.is_transient() => {
                 retry.backoff("upload chunk")?;
@@ -855,12 +892,12 @@ pub fn drive_download(
     jti: &str,
     prepared: &mut PreparedDownload,
     now_secs: impl Fn() -> i64,
-    mut post: impl FnMut(&str, &[u8]) -> Result<Answer, ClientError>,
+    mut post: impl FnMut(&str, &Post<'_>) -> Result<Answer, ClientError>,
 ) -> Result<(PathBuf, TransferStarted), ClientError> {
     let transfer_id = prepared.transfer_id().to_owned();
     let body = serde_json::to_vec(&download_start_body(prepared.request()))
         .map_err(|_| ClientError::Serialize)?;
-    let started = match parse_answer(post("/v1/transfers", &body)?, &transfer_id)? {
+    let started = match parse_answer(post("/v1/transfers", &Post::json(&body))?, &transfer_id)? {
         Record::Started(started) => started,
         Record::Abort(reason) => {
             return Err(ClientError::Refused(reason.message().to_owned()));
@@ -906,7 +943,7 @@ pub fn drive_download(
         )?;
         let envelope = serde_json::json!({"proof": proof, "chunk": request});
         let body = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
-        let answer = match post(&chunks_path, &body) {
+        let answer = match post(&chunks_path, &Post::json(&body)) {
             Ok(answer) => answer,
             Err(error) if error.is_transient() => {
                 retry.backoff("download chunk")?;
@@ -971,7 +1008,7 @@ fn signal_download_complete(
     jti: &str,
     prepared: &PreparedDownload,
     now_secs: &impl Fn() -> i64,
-    post: &mut impl FnMut(&str, &[u8]) -> Result<Answer, ClientError>,
+    post: &mut impl FnMut(&str, &Post<'_>) -> Result<Answer, ClientError>,
 ) {
     let transfer_id = prepared.transfer_id();
     let complete = musecutor_protocol::transfer::DownloadComplete {
@@ -997,7 +1034,7 @@ fn signal_download_complete(
         let Ok(body) = serde_json::to_vec(&envelope) else {
             return;
         };
-        match post(&path, &body) {
+        match post(&path, &Post::json(&body)) {
             Ok(answer) => {
                 // Completed, refused, or malformed all end
                 // the signal; only a retryable error record
@@ -1061,25 +1098,51 @@ mod tests {
         let transfer_id = prepared.transfer_id().to_owned();
         let mut calls = 0;
         let mut offsets = Vec::new();
-        let started = drive_upload(&session, "jti-1", &prepared, || 1_700_000_000, |path, body| {
-            calls += 1;
-            if path == "/v1/transfers" {
-                return Ok(Answer::Json(serde_json::json!({"type":"started","started":{
+        let started =
+            drive_upload(&session, "jti-1", &prepared, || 1_700_000_000, |path, request| {
+                calls += 1;
+                if path == "/v1/transfers" {
+                    return Ok(Answer::Json(serde_json::json!({"type":"started","started":{
                     "transfer_id": transfer_id, "size": 11,
                     "sha384": prepared.request.body.sha384, "next_offset": 0}})));
-            }
-            let envelope: serde_json::Value = serde_json::from_slice(body).unwrap();
-            let offset = envelope["chunk"]["offset"].as_u64().unwrap();
-            offsets.push(offset);
-            Ok(Answer::Json(match calls {
-                // Simulated offline, then pushback to 5
-                // (executor already holds 5 bytes), then land.
-                2 => serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id}),
-                3 => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":5}}),
-                _ => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":11,"landed":true}}),
-            }))
-        })
-        .unwrap();
+                }
+                // Raw chunk (#821): length-prefixed envelope
+                // JSON, then exactly the chunk bytes.
+                assert_eq!(request.content_type, UPLOAD_CHUNK_CONTENT_TYPE);
+                assert_eq!(request.headers.len(), 0);
+                let envelope_len = u32::from_be_bytes(
+                    request.body[..UPLOAD_CHUNK_PREFIX_LEN_BYTES]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                assert!(envelope_len > 3_309, "envelope carries the ML-DSA-65 signature");
+                let envelope: serde_json::Value = serde_json::from_slice(
+                    &request.body[UPLOAD_CHUNK_PREFIX_LEN_BYTES
+                        ..UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len],
+                )
+                .unwrap();
+                assert!(envelope.get("proof").is_some());
+                let meta: UploadChunkMeta =
+                    serde_json::from_value(envelope["chunk"].clone()).unwrap();
+                assert_eq!(meta.transfer_id, transfer_id);
+                let offset = meta.offset;
+                let chunk = &request.body[UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len..];
+                assert_eq!(meta.length, chunk.len() as u64);
+                assert_eq!(
+                    meta.sha384,
+                    Base64UrlUnpadded::encode_string(&Sha384::digest(chunk))
+                );
+                assert_eq!(chunk, &b"hello world"[usize::try_from(offset).unwrap()..]);
+                offsets.push(offset);
+                Ok(Answer::Json(match calls {
+                    // Simulated offline, then pushback to 5
+                    // (executor already holds 5 bytes), then land.
+                    2 => serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id}),
+                    3 => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":5}}),
+                    _ => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":11,"landed":true}}),
+                }))
+            })
+            .unwrap();
         assert_eq!(started.size, 11);
         // Start, offline chunk, chunk, completion signal.
         assert_eq!(calls, 4);

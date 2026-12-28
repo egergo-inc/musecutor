@@ -998,17 +998,18 @@ enum TransferStartBody {
     },
 }
 
-/// One client upload chunk as presented to
-/// `POST /v1/transfers/{transfer_id}/chunks` (#799): bytes
-/// at an offset, at most the 4 MiB client chunk cap. The
-/// proof hashes the chunk metadata (offset, length, chunk
-/// SHA-384), recomputed here over these bytes.
-#[derive(Debug, Deserialize)]
+/// The upload chunk envelope (#821): the same
+/// `{"proof": ProofOfPossession, "chunk": ...}` shape as
+/// every other signed request, carried length-prefixed
+/// ahead of the raw chunk bytes because the proof's
+/// ML-DSA-65 signature cannot ride in a header. The proof
+/// signs the chunk metadata; the signed metadata SHA-384
+/// covers the raw bytes that follow the envelope.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UploadChunkBody {
-    transfer_id: String,
-    offset: u64,
-    data: String,
+struct UploadChunkEnvelope {
+    proof: ProofOfPossession,
+    chunk: musecutor_protocol::transfer::UploadChunkMeta,
 }
 
 /// Longest a transfer start waits for the executor's start
@@ -1310,29 +1311,38 @@ enum ClientChunk {
 /// One client chunk (#799):
 /// `POST /v1/transfers/{transfer_id}/chunks`.
 ///
-/// The body is `{"proof": ProofOfPossession, "chunk": ...}`;
-/// the proof is dual-signed fresh per chunk over the chunk
+/// The proof is dual-signed fresh per chunk over the chunk
 /// metadata, bound to the admitting session `jti`, this
 /// route path, and the start purpose, so the transfer ID
 /// in the route alone is never authority to move bytes.
-/// Download: `chunk` is `{transfer_id, offset, length}` and
-/// a successful answer is the raw range bytes as an
+/// Download: the body is `{"proof": ProofOfPossession,
+/// "chunk": {transfer_id, offset, length}}` and a
+/// successful answer is the raw range bytes as an
 /// `application/octet-stream` body (#808) with transfer ID
 /// and offset headers; abort and error answers stay JSON
 /// records, distinguishable by content type.
-/// Upload: `chunk` is `{transfer_id, offset, data}` and
-/// the answer is one `ack` record — the executor's wanted
-/// offset, which is pushback when it differs from the
-/// offered offset, and `landed` when the final byte
-/// hash-verified and landed. Executor offline/timeout
-/// answers are retryable `error` records; the client
-/// retries the same chunk with backoff until the idle
-/// timeout. An unknown transfer ID is a 404; a refused
-/// proof is a 401 and dispatches nothing.
+/// Upload: the body is one length-prefixed envelope JSON
+/// segment (`{"proof", "chunk"}` metadata) then the raw
+/// chunk bytes as `application/octet-stream` (#821) with
+/// an explicit content length and no metadata headers
+/// (the ML-DSA-65-bearing proof never rides a header);
+/// the proof binds the same canonical metadata (transfer
+/// ID, offset, length, chunk SHA-384) as the JSON envelope
+/// form did, and the coordinator recomputes the hash over
+/// the presented bytes, refusing a mismatch before proof
+/// verification. The answer is one `ack` record — the
+/// executor's wanted offset, which is pushback when it
+/// differs from the offered offset, and `landed` when the
+/// final byte hash-verified and landed. Executor
+/// offline/timeout answers are retryable `error` records;
+/// the client retries the same chunk with backoff until
+/// the idle timeout. An unknown transfer ID is a 404; a
+/// refused proof is a 401 and dispatches nothing.
 #[allow(clippy::too_many_lines)]
 async fn transfer_chunks(
     State(state): State<AppState>,
     Path(transfer_id): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     use musecutor_protocol::transfer::{TransferDirection, validate_chunk_range};
@@ -1351,27 +1361,27 @@ async fn transfer_chunks(
         // valid range yet.
         return transfer_error_response("not_started", &transfer_id);
     };
-    let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return error_response(ServerError::Malformed);
-    };
-    let (Some(proof_value), Some(chunk_value)) = (
-        envelope.get("proof").cloned(),
-        envelope.get("chunk").cloned(),
-    ) else {
-        return error_response(ServerError::Malformed);
-    };
-    if envelope.as_object().is_none_or(|object| object.len() != 2) {
-        return error_response(ServerError::Malformed);
-    }
-    let Ok(proof) = serde_json::from_value::<ProofOfPossession>(proof_value) else {
-        return error_response(ServerError::Malformed);
-    };
     // Decode the chunk and build the metadata the proof
-    // hashes. Structural caps (chunk size, encoded length)
-    // refuse before proof verification records the nonce,
-    // so an oversized chunk never burns it.
-    let (chunk, proof_bytes) = match transfer.info.direction {
+    // hashes. Structural caps (chunk size, header shape,
+    // chunk hash) refuse before proof verification records
+    // the nonce, so a refused chunk never burns it.
+    let (chunk, proof, proof_bytes) = match transfer.info.direction {
         TransferDirection::Download => {
+            let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return error_response(ServerError::Malformed);
+            };
+            let (Some(proof_value), Some(chunk_value)) = (
+                envelope.get("proof").cloned(),
+                envelope.get("chunk").cloned(),
+            ) else {
+                return error_response(ServerError::Malformed);
+            };
+            if envelope.as_object().is_none_or(|object| object.len() != 2) {
+                return error_response(ServerError::Malformed);
+            }
+            let Ok(proof) = serde_json::from_value::<ProofOfPossession>(proof_value) else {
+                return error_response(ServerError::Malformed);
+            };
             let Ok(request) = serde_json::from_value::<
                 musecutor_protocol::transfer::DownloadChunkRequest,
             >(chunk_value) else {
@@ -1394,18 +1404,68 @@ async fn transfer_chunks(
             let Ok(bytes) = request.canonical_bytes() else {
                 return error_response(ServerError::Malformed);
             };
-            (ClientChunk::Download(request), bytes)
+            (ClientChunk::Download(request), proof, bytes)
         }
         TransferDirection::Upload => {
-            let Ok(upload) = serde_json::from_value::<UploadChunkBody>(chunk_value) else {
-                return error_response(ServerError::Malformed);
+            use musecutor_protocol::transfer::{
+                MAX_UPLOAD_CHUNK_ENVELOPE_BYTES, UPLOAD_CHUNK_CONTENT_TYPE,
+                UPLOAD_CHUNK_PREFIX_LEN_BYTES,
             };
-            if upload.transfer_id != transfer_id {
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let content_type = header(header::CONTENT_TYPE.as_str()).unwrap_or_default();
+            if content_type
+                .split(';')
+                .next()
+                .is_none_or(|kind| kind.trim() != UPLOAD_CHUNK_CONTENT_TYPE)
+            {
                 return error_response(ServerError::Malformed);
             }
-            // Encoded-length cap before decoding: 4 MiB raw
-            // is 5,592,408 unpadded base64url chars.
-            if upload.data.len() > 5_592_408 {
+            // Explicit content length naming exactly the
+            // presented framed body (#821).
+            let content_length = header(header::CONTENT_LENGTH.as_str())
+                .and_then(|value| value.parse::<usize>().ok());
+            if content_length != Some(body.len()) {
+                return error_response(ServerError::Malformed);
+            }
+            // One length-prefixed envelope segment (#821):
+            // [u32 BE envelope length]
+            // [{"proof": ProofOfPossession, "chunk": meta}]
+            // [raw chunk bytes]. Truncation, oversize
+            // envelope, and shape mismatch refuse malformed
+            // before proof verification records the nonce.
+            let Some(envelope_len) = body
+                .get(..UPLOAD_CHUNK_PREFIX_LEN_BYTES)
+                .and_then(|prefix| prefix.try_into().ok())
+                .map(|prefix: [u8; 4]| u32::from_be_bytes(prefix) as usize)
+            else {
+                return error_response(ServerError::Malformed);
+            };
+            if envelope_len == 0 || envelope_len > MAX_UPLOAD_CHUNK_ENVELOPE_BYTES {
+                return error_response(ServerError::Malformed);
+            }
+            let Some(envelope_json) = body
+                .get(UPLOAD_CHUNK_PREFIX_LEN_BYTES..UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len)
+            else {
+                return error_response(ServerError::Malformed);
+            };
+            let Ok(envelope) = serde_json::from_slice::<UploadChunkEnvelope>(envelope_json) else {
+                return error_response(ServerError::Malformed);
+            };
+            let proof = envelope.proof;
+            let meta = envelope.chunk;
+            if meta.transfer_id != transfer_id {
+                return error_response(ServerError::Malformed);
+            }
+            let chunk_bytes = &body[UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len..];
+            if meta.length != chunk_bytes.len() as u64 {
+                return error_response(ServerError::Malformed);
+            }
+            if chunk_bytes.len() as u64 > musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
@@ -1416,34 +1476,27 @@ async fn transfer_chunks(
                 )
                     .into_response();
             }
-            let Ok(data) = Base64UrlUnpadded::decode_vec(&upload.data) else {
+            // The signed metadata hash must cover the
+            // presented chunk bytes exactly; a mismatch
+            // refuses here, before proof verification
+            // records the nonce. The proof itself signs the
+            // canonical metadata bytes, identical
+            // construction to every other signed request.
+            if Base64UrlUnpadded::encode_string(&sha2::Sha384::digest(chunk_bytes)) != meta.sha384 {
                 return error_response(ServerError::Malformed);
-            };
-            if data.len() as u64 > musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": "chunk_too_large",
-                        "max_chunk_bytes": musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
-                        "transfer_id": transfer_id,
-                    })),
-                )
-                    .into_response();
             }
-            let meta = musecutor_protocol::transfer::UploadChunkMeta {
-                transfer_id: transfer_id.clone(),
-                offset: upload.offset,
-                length: data.len() as u64,
-                sha384: Base64UrlUnpadded::encode_string(&sha2::Sha384::digest(&data)),
-            };
+            let offset = meta.offset;
+            let sha384 = meta.sha384.clone();
             let Ok(bytes) = meta.canonical_bytes() else {
                 return error_response(ServerError::Malformed);
             };
+            let _ = sha384;
             (
                 ClientChunk::Upload {
-                    offset: upload.offset,
-                    data,
+                    offset,
+                    data: chunk_bytes.to_vec(),
                 },
+                proof,
                 bytes,
             )
         }
@@ -3698,11 +3751,13 @@ const UI_ACTION_BODY_LIMIT: usize = 4 * 1024;
 /// verification runs.
 const SIGNED_ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 
-/// Body cap for one client chunk request (#799): a 4 MiB
-/// upload chunk is 5,592,408 base64url chars plus the
-/// per-chunk dual-signed proof; 6 MiB bounds the buffered
-/// body without refusing a full chunk.
-const TRANSFER_CHUNK_BODY_LIMIT: usize = 6 * 1024 * 1024;
+/// Body cap for one client chunk request (#799, #821):
+/// the largest legitimate body is one framed upload chunk
+/// (length prefix, envelope JSON, raw 4 MiB chunk);
+/// download chunk envelopes are a few KiB. The cap bounds
+/// the buffered body without refusing a full chunk.
+const TRANSFER_CHUNK_BODY_LIMIT: usize =
+    4 * 1024 * 1024 + musecutor_protocol::transfer::MAX_UPLOAD_CHUNK_ENVELOPE_BYTES + 4;
 
 /// Whether the configured subsystems are internally complete
 /// (#554, #711): this re-checks only the pairings still
@@ -6342,14 +6397,25 @@ pub(crate) mod tests {
         .to_string()
     }
 
-    fn upload_chunk_body(
+    fn upload_chunk_wire_body_request(transfer_id: &str, wire_body: Vec<u8>) -> Request<Body> {
+        Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
+            .header(
+                header::CONTENT_TYPE,
+                musecutor_protocol::transfer::UPLOAD_CHUNK_CONTENT_TYPE,
+            )
+            .header(header::CONTENT_LENGTH, wire_body.len().to_string())
+            .body(Body::from(wire_body))
+            .unwrap()
+    }
+
+    fn upload_chunk_request(
         jti: &str,
         transfer_id: &str,
         offset: u64,
         data: &[u8],
         nonce: u8,
         purpose: &str,
-    ) -> String {
+    ) -> Request<Body> {
         use musecutor_protocol::pop::sign_pop;
         use musecutor_protocol::transfer::UploadChunkMeta;
         use sha2::{Digest, Sha384};
@@ -6371,15 +6437,13 @@ pub(crate) mod tests {
             purpose,
         )
         .unwrap();
-        serde_json::json!({
-            "proof": proof,
-            "chunk": {
-                "transfer_id": transfer_id,
-                "offset": offset,
-                "data": Base64UrlUnpadded::encode_string(data),
-            },
-        })
-        .to_string()
+        let envelope_json =
+            serde_json::to_vec(&serde_json::json!({"proof": proof, "chunk": meta})).unwrap();
+        let mut wire_body = Vec::with_capacity(4 + envelope_json.len() + data.len());
+        wire_body.extend_from_slice(&u32::try_from(envelope_json.len()).unwrap().to_be_bytes());
+        wire_body.extend_from_slice(&envelope_json);
+        wire_body.extend_from_slice(data);
+        upload_chunk_wire_body_request(transfer_id, wire_body)
     }
 
     fn download_chunk_body(
@@ -6468,6 +6532,13 @@ pub(crate) mod tests {
         })
     }
 
+    fn spawn_post_request(
+        app: axum::Router,
+        request: Request<Body>,
+    ) -> tokio::task::JoinHandle<Response> {
+        tokio::spawn(async move { app.oneshot(request).await.unwrap() })
+    }
+
     #[test]
     fn transfer_body_shapes_reject_unknown_fields() {
         let mut start: serde_json::Value =
@@ -6481,14 +6552,6 @@ pub(crate) mod tests {
             serde_json::from_str(&download_start_body("token", "jti", 70)).unwrap();
         download["request"]["body"]["offset"] = serde_json::json!(2);
         assert!(serde_json::from_value::<TransferStartBody>(download).is_err());
-
-        let chunk = serde_json::json!({
-            "transfer_id": "t", "offset": 0, "data": "aGVsbG8"
-        });
-        assert!(serde_json::from_value::<UploadChunkBody>(chunk.clone()).is_ok());
-        let mut extra = chunk;
-        extra["extra"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<UploadChunkBody>(extra).is_err());
     }
 
     #[tokio::test]
@@ -6527,22 +6590,99 @@ pub(crate) mod tests {
         assert_eq!(value["type"], "started");
         assert_eq!(value["started"]["size"], 5);
 
+        // Framing refusals (#821): truncated envelope
+        // segment and oversize envelope segment refuse
+        // malformed before proof verification and dispatch
+        // nothing.
+        for wire_body in [
+            // Envelope length prefix only, segment truncated.
+            vec![0, 0, 16, 0],
+            // Envelope length past the cap.
+            {
+                let mut wire_body = Vec::new();
+                wire_body.extend_from_slice(&65_536_u32.to_be_bytes());
+                wire_body.extend_from_slice(b"{}");
+                wire_body
+            },
+        ] {
+            let response = app
+                .clone()
+                .oneshot(upload_chunk_wire_body_request(&transfer_id, wire_body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(frames.try_recv().is_err());
+        }
+        // Valid framing, chunk bytes tampered after signing:
+        // metadata hash mismatch.
+        let request = upload_chunk_request(
+            &jti,
+            &transfer_id,
+            0,
+            b"hello",
+            40,
+            "Transfer the report for review.",
+        );
+        let (parts, body) = request.into_parts();
+        let mut wire_body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        *wire_body.last_mut().unwrap() ^= 1;
+        let response = app
+            .clone()
+            .oneshot(upload_chunk_wire_body_request(&transfer_id, wire_body))
+            .await
+            .unwrap();
+        let _ = parts;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(frames.try_recv().is_err());
+
+        // Tampered envelope metadata (offset moved after
+        // signing): the proof no longer covers the metadata,
+        // refused 401 dispatching nothing.
+        let request = upload_chunk_request(
+            &jti,
+            &transfer_id,
+            0,
+            b"hello",
+            39,
+            "Transfer the report for review.",
+        );
+        let (_parts, body) = request.into_parts();
+        let wire_body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        let envelope_len = u32::from_be_bytes(wire_body[..4].try_into().unwrap()) as usize;
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&wire_body[4..4 + envelope_len]).unwrap();
+        envelope["chunk"]["offset"] = serde_json::json!(1);
+        let envelope_json = serde_json::to_vec(&envelope).unwrap();
+        let mut tampered = Vec::new();
+        tampered.extend_from_slice(&u32::try_from(envelope_json.len()).unwrap().to_be_bytes());
+        tampered.extend_from_slice(&envelope_json);
+        tampered.extend_from_slice(&wire_body[4 + envelope_len..]);
+        let response = app
+            .clone()
+            .oneshot(upload_chunk_wire_body_request(&transfer_id, tampered))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(frames.try_recv().is_err());
+
         // A chunk proof for another purpose is refused and
         // dispatches nothing.
         let response = app
             .clone()
-            .oneshot(
-                Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
-                    .body(Body::from(upload_chunk_body(
-                        &jti,
-                        &transfer_id,
-                        0,
-                        b"hello",
-                        41,
-                        "Another purpose entirely.",
-                    )))
-                    .unwrap(),
-            )
+            .oneshot(upload_chunk_request(
+                &jti,
+                &transfer_id,
+                0,
+                b"hello",
+                41,
+                "Another purpose entirely.",
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -6550,10 +6690,9 @@ pub(crate) mod tests {
 
         // A chunk offered past the wanted offset pushes
         // back the wanted offset; no pieces flow.
-        let chunk = spawn_post(
+        let chunk = spawn_post_request(
             app.clone(),
-            format!("/v1/transfers/{transfer_id}/chunks"),
-            upload_chunk_body(
+            upload_chunk_request(
                 &jti,
                 &transfer_id,
                 3,
@@ -6586,10 +6725,9 @@ pub(crate) mod tests {
         // The wanted chunk: offer accepted, pieces fed
         // internally, landed ack at the last byte audits
         // completion exactly once.
-        let chunk = spawn_post(
+        let chunk = spawn_post_request(
             app.clone(),
-            format!("/v1/transfers/{transfer_id}/chunks"),
-            upload_chunk_body(
+            upload_chunk_request(
                 &jti,
                 &transfer_id,
                 0,
@@ -6641,10 +6779,9 @@ pub(crate) mod tests {
         // Completed state lingers until idle expiry so a
         // retried final chunk reconciles as landed, with
         // no second audit entry.
-        let chunk = spawn_post(
+        let chunk = spawn_post_request(
             app,
-            format!("/v1/transfers/{transfer_id}/chunks"),
-            upload_chunk_body(
+            upload_chunk_request(
                 &jti,
                 &transfer_id,
                 0,
@@ -6668,6 +6805,104 @@ pub(crate) mod tests {
         let value = response_json(chunk.await.unwrap()).await;
         assert_eq!(value["ack"]["landed"], true);
         assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_full_cap_chunk_is_raw_body() {
+        use musecutor_protocol::transfer::{TransferAck, TransferStarted};
+
+        // One full-cap chunk (#821): the framed request
+        // body is envelope prefix plus exactly 4 MiB raw chunk
+        // bytes, not 5,592,408 base64url chars in JSON.
+        let chunk_cap = musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES;
+        let payload: Vec<u8> = (0..chunk_cap)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let body = upload_body(&payload);
+        let transfer_id = body.transfer_id.clone();
+        let app = router(state);
+        let start = spawn_post(
+            app.clone(),
+            "/v1/transfers".to_owned(),
+            upload_start_body(&token, &jti, &payload, 73),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::UploadStart { .. }
+        ));
+        pending.offer_started(
+            &transfer_frame_source(),
+            TransferStarted {
+                transfer_id: transfer_id.clone(),
+                size: chunk_cap,
+                sha384: body.sha384.clone(),
+                next_offset: 0,
+            },
+        );
+        assert_eq!(start.await.unwrap().status(), StatusCode::OK);
+
+        let request = upload_chunk_request(
+            &jti,
+            &transfer_id,
+            0,
+            &payload,
+            74,
+            "Transfer the report for review.",
+        );
+        let wire_body_len: u64 = request.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            wire_body_len > chunk_cap && wire_body_len <= chunk_cap + 17 * 1024 + 4,
+            "framed body is envelope prefix plus the exact chunk: {wire_body_len}"
+        );
+        assert_eq!(
+            request.headers()[header::CONTENT_TYPE],
+            musecutor_protocol::transfer::UPLOAD_CHUNK_CONTENT_TYPE
+        );
+        let chunk = spawn_post_request(app, request);
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferOffer {
+                offset: 0,
+                length,
+                ..
+            } if length == chunk_cap
+        ));
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+                landed: false,
+            },
+        );
+        // Internal pieces reassemble to exactly the payload.
+        let mut received = Vec::new();
+        while (received.len() as u64) < chunk_cap {
+            let frame = next_dispatched_frame(&mut frames).await;
+            let ChannelFrame::TransferChunk { chunk: piece } = frame else {
+                panic!("internal piece expected, got {frame:?}");
+            };
+            assert_eq!(piece.offset, received.len() as u64);
+            received.extend_from_slice(&piece.data_bytes().unwrap());
+        }
+        assert_eq!(received, payload);
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: chunk_cap,
+                landed: true,
+            },
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["ack"]["next_offset"], chunk_cap);
+        assert_eq!(value["ack"]["landed"], true);
     }
 
     #[tokio::test]
@@ -7007,18 +7242,14 @@ pub(crate) mod tests {
         // a 404.
         let (state, _token, jti, _frames) = approved_transfer_state(true);
         let response = router(state)
-            .oneshot(
-                Request::post("/v1/transfers/unknown-transfer-id/chunks")
-                    .body(Body::from(upload_chunk_body(
-                        &jti,
-                        "unknown-transfer-id",
-                        0,
-                        b"x",
-                        45,
-                        "Transfer the report for review.",
-                    )))
-                    .unwrap(),
-            )
+            .oneshot(upload_chunk_request(
+                &jti,
+                "unknown-transfer-id",
+                0,
+                b"x",
+                45,
+                "Transfer the report for review.",
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
