@@ -270,6 +270,16 @@ mod tests {
     }
 
     #[test]
+    fn executors_audit_links_are_path_based() {
+        // Routing is path-based (#632); a `#/audit` hash href
+        // resolves against the current pathname in the click
+        // interceptor and never navigates (#820). Both
+        // in-flight rows link to the audit path directly.
+        assert_eq!(JS_SCREENS.matches(r#"href: "/ui/next/audit""#).count(), 2);
+        assert!(!JS_SCREENS.contains("#/audit"));
+    }
+
+    #[test]
     fn next_ui_path_matching_is_exact() {
         assert!(is_next_ui_path("/ui/next"));
         assert!(is_next_ui_path("/ui/next/"));
