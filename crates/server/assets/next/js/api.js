@@ -88,7 +88,7 @@
  * @property {string} purpose
  * @property {string} path  executor path; metadata only, never content
  * @property {number} bytes  confirmed bytes so far
- * @property {number | null} totalBytes  declared upload size, null for downloads
+ * @property {number | null} totalBytes  whole-file size from the started answer, both directions; null only before it lands
  */
 
 /**

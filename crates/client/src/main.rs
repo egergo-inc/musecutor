@@ -23,17 +23,9 @@
 //! session token's metadata, the start proof is dual-signed
 //! with the session key, and success prints non-secret JSON
 //! metadata only (transfer ID, size and hash, or the landed
-//! destination). Omitting `upload --transfer-id` starts a
-//! fresh transfer in either direction; supplying the
-//! transfer ID a failed run printed resumes it from a new
-//! process under a fresh session and purpose: an upload
-//! re-presents the identical body under the same ID so the
-//! executor's retained offset is honoured and only the
-//! unacknowledged tail is sent, and a download reopens its
-//! retained temp file and resumes from its length. Resume
-//! applies after an interruption, expiry, or channel drop;
-//! a terminal abort deletes the temp file, so re-running
-//! after one starts over.
+//! destination). Each run is one fresh transfer: chunks are
+//! client-driven, offline chunk answers retry until the
+//! 60-second idle timeout, and there is no resume identity.
 //!
 //! Configuration is one clap derive struct: `--base-url` or
 //! `MUSECUTOR_BASE_URL` names the coordinator, and the bearer
@@ -48,9 +40,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use musecutor_client::transfer::{
-    DownloadParams, UploadParams, download_failure_message, prepare_download, prepare_upload,
-};
+use musecutor_client::transfer::{DownloadParams, UploadParams, prepare_download, prepare_upload};
 use musecutor_client::{
     PollFailure, Session, SessionMetadata, Transport, build_session_request, create_session_file,
     curl_command, error_exit_code, outcome_exit_code, poll_with_retry, read_session_file,
@@ -201,14 +191,8 @@ enum Command {
     /// its parent must already exist. An existing destination
     /// is refused unless `--overwrite` is given. Success
     /// prints the transfer ID, path, size, and SHA-384 as
-    /// JSON; a transfer failure names the transfer ID, and
-    /// supplying that ID with `--transfer-id` in a new
-    /// invocation, with the same source, destination, mode,
-    /// and overwrite (a fresh session and purpose are fine),
-    /// resumes the upload from the executor's retained
-    /// offset after an interruption or expiry. A terminal
-    /// abort deletes the retained temp file, so re-running
-    /// after one starts the upload over.
+    /// JSON. Chunks retry while the executor is offline
+    /// until the idle timeout; a failed run starts fresh.
     Upload {
         /// Replace an existing destination file.
         #[arg(long)]
@@ -217,12 +201,6 @@ enum Command {
         /// most `777`; without it the executor umask decides.
         #[arg(long, value_name = "OCTAL", value_parser = parse_octal_mode)]
         mode: Option<u32>,
-        /// Existing transfer ID to resume, as printed by the
-        /// failed run; without it a fresh transfer ID is
-        /// generated. A malformed ID is refused before any
-        /// transfer starts.
-        #[arg(long = "transfer-id", value_name = "ID")]
-        transfer_id: Option<String>,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -238,17 +216,10 @@ enum Command {
     /// The source path is absolute on the executor; the local
     /// destination's parent must already exist and an
     /// existing destination is refused unless `--overwrite`
-    /// is given. Bytes land only after the trailer size and
-    /// SHA-384 verify. Success prints the transfer ID,
-    /// destination, size, and SHA-384 as JSON; a transfer
-    /// failure names the transfer ID and whether the temp
-    /// file was retained or deleted. When it was retained,
-    /// supplying that ID with `--transfer-id` in a new
-    /// invocation, with the same source and destination (a
-    /// fresh session and purpose are fine), resumes from
-    /// the temp file's length; an abort, hash mismatch, or
-    /// size-cap failure deletes the temp file, so re-running
-    /// after one starts the download over.
+    /// is given. Bytes land only after the size and
+    /// SHA-384 from the start answer verify. Success prints
+    /// the transfer ID, destination, size, and SHA-384 as
+    /// JSON; a failed run starts fresh.
     Download {
         /// Replace an existing local destination file.
         #[arg(long)]
@@ -263,12 +234,6 @@ enum Command {
         /// caller's explicit decision, no default is invented.
         #[arg(long, value_name = "BYTES")]
         max_bytes: Option<u64>,
-        /// Existing transfer ID to resume, as printed by the
-        /// failed run; without it a fresh transfer ID is
-        /// generated. A malformed ID is refused before any
-        /// transfer starts.
-        #[arg(long = "transfer-id", value_name = "ID")]
-        transfer_id: Option<String>,
         /// Session file written by `start-session`.
         session_file: PathBuf,
         /// One-sentence purpose recorded in the audit log.
@@ -603,7 +568,6 @@ fn upload_file(
     paths: &[String],
     overwrite: bool,
     mode: Option<u32>,
-    transfer_id: Option<&str>,
 ) -> ExitCode {
     let (session, token, metadata, transport) = match transfer_setup(base_url, session_file_path) {
         Ok(setup) => setup,
@@ -621,16 +585,6 @@ fn upload_file(
             source: std::path::Path::new(&paths[0]),
             mode,
             overwrite,
-            // A supplied transfer ID re-presents the same
-            // body under that ID (a malformed ID is
-            // refused by preparation before anything is
-            // sent), the start acknowledgement then names
-            // the executor's retained offset, and the
-            // transport sends only the tail from there;
-            // that is what makes resume work from a new
-            // process with nothing but the printed ID.
-            // Omitting it generates a fresh transfer ID.
-            transfer_id,
             purpose: &purpose,
         },
     ) {
@@ -641,14 +595,14 @@ fn upload_file(
         }
     };
     match transport.transfer_upload(&session, &metadata.jti, &prepared) {
-        Ok(trailer) => {
+        Ok(started) => {
             println!(
                 "{}",
                 serde_json::json!({
-                    "transfer_id": trailer.transfer_id,
+                    "transfer_id": started.transfer_id,
                     "path": paths[1],
-                    "size": trailer.size,
-                    "sha384": trailer.sha384,
+                    "size": started.size,
+                    "sha384": started.sha384,
                 })
             );
             ExitCode::SUCCESS
@@ -672,7 +626,6 @@ fn download_file(
     overwrite: bool,
     mode: Option<u32>,
     max_bytes: Option<u64>,
-    transfer_id: Option<&str>,
 ) -> ExitCode {
     let (session, token, metadata, transport) = match transfer_setup(base_url, session_file_path) {
         Ok(setup) => setup,
@@ -691,12 +644,6 @@ fn download_file(
             mode,
             overwrite,
             max_bytes,
-            // A supplied transfer ID reopens the retained
-            // temp file beside the destination and the start
-            // body carries its length as the resume offset
-            // under a fresh proof; omitting it generates a
-            // fresh transfer ID.
-            transfer_id,
             purpose: &purpose,
         },
     ) {
@@ -706,21 +653,24 @@ fn download_file(
             return ExitCode::FAILURE;
         }
     };
-    match transport.transfer_download(&mut prepared) {
-        Ok((destination, trailer)) => {
+    match transport.transfer_download(&session, &metadata.jti, &mut prepared) {
+        Ok((destination, started)) => {
             println!(
                 "{}",
                 serde_json::json!({
                     "transfer_id": prepared.transfer_id(),
                     "destination": destination.display().to_string(),
-                    "size": trailer.size,
-                    "sha384": trailer.sha384,
+                    "size": started.size,
+                    "sha384": started.sha384,
                 })
             );
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{}", download_failure_message(&prepared, &error));
+            eprintln!(
+                "download failed (transfer_id {}): {error}",
+                prepared.transfer_id()
+            );
             ExitCode::FAILURE
         }
     }
@@ -787,7 +737,6 @@ fn main() -> ExitCode {
         Command::Upload {
             overwrite,
             mode,
-            transfer_id,
             session_file,
             purpose,
             paths,
@@ -798,13 +747,11 @@ fn main() -> ExitCode {
             &paths,
             overwrite,
             mode,
-            transfer_id.as_deref(),
         ),
         Command::Download {
             overwrite,
             mode,
             max_bytes,
-            transfer_id,
             session_file,
             purpose,
             paths,
@@ -816,7 +763,6 @@ fn main() -> ExitCode {
             overwrite,
             mode,
             max_bytes,
-            transfer_id.as_deref(),
         ),
         Command::StartSession {
             machine,
@@ -1342,8 +1288,6 @@ mod tests {
             "--overwrite",
             "--mode",
             "640",
-            "--transfer-id",
-            "BwcHBwcHBwcHBwcHBwcHBw",
             "session.json",
             "upload",
             "the",
@@ -1356,7 +1300,6 @@ mod tests {
         let Command::Upload {
             overwrite,
             mode,
-            transfer_id,
             session_file,
             purpose,
             paths,
@@ -1366,10 +1309,6 @@ mod tests {
         };
         assert!(overwrite);
         assert_eq!(mode, Some(0o640));
-        // The supplied ID is carried through exactly as
-        // printed by the failed run; preparation validates
-        // its shape before sending.
-        assert_eq!(transfer_id.as_deref(), Some("BwcHBwcHBwcHBwcHBwcHBw"));
         assert_eq!(session_file, std::path::PathBuf::from("session.json"));
         assert_eq!(purpose, ["upload", "the", "report"]);
         assert_eq!(paths, ["/tmp/report.bin", "/home/carol/report.bin"]);
@@ -1379,8 +1318,6 @@ mod tests {
             "download",
             "--max-bytes",
             "1048576",
-            "--transfer-id",
-            "BwcHBwcHBwcHBwcHBwcHBw",
             "session.json",
             "fetch",
             "the",
@@ -1394,7 +1331,6 @@ mod tests {
             overwrite,
             mode,
             max_bytes,
-            transfer_id,
             purpose,
             paths,
             ..
@@ -1405,7 +1341,6 @@ mod tests {
         assert!(!overwrite);
         assert_eq!(mode, None);
         assert_eq!(max_bytes, Some(1_048_576));
-        assert_eq!(transfer_id.as_deref(), Some("BwcHBwcHBwcHBwcHBwcHBw"));
         assert_eq!(purpose, ["fetch", "the", "log"]);
         assert_eq!(paths, ["/var/log/app.log", "/tmp/app.log"]);
 
@@ -1435,9 +1370,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_upload_without_transfer_id() {
-        // Omitted ID: a fresh transfer, refuse-overwrite
-        // and executor-umask defaults.
+    fn parses_upload_with_defaults() {
+        // Refuse-overwrite and executor-umask defaults.
         let args = parse_args_from([
             "musecutor-client",
             "upload",
@@ -1449,19 +1383,15 @@ mod tests {
             "/tmp/report.bin",
             "/home/carol/report.bin",
         ])
-        .expect("upload without transfer ID parses");
+        .expect("upload parses");
         let Command::Upload {
-            overwrite,
-            mode,
-            transfer_id,
-            ..
+            overwrite, mode, ..
         } = args.command
         else {
             panic!("expected upload");
         };
         assert!(!overwrite);
         assert_eq!(mode, None);
-        assert_eq!(transfer_id, None);
     }
 
     #[test]

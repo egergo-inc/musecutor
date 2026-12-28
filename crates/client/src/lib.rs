@@ -616,35 +616,6 @@ pub fn build_command_proof(
     .map_err(proof_error(purpose))
 }
 
-/// Build a dual-signed proof of possession for one POST
-/// route and exact body, bound to the approved `jti`.
-/// The transfer chunk-batch transport signs each batch
-/// this way; the start purpose travels inside it.
-///
-/// # Errors
-///
-/// Returns [`ClientError`] on RNG or validation failure.
-pub(crate) fn build_proof(
-    session: &Session,
-    jti: &str,
-    path: &str,
-    body: &[u8],
-    purpose: &str,
-    now: i64,
-) -> Result<ProofOfPossession, ClientError> {
-    sign_pop(
-        &session.signing_key,
-        jti,
-        "POST",
-        path,
-        body,
-        now,
-        &nonce()?,
-        purpose,
-    )
-    .map_err(proof_error(purpose))
-}
-
 #[cfg(test)]
 mod tests {
     use musecutor_protocol::pop::{ExpectedProof, MemoryNonceStore, verify_pop};
@@ -1962,7 +1933,7 @@ where
 /// Maximum bytes in one coordinator NDJSON relay line the
 /// client will buffer (#366). The largest legitimate record
 /// is a chunk carrying 18 KiB raw (24 KiB base64url) plus JSON
-/// overhead, and final/result/ack/trailer records are bounded
+/// overhead, and final/result/ack records are bounded
 /// by the 32 KiB channel frame shape, so 128 KiB leaves ample
 /// headroom while keeping a compromised or malfunctioning
 /// coordinator from making the client allocate an unbounded
@@ -2717,27 +2688,26 @@ const COMMAND_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     per_read: std::time::Duration::from_secs(150),
 };
 
-/// Upload start: one acknowledgement record, itself
-/// bounded server-side at 30 seconds.
-const UPLOAD_START_TIMEOUTS: HttpTimeouts = HttpTimeouts {
-    global: Some(std::time::Duration::from_secs(90)),
-    per_read: std::time::Duration::from_secs(60),
+/// Transfer start: the executor hashes the whole file
+/// (up to 4 GiB) before answering a download start, and
+/// the coordinator bounds its wait at 180 seconds.
+const TRANSFER_START_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: Some(std::time::Duration::from_secs(210)),
+    per_read: std::time::Duration::from_secs(195),
 };
 
-/// One upload chunk batch: at most 32 acknowledgements,
-/// each bounded server-side at 30 seconds.
-const UPLOAD_BATCH_TIMEOUTS: HttpTimeouts = HttpTimeouts {
-    global: Some(std::time::Duration::from_mins(20)),
-    per_read: std::time::Duration::from_secs(90),
+/// One client chunk: the coordinator bounds its executor
+/// wait at 20 seconds; the client retries offline/timeout
+/// answers until the 60-second idle timeout (#799).
+const TRANSFER_CHUNK_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    global: Some(std::time::Duration::from_secs(60)),
+    per_read: std::time::Duration::from_secs(45),
 };
 
-/// Download stream: size unknown at start, so no total
-/// cap; chunks flow steadily and a 60-second idle gap is
-/// a wedged peer, not a slow file.
-const DOWNLOAD_TIMEOUTS: HttpTimeouts = HttpTimeouts {
-    global: None,
-    per_read: std::time::Duration::from_secs(60),
-};
+/// Largest transfer answer the client buffers: one 4 MiB
+/// download chunk is 5,592,408 base64url chars plus the
+/// record envelope.
+const MAX_TRANSFER_RESPONSE_BYTES: usize = 6 * 1024 * 1024;
 
 /// Name the call and the timeout phase in a transport
 /// error (#547), so the operator can tell a connect stall
@@ -3028,92 +2998,90 @@ impl Transport {
         })
     }
 
-    /// Download one prepared file over
-    /// `POST /v1/transfers` (#58, #549): the command-shaped
-    /// proof request goes up, NDJSON chunk
-    /// records stream back into the receiver, and only a
-    /// verified completion trailer lands the file. On
-    /// failure the temp file is retained for resume
-    /// except on abort or hash mismatch, which delete it;
-    /// see [`transfer::receive_download`].
+    /// POST one transfer start/chunk body and decode the
+    /// single JSON answer record (#799), bounded at
+    /// [`MAX_TRANSFER_RESPONSE_BYTES`].
+    fn post_transfer_json(
+        &self,
+        what: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<serde_json::Value, ClientError> {
+        validate_base_url(&self.base_url)?;
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let timeouts = if path == "/v1/transfers" {
+            TRANSFER_START_TIMEOUTS
+        } else {
+            TRANSFER_CHUNK_TIMEOUTS
+        };
+        let mut response = Self::agent(timeouts)?
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|e| transport_error(what, &e))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = error_body_text(response.body_mut().as_reader());
+            return Err(ClientError::Http {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        let bytes = read_capped(response.body_mut().as_reader(), MAX_TRANSFER_RESPONSE_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// Download one prepared file (#58, #799): the start
+    /// answer names size and SHA-384, the client drives
+    /// sequential ranges, verifies the hash, and lands
+    /// atomically. Offline/timeout chunk answers retry
+    /// with backoff until the idle timeout.
     ///
     /// # Errors
-    ///
-    /// Returns [`ClientError::Transport`] with the HTTP
-    /// status, abort reason, or offset state on failure.
+    /// Abort reasons, expiry, and local refusals are
+    /// terminal [`ClientError`]s naming the remedy.
     pub fn transfer_download(
         &self,
+        session: &Session,
+        jti: &str,
         prepared: &mut transfer::PreparedDownload,
     ) -> Result<
         (
             std::path::PathBuf,
-            musecutor_protocol::transfer::TransferTrailer,
+            musecutor_protocol::transfer::TransferStarted,
         ),
         ClientError,
     > {
-        let body = transfer::download_start_body(prepared.request());
-        let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
-        self.post_ndjson(
-            &format!("download transfer {}", prepared.transfer_id()),
-            DOWNLOAD_TIMEOUTS,
-            "/v1/transfers",
-            &body,
-            |reader| transfer::receive_download(prepared, reader),
-        )
+        let transfer_id = prepared.transfer_id().to_owned();
+        transfer::drive_download(session, jti, prepared, system_now_secs, |path, body| {
+            self.post_transfer_json(&format!("download transfer {transfer_id}"), path, body)
+        })
     }
 
-    /// Upload one prepared file (#58): start at
-    /// `POST /v1/transfers` for the executor's initial
-    /// acknowledged offset, then stream windowed
-    /// proof-signed chunk batches to
-    /// `POST /v1/transfers/{transfer_id}/chunks` following
-    /// the acknowledged offset until the executor confirms
-    /// the landed size and SHA-384. Each batch proof is
-    /// signed fresh from the system clock, bound to `jti`,
-    /// so a long upload never presents a stale proof.
-    /// Re-running with the same prepared upload resumes
-    /// from the executor's retained offset.
+    /// Upload one prepared file (#58, #799): start, then
+    /// sequential chunks following executor pushback,
+    /// retrying offline/timeout answers until the idle
+    /// timeout, until the executor confirms landing.
     ///
     /// # Errors
-    ///
-    /// Returns [`ClientError::Transport`] with the HTTP
-    /// status, abort reason, or offset state on failure.
+    /// As [`Transport::transfer_download`].
     pub fn transfer_upload(
         &self,
         session: &Session,
         jti: &str,
         prepared: &transfer::PreparedUpload,
-    ) -> Result<musecutor_protocol::transfer::TransferTrailer, ClientError> {
-        let body = transfer::upload_start_body(prepared.request());
-        let body = serde_json::to_vec(&body).map_err(|_| ClientError::Serialize)?;
-        let initial_offset = self.post_ndjson(
-            &format!("upload transfer {} start", prepared.transfer_id()),
-            UPLOAD_START_TIMEOUTS,
-            "/v1/transfers",
-            &body,
-            |reader| transfer::consume_upload_start(reader, prepared),
-        )?;
-        let chunks_path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
-        transfer::drive_upload(
-            session,
-            jti,
-            prepared,
-            initial_offset,
-            system_now_secs,
-            |envelope, consume| {
-                self.post_ndjson(
-                    &format!("upload transfer {} batch", prepared.transfer_id()),
-                    UPLOAD_BATCH_TIMEOUTS,
-                    &chunks_path,
-                    envelope,
-                    consume,
-                )
-            },
-        )
+    ) -> Result<musecutor_protocol::transfer::TransferStarted, ClientError> {
+        transfer::drive_upload(session, jti, prepared, system_now_secs, |path, body| {
+            self.post_transfer_json(
+                &format!("upload transfer {}", prepared.transfer_id()),
+                path,
+                body,
+            )
+        })
     }
 }
 
-/// Current Unix time in seconds for fresh batch proofs;
+/// Current Unix time in seconds for fresh chunk proofs;
 /// a clock before the epoch reads as 0 and the proof
 /// freshness check refuses it loudly at the verifier.
 fn system_now_secs() -> i64 {

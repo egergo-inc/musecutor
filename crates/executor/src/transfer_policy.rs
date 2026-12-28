@@ -8,13 +8,15 @@
 //! transfer asks for. The limits are explicit configuration;
 //! this module invents no defaults, so wiring must supply them.
 //!
-//! Admission is by verified transfer record: an upload declares its size
-//! up front and is refused before any byte lands when it
-//! exceeds the cap. A download declares no size, so its permit
-//! checks the cumulative streamed byte count against the same
-//! cap. A transfer ID that is already active is refused, so a
-//! resume cannot double-admit one transfer. Dropping the
-//! permit — finish, abort, or channel loss — releases the slot.
+//! Admission is by verified transfer record: an upload
+//! declares its size up front and is refused before any
+//! byte lands when it exceeds the cap; a download's size is
+//! measured at start and checked against the same cap
+//! before the start answer. The protocol cap of 4 GiB
+//! applies regardless of the configured local cap. A
+//! transfer ID that is already active is refused. Dropping
+//! the permit — completion, abort, or idle expiry —
+//! releases the slot.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -65,7 +67,7 @@ pub struct TransferPolicy {
 }
 
 /// One admitted transfer's slot. Dropping it releases the slot
-/// and frees the transfer ID for a later resume.
+/// and frees the transfer ID.
 #[derive(Debug)]
 pub struct TransferPermit {
     limits: TransferLimits,
@@ -180,6 +182,14 @@ impl TransferPermit {
             });
         }
         Ok(())
+    }
+
+    /// Configured per-file cap, so a download start can
+    /// refuse an over-cap file from metadata before
+    /// hashing it.
+    #[must_use]
+    pub fn max_file_bytes(&self) -> u64 {
+        self.limits.max_file_bytes
     }
 
     /// The admitted transfer's ID.

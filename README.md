@@ -229,19 +229,21 @@ Subcommands:
   instead of sending it. Contains the capability token and a
   fresh proof, never the session seeds; treat as a credential
   until used, run promptly.
-- `upload [--overwrite] [--mode OCTAL] [--transfer-id ID]
-  <session.json> <purpose...> -- <local-source>
-  <absolute-destination>` — destination parent must exist;
-  existing destination refused without `--overwrite`. A
-  failure names the transfer ID; re-running with that
-  `--transfer-id` and identical parameters resumes from the
-  executor's retained offset.
+- `upload [--overwrite] [--mode OCTAL] <session.json>
+  <purpose...> -- <local-source> <absolute-destination>` —
+  destination parent must exist; existing destination
+  refused without `--overwrite`. Empty files are refused
+  (upload size must be greater than 0). Files up to 4 GiB move in
+  client-driven chunks of at most 4 MiB; chunk retries
+  ride out executor offline periods until the 60-second
+  idle timeout. There is no resume: a failed transfer
+  starts fresh.
 - `download [--overwrite] [--mode OCTAL] [--max-bytes BYTES]
-  [--transfer-id ID] <session.json> <purpose...> --
-  <absolute-source> <local-destination>` — bytes land only
-  after size and SHA-384 verify. Without `--max-bytes` any
-  size is accepted. Resume works like upload, from the
-  retained temp file.
+  <session.json> <purpose...> -- <absolute-source>
+  <local-destination>` — the start answer names size and
+  SHA-384 (the executor hashes at start); bytes land only
+  after both verify. Without `--max-bytes` any size up to
+  the 4 GiB cap is accepted.
 
 ## Approval UI
 

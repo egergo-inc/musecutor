@@ -289,7 +289,8 @@ pub fn verify_upload(
     validate_upload_start(&request.body).map_err(|err| match err {
         TransferStartError::PathInvalid => ServerError::Coded("path_invalid"),
         TransferStartError::ModeInvalid => ServerError::Coded("mode_invalid"),
-        TransferStartError::Malformed => ServerError::Malformed,
+        TransferStartError::SizeCapExceeded => ServerError::Coded("size_cap_exceeded"),
+        _ => ServerError::Malformed,
     })?;
     if request.proof.payload.jti != claims.jti
         || request.proof.payload.method != "POST"
@@ -328,7 +329,7 @@ pub fn verify_upload(
 /// Command-shaped: both issuer signatures, expiry, an active
 /// registry record matching the claims exactly, the
 /// session-key binding, the root refusal from the claims, a
-/// structurally valid `{transfer_id, path, offset}` body, and
+/// structurally valid `{transfer_id, path}` body, and
 /// the dual-signed proof of possession bound to the claims
 /// `jti`, `POST`, and the transfer start route, elevation
 /// refused, with freshness and replay-checked nonce. The
@@ -369,7 +370,7 @@ pub fn verify_download(
     }
     validate_download_start(&request.body).map_err(|err| match err {
         TransferStartError::PathInvalid => ServerError::Coded("path_invalid"),
-        TransferStartError::ModeInvalid | TransferStartError::Malformed => ServerError::Malformed,
+        _ => ServerError::Malformed,
     })?;
     if request.proof.payload.jti != claims.jti
         || request.proof.payload.method != "POST"
@@ -403,19 +404,20 @@ pub fn verify_download(
     Ok((claims, record))
 }
 
-/// Verify one upload chunk-batch proof (#337).
+/// Verify one client chunk proof (#337, #799).
 ///
-/// The transfer ID in the route is never authority to
-/// inject chunks: each batch is dual-signed fresh over the
-/// canonical re-serialization of the batch object, bound to
-/// the session `jti` the upload was admitted under, the
-/// chunks route path, and the start purpose. Checks: an
-/// active, unexpired registry record for that `jti`, the
-/// proof naming exactly that `jti`, method, path, and
-/// purpose, and the dual-signed proof of possession with
-/// replay-checked nonce against the registry session keys.
-/// Revocation or expiry between batches therefore stops
-/// the upload at the next batch.
+/// The transfer ID in the route is never authority to move
+/// bytes: each chunk request is dual-signed fresh over its
+/// canonical metadata (download range, or upload offset,
+/// length, and chunk SHA-384), bound to the session `jti`
+/// the transfer was admitted under, the chunks route path,
+/// and the start purpose. Checks: an active, unexpired
+/// registry record for that `jti`, the proof naming
+/// exactly that `jti`, method, path, and purpose, and the
+/// dual-signed proof of possession with replay-checked
+/// nonce against the registry session keys. Revocation or
+/// expiry between chunks therefore stops the transfer at
+/// the next chunk.
 ///
 /// Locking (#552): signatures verify outside the store
 /// lock; the lock covers the registry lookup and, after
@@ -426,12 +428,12 @@ pub fn verify_download(
 ///
 /// Returns [`ServerError::Unauthorized`] on any failed
 /// check.
-pub fn verify_transfer_batch(
+pub fn verify_transfer_chunk(
     store: &Mutex<Store>,
     jti: &str,
     proof: &ProofOfPossession,
     path: &str,
-    batch_bytes: &[u8],
+    chunk_bytes: &[u8],
     purpose: &str,
     now: i64,
 ) -> Result<(), ServerError> {
@@ -466,7 +468,7 @@ pub fn verify_transfer_batch(
             method: "POST",
             path,
         },
-        batch_bytes,
+        chunk_bytes,
         now,
         &mut throwaway,
     )
@@ -974,7 +976,6 @@ mod tests {
         let body = DownloadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
             path: "/home/carol/report.txt".to_owned(),
-            offset: 5,
         };
         let proof = sign_pop(
             &session(),
@@ -1003,10 +1004,10 @@ mod tests {
             verify_download(&store, &issuer().verifying_key(), &request, NOW).map(|_| ()),
             Err(crate::ServerError::Unauthorized)
         );
-        // A proof over another offset does not authorize this
+        // A proof over another path does not authorize this
         // body, and the failed attempt burns no nonce.
         let mut tampered = request.clone();
-        tampered.body.offset = 6;
+        tampered.body.path = "/home/carol/other.txt".to_owned();
         assert_eq!(
             verify_download(&store, &issuer().verifying_key(), &tampered, NOW).map(|_| ()),
             Err(crate::ServerError::Unauthorized)
@@ -1066,7 +1067,7 @@ mod tests {
             "Transfer the report for review.",
         )
         .unwrap();
-        verify_transfer_batch(
+        verify_transfer_chunk(
             &store,
             &jti,
             &proof,
@@ -1078,7 +1079,7 @@ mod tests {
         .unwrap();
         // Replay of the same batch proof fails.
         assert_eq!(
-            verify_transfer_batch(
+            verify_transfer_chunk(
                 &store,
                 &jti,
                 &proof,
@@ -1111,7 +1112,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                verify_transfer_batch(
+                verify_transfer_chunk(
                     &store,
                     &jti,
                     &proof,
@@ -1137,7 +1138,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_transfer_batch(
+            verify_transfer_chunk(
                 &store,
                 &jti,
                 &proof,

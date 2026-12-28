@@ -762,7 +762,7 @@ def main():
                     channel_hex["coordinator"],
                     # Transfer is refused without both explicit
                     # limits; size for the payload below.
-                    "MUSECUTOR_TRANSFER_MAX_FILE_BYTES": "1048576",
+                    "MUSECUTOR_TRANSFER_MAX_FILE_BYTES": "8388608",
                     "MUSECUTOR_TRANSFER_MAX_CONCURRENT": "2",
                 }))
 
@@ -1095,11 +1095,12 @@ def main():
             print("ok: large streamed output byte-exact")
 
             # --- file upload and download, byte-exact ---
-            # 700,001 deterministic bytes span multiple
-            # 18 KiB transfer chunks and multiple 32-chunk
-            # upload batches (#58, #353).
+            # 4 MiB + 12,345 deterministic bytes span two
+            # client chunks in each direction (#58, #799):
+            # one full 4 MiB chunk plus a tail.
             payload = bytes(
-                (index * 31 + 7) % 256 for index in range(700_001)
+                (index * 31 + 7) % 256
+                for index in range(4 * 1024 * 1024 + 12_345)
             )
             payload_hash = hashlib.sha384(payload).hexdigest()
             upload_src = os.path.join(work, "upload-src.bin")
@@ -1153,129 +1154,6 @@ def main():
                 "executor audit log records transfer purposes",
             )
             print("ok: file upload and download byte-exact")
-
-            # --- interrupted download resumes by transfer ID ---
-            # A retained temp holding the first 100,000 bytes
-            # plus the printed transfer ID is the whole resume
-            # state: a new client process re-prepares under
-            # that ID, the start body carries offset 100000
-            # under a fresh proof, and only the tail streams.
-            resume_dst = os.path.join(work, "download-resume.bin")
-            resume_id = "BwcHBwcHBwcHBwcHBwcHBw"
-            resume_temp = os.path.join(
-                work, f".musecutor-download-{resume_id}.part"
-            )
-            with open(resume_temp, "wb") as handle:
-                handle.write(payload[:100_000])
-            result = run(client_bin, [
-                "download", "--transfer-id", resume_id,
-                session_file,
-                "E2E resumed download check.", "--",
-                upload_dst, resume_dst,
-            ], env=client_env, timeout=120)
-            check(
-                result.returncode == 0,
-                "resumed download exits 0 "
-                f"({result.returncode} {result.stderr.strip()[:200]})",
-            )
-            with open(resume_dst, "rb") as handle:
-                resumed = handle.read()
-            check(
-                resumed == payload
-                and hashlib.sha384(resumed).hexdigest()
-                == payload_hash
-                and not os.path.exists(resume_temp),
-                "resumed download byte-exact, temp landed "
-                f"({len(resumed)} of {len(payload)} bytes)",
-            )
-            print("ok: interrupted download resumed byte-exact")
-
-            # --- interrupted upload resumes by transfer ID ---
-            # A retained executor temp holding the first
-            # 100,000 bytes plus the transfer ID is the whole
-            # resume state (#550): re-presenting the identical
-            # body under a fresh proof acks the retained
-            # offset and only the tail streams. Same session
-            # first, then a fresh approved session.
-            upload_resume_id = "CAgICAgICAgICAgICAgICA"
-            upload_resume_dst = os.path.join(work, "upload-resume.bin")
-            upload_resume_temp = os.path.join(
-                work, f".musecutor-upload-{upload_resume_id}.part"
-            )
-            with open(upload_resume_temp, "wb") as handle:
-                handle.write(payload[:100_000])
-            result = run(client_bin, [
-                "upload", "--transfer-id", upload_resume_id,
-                session_file,
-                "E2E resumed upload check.", "--",
-                upload_src, upload_resume_dst,
-            ], env=client_env, timeout=120)
-            check(
-                result.returncode == 0,
-                "resumed upload exits 0 "
-                f"({result.returncode} {result.stderr.strip()[:200]})",
-            )
-            with open(upload_resume_dst, "rb") as handle:
-                resumed = handle.read()
-            check(
-                resumed == payload
-                and hashlib.sha384(resumed).hexdigest()
-                == payload_hash
-                and not os.path.exists(upload_resume_temp),
-                "resumed upload byte-exact, temp landed "
-                f"({len(resumed)} of {len(payload)} bytes)",
-            )
-            print("ok: interrupted upload resumed byte-exact")
-
-            # Fresh session: a second approval re-authorizes
-            # the same transfer ID and hash (#550).
-            wait = create_started + 11 - time.time()
-            if wait > 0:
-                time.sleep(wait)
-            fresh_file = os.path.join(work, "fresh-session.json")
-            fresh_started = time.time()
-            client = start_session(fresh_file, "E2E fresh session.")
-            _, ping = stub.wait_message("E2E fresh session.")
-            request_id = re.search(
-                r"/ui/next/requests/([A-Za-z0-9_-]+)", ping
-            ).group(1)
-            status, body = approve(request_id)
-            check(
-                status == 200
-                and json.loads(body).get("status") == "approved",
-                f"fresh approve succeeds ({status} {body.strip()})",
-            )
-            _, stderr = client.communicate(timeout=60)
-            check(
-                client.returncode == 0,
-                f"fresh start-session completes ({stderr.strip()})",
-            )
-            stub.wait_message("session minted")
-            fresh_dst = os.path.join(work, "upload-fresh-resume.bin")
-            with open(upload_resume_temp, "wb") as handle:
-                handle.write(payload[:100_000])
-            result = run(client_bin, [
-                "upload", "--transfer-id", upload_resume_id,
-                fresh_file,
-                "E2E fresh-session resumed upload check.", "--",
-                upload_src, fresh_dst,
-            ], env=client_env, timeout=120)
-            check(
-                result.returncode == 0,
-                "fresh-session resumed upload exits 0 "
-                f"({result.returncode} {result.stderr.strip()[:200]})",
-            )
-            with open(fresh_dst, "rb") as handle:
-                resumed = handle.read()
-            check(
-                resumed == payload
-                and hashlib.sha384(resumed).hexdigest()
-                == payload_hash
-                and not os.path.exists(upload_resume_temp),
-                "fresh-session resumed upload byte-exact "
-                f"({len(resumed)} of {len(payload)} bytes)",
-            )
-            print("ok: upload resumed under fresh session byte-exact")
 
             # --- command timeout kills the process group ---
             time.sleep(1.1)  # command_id is jti + whole seconds
@@ -1527,10 +1405,7 @@ def main():
             )
 
             # --- deny a second request (create rate limit 10s) ---
-            # The fresh-session create above is the most recent
-            # create consuming the rate-limit budget, so the wait
-            # is timed from it, not from the first create (#712).
-            wait = fresh_started + 11 - time.time()
+            wait = create_started + 11 - time.time()
             if wait > 0:
                 time.sleep(wait)
             denied_file = os.path.join(work, "denied.json")

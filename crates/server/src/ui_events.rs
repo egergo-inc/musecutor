@@ -358,7 +358,6 @@ mod tests {
                 Arc::clone(&ui_events),
             )),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
-            upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(crate::http::ChannelHandshakeGate::default()),
             ui_events,

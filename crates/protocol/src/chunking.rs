@@ -9,9 +9,9 @@ pub const CHUNK_RAW_BYTES: usize = 18 * 1024;
 
 /// Longest unpadded-base64url `data` string a transfer chunk
 /// may carry: the encoding of [`CHUNK_RAW_BYTES`] raw bytes.
-/// Checked at upload-batch intake before the batch proof
-/// nonce is recorded, so an oversized chunk is refused
-/// without decoding it and without burning the proof (#545).
+/// Internal pieces of one client chunk are capped here;
+/// the client chunk cap itself is checked at coordinator
+/// intake before the chunk proof nonce is recorded.
 pub const MAX_CHUNK_DATA_CHARS: usize = CHUNK_RAW_BYTES.div_ceil(3) * 4;
 
 #[cfg(test)]

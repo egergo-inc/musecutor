@@ -4,7 +4,7 @@ This document specifies the wire protocol between all musecutor
 components: the client, the coordinator (server), per-host
 executors, and the optional root helper, plus the OIDC approver
 flow. It describes the protocol as implemented at
-`PROTOCOL_VERSION = 1`; field names, reason strings, and numeric
+`PROTOCOL_VERSION = 2`; field names, reason strings, and numeric
 limits are taken from the source (`crates/protocol`,
 `crates/server`, `crates/executor`, `crates/client`). Internal
 design truth, including rationale and rejected alternatives,
@@ -76,9 +76,9 @@ Topology facts:
 - **Session token.** A dual-signed capability (section 4)
   scoped to exactly `{machine, user, sudo}` with a short
   lifetime. Possession of the token alone is not enough: every
-  command, transfer start, and upload batch needs a proof of
+  command, transfer start, and transfer chunk needs a proof of
   possession of the session signing keys bound into the token
-  (section 5; a batch presents the proof without the token,
+  (section 5; a chunk presents the proof without the token,
   section 6.4), and the coordinator checks its server-side
   registry on each of those uses, so revocation is immediate
   at the coordinator. Continuation frames after admission
@@ -133,7 +133,7 @@ Topology facts:
 - Coordinator, executors, helper, and client upgrade in
   **lockstep**. There is no mixed-version compatibility
   promise and no negotiation.
-- The wire version is `PROTOCOL_VERSION: u32 = 1`
+- The wire version is `PROTOCOL_VERSION: u32 = 2`
   (`crates/protocol/src/channel.rs`), separate from the
   package version. It is bumped on any wire-incompatible
   frame change. `0` is reserved for pre-field peers: a missing
@@ -266,7 +266,7 @@ presented keys to equal the registry keys and forwards the
 registry keys, never the caller's, in the dispatch. A
 command presents no session keys: the coordinator takes
 them from the registry record and forwards those in the
-dispatch. An upload batch presents neither token nor keys
+dispatch. An transfer chunk presents neither token nor keys
 (section 6.4). Each verifier that receives keys recomputes
 the thumbprint and requires equality with `cnf` before
 checking the proof.
@@ -294,7 +294,7 @@ checking the proof.
 ## 5. Proof of possession
 
 Every session create, poll, command, transfer start, and
-upload batch carries a proof of possession (PoP): a
+transfer chunk carries a proof of possession (PoP): a
 dual-signed statement binding the request to the session keys
 and to exactly one route, body, purpose, and moment.
 
@@ -349,12 +349,11 @@ the second still-active re-check across relay registration,
 a full or duplicate relay registration, and dispatch
 refusals (`dispatch_queue_full`, `executor_offline`,
 `elevation_unavailable`); on a transfer start, the second
-still-active re-check, a held-upload conflict or duplicate
-(`transfer_id_conflict`, `duplicate`), a full relay
+still-active re-check, a duplicate live transfer (`duplicate`), a full relay
 registry, and dispatch refusals (`dispatch_queue_full`,
-`executor_offline`); on an upload batch, whole-batch shape
-validation after batch proof verification and per-chunk
-dispatch refusals. Executor and helper nonce recording is
+`executor_offline`); on a transfer chunk, range
+validation after chunk proof verification and dispatch
+refusals. Executor and helper nonce recording is
 a second gate behind the coordinator's, so a refusal there
 likewise consumes the already-recorded proof. Nonce stores: the coordinator
 persists nonces in SQLite; executor and helper keep
@@ -371,12 +370,12 @@ Expected proof contexts:
 | Session poll | `request_id` | `POST` | `/v1/session-requests/{request_id}/poll` | The `request_id` raw bytes | must be false |
 | Command | token `jti` | `POST` | `/v1/commands` | Canonical JSON of the `command` object | true only in a sudo session |
 | Transfer start | token `jti` | `POST` | `/v1/transfers` | Canonical JSON of the start body (section 10.1) | must be false |
-| Upload batch | token `jti` | `POST` | `/v1/transfers/{transfer_id}/chunks` | Canonical re-serialization of the `batch` object | must be false |
+| Transfer chunk | token `jti` | `POST` | `/v1/transfers/{transfer_id}/chunks` | Canonical chunk metadata (section 10.2) | must be false |
 
 "Canonical JSON" means the verifier re-serializes the parsed
 structure and hashes that; the client signs the same
 re-serialization. Purpose binding: create and poll proofs
-must carry the stored request purpose; batch proofs must
+must carry the stored request purpose; chunk proofs must
 carry the transfer-start purpose; command and transfer-start
 purposes are free per request (within the purpose rules).
 
@@ -456,9 +455,9 @@ the session-key binding, from the registry keys for a
 command (which presents no session keys) and additionally
 requiring the presented keys to equal the registry keys for
 a transfer start; and the proof (section 5) against the
-registry keys. For an upload batch, which presents no
+registry keys. For a transfer chunk, which presents no
 token and no session keys, the coordinator instead takes
-the `jti`, purpose, and session keys from the held upload
+the `jti`, purpose, and session keys from the transfer
 admitted at start and verifies: a registry row for that
 `jti` is still `active` and unexpired, the registry keys
 thumbprint to the row's `cnf_thumbprint`, and a fresh proof
@@ -481,18 +480,16 @@ Revocation (UI, section 8.6) marks the registry row
 in-flight work for the session: command relays are dropped
 and a `cancel` frame is sent per running command (the client
 stream ends with a `session_revoked` error record, section
-8.4); transfer relays are dropped with a `cancelled` abort;
-held uploads are unregistered (a mid-batch upload is refused
-at its next batch). Later commands, transfers, and batches
+8.4); transfer state is dropped with a `cancelled` abort
+dispatched per transfer. Later commands, transfers, and chunks
 for the `jti` are refused `401`. Poll returns no token.
 
 Session expiry is derived, never stored as a status flip:
 effective status is revoked, else expired when
 `now >= expires_at`, else active. The stored token is
-cleared lazily after expiry. In-flight downloads abort at
-session expiry (`session_expired` record); held uploads are
-swept without an abort frame so the executor retains the
-partial file for fresh-session resume (section 10.3); a
+cleared lazily after expiry. In-flight transfers stop at
+session expiry (the next chunk proof refuses, and idle
+expiry deletes executor temp/state); a
 running command's timeout is clamped to the session's
 remaining lifetime at dispatch (section 9.2), so no command
 outlives its session by design.
@@ -677,9 +674,11 @@ C = coordinator to executor.
 | `stream_ack` | C | `command_id: string`, `ack: StreamAck` |
 | `upload_start` | C | `request: UploadRequest` |
 | `download_start` | C | `request: DownloadRequest` |
-| `transfer_chunk` | both | `chunk: TransferChunk` |
-| `transfer_ack` | both | `ack: TransferAck` |
-| `transfer_complete` | both | `trailer: TransferTrailer` |
+| `transfer_started` | E | `started: TransferStarted` |
+| `transfer_range` | C | `transfer_id: string`, `offset: u64`, `length: u64` |
+| `transfer_offer` | C | `transfer_id: string`, `offset: u64`, `length: u64` |
+| `transfer_chunk` | both | `chunk: TransferChunk` (internal piece) |
+| `transfer_ack` | E | `ack: TransferAck` |
 | `transfer_abort` | both | `transfer_id: string`, `reason: TransferAbortReason` |
 | `ack` | C | `command_id: string` (acknowledges a `stream_final`) |
 | `ping` | both | `sequence: u64` |
@@ -761,7 +760,7 @@ Every response carries `x-content-type-options: nosniff`,
 `cache-control: no-store`. Error bodies are
 `{"error": "<code>"}` unless a richer shape is documented.
 Request body caps: session create/poll 32 KiB, command and
-transfer start 128 KiB, upload batch 1 MiB, UI forms 4 KiB;
+transfer start 128 KiB, one client chunk 6 MiB, UI forms 4 KiB;
 over-cap bodies are rejected by the framework (413).
 
 The client never follows redirects, validates the base URL
@@ -779,8 +778,8 @@ Route catalogue:
 | POST | `/v1/session-requests` | master token + proof | 201 request record |
 | POST | `/v1/session-requests/{request_id}/poll` | master token + proof | 200 poll outcome |
 | POST | `/v1/commands` | token + proof in body | 200 NDJSON stream |
-| POST | `/v1/transfers` | token + proof in body | 200 NDJSON |
-| POST | `/v1/transfers/{transfer_id}/chunks` | per-batch proof | 200 NDJSON |
+| POST | `/v1/transfers` | token + proof in body | 200 JSON record |
+| POST | `/v1/transfers/{transfer_id}/chunks` | per-chunk proof | 200 JSON record |
 | GET | `/v1/channel` | WebSocket + Noise XK + allowlist | upgraded socket |
 | GET/POST | `/ui/…` | OIDC session + CSRF | section 8.6 |
 
@@ -879,37 +878,24 @@ reconnect grace with the instance still absent (section
 
 `POST /v1/transfers` body is tagged by `kind`:
 `{"kind": "upload", "request": UploadRequest}` or
-`{"kind": "download", "request": DownloadRequest}` (section
-10). A refused start is an HTTP error before streaming
+`{"kind": "download", "request": DownloadRequest}`
+(section 10). A refused start is an HTTP error
 (section 8.7); an offline executor is 503
-`{"verified": true, "dispatched": false,
-"error": "executor_offline", "machine": …, "jti": …,
-"transfer_id": …}`. Upload success is exactly one NDJSON
-record: `{"type": "ack", "ack": TransferAck}` (the retained
-offset on resume, 0 fresh), or a terminal
-`{"type": "abort", "transfer_id": …, "reason": …}`, or
-`{"type": "error", "error": "ack_timeout"|"malformed",
-"transfer_id": …}`. Download success is an NDJSON stream of
-`{"type": "chunk", "chunk": TransferChunk}` records ending
-in `{"type": "complete", "trailer": TransferTrailer}`, an
-abort record, or
-`{"type": "error", "error": "session_expired"|
-"relay_stalled"|"transfer_closed"|"malformed",
-"transfer_id": …}`.
+`{"verified": true, "dispatched": false, "error":
+"executor_offline", "machine": …, "jti": …,
+"transfer_id": …}`. Success is one JSON record:
+`{"type": "started", "started": TransferStarted}` with
+the whole-file size and SHA-384, or a terminal abort
+record, or a retryable error record on answer timeout.
 
-`POST /v1/transfers/{transfer_id}/chunks` (upload batches,
-section 10.2): body is exactly
-`{"proof": ProofOfPossession, "batch": {"chunks":
-[TransferChunk, …], "trailer": TransferTrailer|null}}` with
-at most 32 chunks. Response is NDJSON `ack` records (one per
-dispatched chunk), a synthesized `complete` record on
-completion, relayed abort records, or terminal
-`{"type": "error", "error": "executor_offline"|
-"ack_timeout"|"relay_stalled"|"malformed", …}`. An unknown
-held transfer is `404 {"error": "unknown_transfer"}`; an
-oversized chunk is `400 {"error": "chunk_too_large",
-"max_chunk_raw_bytes": 18432}` before proof verification, so
-the nonce is not burned.
+`POST /v1/transfers/{transfer_id}/chunks` carries one
+client chunk (section 10.2) and answers one JSON record:
+`chunk` (download bytes), `ack` (upload wanted offset,
+`landed` on completion), `abort`, or a retryable
+`error`. Unknown/expired transfer is
+`404 {"error": "unknown_transfer"}`; an over-cap chunk
+is `400 {"error": "chunk_too_large", "max_chunk_bytes":
+4194304}` before proof verification.
 
 ### 8.6 Approver UI and OIDC
 
@@ -955,7 +941,7 @@ Unauthenticated next-UI page requests redirect 303 to
 (`/ui/logout`, `/ui/requests/{id}/approve|deny`,
 `/ui/sessions/{jti}/revoke`) answer 404.
 Deny reports the real outcome: a non-pending request changes nothing, answers JSON `not_pending`, and edits no Discord message; only a real pending-to-denied transition reports `denied`. Revoke reports success whether or not a row changed.
-The coordinator audit store also records executor-confirmed file-transfer outcomes: a download completion trailer, a transfer abort frame, or an upload completion acknowledgement records one audit row per attempt under a per-attempt identity, with command text `upload {path} ({size} bytes)` or `download {path}`, the purpose, session, machine/user, confirmed byte count, and the abort reason when aborted; an unknown or wrong-instance terminal frame records no row, and no file content is ever recorded.
+The coordinator audit store also records file-transfer outcomes: completion at the last byte, a transfer abort frame, or idle expiry records one audit row per transfer under a per-attempt identity, with command text `upload {path} ({size} bytes)` or `download {path}`, the purpose, session, machine/user, confirmed byte count, and the abort reason when aborted; an unknown or wrong-instance terminal frame records no row, and no file content is ever recorded.
 
 ### 8.7 HTTP error taxonomy
 
@@ -969,9 +955,8 @@ The coordinator audit store also records executor-confirmed file-transfer outcom
 | 401 | `unauthorized` | Master token, token, registry, key binding, or proof failure |
 | 403 | `policy` | Machine/user not allowlisted; sudo approval policy |
 | 403 | `root_refused` | File transfer for user `root` |
-| 404 | `unknown_transfer` | Upload batch for an unheld transfer |
-| 409 | `duplicate` | Duplicate `request_id`; transfer id held by another scope |
-| 409 | `transfer_id_conflict` | Same transfer id, changed body |
+| 404 | `unknown_transfer` | Chunk for an unknown or expired transfer |
+| 409 | `duplicate` | Duplicate `request_id`; live transfer id |
 | 413 | (framework) | Body over the route cap |
 | 429 | `rate_limited` | Session-create rate limit (1 per 10 s, global) |
 | 500 | `store` | Store failure; database newer than the binary |
@@ -1211,213 +1196,204 @@ at the command cap. Reply lines are capped at 1 MiB.
 
 ## 10. File transfer transactions
 
-Transfers are command-shaped: there is no signed manifest.
-The token and proof are the only signed objects; the start
-body is inside the proof hash, and continuation or resume is
-the same semantic body under a fresh proof. `transfer_id`
-(16..=32 random bytes, canonical unpadded base64url,
-charset `[A-Za-z0-9_-]`; the client generates 16) is correlation, dedupe, and audit only —
-never authority. File transfer as root is refused in both
-directions (`root_refused`); the helper never receives
-chunks. A sudo session may transfer as the executor user
-when elevation is configured, but the proof must not be
-elevate-flagged.
+Transfers are client-driven sequential chunks with a dumb
+executor. The signed start is retained for audit; the
+client then drives chunks of at most 4 MiB, each under a
+fresh dual-signed proof over its metadata. There is no
+close message and no resume identity: 60 idle seconds
+expire coordinator state and executor temp/state, and a
+failed transfer starts fresh. `transfer_id` (16..=32
+random bytes, canonical unpadded base64url; the client
+generates 16) is correlation and audit only — never
+authority. Maximum size is 4 GiB in both directions;
+beyond it the start (upload) or the measured file
+(download) is refused `size_cap_exceeded`. File transfer
+as root is refused in both directions (`root_refused`);
+the helper never receives chunks. A sudo session may
+transfer as the executor user when elevation is
+configured, but proofs must not be elevate-flagged.
 
-### 10.1 Start bodies
+### 10.1 Start bodies and the started answer
 
 ```json
 UploadStart   = {"transfer_id": string, "path": string,
                  "size": u64, "sha384": "<base64url, 48 bytes>",
                  "mode": u32,        // skipped when absent
                  "overwrite": true}  // skipped when false
-DownloadStart = {"transfer_id": string, "path": string,
-                 "offset": u64}
+DownloadStart = {"transfer_id": string, "path": string}
+TransferStarted = {"transfer_id": string, "size": u64,
+                   "sha384": "<base64url, 48 bytes>",
+                   "next_offset": 0}
 ```
 
-Validation: `transfer_id` is canonical unpadded base64url
-decoding to 16..=32 bytes (encoded length checked before
-decoding, non-canonical variants refused); `path` is at
-most 4096 bytes, absolute, not `/`, no trailing `/`, no
-NUL. Both bounds are checked before proof verification at
-the coordinator and the executor, so an oversized start
-refuses with an enumerated reason (`malformed` /
-`path_invalid`) and never burns the proof nonce, and every
-frame carrying the ID or path fits the channel frame cap;
-upload `sha384` decodes to exactly 48 bytes; `mode` at most
-`0o777` (setuid/setgid/sticky rejected; absent mode means
-the executor umask decides the landed mode; absent
-`overwrite` means false). The proof covers the body's
-canonical JSON with path `/v1/transfers` (section 5), and
-both coordinator and executor verify token, registry (coordinator),
-claims, key binding, proof, and execution identity before
-admission. Direction is named by the `kind` discriminator /
-frame variant, never by a signed field.
+Unknown fields are rejected, so an old download start
+naming an `offset` refuses cleanly. Validation:
+`transfer_id` is canonical unpadded base64url decoding
+to 16..=32 bytes; `path` is at most 4096 bytes, absolute,
+not `/`, no trailing `/`, no NUL; upload `size` at most
+4 GiB, `sha384` decodes to exactly 48 bytes, `mode` at
+most `0o777` (absent means the executor umask decides;
+absent `overwrite` means false). The proof covers the
+body's canonical JSON with path `/v1/transfers`
+(section 5); coordinator and executor verify token,
+registry (coordinator), claims, key binding, proof, and
+execution identity before admission.
 
-### 10.2 Upload
+The start answer is one JSON record
+`{"type": "started", "started": TransferStarted}`. For
+an upload it echoes the signed size and SHA-384. For a
+download the executor opens the file, measures it, and
+hashes the whole file at start, so size and SHA-384 are
+known before the first chunk (progress has a denominator
+in both directions); the client verifies the whole-file
+hash at the end. An abort record
+`{"type": "abort", "transfer_id": …, "reason": …}` names
+an executor refusal instead.
 
-1. Client hashes the local regular file (size counted from
-   bytes read), signs the start body, posts the start. The
-   single response record is an `ack` naming the retained
-   offset (0 fresh, nonzero on resume).
-2. The client sends windowed batches of at most 32 chunks
-   (each at most 18432 raw bytes; about 576 KiB raw per
-   batch) to `POST /v1/transfers/{transfer_id}/chunks`,
-   each batch under a fresh proof over the canonical batch
-   (section 5). The trailer rides only the batch whose end
-   equals `size` — including the empty-file and
-   fully-acked-resume cases, which send one zero-chunk batch
-   with the trailer.
-3. The coordinator validates the batch before dispatch
-   (chunk ids match the path, chunks non-empty and within
-   `size`, trailer matches the admitted id/size/hash and
-   batch end), re-verifies registry and proof every batch,
-   dispatches chunks sequentially awaiting each executor
-   `transfer_ack` (30 s deadline per ack), and relays acks;
-   the expectation of each chunk's and the trailer's
-   acknowledgement is registered atomically with dispatch,
-   so a racing acknowledgement cannot consume it and
-   suppress the dispatched frame's answer.
-   A gap or regressed ack ends the batch with that ack; the
-   client resends from the acknowledged offset. Completion
-   is the ack at full size plus a synthesized `complete`
-   record whose trailer must exactly match the start body.
-4. The executor writes chunks only at the exact received
-   offset into a same-directory temp file
-   `.{parent}/.musecutor-upload-{transfer_id}.part`, created
-   mode `0600` from the start (no group/other-readable
-   window) while bytes land, flushing before each ack.
-   Exact duplicates are byte-compared against stored bytes
-   and acked without writing; gaps are acked at the expected
-   offset; partial overlaps and over-size appends abort.
-5. On the trailer, the executor requires received == size
-   (else it acks the received offset and stays active),
-   verifies the whole-file SHA-384, rechecks the
-   destination, fsyncs, applies the mode exactly (signed
-   mode, else the umask mode captured at first attempt and
-   persisted in a `0600` sidecar beside the temp file, so a
-   resumed upload lands the captured mode rather than the
-   tightened temp `0600`), and lands atomically:
-   rename over the destination with `overwrite`, otherwise
-   hard-link plus unlink, so a destination that appeared
-   meanwhile fails instead of being replaced. Parent
-   directory fsync is best-effort after landing.
+### 10.2 Chunks
 
-Destination rules: the parent must pre-exist as a directory
-(nothing creates directories); an existing non-regular
-destination (including symlink) is refused; an existing
-regular file requires `overwrite`. The destination is
-checked at open and again at finish.
+`POST /v1/transfers/{transfer_id}/chunks` carries one
+client chunk: `{"proof": ProofOfPossession, "chunk": …}`.
+The proof is dual-signed fresh per chunk, bound to the
+admitting session `jti`, this route path, and the start
+purpose, over the canonical chunk metadata: download
+`{"transfer_id", "offset", "length"}`, upload
+`{"transfer_id", "offset", "length", "sha384"}` where the
+hash covers the chunk bytes in `chunk.data` (base64url).
+A chunk over 4 MiB refuses `400 chunk_too_large` before
+proof verification, so the nonce is not burned; an
+out-of-file range refuses `400 range_invalid`; an
+unknown or expired transfer is `404 unknown_transfer`;
+a concurrent chunk for the same transfer is
+`409 transfer_busy` (chunks are sequential).
 
-### 10.3 Download
+Download: the client requests `offset`+`length`; the
+executor serves exactly that range statelessly (bounds
+validated against the started size; re-serving a range
+is how a retry reconciles) and the coordinator records
+the highest byte seen for UI/audit. The answer is one
+`{"type": "chunk", "transfer_id": …, "offset": …,
+"data": "<base64url>"}` record. The coordinator splits
+and reassembles internal Noise-channel pieces (18 KiB
+raw `transfer_chunk` frames); that framing is invisible
+to the client.
 
-1. The client prepares a local temp
-   `{parent}/.musecutor-download-{transfer_id}.part`
-   (created mode `0600` from the start, no
-   group/other-readable window, while receiving; destination parent must
-   exist, existing destination requires `--overwrite`,
-   existing non-regular destination is refused outright).
-   A retained temp is rehashed and its length becomes the
-   start body's `offset`.
-2. The executor opens the source with `O_NOFOLLOW` refusing
-   symlinks and non-regular files, verifies the opened
-   handle's device/inode identity against the checked
-   metadata (a symlink or file swapped in between is
-   refused, never sent), requires `offset <= size`, hashes the
-   prefix before `offset` without emitting it (the trailer
-   hash covers the whole file), then streams contiguous
-   chunks of at most 18432 raw bytes. Size and mtime must be
-   unchanged at finish, with an EOF probe; a changed file
-   aborts `changed_while_reading`.
-3. The client appends only at the exact received offset,
-   dedupes byte-identical duplicates, retains the temp on
-   gap/error/EOF for resume, and enforces `--max-bytes`
-   locally (never sent or signed). Bytes land only after
-   the trailer size and SHA-384 verify; landing mirrors
-   upload (fsync, exact mode, rename or hard-link, parent
-   fsync).
+Upload: the client offers a chunk at an offset
+(`transfer_offer` internally). The executor accepts the
+expected offset or pushes back the wanted offset; the
+answer is one `{"type": "ack", "ack": TransferAck}`
+record naming the wanted offset, with `"landed": true`
+when the final byte hash-verified and landed. Pushback
+sends no pieces; the client adjusts to the wanted
+offset. The coordinator records the wanted offset as
+uploaded progress and feeds an accepted chunk to the
+executor as internal pieces. Upload size must be
+greater than 0: a zero-size upload start refuses
+`malformed` before proof verification.
 
-Resume identity, both directions, is the `transfer_id`
-plus direction and path. Upload resume re-presents the
-identical body (size, SHA-384, mode, overwrite included)
-under a fresh proof, a fresh session and purpose allowed,
-and continues from the executor's retained temp length
-after rehashing it; a changed upload body under the same
-id is `transfer_id_conflict` and keeps the retained temp
-for the original. Download resume continues from the
-client's retained temp length under a fresh proof; the
-session, purpose, and offset may all differ from the
-original start, and no larger offset is required. Against
-an active download, an exact repeat start (same purpose,
-offset, and file size) keeps streaming without
-re-admitting, a changed purpose, offset, or file size
-supersedes the active stream with a re-admitted,
-re-audited start at the named offset, and a changed path
-or direction is `transfer_id_conflict`. An explicit abort
-deletes the retained temp; expiry and idle timeout keep
-it.
+Executor offline, dispatch-queue-full, and answer
+timeout are retryable `{"type": "error", "error":
+"executor_offline"|"dispatch_queue_full"|
+"executor_timeout", …}` records. The client retries the
+same chunk with backoff until the 60-second idle
+timeout; pushback (upload) and range re-service
+(download) reconcile a chunk the executor did process.
+
+### 10.3 Executor file handling
+
+Upload bytes append only at the exact expected offset
+into a same-directory temp file
+`.{parent}/.musecutor-upload-{transfer_id}.part`,
+created mode `0600`; a stale temp under the ID is
+removed at start, never resumed. On the final byte the
+executor verifies the whole-file SHA-384 before atomic
+landing (fsync, exact signed mode or the umask mode
+captured at temp creation, rename with `overwrite`,
+otherwise hard-link plus unlink so a destination that
+appeared meanwhile fails instead of being replaced;
+parent fsync best-effort). Destination rules: the parent
+must pre-exist as a directory (nothing creates
+directories); an existing non-regular destination
+(including symlink) is refused; an existing regular
+file requires `overwrite`; checked at open and landing.
+
+Download opens the source with `O_NOFOLLOW`, refusing
+symlinks and non-regular files, verifies device/inode
+identity, refuses over the lower of 4 GiB and the
+configured local cap from metadata before hashing,
+hashes at start in a spawned task (never inline in the
+executor channel loop, so ping, cancel, commands, and
+other transfers proceed during the hash), and re-checks
+size and mtime per range; a changed file aborts
+`changed_while_reading`. The client writes chunks only
+at the exact expected offset into a fresh `0600` temp,
+verifies size and SHA-384 from the started answer
+before landing (mirroring upload landing), and deletes
+the temp on hash mismatch or cap refusal. `--max-bytes`
+is enforced against the started size before chunks flow
+and is never sent or signed.
 
 ### 10.4 Admission, expiry, abort reasons
 
-Transfers require both executor limits to be configured
-(`max_file_bytes`, `max_concurrent`); there are no defaults.
-Without both, starts abort `transfers_not_configured`.
-`max_concurrent: 0` refuses executor startup;
-`max_file_bytes: 0` admits only empty files. Uploads are
-admitted on declared size; downloads are checked against
-the byte cap at open and cumulatively while streaming. An exact repeat
-start for a transfer id already holding a slot is not
-re-admitted; a download repeat that changes purpose,
-offset, or file size supersedes its own slot (above).
-Upload start/chunk/complete handling runs inline in the
-executor channel loop; each download streams from its own
-task through the shared frame queue, parking under
-backpressure subject to expiry.
+Transfers require both executor limits configured
+(`max_file_bytes`, `max_concurrent`); there are no
+defaults. Without both, starts abort
+`transfers_not_configured`. The configured byte cap may
+be lower than 4 GiB, never higher in effect. A start
+naming a live transfer ID refuses `policy` (coordinator:
+409 `duplicate`) without disturbing the live transfer.
 
-Idle/expiry: a transfer is past deadline when
-`now >= claims.exp` or it has been idle over 300 s
-(activity: start/resume, chunk and complete handling,
-queued download chunks, valid acks). The sweep runs on the
-30 s keepalive tick. Stale uploads are retained for resume
-(at most 64 retained; past the cap the oldest is evicted
-and its temp deleted) and abort `policy`; stale downloads
-abort `policy` mid-stream. Frames arriving past the
-deadline do not revive a transfer. Active transfers survive
-channel reconnects; if the instance is still absent after
-the 15 s reconnect grace (section 7.3), its in-flight
-transfer bodies end through their closed relays, while held
-uploads stay resumable under a fresh session.
+Closure is purely timeout: a start whose answer has
+not landed is governed by the 180-second start deadline
+on both sides (a slow download hash is never idle-swept
+mid-wait, and hashing past the deadline aborts
+`start_timeout`), and after the start answer the
+60-second idle timeout governs both sides: coordinator
+state expires (swept on transfer routes and
+running/audit reads) and executor state and upload temp
+expire on its keepalive tick. The executor idle clock
+starts when the start answer inserts the transfer, so
+a slow hash never inserts stale state. Audit and UI
+complete at the last byte — download highest byte equals
+size, upload final byte hash-verified and landed; an
+empty download completes at start. Completed state
+lingers until expiry so a retried final chunk
+reconciles, then expires silently. An incomplete
+timeout audits aborted/expired with bytes moved.
+Session expiry or revocation aborts in-flight transfers
+(`cancelled` dispatched; the next chunk proof refuses
+against the dead session). Active transfers survive
+channel reconnects inside the idle timeout; executor
+disconnect alone cancels nothing.
 
-Abort reasons (`TransferAbortReason`, snake_case on the
-wire, each with a client-facing `code: message; remedy`
-form):
-
+Abort reasons (`TransferAbortReason`, snake_case):
 `cancelled`, `purpose_invalid`, `root_refused`,
 `path_invalid`, `mode_invalid`, `parent_missing`,
 `path_not_found`, `destination_exists`,
 `size_cap_exceeded`, `transfers_not_configured`,
 `concurrency_limit`, `not_regular_file`, `policy`,
 `hash_mismatch`, `changed_while_reading`, `io`,
-`transfer_id_conflict`.
+`range_invalid`, `chunk_too_large`, `expired`,
+`start_timeout`.
 
 Start-refusal HTTP mapping: 400 `path_invalid` /
-`mode_invalid` / `malformed`, 401 token/registry/key/proof,
-403 `root_refused`, 409 `transfer_id_conflict` /
+`mode_invalid` / `size_cap_exceeded` / `malformed`, 401
+token/registry/key/proof, 403 `root_refused`, 409
 `duplicate`, 503 `executor_offline`.
 
 ### 10.5 Integrity and the coordinator trust boundary
 
-Upload integrity is end-to-end: the signed start body
-commits to size and SHA-384, and the executor verifies the
-landed bytes against it, so a relay that alters chunks is
-detected. Download integrity is verified against the
-trailer size and SHA-384 before landing, but the trailer
-itself is not executor-signed: a compromised coordinator
-could substitute both bytes and trailer. Download integrity
-therefore relies on coordinator relay faithfulness; an
-executor-signed trailer is deferred future work. Chunks in
-both directions carry only id, offset, and data — no
-per-chunk signature; the channel encryption and the
-start/batch proofs are what bind them to the session.
+Upload integrity is end-to-end: the signed start commits
+to size and SHA-384 and the executor verifies before
+landing, so a relay that alters chunks is detected;
+per-chunk proofs additionally bind each chunk's offset,
+length, and hash to the session. Download integrity is
+verified against the started size and SHA-384 before
+landing, but the started answer is not executor-signed:
+a compromised coordinator could substitute both bytes
+and hash. Download integrity therefore relies on
+coordinator relay faithfulness; an executor-signed
+started answer is deferred future work.
 
 
 ## 11. Audit records and key management
@@ -1503,7 +1479,7 @@ the restore remedy). Tables:
   cleared to `""` on revoke/expiry; purpose read via join.
 - `seen_nonces(jti, nonce, seen_at, PK(jti, nonce))` —
   shared by create/poll (`jti = request_id`) and
-  command/transfer/batch (`jti` = session `jti`).
+  command/transfer/chunk (`jti` = session `jti`).
 - `audit_entries(id PK, jti, machine, user, sudo, purpose,
   command, at, command_id, exit_code, timed_out, cancelled,
   stdout_bytes, stderr_bytes, stdout_sha384_hex,
@@ -1526,7 +1502,7 @@ shows the newest 50.
 
 In-memory only, lost on coordinator restart: UI sessions,
 pending OIDC authorizations, channel registry, stream and
-transfer relays, held uploads, the create rate-limit
+transfer state, the create rate-limit
 timestamp, provider metadata cache. API sessions, registry,
 nonces, and audit persist; executors reconnect and
 re-register automatically.
@@ -1629,10 +1605,9 @@ musecutor-client curl-command [--elevate] [--timeout-secs SECS]
     [--cwd PATH] [--env KEY=VALUE]...
     <session.json> <purpose...> -- <argv...>
 musecutor-client upload [--overwrite] [--mode OCTAL]
-    [--transfer-id ID]
     <session.json> <purpose...> -- <local-source> <absolute-destination>
 musecutor-client download [--overwrite] [--mode OCTAL]
-    [--max-bytes BYTES] [--transfer-id ID]
+    [--max-bytes BYTES]
     <session.json> <purpose...> -- <absolute-source> <local-destination>
 ```
 
@@ -1690,17 +1665,18 @@ chunk (section 9.3).
 Client transport bounds: relay lines capped at 128 KiB,
 JSON responses at 128 KiB, error bodies at 16 KiB. HTTP
 timeouts per route class (global/per-read): create/poll
-45 s/30 s, command 200 s/150 s, upload start 90 s/60 s,
-upload batch 20 min/90 s, download none/60 s; resolve 10 s,
-connect 15 s, send 15 s, receive-response 30 s. Only polling
-retries (section 6.2); transfer recovery is manual
-re-invocation with `--transfer-id`.
+45 s/30 s, command 200 s/150 s, transfer start 210 s/195 s
+(the executor hashes up to 4 GiB before answering),
+transfer chunk 60 s/45 s; resolve 10 s, connect 15 s, send
+15 s, receive-response 30 s. Polling retries (section 6.2)
+and transfer chunks retry offline/timeout answers with
+backoff until the 60 s idle timeout.
 
 ## 13. Limits and rate limits
 
 | Limit | Value |
 | --- | --- |
-| Protocol version | 1 |
+| Protocol version | 2 |
 | Session lifetime | default 1800 s, max 7200 s, sudo max 1800 s |
 | Pending request lifetime | 300 s |
 | Session-create rate limit | 1 accepted attempt / 10 s, global |
@@ -1712,25 +1688,25 @@ re-invocation with `--transfer-id`.
 | Command object JSON | at most 16384 bytes |
 | Concurrent commands per executor | 4 |
 | Concurrent transfers per executor | configured, no default |
-| Transfer file size | configured `max_file_bytes`, no default |
+| Transfer file size | at most 4 GiB; configured `max_file_bytes` may be lower, no default |
 | Transfer ID / path | ID 16..=32 bytes decoded; path at most 4096 bytes |
-| Transfer idle deadline | 300 s; retained uploads at most 64 |
-| Chunk raw bytes | 18432 (24 KiB base64url) |
-| Upload batch | at most 32 chunks (~576 KiB raw) |
+| Transfer idle deadline | 60 s; at most 64 coordinator transfers |
+| Internal piece raw bytes | 18432 (24 KiB base64url) |
+| Client chunk | at most 4 MiB, sequential |
 | Channel frame plaintext | at most 32768 bytes; wire 32784 |
 | Handshake deadline | 15 s; 32 concurrent, 64 queued, 20 s queue wait |
 | Keepalive | ping 30 s, pong deadline 20 s |
 | Reconnect backoff | 1 s doubling to 60 s |
 | Executor disconnect grace | 15 s, then in-flight relays fail `executor_disconnected` |
-| Coordinator relays | 64 stream + 64 transfer, queues of 8, 5 s offer deadline |
+| Coordinator relays | 64 stream + 64 transfer |
 | Coordinator dispatch queue | 256 frames per executor instance in the dispatch channel plus 256 in the pump outbound backlog; past the cap dispatch refuses `dispatch_queue_full` |
 | Command relay deadline | 130 s (120 + 10 grace) |
-| Transfer ack deadline | 30 s per ack |
+| Transfer start/chunk answer deadline | 180 s executor start hash, coordinator waits 190 s; 20 s chunk (retryable) |
 | Executor retained chunks / finals | 64 / 64 |
 | Helper | 16 pending/in-flight, 1 MiB request line, 30 s request deadline (enforced while busy), 30 s reply stall, terminal reply within command timeout (cap 120 s) + 30 s, 1 elevated at a time |
 | Audit output prefix | 65536 bytes per stream (executor, helper, coordinator) |
 | JSON-mode retained output | 262144 bytes per stream |
-| HTTP body caps | 32 KiB create/poll, 128 KiB command/transfer start, 1 MiB batch, 4 KiB UI forms |
+| HTTP body caps | 32 KiB create/poll, 128 KiB command/transfer start, 6 MiB chunk, 4 KiB UI forms |
 | OIDC | 16 concurrent logins, 256 pending auths (600 s), metadata cache 3600 s |
 | UI session | 900 s; sudo fresh-auth window 300 s |
 | Retention | requests 7 d, registry 30 d, audit never pruned |
@@ -1819,18 +1795,20 @@ sequenceDiagram
     C->>S: POST /v1/transfers {kind:upload, request{token,proof,body}}
     S->>E: upload_start {request}
     E->>E: verify, admit, audit start, open temp (0600)
-    E-->>S: transfer_ack {next_offset}
-    S-->>C: {"type":"ack",…} (single record)
-    loop batches of at most 32 chunks
-        C->>S: POST /v1/transfers/{id}/chunks {proof, batch{chunks, trailer?}}
-        S->>S: registry + fresh proof re-verified
-        loop per chunk
-            S->>E: transfer_chunk {chunk}
-            E-->>S: transfer_ack {next_offset}
+    E-->>S: transfer_started {size, sha384, next_offset 0}
+    S-->>C: {"type":"started",…}
+    loop sequential chunks of at most 4 MiB
+        C->>S: POST /v1/transfers/{id}/chunks {proof, chunk{offset, data}}
+        S->>S: registry + fresh chunk proof re-verified
+        S->>E: transfer_offer {offset, length}
+        E-->>S: transfer_ack {wanted offset} (pushback or accept)
+        opt accepted
+            S->>E: transfer_chunk pieces (internal)
+            E-->>S: transfer_ack {next_offset, landed?}
         end
-        S-->>C: NDJSON ack records (+ complete on trailer)
+        S-->>C: {"type":"ack",…}
     end
-    E->>E: verify size + SHA-384, fsync, mode, atomic land, audit
+    E->>E: verify SHA-384, fsync, mode, atomic land, audit
 ```
 
 ### 14.5 Download
@@ -1840,17 +1818,18 @@ sequenceDiagram
     participant C as client
     participant S as coordinator
     participant E as executor
-    C->>C: prepare temp, offset = retained length
+    C->>C: prepare fresh temp
     C->>S: POST /v1/transfers {kind:download, request{token,proof,body}}
     S->>E: download_start {request}
-    E->>E: verify, admit, audit start, open, hash prefix
-    loop chunks
-        E-->>S: transfer_chunk {chunk}
-        S-->>C: {"type":"chunk",…} NDJSON
-        S-->>E: transfer_ack {next_offset}
+    E->>E: verify, admit, audit start, open, measure, hash whole file
+    E-->>S: transfer_started {size, sha384}
+    S-->>C: {"type":"started",…}
+    loop sequential ranges of at most 4 MiB
+        C->>S: POST /v1/transfers/{id}/chunks {proof, chunk{offset, length}}
+        S->>E: transfer_range {offset, length}
+        E-->>S: transfer_chunk pieces + transfer_ack {range end}
+        S-->>C: {"type":"chunk", offset, data}
     end
-    E-->>S: transfer_complete {trailer}
-    S-->>C: {"type":"complete",…}
     C->>C: verify size + SHA-384, fsync, mode, atomic land
 ```
 
@@ -1868,7 +1847,7 @@ sequenceDiagram
     S->>E: transfer_abort {cancelled} per transfer
     E->>E: SIGKILL process groups, audit completions
     S-->>C: {"type":"error","error":"session_revoked"}
-    Note over S,C: later commands/transfers/batches for jti: 401
+    Note over S,C: later commands/transfers/chunks for jti: 401
 ```
 
 ### 14.7 Executor reconnect and supersede
@@ -1895,7 +1874,7 @@ sequenceDiagram
         E->>S: WebSocket ping (20s pong deadline)
     end
     Note over E,S: channel drop: 15s reconnect grace,<br/>reconnect inside it resumes, supersede schedules nothing
-    Note over S: still absent after grace: command relays end<br/>executor_disconnected, transfer relays close,<br/>held uploads stay resumable
+    Note over S: still absent after grace: command relays end<br/>executor_disconnected, transfer relays close,<br/>transfers expire at 60 s idle
 ```
 
 ## 15. Security invariants
@@ -1931,11 +1910,11 @@ sequenceDiagram
     and after verification, and runs one command at a time.
     File transfer as root is refused in both directions.
 11. Transfer start bodies are inside the proof hash;
-    `transfer_id` is never authority; resume re-presents the
-    identical body under a fresh proof.
+    `transfer_id` is never authority; every chunk carries
+    its own fresh proof over its metadata.
 12. Upload integrity is end-to-end (signed size + SHA-384
     verified by the executor); download bytes land only
-    after trailer verification, with the coordinator-trust
+    after started-answer verification, with the coordinator-trust
     caveat of section 10.5.
 13. Low-order/all-zero keys are refused at load and pin
     time; key files are owner-only and never overwritten;

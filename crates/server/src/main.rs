@@ -800,7 +800,6 @@ async fn main() {
                 &ui_events,
             )),
         ),
-        upload_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         trusted_proxies: Arc::new(
             musecutor_server::client_ip::TrustedProxies::parse(&args.trusted_proxies)
                 .expect("parse MUSECUTOR_TRUSTED_PROXIES"),
@@ -839,9 +838,8 @@ async fn serve(bind: &str, app: axum::Router) {
 /// Serve on `listener` until `signal` resolves, then drain
 /// in-flight connections for at most `drain`. At the bound
 /// the server task is aborted and remaining connections
-/// drop: in-flight command and transfer bodies end
-/// truncated, held uploads stay resumable under a fresh
-/// session from the executor's retained temp file, and
+/// drop: in-flight command bodies end truncated,
+/// transfer state expires at the idle timeout, and
 /// executor channels drop for reconnect to the restarted
 /// coordinator (#694).
 async fn serve_listener(

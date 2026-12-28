@@ -789,8 +789,9 @@ function runningCard(ctx, r) {
  * One in-flight transfer card (#661): direction, identity
  * and purpose as its audit entry will carry them, ticking
  * elapsed time, and confirmed byte progress against the
- * total when known. Metadata only: no file content is
- * ever shown.
+ * total, known in both directions from the started
+ * answer (#798, #799) so the progress bar always renders
+ * once started. Metadata only: no file content is shown.
  * @param {TransferRow} t
  * @returns {HTMLElement}
  */
