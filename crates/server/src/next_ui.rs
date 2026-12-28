@@ -27,6 +27,7 @@ const JS_DOM: &str = include_str!("../assets/next/js/dom.js");
 const JS_NOTIFY: &str = include_str!("../assets/next/js/notify.js");
 const JS_MASCOT: &str = include_str!("../assets/next/js/mascot.js");
 const JS_SCREENS: &str = include_str!("../assets/next/js/screens.js");
+const JS_THEME: &str = include_str!("../assets/next/js/theme.js");
 const SERVICE_WORKER: &str = include_str!("../assets/next/sw.js");
 
 /// Placeholder in the embedded index replaced with the per-session
@@ -109,6 +110,7 @@ pub async fn next_ui_js(Path(name): Path<String>) -> Response {
         "mascot.js" => JS_MASCOT,
         "notify.js" => JS_NOTIFY,
         "screens.js" => JS_SCREENS,
+        "theme.js" => JS_THEME,
         _ => return (StatusCode::NOT_FOUND, "no such asset").into_response(),
     };
     (
@@ -162,6 +164,7 @@ mod tests {
             ("mascot.js", JS_MASCOT),
             ("notify.js", JS_NOTIFY),
             ("screens.js", JS_SCREENS),
+            ("theme.js", JS_THEME),
             ("sw.js", SERVICE_WORKER),
         ] {
             assert!(!body.contains("innerHTML"), "{name} uses innerHTML");
@@ -217,6 +220,22 @@ mod tests {
         assert!(INDEX_HTML.contains(r#"<link rel="icon" href="/ui/next/favicon.svg""#));
         assert!(FAVICON_SVG.starts_with("<svg "));
         assert!(FAVICON_SVG.contains("#4f83d1"));
+    }
+
+    #[test]
+    fn index_carries_theme_toggle_before_stylesheet() {
+        // Theme toggle (#800): theme.js loads synchronously
+        // before the stylesheet so a stored choice applies
+        // before first paint; the top bar carries the toggle
+        // with an accessible label and pressed state.
+        let script_at = INDEX_HTML.find("/ui/next/js/theme.js").unwrap();
+        let css_at = INDEX_HTML.find("/ui/next/app.css").unwrap();
+        assert!(script_at < css_at);
+        assert!(INDEX_HTML.contains(r#"id="themeBtn""#));
+        assert!(INDEX_HTML.contains(r#"aria-label="Dark theme""#));
+        assert!(JS_THEME.contains("musecutor-theme"));
+        assert!(JS_THEME.contains("prefers-color-scheme"));
+        assert!(JS_THEME.contains("aria-pressed"));
     }
 
     #[test]
