@@ -87,6 +87,19 @@ pub const TRANSFER_IDLE_TIMEOUT_SECS: i64 = 60;
 /// bound, and neither side idle-expires a transfer whose
 /// start is still inside it.
 pub const TRANSFER_START_TIMEOUT_SECS: i64 = 180;
+/// Content type of a successful download chunk answer
+/// (#808): the body is the raw range bytes, exactly
+/// `length` of them, with no base64 or JSON envelope.
+/// Every other transfer answer (started, ack, abort,
+/// error) stays a JSON record, so the client tells chunk
+/// bytes from structured answers by content type alone.
+pub const DOWNLOAD_CHUNK_CONTENT_TYPE: &str = "application/octet-stream";
+/// Header naming the transfer a raw download chunk
+/// belongs to (#808).
+pub const DOWNLOAD_CHUNK_TRANSFER_ID_HEADER: &str = "x-musecutor-transfer-id";
+/// Header naming the file offset a raw download chunk
+/// starts at (#808); the body length is the range length.
+pub const DOWNLOAD_CHUNK_OFFSET_HEADER: &str = "x-musecutor-chunk-offset";
 
 /// Landed mode for a transfer naming no mode: `0o666` masked
 /// by the process umask, read from `/proc/self/status`

@@ -1316,7 +1316,10 @@ enum ClientChunk {
 /// route path, and the start purpose, so the transfer ID
 /// in the route alone is never authority to move bytes.
 /// Download: `chunk` is `{transfer_id, offset, length}` and
-/// the answer is one `chunk` record with the range bytes.
+/// a successful answer is the raw range bytes as an
+/// `application/octet-stream` body (#808) with transfer ID
+/// and offset headers; abort and error answers stay JSON
+/// records, distinguishable by content type.
 /// Upload: `chunk` is `{transfer_id, offset, data}` and
 /// the answer is one `ack` record — the executor's wanted
 /// offset, which is pushback when it differs from the
@@ -1626,9 +1629,11 @@ async fn transfer_complete(
 
 /// Serve one download chunk: dispatch the range, collect
 /// the internal pieces into exactly the requested bytes,
-/// and answer one chunk record. Progress and completion
-/// were recorded by the frame offers; the last byte
-/// audits completion here.
+/// and answer the raw bytes (#808), so a 4 MiB chunk is a
+/// 4 MiB body instead of 5,592,408 base64url chars in a
+/// JSON record. Progress and completion were recorded by
+/// the frame offers; the last byte audits completion
+/// here.
 #[allow(clippy::too_many_arguments)]
 async fn download_chunk(
     state: &AppState,
@@ -1689,12 +1694,32 @@ async fn download_chunk(
                 if ack.next_offset >= size {
                     audit_transfer_complete(state, transfer_id, size);
                 }
-                return transfer_json(serde_json::json!({
-                    "type": "chunk",
-                    "transfer_id": transfer_id,
-                    "offset": request.offset,
-                    "data": Base64UrlUnpadded::encode_string(&data),
-                }));
+                return (
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            musecutor_protocol::transfer::DOWNLOAD_CHUNK_CONTENT_TYPE.to_owned(),
+                        ),
+                        (
+                            axum::http::HeaderName::from_static(
+                                musecutor_protocol::transfer::DOWNLOAD_CHUNK_TRANSFER_ID_HEADER,
+                            ),
+                            transfer_id.to_owned(),
+                        ),
+                        (
+                            axum::http::HeaderName::from_static(
+                                musecutor_protocol::transfer::DOWNLOAD_CHUNK_OFFSET_HEADER,
+                            ),
+                            request.offset.to_string(),
+                        ),
+                        // Explicit, not framework-derived: a
+                        // future streaming change must not
+                        // silently switch to chunked encoding.
+                        (axum::http::header::CONTENT_LENGTH, data.len().to_string()),
+                    ],
+                    data,
+                )
+                    .into_response();
             }
             Some(Some(TransferEvent::Abort { reason, .. })) => {
                 return transfer_abort_response(transfer_id, reason);
@@ -6675,22 +6700,24 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        let chunk_cap = musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES;
+        let size = chunk_cap + 5;
         pending.offer_started(
             &transfer_frame_source(),
             TransferStarted {
                 transfer_id: transfer_id.clone(),
-                size: 5,
+                size,
                 sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
                 next_offset: 0,
             },
         );
         let value = response_json(start.await.unwrap()).await;
         assert_eq!(value["type"], "started");
-        assert_eq!(value["started"]["size"], 5);
+        assert_eq!(value["started"]["size"], size);
         // Progress denominator is known from the start
         // answer (#798).
         let running = pending.running_snapshot();
-        assert_eq!(running[0].info.total_bytes, Some(5));
+        assert_eq!(running[0].info.total_bytes, Some(size));
 
         // An over-cap chunk refuses before dispatch.
         let response = app
@@ -6701,7 +6728,7 @@ pub(crate) mod tests {
                         &jti,
                         &transfer_id,
                         0,
-                        musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES + 1,
+                        chunk_cap + 1,
                         45,
                     )))
                     .unwrap(),
@@ -6712,8 +6739,6 @@ pub(crate) mod tests {
         assert_eq!(response_json(response).await["error"], "chunk_too_large");
         assert!(frames.try_recv().is_err());
 
-        // One range request reassembles internal pieces
-        // into exactly the requested bytes.
         // A premature completion signal is a 409 and
         // dispatches nothing; the entry survives.
         let response = app
@@ -6723,7 +6748,7 @@ pub(crate) mod tests {
                     .body(Body::from(download_complete_body(
                         &jti,
                         &transfer_id,
-                        47,
+                        44,
                         "Transfer the report for review.",
                     )))
                     .unwrap(),
@@ -6734,42 +6759,112 @@ pub(crate) mod tests {
         assert!(frames.try_recv().is_err());
         assert!(pending.state(&transfer_id).is_some());
 
+        // One full-cap range reassembles internal pieces
+        // into exactly the requested bytes, answered raw
+        // (#808): a 4 MiB chunk is a 4 MiB body, not
+        // 5,592,408 base64url chars in a JSON record.
+        let payload: Vec<u8> = (0..chunk_cap)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
         let chunk = spawn_post(
             app.clone(),
             format!("/v1/transfers/{transfer_id}/chunks"),
-            download_chunk_body(&jti, &transfer_id, 0, 5, 46),
+            download_chunk_body(&jti, &transfer_id, 0, chunk_cap, 46),
         );
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
             ChannelFrame::TransferRange {
                 offset: 0,
+                length,
+                ..
+            } if length == chunk_cap
+        ));
+        for (index, piece) in payload
+            .chunks(musecutor_protocol::chunking::CHUNK_RAW_BYTES)
+            .enumerate()
+        {
+            pending.offer_chunk(
+                &transfer_frame_source(),
+                TransferChunk::new(
+                    transfer_id.clone(),
+                    u64::try_from(index * musecutor_protocol::chunking::CHUNK_RAW_BYTES).unwrap(),
+                    piece,
+                ),
+            );
+        }
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: chunk_cap,
+                landed: false,
+            },
+        );
+        let response = chunk.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            musecutor_protocol::transfer::DOWNLOAD_CHUNK_CONTENT_TYPE
+        );
+        assert_eq!(
+            response.headers()[musecutor_protocol::transfer::DOWNLOAD_CHUNK_TRANSFER_ID_HEADER],
+            transfer_id.as_str()
+        );
+        assert_eq!(
+            response.headers()[musecutor_protocol::transfer::DOWNLOAD_CHUNK_OFFSET_HEADER],
+            "0"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            chunk_cap.to_string().as_str()
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.len() as u64, chunk_cap);
+        assert_eq!(&body[..], &payload[..]);
+
+        // The final range completes at the last byte: out
+        // of the running snapshot.
+        let chunk = spawn_post(
+            app.clone(),
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            download_chunk_body(&jti, &transfer_id, chunk_cap, 5, 47),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferRange {
+                offset,
                 length: 5,
                 ..
-            }
+            } if offset == chunk_cap
         ));
         pending.offer_chunk(
             &transfer_frame_source(),
-            TransferChunk::new(transfer_id.clone(), 0, b"hel"),
+            TransferChunk::new(transfer_id.clone(), chunk_cap, b"hel"),
         );
         pending.offer_chunk(
             &transfer_frame_source(),
-            TransferChunk::new(transfer_id.clone(), 3, b"lo"),
+            TransferChunk::new(transfer_id.clone(), chunk_cap + 3, b"lo"),
         );
         pending.offer_ack(
             &transfer_frame_source(),
             TransferAck {
                 transfer_id: transfer_id.clone(),
-                next_offset: 5,
+                next_offset: size,
                 landed: false,
             },
         );
-        let value = response_json(chunk.await.unwrap()).await;
-        assert_eq!(value["type"], "chunk");
-        assert_eq!(value["offset"], 0);
+        let response = chunk.await.unwrap();
         assert_eq!(
-            Base64UrlUnpadded::decode_vec(value["data"].as_str().unwrap()).unwrap(),
-            b"hello"
+            response.headers()[musecutor_protocol::transfer::DOWNLOAD_CHUNK_OFFSET_HEADER],
+            chunk_cap.to_string().as_str()
         );
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "5");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"hello");
         // Last byte completes: out of the running snapshot,
         // audit recorded once, entry held until the signal.
         assert!(pending.running_snapshot().is_empty());
