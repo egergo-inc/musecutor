@@ -10,10 +10,12 @@
 //! `MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX`, optional
 //! `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` (a second
 //! pinned coordinator key accepted for failover), optional
-//! `MUSECUTOR_HELPER_SOCKET`, and the explicit file-transfer
-//! limits `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` plus
-//! `MUSECUTOR_TRANSFER_MAX_CONCURRENT` (both or neither;
-//! without them transfers are refused). No configuration value is a
+//! `MUSECUTOR_HELPER_SOCKET`, the command concurrency limit
+//! `MUSECUTOR_COMMAND_MAX_CONCURRENT` (default 16), and the
+//! file-transfer limits `MUSECUTOR_TRANSFER_MAX_FILE_BYTES`
+//! (no default; without it transfers are refused) plus
+//! `MUSECUTOR_TRANSFER_MAX_CONCURRENT` (default 8). No
+//! configuration value is a
 //! secret: the channel private key stays in its file and only
 //! the path is configured, and the coordinator key is public.
 //! Without a helper socket the instance refuses `sudo: true`
@@ -42,6 +44,19 @@ fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
         return Err("coordinator public key is a low-order X25519 point".to_owned());
     }
     Ok(key)
+}
+
+/// Parse one concurrency limit (#810): at least 1 (zero
+/// would refuse everything and can only be a configuration
+/// mistake) and at most 1024, so a typo cannot turn the
+/// bound into an unbounded spawn queue. Invalid values
+/// fail startup at argument parsing.
+fn parse_concurrency_limit(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|limit| (1..=1024).contains(limit))
+        .ok_or_else(|| "concurrency limit must be between 1 and 1024".to_owned())
 }
 
 /// Per-host executor configuration.
@@ -110,19 +125,26 @@ struct Args {
         value_parser = parse_hex_key
     )]
     coordinator_backup_public_key: Option<[u8; 32]>,
-    /// Largest single transferred file, in bytes. Requires the
-    /// concurrency limit too; no default is invented.
+    /// Most commands executing at once on this instance.
     #[arg(
         long,
-        env = "MUSECUTOR_TRANSFER_MAX_FILE_BYTES",
-        requires = "transfer_max_concurrent"
+        env = "MUSECUTOR_COMMAND_MAX_CONCURRENT",
+        default_value_t = musecutor_executor::dial_out::DEFAULT_COMMAND_MAX_CONCURRENT,
+        value_parser = parse_concurrency_limit
     )]
+    command_max_concurrent: usize,
+    /// Largest single transferred file, in bytes. No
+    /// default is invented; without it transfers are
+    /// refused.
+    #[arg(long, env = "MUSECUTOR_TRANSFER_MAX_FILE_BYTES")]
     transfer_max_file_bytes: Option<u64>,
-    /// Most file transfers active at once.
+    /// Most file transfers active at once; defaults to 8
+    /// when the file-size cap is configured.
     #[arg(
         long,
         env = "MUSECUTOR_TRANSFER_MAX_CONCURRENT",
-        requires = "transfer_max_file_bytes"
+        requires = "transfer_max_file_bytes",
+        value_parser = parse_concurrency_limit
     )]
     transfer_max_concurrent: Option<usize>,
 }
@@ -267,9 +289,10 @@ fn main() -> ExitCode {
         policy.allow_sudo,
         args.channel_url
     );
-    let transfer_policy = if let (Some(max_file_bytes), Some(max_concurrent)) =
-        (args.transfer_max_file_bytes, args.transfer_max_concurrent)
-    {
+    let transfer_policy = if let Some(max_file_bytes) = args.transfer_max_file_bytes {
+        let max_concurrent = args
+            .transfer_max_concurrent
+            .unwrap_or(musecutor_executor::transfer_policy::DEFAULT_TRANSFER_MAX_CONCURRENT);
         let Ok(policy) = musecutor_executor::transfer_policy::TransferPolicy::new(
             musecutor_executor::transfer_policy::TransferLimits {
                 max_file_bytes,
@@ -293,6 +316,7 @@ fn main() -> ExitCode {
         audit_log: Arc::new(args.audit_log),
         helper_socket: args.helper_socket,
         transfer_policy,
+        command_max_concurrent: args.command_max_concurrent,
     };
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
@@ -347,6 +371,7 @@ mod tests {
         assert_eq!(coordinator_keys(&args), Some(vec![[0xab; 32]]));
         assert_eq!(args.transfer_max_file_bytes, None);
         assert_eq!(args.transfer_max_concurrent, None);
+        assert_eq!(args.command_max_concurrent, 16);
     }
 
     #[test]
@@ -451,6 +476,62 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_limits_default_override_and_refuse_invalid() {
+        // File-size cap alone: transfer concurrency stays
+        // unset here and defaults to 8 at wiring (#810).
+        let mut command_line = required();
+        command_line.extend(
+            ["--transfer-max-file-bytes", "1048576"]
+                .iter()
+                .map(ToString::to_string),
+        );
+        let args = Args::try_parse_from(command_line).expect("file cap alone parses");
+        assert_eq!(args.transfer_max_file_bytes, Some(1_048_576));
+        assert_eq!(args.transfer_max_concurrent, None);
+        assert_eq!(
+            musecutor_executor::transfer_policy::DEFAULT_TRANSFER_MAX_CONCURRENT,
+            8
+        );
+        // Explicit overrides win for both limits.
+        let mut command_line = required();
+        command_line.extend(
+            [
+                "--command-max-concurrent",
+                "32",
+                "--transfer-max-file-bytes",
+                "1048576",
+                "--transfer-max-concurrent",
+                "2",
+            ]
+            .iter()
+            .map(ToString::to_string),
+        );
+        let args = Args::try_parse_from(command_line).expect("overrides parse");
+        assert_eq!(args.command_max_concurrent, 32);
+        assert_eq!(args.transfer_max_concurrent, Some(2));
+        // Transfer concurrency without the file-size cap,
+        // zero, and absurd values refuse at startup.
+        for extra in [
+            vec!["--transfer-max-concurrent", "2"],
+            vec!["--command-max-concurrent", "0"],
+            vec!["--command-max-concurrent", "1025"],
+            vec![
+                "--transfer-max-file-bytes",
+                "1048576",
+                "--transfer-max-concurrent",
+                "0",
+            ],
+        ] {
+            let mut command_line = required();
+            command_line.extend(extra.iter().map(ToString::to_string));
+            assert!(
+                Args::try_parse_from(command_line).is_err(),
+                "{extra:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
     fn help_lists_environment_names() {
         let help = Args::command().render_long_help().to_string();
         for name in [
@@ -468,6 +549,9 @@ mod tests {
             "MUSECUTOR_PREVIOUS_ISSUER_KID",
             "MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE",
             "MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE",
+            "MUSECUTOR_COMMAND_MAX_CONCURRENT",
+            "MUSECUTOR_TRANSFER_MAX_FILE_BYTES",
+            "MUSECUTOR_TRANSFER_MAX_CONCURRENT",
         ] {
             assert!(help.contains(name), "help missing {name}");
         }

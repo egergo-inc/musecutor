@@ -1335,10 +1335,11 @@ and is never sent or signed.
 
 ### 10.4 Admission, expiry, abort reasons
 
-Transfers require both executor limits configured
-(`max_file_bytes`, `max_concurrent`); there are no
-defaults. Without both, starts abort
-`transfers_not_configured`. The configured byte cap may
+Transfers require the executor file-size limit
+(`max_file_bytes`) configured; it has no default, and
+without it starts abort `transfers_not_configured`.
+The concurrency limit (`max_concurrent`) defaults to
+8 and is configurable. The configured byte cap may
 be lower than 4 GiB, never higher in effect. A start
 naming a live transfer ID refuses `policy` (coordinator:
 409 `duplicate`) without disturbing the live transfer.
