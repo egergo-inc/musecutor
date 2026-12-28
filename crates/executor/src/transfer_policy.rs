@@ -5,8 +5,10 @@
 //! local policy half of the decided semantics — a maximum file
 //! size and a maximum number of concurrently active transfers,
 //! enforced by the executor regardless of what a verified
-//! transfer asks for. The limits are explicit configuration;
-//! this module invents no defaults, so wiring must supply them.
+//! transfer asks for. The file-size cap is explicit
+//! configuration with no default; the concurrency limit
+//! defaults to [`DEFAULT_TRANSFER_MAX_CONCURRENT`] when
+//! wiring does not override it (#810).
 //!
 //! Admission is by verified transfer record: an upload
 //! declares its size up front and is refused before any
@@ -24,6 +26,12 @@ use std::sync::{Arc, Mutex};
 use musecutor_protocol::transfer::TransferDirection;
 
 use crate::AdmittedTransfer;
+
+/// Default most transfers active at once when
+/// `MUSECUTOR_TRANSFER_MAX_CONCURRENT` is not configured
+/// (#810); the file-size cap still has no default, so
+/// transfers stay refused until it is set.
+pub const DEFAULT_TRANSFER_MAX_CONCURRENT: usize = 8;
 
 /// Explicit executor-local transfer limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

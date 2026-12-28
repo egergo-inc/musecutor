@@ -33,9 +33,14 @@ pub struct DialOutConfig {
     pub audit_log: std::sync::Arc<std::path::PathBuf>,
     /// Root-helper Unix socket; required for elevated commands.
     pub helper_socket: Option<std::path::PathBuf>,
-    /// Explicit local file-transfer limits; without them every
-    /// transfer start is refused as policy, never defaulted.
+    /// Explicit local file-transfer limits; without a
+    /// file-size cap every transfer start is refused as
+    /// policy.
     pub transfer_policy: Option<crate::transfer_policy::TransferPolicy>,
+    /// Most commands executing at once on this instance
+    /// (#810); dispatches beyond it are refused, never
+    /// queued unboundedly.
+    pub command_max_concurrent: usize,
 }
 
 /// Whether a dispatched request must go to the root helper:
@@ -488,10 +493,12 @@ async fn handle_streaming_or_reject(
     }
 }
 
-/// Maximum commands executing at once on this executor instance.
-/// Dispatches beyond the limit are refused with a prompt
-/// streamed rejection instead of queueing unboundedly.
-const MAX_CONCURRENT_COMMANDS: usize = 4;
+/// Default maximum commands executing at once on one
+/// executor instance (#810), overridable with
+/// `MUSECUTOR_COMMAND_MAX_CONCURRENT`. Dispatches beyond
+/// the limit are refused with a prompt streamed rejection
+/// instead of queueing unboundedly.
+pub const DEFAULT_COMMAND_MAX_CONCURRENT: usize = 16;
 
 /// Bounded outcome queue between command tasks and the channel
 /// loop. It lives across connections, so a command finishing
@@ -714,7 +721,7 @@ pub async fn run(config: DialOutConfig) {
     let mut transfers = crate::transfer_dispatch::Transfers::default();
     let (stream_tx, mut stream_rx) =
         tokio::sync::mpsc::channel::<ChannelFrame>(STREAM_QUEUE_CAPACITY);
-    let command_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COMMANDS));
+    let command_slots = Arc::new(tokio::sync::Semaphore::new(config.command_max_concurrent));
     let (outcome_tx, mut outcome_rx) =
         tokio::sync::mpsc::channel::<CommandOutcome>(OUTCOME_QUEUE_CAPACITY);
     loop {
