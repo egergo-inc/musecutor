@@ -147,6 +147,24 @@ function sudoPill(sudo) {
 }
 
 /**
+ * Human-readable byte count for transfer progress (#814):
+ * binary units, one decimal past KiB, exact bytes below.
+ * @param {number} bytes
+ * @returns {string}
+ */
+function fmtBytes(bytes) {
+  if (bytes < 1024) return `${bytes.toLocaleString()} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let unit = units[0];
+  for (let i = 1; i < units.length && value >= 1024; i++) {
+    value /= 1024;
+    unit = units[i];
+  }
+  return `${value.toFixed(1)} ${unit}`;
+}
+
+/**
  * Countdown span; main.js ticks [data-countdown] once a second.
  * @param {number} expiresAt unix seconds
  * @returns {HTMLElement}
@@ -802,8 +820,8 @@ function transferCard(t) {
       : null;
   const progress =
     t.totalBytes !== null
-      ? `${t.bytes.toLocaleString()} of ${t.totalBytes.toLocaleString()} bytes${pct !== null ? ` (${pct}%)` : ""}`
-      : `${t.bytes.toLocaleString()} bytes so far`;
+      ? `${fmtBytes(t.bytes)} of ${fmtBytes(t.totalBytes)}${pct !== null ? ` (${pct}%)` : ""} · ${t.bytes.toLocaleString()} of ${t.totalBytes.toLocaleString()} bytes`
+      : `${fmtBytes(t.bytes)} so far · ${t.bytes.toLocaleString()} bytes`;
   return h(
     "article",
     { class: "card card-pad running-card" },
