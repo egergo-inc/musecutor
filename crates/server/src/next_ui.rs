@@ -21,6 +21,10 @@ const INDEX_HTML: &str = include_str!("../assets/next/index.html");
 const APP_CSS: &str = include_str!("../assets/next/app.css");
 /// Pip head mark, simplified from the mascot for favicon sizes.
 const FAVICON_SVG: &str = include_str!("../assets/next/favicon.svg");
+/// Notification icon (#802): 192x192 PNG rendered from
+/// `favicon.svg`, because SVG notification icons render
+/// unreliably across browsers. The SVG stays the source.
+const ICON_PNG: &[u8] = include_bytes!("../assets/next/icon-192.png");
 const JS_MAIN: &str = include_str!("../assets/next/js/main.js");
 const JS_API: &str = include_str!("../assets/next/js/api.js");
 const JS_DOM: &str = include_str!("../assets/next/js/dom.js");
@@ -98,6 +102,12 @@ pub async fn next_ui_css() -> Response {
 /// `/favicon.ico` so old-UI pages and bare browser requests get it.
 pub async fn next_ui_favicon() -> Response {
     ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG).into_response()
+}
+
+/// Notification icon (#802): dragon PNG for in-page and
+/// web-push notifications. No session data.
+pub async fn next_ui_icon() -> Response {
+    ([(header::CONTENT_TYPE, "image/png")], ICON_PNG).into_response()
 }
 
 /// Static JS modules by file name. Unknown names are a plain 404;
@@ -236,6 +246,15 @@ mod tests {
         assert!(JS_THEME.contains("musecutor-theme"));
         assert!(JS_THEME.contains("prefers-color-scheme"));
         assert!(JS_THEME.contains("aria-pressed"));
+    }
+
+    #[test]
+    fn notifications_carry_dragon_icon() {
+        // Both notification paths (#802) name the same
+        // same-origin PNG icon; the embedded bytes are a PNG.
+        assert!(JS_NOTIFY.contains(r#"icon: "/ui/next/icon-192.png""#));
+        assert!(SERVICE_WORKER.contains(r#"icon: "/ui/next/icon-192.png""#));
+        assert!(ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]

@@ -4049,6 +4049,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ui/next/app.css", get(crate::next_ui::next_ui_css))
         .route("/ui/next/favicon.svg", get(crate::next_ui::next_ui_favicon))
+        .route("/ui/next/icon-192.png", get(crate::next_ui::next_ui_icon))
         .route("/favicon.ico", get(crate::next_ui::next_ui_favicon))
         .route("/ui/next/js/{name}", get(crate::next_ui::next_ui_js))
         .route("/ui/login", get(ui_login))

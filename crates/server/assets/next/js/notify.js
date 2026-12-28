@@ -198,6 +198,7 @@ export function initNotifications(hooks) {
       (req.sudo ? " (sudo)" : "");
     const notification = new Notification(title, {
       body: req.purpose,
+      icon: "/ui/next/icon-192.png",
       tag: `musecutor-request-${req.id}`,
     });
     open.set(req.id, notification);
