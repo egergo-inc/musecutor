@@ -1115,7 +1115,7 @@ function execTransferRow(ctx, t) {
       { class: "meta" },
       h("span", {}, "Session user ", h("b", {}, t.user)),
       h("span", {}, "transferred ", h("b", {}, progress)),
-      h("a", { href: "#/audit" }, "Watch in Audit"),
+      h("a", { href: "/ui/next/audit" }, "Watch in Audit"),
     ),
   );
 }
@@ -1158,7 +1158,7 @@ function execRunningRow(ctx, r) {
       "div",
       { class: "meta" },
       h("span", {}, "Session user ", h("b", {}, r.user)),
-      h("a", { href: "#/audit" }, "Watch output in Audit"),
+      h("a", { href: "/ui/next/audit" }, "Watch output in Audit"),
     ),
   );
 }
