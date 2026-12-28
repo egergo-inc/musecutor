@@ -1,12 +1,14 @@
 //! Frame priority for channel writer scheduling.
 //!
-//! Control frames (hello, welcome, ack, stream ack, transfer
-//! ack, transfer abort, cancel, ping, pong) go first, then stream
+//! Control frames (hello, welcome, ack, stream ack,
+//! transfer abort, cancel, ping, pong) go first, then stream
 //! chunks, then stream finals, then dispatch and transfer
-//! starts, then transfer chunks, then transfer
-//! trailers. Cancellation is highest priority (#68); a stream
-//! final and a transfer trailer rank below the chunks they
-//! terminate so queued chunks are written before them (#353).
+//! starts/ranges/offers, then transfer pieces, then
+//! transfer acknowledgements. Cancellation is highest
+//! priority (#68); a stream final and a transfer
+//! acknowledgement rank below the chunks/pieces they
+//! terminate so queued data is written before them
+//! (#353, #799).
 //! Prevents bulk data from delaying acks, cancellation, and
 //! keepalives.
 
@@ -23,7 +25,6 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Refused { .. }
         | ChannelFrame::Ack { .. }
         | ChannelFrame::StreamAck { .. }
-        | ChannelFrame::TransferAck { .. }
         | ChannelFrame::TransferAbort { .. }
         | ChannelFrame::Cancel { .. }
         | ChannelFrame::Ping { .. }
@@ -32,12 +33,15 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         ChannelFrame::StreamFinal { .. } => 2,
         ChannelFrame::Dispatch { .. }
         | ChannelFrame::UploadStart { .. }
-        | ChannelFrame::DownloadStart { .. } => 3,
+        | ChannelFrame::DownloadStart { .. }
+        | ChannelFrame::TransferStarted { .. }
+        | ChannelFrame::TransferRange { .. }
+        | ChannelFrame::TransferOffer { .. } => 3,
         ChannelFrame::TransferChunk { .. } => 4,
-        // Below the chunks it terminates: a trailer queued
-        // behind a download backlog must never overtake them
-        // (#353).
-        ChannelFrame::TransferComplete { .. } => 5,
+        // Below the pieces it terminates: a range
+        // acknowledgement queued behind download pieces
+        // must never overtake them (#353, #799).
+        ChannelFrame::TransferAck { .. } => 5,
     }
 }
 
@@ -124,20 +128,20 @@ mod tests {
             chunk: crate::stream::StreamChunk::new(crate::stream::OutputStream::Stdout, 0, b"x"),
         });
         assert!(cancel < chunk);
-        // A transfer trailer ranks below the transfer chunks
-        // it terminates, so a queued download backlog drains
-        // before the trailer (#353).
+        // A transfer acknowledgement ranks below the
+        // transfer pieces it terminates, so queued download
+        // pieces drain before it (#353, #799).
         let transfer_chunk = frame_priority(&ChannelFrame::TransferChunk {
             chunk: crate::transfer::TransferChunk::new("t".to_owned(), 0, b"x"),
         });
-        let trailer = frame_priority(&ChannelFrame::TransferComplete {
-            trailer: crate::transfer::TransferTrailer {
+        let ack = frame_priority(&ChannelFrame::TransferAck {
+            ack: crate::transfer::TransferAck {
                 transfer_id: "t".to_owned(),
-                size: 1,
-                sha384: "A".repeat(64),
+                next_offset: 1,
+                landed: false,
             },
         });
-        assert!(transfer_chunk < trailer);
+        assert!(transfer_chunk < ack);
     }
 
     #[test]

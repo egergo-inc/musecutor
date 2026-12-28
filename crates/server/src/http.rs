@@ -58,11 +58,8 @@ pub struct AppState {
     pub channel_handshakes: Arc<ChannelHandshakeGate>,
     /// Pending streamed-command relay queues (#68).
     pub pending_streams: Arc<crate::pending_streams::PendingStreams>,
-    /// Pending file-transfer relay queues (#58).
+    /// Client-driven transfer state (#58, #799).
     pub pending_transfers: Arc<crate::pending_transfers::PendingTransfers>,
-    /// Admitted uploads held between start and chunk
-    /// batches (#58).
-    pub upload_sessions: UploadSessions,
     /// Trusted proxies whose forwarded-IP headers are honoured
     /// for requestor-IP recording; empty trusts none.
     pub trusted_proxies: Arc<crate::client_ip::TrustedProxies>,
@@ -86,27 +83,17 @@ pub struct AppState {
 /// at once.
 pub const MAX_CONCURRENT_CHANNEL_HANDSHAKES: usize = 32;
 
-/// Longest an upload route waits for one executor
-/// acknowledgement: the start acknowledgement, each chunk
-/// acknowledgement in a batch, and the completion
-/// acknowledgement (#547). The wait holds the upload
-/// session lock, so an unbounded wait would block
-/// revocation, expiry sweep, and later batches for that
-/// transfer forever when the executor goes silent without
-/// closing the channel. Expiry answers an `ack_timeout`
-/// error record, aborts the transfer on the executor, and
-/// releases the held upload; the client resumes by
-/// re-running the upload start, which re-admits at the
-/// executor's retained offset.
-pub const TRANSFER_ACK_DEADLINE: Duration = Duration::from_secs(30);
-
 /// How long an executor instance may stay disconnected
-/// before its in-flight command and transfer relays fail
-/// with `executor_disconnected` (#599). A channel drop is
-/// not executor death: a live executor reconnects after a
-/// 1-second initial backoff and resumes unacknowledged
-/// chunks (#68/#181), so failing relays on the drop itself
-/// would break resume for every transient network blip.
+/// before its in-flight command relays fail with
+/// `executor_disconnected` (#599). Transfers are not
+/// failed here: the client retries its chunk with backoff
+/// until the idle timeout, so a reconnect inside it
+/// reconciles by pushback or range re-service (#799). A
+/// channel drop is not executor death: a live executor
+/// reconnects after a 1-second initial backoff and resumes
+/// unacknowledged stream chunks (#68), so failing relays
+/// on the drop itself would break resume for every
+/// transient network blip.
 /// Fifteen seconds covers that first reconnect plus its
 /// handshake and a short coordinator-side outage (a
 /// reverse-proxy restart, a network flap) during which
@@ -134,24 +121,21 @@ pub const CHANNEL_SEND_DEADLINE: Duration = Duration::from_secs(30);
 /// current absence is still that disconnect's (#607): a
 /// drop that recovered and a later disconnect each own
 /// their full grace, so no stale timer truncates a later
-/// absence's resume window. Held uploads stay resumable
-/// (#550).
+/// absence's resume window.
 fn fail_disconnected_instance(state: &AppState, machine: &str, user: &str, generation: u64) {
     if !lock_unpoisoned(&state.channel_registry).absence_started_by(machine, user, generation) {
         return;
     }
     let commands = state.pending_streams.cancel_instance(machine, user);
-    let transfers = state.pending_transfers.cancel_instance(machine, user);
-    if !commands.is_empty() || !transfers.is_empty() {
+    if !commands.is_empty() {
         eprintln!(
-            "executor {machine}/{user} disconnected past grace:              failed {} command and {} transfer relays",
-            commands.len(),
-            transfers.len()
+            "executor {machine}/{user} disconnected past grace: failed {} command relays",
+            commands.len()
         );
     }
 }
 
-/// Receive one transfer relay event within `deadline`.
+/// Receive one transfer waiter event within `deadline`.
 /// `None` is the deadline expiring with no event; the
 /// inner `None` is the relay queue closing.
 async fn recv_transfer_event(
@@ -338,7 +322,6 @@ fn error_response(err: ServerError) -> Response {
         ServerError::Coded(code) => (
             match code {
                 "root_refused" => StatusCode::FORBIDDEN,
-                "transfer_id_conflict" => StatusCode::CONFLICT,
                 _ => StatusCode::BAD_REQUEST,
             },
             code,
@@ -736,15 +719,12 @@ fn session_still_active(store: &Store, jti: &str, now: i64) -> bool {
 /// its executor (#428): `Cancel` for commands (the executor
 /// kills the process group, elevated commands drop the
 /// helper connection), a cancelled `TransferAbort` for
-/// downloads and uploads (the executor cancels the download
-/// task or deletes the upload temp file). Held uploads are
-/// also unregistered so no later batch can dispatch; a
-/// batch already dispatching when revocation lands keeps
-/// its session lock, so it stays held, its next batch
-/// re-checks the registry and is refused, and the expiry
-/// sweep unregisters it. Unknown or already-finished work ignores the
-/// frames on the executor. Returns how many command and
-/// transfer relays were cancelled.
+/// transfers (the executor deletes any upload temp). A
+/// chunk request already dispatching when revocation lands
+/// answers from its waiter or times out retryably, and its
+/// next chunk proof is refused against the revoked
+/// session. Returns how many command and transfer entries
+/// were cancelled.
 fn cancel_in_flight(state: &AppState, jti: &str) -> (usize, usize) {
     let commands = state.pending_streams.cancel_session(jti);
     for (command_id, session) in &commands {
@@ -771,33 +751,6 @@ fn cancel_in_flight(state: &AppState, jti: &str) -> (usize, usize) {
                     reason: musecutor_protocol::transfer::TransferAbortReason::Cancelled,
                 },
             );
-        }
-    }
-    // Held uploads: unregister and abort every one admitted
-    // under the session that is not mid-batch (their relay
-    // was already cancelled above, so this abort is a
-    // duplicate the executor ignores when the first one
-    // landed). A mid-batch upload holds its session lock and
-    // stays held; its next batch re-checks the registry and
-    // is refused, and the expiry sweep unregisters it.
-    let held: Vec<Arc<tokio::sync::Mutex<UploadSession>>> = {
-        let mut sessions = lock_unpoisoned(&state.upload_sessions);
-        let ids: Vec<String> = sessions
-            .iter()
-            .filter(|(_, session)| session.try_lock().is_ok_and(|session| session.jti == jti))
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.iter().filter_map(|id| sessions.remove(id)).collect()
-    };
-    for session in held {
-        if let Ok(session) = session.try_lock() {
-            session
-                .relay
-                .dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Cancelled);
-            session
-                .relay
-                .pending_transfers
-                .cancel(&session.relay.transfer_id);
         }
     }
     (commands.len(), transfers.len())
@@ -1030,20 +983,11 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
         .into_response()
 }
 
-/// Upload chunks per chunk-batch request, mirroring the
-/// client transport (#337): at the protocol chunk size of
-/// 18 KiB raw this bounds one batch near 576 KiB raw, so
-/// neither side buffers a whole file and no full-duplex
-/// HTTP is required through a buffering proxy.
-const TRANSFER_BATCH_CHUNKS: usize = 32;
-
-/// Body of `POST /v1/transfers` (#337, #549, #550),
-/// discriminated by `kind`. Both directions carry the
-/// command-shaped proof request; the upload body names
-/// size and hash, the download body carries the resume
-/// offset inside the proof hash. The capability token
-/// inside the request plus the proof are the authority,
-/// exactly as on the command route.
+/// Body of `POST /v1/transfers` (#337, #799), discriminated
+/// by `kind`. Both directions carry the command-shaped
+/// proof request; the capability token inside the request
+/// plus the proof are the authority, exactly as on the
+/// command route.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum TransferStartBody {
@@ -1055,299 +999,179 @@ enum TransferStartBody {
     },
 }
 
-/// One upload chunk batch, before the proof envelope. The
-/// trailer rides the final batch and repeats the start
-/// body size and SHA-384.
+/// One client upload chunk as presented to
+/// `POST /v1/transfers/{transfer_id}/chunks` (#799): bytes
+/// at an offset, at most the 4 MiB client chunk cap. The
+/// proof hashes the chunk metadata (offset, length, chunk
+/// SHA-384), recomputed here over these bytes.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UploadBatch {
-    chunks: Vec<musecutor_protocol::transfer::TransferChunk>,
-    trailer: Option<musecutor_protocol::transfer::TransferTrailer>,
+struct UploadChunkBody {
+    transfer_id: String,
+    offset: u64,
+    data: String,
 }
 
-fn ndjson_line(value: &serde_json::Value) -> axum::body::Bytes {
-    let mut line = serde_json::to_vec(value).unwrap_or_default();
-    line.push(b'\n');
-    axum::body::Bytes::from(line)
+/// Longest a transfer start waits for the executor's start
+/// answer: the shared start deadline (#799). A download
+/// start hashes the whole file (up to 4 GiB) before
+/// answering; the registry entry is governed by this
+/// deadline, not the 60-second idle timeout, while the
+/// answer is pending, so a slow hash is never swept
+/// mid-wait. A silent executor still cannot hold the
+/// request forever.
+const TRANSFER_START_DEADLINE: Duration =
+    Duration::from_secs(musecutor_protocol::transfer::TRANSFER_START_TIMEOUT_SECS as u64 + 10);
+
+/// Longest one chunk request waits for the executor's
+/// answer before answering a retryable timeout: the client
+/// retries the same chunk with backoff until the 60-second
+/// idle timeout, and pushback/range re-service reconciles
+/// a chunk the executor did process (#799).
+const TRANSFER_CHUNK_DEADLINE: Duration = Duration::from_secs(20);
+
+fn transfer_json(value: serde_json::Value) -> Response {
+    Json(value).into_response()
 }
 
-/// One NDJSON relay line for a transfer event (#58): ack,
-/// chunk, and complete records carry the protocol payload
-/// unchanged, and an abort record names the transfer and
-/// reason. Terminal records (complete, abort) end the body.
-fn transfer_event_line(event: &crate::pending_transfers::TransferEvent) -> axum::body::Bytes {
-    use crate::pending_transfers::TransferEvent;
-
-    match event {
-        TransferEvent::Ack(ack) => ndjson_line(&serde_json::json!({"type": "ack", "ack": ack})),
-        TransferEvent::Chunk(chunk) => {
-            ndjson_line(&serde_json::json!({"type": "chunk", "chunk": chunk}))
-        }
-        TransferEvent::Complete(trailer) => {
-            ndjson_line(&serde_json::json!({"type": "complete", "trailer": trailer}))
-        }
-        TransferEvent::Abort {
-            transfer_id,
-            reason,
-        } => transfer_abort_line(transfer_id, *reason),
-    }
-}
-
-fn transfer_abort_line(
+fn transfer_abort_response(
     transfer_id: &str,
     reason: musecutor_protocol::transfer::TransferAbortReason,
-) -> axum::body::Bytes {
-    ndjson_line(&serde_json::json!({
+) -> Response {
+    transfer_json(serde_json::json!({
         "type": "abort",
         "transfer_id": transfer_id,
         "reason": reason,
     }))
 }
 
-fn transfer_error_line(error: &str, transfer_id: &str) -> axum::body::Bytes {
-    ndjson_line(&serde_json::json!({
+fn transfer_error_response(error: &str, transfer_id: &str) -> Response {
+    transfer_json(serde_json::json!({
         "type": "error",
         "error": error,
         "transfer_id": transfer_id,
     }))
 }
 
-/// NDJSON response body from collected record lines, for
-/// the upload start and batch answers: exactly the records
-/// the client transport consumes, in order, with the
-/// command relay's proxy-buffering opt-out.
-fn ndjson_lines_response(lines: Vec<axum::body::Bytes>) -> Response {
-    let stream =
-        futures_util::stream::iter(lines.into_iter().map(Ok::<_, std::convert::Infallible>));
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/x-ndjson"),
-            (header::HeaderName::from_static("x-accel-buffering"), "no"),
-        ],
-        axum::body::Body::from_stream(stream),
-    )
-        .into_response()
-}
-
-/// Everything a transfer needs to dispatch frames to the
-/// executor instance and to end the relay registration,
-/// cloned out of the app state.
-#[derive(Clone)]
-struct TransferRelay {
-    channel_registry: Arc<Mutex<crate::channel_registry::ChannelRegistry>>,
-    pending_transfers: Arc<crate::pending_transfers::PendingTransfers>,
-    machine: String,
-    user: String,
-    transfer_id: String,
-}
-
-impl TransferRelay {
-    fn dispatch(&self, frame: ChannelFrame) -> Result<(), crate::channel_registry::DispatchError> {
-        lock_unpoisoned(&self.channel_registry).dispatch(&self.machine, &self.user, frame)
-    }
-
-    fn dispatch_abort(&self, reason: musecutor_protocol::transfer::TransferAbortReason) {
-        let _ = self.dispatch(ChannelFrame::TransferAbort {
-            transfer_id: self.transfer_id.clone(),
-            reason,
-        });
-    }
-}
-
-/// One admitted upload between its start acknowledgement
-/// and completion: the relay event queue, the session and
-/// start-body facts batch proofs are verified against, and
-/// the last acknowledged offset. Batches for one transfer
-/// serialize on this session's mutex; the client transport
-/// sends them sequentially.
-pub struct UploadSession {
-    relay: TransferRelay,
-    events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
-    jti: String,
-    purpose: String,
-    size: u64,
-    sha384: String,
-    body: musecutor_protocol::transfer::UploadStart,
-    acked: u64,
-    expires_at: i64,
-}
-
-/// Admitted uploads by transfer ID, held between the start
-/// request and the chunk-batch requests (#337 windowed
-/// batches instead of one full-duplex body).
-pub type UploadSessions =
-    Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<UploadSession>>>>>;
-
-/// Drop admitted uploads whose session has expired,
-/// cancelling only their relay registration: the executor
-/// retains the upload for fresh-session resume (#550), so
-/// no abort frame is dispatched. Runs on transfer route
-/// entry so an abandoned upload cannot hold a registration
-/// past its session; there is no background sweeper.
-fn sweep_expired_uploads(state: &AppState) {
-    let expired: Vec<Arc<tokio::sync::Mutex<UploadSession>>> = {
-        let mut sessions = lock_unpoisoned(&state.upload_sessions);
-        let ids: Vec<String> = sessions
-            .iter()
-            .filter(|(_, session)| {
-                session
-                    .try_lock()
-                    .is_ok_and(|session| now() >= session.expires_at)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.iter().filter_map(|id| sessions.remove(id)).collect()
-    };
-    for session in expired {
-        if let Ok(session) = session.try_lock() {
-            session
-                .relay
-                .pending_transfers
-                .cancel(&session.relay.transfer_id);
+/// Expire coordinator transfer state idle past the timeout
+/// (#799) and audit incomplete expiries as
+/// aborted/expired with bytes moved. Runs on transfer
+/// route entry and running/audit snapshot reads; the
+/// executor expires its own state on its keepalive tick,
+/// so no frame is dispatched here.
+fn sweep_expired_transfers(state: &AppState) {
+    for expired in state.pending_transfers.expire_idle(Instant::now()) {
+        if !expired.complete {
+            record_transfer_audit(
+                state,
+                &expired.running,
+                expired.running.bytes,
+                Some("expired"),
+            );
         }
     }
 }
 
-/// Coordinator file-transfer start (#58, shape from #337):
+/// Record the coordinator audit entry when a transfer
+/// completes at its last byte (#799), exactly once via the
+/// registry's audit claim.
+fn audit_transfer_complete(state: &AppState, transfer_id: &str, size: u64) {
+    if let Some(running) = state.pending_transfers.claim_audit(transfer_id) {
+        record_transfer_audit(state, &running, size, None);
+    }
+}
+
+/// Dispatch one frame to an executor instance, retrying a
+/// full dispatch queue briefly (feeding 228 internal
+/// pieces of one client chunk can momentarily fill it
+/// while the pump drains). `Err(code)` is the retryable
+/// error code for the client: `executor_offline` or
+/// `dispatch_queue_full`.
+async fn dispatch_transfer_frame(
+    state: &AppState,
+    machine: &str,
+    user: &str,
+    frame: ChannelFrame,
+) -> Result<(), &'static str> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut frame = frame;
+    loop {
+        let dispatched = lock_unpoisoned(&state.channel_registry).dispatch(machine, user, frame);
+        match dispatched {
+            Ok(()) => return Ok(()),
+            Err(crate::channel_registry::DispatchError::Offline(_)) => {
+                return Err("executor_offline");
+            }
+            Err(crate::channel_registry::DispatchError::QueueFull(returned)) => {
+                if Instant::now() >= deadline {
+                    return Err("dispatch_queue_full");
+                }
+                frame = *returned;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+/// Coordinator file-transfer start (#58, #799):
 /// `POST /v1/transfers`.
 ///
-/// The JSON body is discriminated by `kind`: both
-/// directions carry the command-shaped proof request
-/// (#549, #550). Verification and dispatch happen before
-/// the response starts, so a refused start is an HTTP
-/// status (400 malformed, 401 unauthorized, 403 policy,
-/// 409 a relay for the transfer ID is already registered
-/// or held under a different body, 503 executor offline),
-/// never a streamed record. Replaying a captured start
-/// refuses 401 on the proof nonce and dispatches nothing.
-///
-/// Upload: the response is exactly one NDJSON record, the
-/// executor's initial acknowledgement (its retained
-/// temp-file length on resume, `0` fresh), or a terminal
-/// abort/error record. The admitted upload is then held
-/// server-side for windowed chunk batches to
-/// `POST /v1/transfers/{transfer_id}/chunks`. A start
-/// re-presenting the identical body under a fresh proof —
-/// a fresh session included — replaces the held upload and
-/// resumes from the executor's retained offset, which is
-/// the resume path after a drop between batches or past
-/// session expiry; a changed body under a held transfer ID
-/// refuses 409 `transfer_id_conflict`.
-///
-/// Download: the response streams NDJSON chunk records
-/// from the body offset (already-received chunks the
-/// executor resends dedup in the relay registry), ending
-/// with a complete trailer, abort, or error record. A
-/// client disconnect aborts the transfer on the executor.
+/// Verification and dispatch happen before the answer, so
+/// a refused start is an HTTP status (400 malformed, 401
+/// unauthorized, 403 policy, 409 the transfer ID is
+/// already live, 503 executor offline), never a record.
+/// Replaying a captured start refuses 401 on the proof
+/// nonce and dispatches nothing. On success the answer is
+/// one JSON record: `started` with the whole-file size and
+/// SHA-384 (measured and hashed by the executor for a
+/// download, echoed from the signed body for an upload),
+/// or an `abort` record naming the executor's refusal.
+/// The client then drives sequential chunks to
+/// `POST /v1/transfers/{transfer_id}/chunks`; there is no
+/// close message, 60 idle seconds expire both sides.
 #[allow(clippy::too_many_lines)]
 async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    sweep_expired_uploads(&state);
+    sweep_expired_transfers(&state);
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
     };
     let Ok(start) = serde_json::from_slice::<TransferStartBody>(&body) else {
         return error_response(ServerError::Malformed);
     };
-    // Normalize the two start shapes: both command-shaped
-    // proofs, the download body holding the resume offset
-    // (#549, #550).
-    let (transfer_id, resume_offset, presented_ed, presented_ml, verified) = match &start {
-        TransferStartBody::Upload { request } => {
-            // Signature verification runs outside the store
-            // lock (#552); the still-active re-check below
-            // locks again across registration and dispatch.
-            let verified = crate::proxy::verify_upload(&state.store, issuer, request, now());
-            (
-                request.body.transfer_id.clone(),
-                0,
-                request.session_ed25519_public_key.clone(),
-                request.session_ml_dsa_65_public_key.clone(),
-                verified,
-            )
-        }
-        TransferStartBody::Download { request } => {
-            let verified = crate::proxy::verify_download(&state.store, issuer, request, now());
-            (
-                request.body.transfer_id.clone(),
-                request.body.offset,
-                request.session_ed25519_public_key.clone(),
-                request.session_ml_dsa_65_public_key.clone(),
-                verified,
-            )
-        }
+    let (transfer_id, presented_ed, presented_ml, verified) = match &start {
+        TransferStartBody::Upload { request } => (
+            request.body.transfer_id.clone(),
+            request.session_ed25519_public_key.clone(),
+            request.session_ml_dsa_65_public_key.clone(),
+            crate::proxy::verify_upload(&state.store, issuer, request, now()),
+        ),
+        TransferStartBody::Download { request } => (
+            request.body.transfer_id.clone(),
+            request.session_ed25519_public_key.clone(),
+            request.session_ml_dsa_65_public_key.clone(),
+            crate::proxy::verify_download(&state.store, issuer, request, now()),
+        ),
     };
-    let is_download = matches!(start, TransferStartBody::Download { .. });
     let (claims, record) = match verified {
         Ok(verified) => verified,
         Err(err) => return error_response(err),
     };
-    // The session public keys in the request must be the
-    // registry keys (already enforced before nonce
-    // recording in proxy verification, #683; re-checked
-    // here so the forwarded keys are never caller-supplied
-    // substitutes even if verification changes).
     if presented_ed != Base64UrlUnpadded::encode_string(&record.ed25519_public_key)
         || presented_ml != Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key)
     {
         return error_response(ServerError::Unauthorized);
     }
-    // Scoped so the store guard is out of the future
-    // before the upload acknowledgement await below.
-    let (events, relay) = {
-        // Hold the store lock across the still-active recheck,
-        // relay registration, and dispatch (#428), like the
-        // command route: revocation flips the record and
-        // cancels relays under the same lock, so this transfer
-        // either registers before revocation and is aborted by
-        // it, or observes the revoked record and never
-        // dispatches.
+    // Scoped so the store guard is out of the future before
+    // the start-answer await below.
+    let mut events = {
+        // Hold the store lock across the still-active
+        // recheck, registration, and dispatch (#428), like
+        // the command route: revocation flips the record
+        // and cancels transfers under the same lock.
         let store_guard = lock_unpoisoned(&state.store);
         if !session_still_active(&store_guard, &claims.jti, now()) {
             return error_response(ServerError::Unauthorized);
         }
-        // Resume: an admitted upload held under the identical
-        // body for the same machine and user is replaced —
-        // fresh session included — so the executor's retained
-        // temp file answers the new start with its received
-        // offset. A held upload under a different body is a
-        // transfer-ID conflict; anything else holding the ID
-        // is a duplicate.
-        if let TransferStartBody::Upload { request } = &start {
-            let held = lock_unpoisoned(&state.upload_sessions)
-                .get(&transfer_id)
-                .cloned();
-            if let Some(held) = held {
-                let (same_body, same_scope) = held.try_lock().map_or((false, false), |session| {
-                    (
-                        session.body == request.body,
-                        session.relay.machine == claims.scope.machine
-                            && session.relay.user == claims.scope.user,
-                    )
-                });
-                if !same_body && same_scope {
-                    return error_response(ServerError::Coded("transfer_id_conflict"));
-                }
-                if !same_body || !same_scope {
-                    return error_response(ServerError::Duplicate);
-                }
-                if !remove_upload_session(&state, &transfer_id, &held) {
-                    // A newer attempt replaced the checked
-                    // session between the body check and the
-                    // removal; it owns the transfer ID now.
-                    return error_response(ServerError::Duplicate);
-                }
-            }
-        }
-        // Display metadata for the next UI's running view
-        // (#661), matching the audit entry this transfer
-        // transitions into: direction, purpose from the
-        // proof, executor path, session sudo flag, and the
-        // declared upload size (a download's size is known
-        // only at its completion trailer). The audit
-        // identity is minted per attempt, because a
-        // transfer ID is reused across resumes and audit
-        // dedup is by that identity.
         let Ok(audit_id) = new_command_id(&claims.jti) else {
             return error_response(ServerError::Store);
         };
@@ -1365,43 +1189,31 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 None,
             ),
         };
-        let running_info = crate::pending_transfers::RunningTransferInfo {
-            id: audit_id,
-            direction,
-            purpose,
-            path,
-            sudo: claims.scope.sudo,
-            total_bytes,
-            started_at: now(),
-        };
-        // Register the relay before dispatch, like the command
-        // route: executor frames can only arrive for a
-        // registered transfer. A download registers at the
-        // body's resume offset so resent chunks dedup.
-        let events = match state.pending_transfers.register_at_for_session(
+        if let Err(error) = state.pending_transfers.register(
             &transfer_id,
-            resume_offset,
             crate::pending_transfers::RelaySession {
                 jti: claims.jti.clone(),
                 machine: claims.scope.machine.clone(),
                 user: claims.scope.user.clone(),
             },
-            running_info,
+            crate::pending_transfers::RunningTransferInfo {
+                id: audit_id,
+                direction,
+                purpose,
+                path,
+                sudo: claims.scope.sudo,
+                total_bytes,
+                started_at: now(),
+            },
         ) {
-            Ok(events) => events,
-            Err(crate::pending_transfers::RegisterError::Full) => {
-                return error_response(ServerError::RateLimited);
-            }
-            Err(crate::pending_transfers::RegisterError::Duplicate) => {
-                return error_response(ServerError::Duplicate);
-            }
-        };
-        let relay = TransferRelay {
-            channel_registry: Arc::clone(&state.channel_registry),
-            pending_transfers: Arc::clone(&state.pending_transfers),
-            machine: claims.scope.machine.clone(),
-            user: claims.scope.user.clone(),
-            transfer_id: transfer_id.clone(),
+            return error_response(match error {
+                crate::pending_transfers::RegisterError::Full => ServerError::RateLimited,
+                crate::pending_transfers::RegisterError::Duplicate => ServerError::Duplicate,
+            });
+        }
+        let Some(events) = state.pending_transfers.begin_wait(&transfer_id) else {
+            state.pending_transfers.cancel(&transfer_id);
+            return error_response(ServerError::Duplicate);
         };
         let registry_ed = Base64UrlUnpadded::encode_string(&record.ed25519_public_key);
         let registry_ml = Base64UrlUnpadded::encode_string(&record.ml_dsa_65_public_key);
@@ -1425,522 +1237,464 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 }),
             },
         };
-        if let Err(error) = relay.dispatch(frame) {
-            state.pending_transfers.cancel(&transfer_id);
-            // Executor offline or dispatch queue full: fail
-            // fast, no stale queue, shaped like the command
-            // route's enumerated answer (#707).
-            let code = match error {
-                crate::channel_registry::DispatchError::QueueFull(_) => "dispatch_queue_full",
-                crate::channel_registry::DispatchError::Offline(_) => "executor_offline",
-            };
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "verified": true,
-                    "dispatched": false,
-                    "error": code,
-                    "machine": claims.scope.machine,
-                    "jti": claims.jti,
-                    "transfer_id": transfer_id,
-                })),
-            )
-                .into_response();
+        match lock_unpoisoned(&state.channel_registry).dispatch(
+            &claims.scope.machine,
+            &claims.scope.user,
+            frame,
+        ) {
+            Ok(()) => events,
+            Err(error) => {
+                state.pending_transfers.cancel(&transfer_id);
+                let code = match error {
+                    crate::channel_registry::DispatchError::QueueFull(_) => "dispatch_queue_full",
+                    crate::channel_registry::DispatchError::Offline(_) => "executor_offline",
+                };
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "verified": true,
+                        "dispatched": false,
+                        "error": code,
+                        "machine": claims.scope.machine,
+                        "jti": claims.jti,
+                        "transfer_id": transfer_id,
+                    })),
+                )
+                    .into_response();
+            }
         }
-        (events, relay)
     };
-    if is_download {
-        let (line_tx, line_rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(8);
-        // Expiry bounds the download (#428): the relay task
-        // aborts on the executor and ends the body when the
-        // session's remaining lifetime runs out, instead of
-        // streaming past the approved window.
-        let remaining =
-            Duration::from_secs(u64::try_from(claims.exp.saturating_sub(now())).unwrap_or(0));
-        tokio::spawn(transfer_download_task(relay, events, line_tx, remaining));
-        return ndjson_response(line_rx);
-    }
-    // Upload: hold the admitted upload for chunk batches,
-    // then answer with the executor's initial
-    // acknowledgement as the single start record.
-    let TransferStartBody::Upload { request } = start else {
-        return error_response(ServerError::Malformed);
-    };
-    let session_arc = Arc::new(tokio::sync::Mutex::new(UploadSession {
-        relay: relay.clone(),
-        events,
-        jti: claims.jti.clone(),
-        purpose: request.proof.payload.purpose.clone(),
-        size: request.body.size,
-        sha384: request.body.sha384.clone(),
-        body: request.body,
-        acked: 0,
-        expires_at: claims.exp,
-    }));
-    // Lock before inserting (#688): a replacement start
-    // must never observe a held session whose owning start
-    // has not locked it yet, or it would replace this
-    // attempt and this attempt's terminal cleanup could
-    // then delete the replacement.
-    let mut session = session_arc.lock().await;
-    lock_unpoisoned(&state.upload_sessions).insert(transfer_id.clone(), Arc::clone(&session_arc));
-    // Bounded start-acknowledgement wait (#547): a silent
-    // executor must not hold the session lock and the HTTP
-    // request forever.
-    let event = recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await;
+    let event = recv_transfer_event(&mut events, TRANSFER_START_DEADLINE).await;
+    state.pending_transfers.end_wait(&transfer_id);
     match event {
-        Some(Some(crate::pending_transfers::TransferEvent::Ack(ack))) => {
-            session.acked = ack.next_offset;
-            ndjson_lines_response(vec![transfer_event_line(
-                &crate::pending_transfers::TransferEvent::Ack(ack),
-            )])
+        Some(Some(crate::pending_transfers::TransferEvent::Started(started))) => {
+            if started.transfer_id != transfer_id
+                || !started.sha384_well_formed()
+                || started.size > musecutor_protocol::transfer::MAX_TRANSFER_BYTES
+            {
+                state.pending_transfers.cancel(&transfer_id);
+                return transfer_error_response("malformed", &transfer_id);
+            }
+            state.pending_transfers.touch(&transfer_id);
+            if started.size == 0 && matches!(start, TransferStartBody::Download { .. }) {
+                // Empty download: complete at the last
+                // (zero) byte. Uploads are never empty;
+                // size at least 1 is validated at start.
+                audit_transfer_complete(&state, &transfer_id, 0);
+            }
+            transfer_json(serde_json::json!({"type": "started", "started": started}))
         }
-        Some(Some(event @ crate::pending_transfers::TransferEvent::Abort { .. })) => {
-            drop(session);
-            remove_upload_session(&state, &transfer_id, &session_arc);
-            ndjson_lines_response(vec![transfer_event_line(&event)])
+        Some(Some(crate::pending_transfers::TransferEvent::Abort { reason, .. })) => {
+            // The channel handler removed the entry and
+            // recorded the abort audit.
+            transfer_abort_response(&transfer_id, reason)
         }
         None => {
-            relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Cancelled);
-            drop(session);
-            remove_upload_session(&state, &transfer_id, &session_arc);
-            ndjson_lines_response(vec![transfer_error_line("ack_timeout", &transfer_id)])
+            // No answer in time: keep the entry (the start
+            // may still land and answer into the void); the
+            // idle timeout expires it. The client error is
+            // terminal for this start attempt.
+            transfer_error_response("executor_timeout", &transfer_id)
         }
-        _ => {
-            relay.dispatch_abort(musecutor_protocol::transfer::TransferAbortReason::Policy);
-            drop(session);
-            remove_upload_session(&state, &transfer_id, &session_arc);
-            ndjson_lines_response(vec![transfer_error_line("malformed", &transfer_id)])
-        }
+        _ => transfer_error_response("malformed", &transfer_id),
     }
 }
 
-/// Remove the held upload only when the map still holds
-/// the exact session instance the caller owns (#688): a
-/// finishing start or batch must not delete, or cancel the
-/// relay of, a newer session that replaced it under the
-/// same transfer ID. Returns whether this call removed
-/// (and cancelled) the session.
-fn remove_upload_session(
-    state: &AppState,
-    transfer_id: &str,
-    session: &Arc<tokio::sync::Mutex<UploadSession>>,
-) -> bool {
-    if remove_if_current(&state.upload_sessions, transfer_id, session) {
-        state.pending_transfers.cancel(transfer_id);
-        true
-    } else {
-        false
-    }
+/// One decoded client chunk.
+enum ClientChunk {
+    Download(musecutor_protocol::transfer::DownloadChunkRequest),
+    Upload { offset: u64, data: Vec<u8> },
 }
 
-/// Identity-checked removal from an ID-keyed map of shared
-/// instances: removes and returns `true` only when the
-/// stored instance is the caller's (`Arc::ptr_eq`).
-fn remove_if_current<T>(
-    map: &Mutex<std::collections::HashMap<String, Arc<T>>>,
-    id: &str,
-    instance: &Arc<T>,
-) -> bool {
-    let mut map = lock_unpoisoned(map);
-    if map.get(id).is_some_and(|held| Arc::ptr_eq(held, instance)) {
-        map.remove(id);
-        true
-    } else {
-        false
-    }
-}
-
-/// Relay one dispatched download to the client: chunk,
-/// complete, and abort events stream as NDJSON records;
-/// the bounded queues backpressure the executor when the
-/// client is slow. A client disconnect aborts the
-/// transfer on the executor; the relay registration is
-/// dropped on every exit.
-async fn transfer_download_task(
-    relay: TransferRelay,
-    mut events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
-    line_tx: tokio::sync::mpsc::Sender<axum::body::Bytes>,
-    session_remaining: Duration,
-) {
-    use crate::pending_transfers::TransferEvent;
-
-    let expiry = tokio::time::sleep(session_remaining);
-    tokio::pin!(expiry);
-    loop {
-        tokio::select! {
-            () = &mut expiry => {
-                // Session expiry bounds the download (#428),
-                // like revocation: abort on the executor and
-                // end the body with an explicit error record.
-                relay.dispatch_abort(
-                    musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-                );
-                let _ = line_tx
-                    .send(transfer_error_line("session_expired", &relay.transfer_id))
-                    .await;
-                break;
-            }
-            () = line_tx.closed() => {
-                relay.dispatch_abort(
-                    musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-                );
-                break;
-            }
-            event = events.recv() => match event {
-                None => {
-                    relay.dispatch_abort(
-                        musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-                    );
-                    // A relay cancelled for a full queue
-                    // names itself (#547); other closures
-                    // (revocation) keep the generic record.
-                    let error = if relay.pending_transfers.take_stalled(&relay.transfer_id) {
-                        "relay_stalled"
-                    } else {
-                        "transfer_closed"
-                    };
-                    let _ = line_tx
-                        .send(transfer_error_line(error, &relay.transfer_id))
-                        .await;
-                    break;
-                }
-                Some(TransferEvent::Ack(_)) => {
-                    relay.dispatch_abort(
-                        musecutor_protocol::transfer::TransferAbortReason::Policy,
-                    );
-                    let _ = line_tx
-                        .send(transfer_error_line("malformed", &relay.transfer_id))
-                        .await;
-                    break;
-                }
-                Some(event @ TransferEvent::Chunk(_)) => {
-                    if line_tx.send(transfer_event_line(&event)).await.is_err() {
-                        relay.dispatch_abort(
-                            musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-                        );
-                        break;
-                    }
-                }
-                Some(event @ (TransferEvent::Complete(_) | TransferEvent::Abort { .. })) => {
-                    let _ = line_tx.send(transfer_event_line(&event)).await;
-                    break;
-                }
-            },
-        }
-    }
-    relay.pending_transfers.cancel(&relay.transfer_id);
-    relay.pending_transfers.take_stalled(&relay.transfer_id);
-}
-
-/// One windowed upload chunk batch (#337):
+/// One client chunk (#799):
 /// `POST /v1/transfers/{transfer_id}/chunks`.
 ///
-/// The body is `{"proof": ProofOfPossession, "batch":
-/// {"chunks": [...], "trailer": ...}}`; the proof is
-/// dual-signed fresh per batch over the canonical
-/// re-serialization of the batch object, bound to the
-/// session `jti`, this route path, and the start
-/// purpose, verified against the registry session keys
-/// before any chunk dispatches, so the transfer ID in the
-/// route alone is never authority to inject chunks.
-///
-/// Chunks dispatch one at a time, each answered by the
-/// executor's acknowledgement before the next dispatches:
-/// a gap or regressed acknowledgement ends the batch
-/// answer with that ack record, and the client resends
-/// the remainder (or restarts from the regressed offset)
-/// in the next batch. The response is NDJSON ack records
-/// ending at end of body, or a terminal complete record
-/// once a trailer batch lands the file, or abort/error.
-/// An unknown transfer ID is a 404; a refused proof is a
-/// 401 and dispatches nothing.
+/// The body is `{"proof": ProofOfPossession, "chunk": ...}`;
+/// the proof is dual-signed fresh per chunk over the chunk
+/// metadata, bound to the admitting session `jti`, this
+/// route path, and the start purpose, so the transfer ID
+/// in the route alone is never authority to move bytes.
+/// Download: `chunk` is `{transfer_id, offset, length}` and
+/// the answer is one `chunk` record with the range bytes.
+/// Upload: `chunk` is `{transfer_id, offset, data}` and
+/// the answer is one `ack` record — the executor's wanted
+/// offset, which is pushback when it differs from the
+/// offered offset, and `landed` when the final byte
+/// hash-verified and landed. Executor offline/timeout
+/// answers are retryable `error` records; the client
+/// retries the same chunk with backoff until the idle
+/// timeout. An unknown transfer ID is a 404; a refused
+/// proof is a 401 and dispatches nothing.
 #[allow(clippy::too_many_lines)]
 async fn transfer_chunks(
     State(state): State<AppState>,
     Path(transfer_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    use crate::pending_transfers::TransferEvent;
-    use musecutor_protocol::transfer::TransferAbortReason;
+    use musecutor_protocol::transfer::{TransferDirection, validate_chunk_range};
+    use sha2::Digest as _;
 
-    sweep_expired_uploads(&state);
-    let Some(session_arc) = lock_unpoisoned(&state.upload_sessions)
-        .get(&transfer_id)
-        .cloned()
-    else {
+    sweep_expired_transfers(&state);
+    let Some(transfer) = state.pending_transfers.state(&transfer_id) else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "unknown_transfer"})),
+            Json(serde_json::json!({"error": "unknown_transfer", "transfer_id": transfer_id})),
         )
             .into_response();
+    };
+    let Some(size) = transfer.size else {
+        // Start not yet answered; the client cannot know a
+        // valid range yet.
+        return transfer_error_response("not_started", &transfer_id);
     };
     let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return error_response(ServerError::Malformed);
     };
-    let (Some(proof_value), Some(batch_value)) = (
+    let (Some(proof_value), Some(chunk_value)) = (
         envelope.get("proof").cloned(),
-        envelope.get("batch").cloned(),
+        envelope.get("chunk").cloned(),
     ) else {
         return error_response(ServerError::Malformed);
     };
     if envelope.as_object().is_none_or(|object| object.len() != 2) {
         return error_response(ServerError::Malformed);
     }
-    let (Ok(proof), Ok(batch)) = (
-        serde_json::from_value::<ProofOfPossession>(proof_value),
-        serde_json::from_value::<UploadBatch>(batch_value.clone()),
-    ) else {
+    let Ok(proof) = serde_json::from_value::<ProofOfPossession>(proof_value) else {
         return error_response(ServerError::Malformed);
     };
-    let Ok(batch_bytes) = serde_json::to_vec(&batch_value) else {
-        return error_response(ServerError::Malformed);
+    // Decode the chunk and build the metadata the proof
+    // hashes. Structural caps (chunk size, encoded length)
+    // refuse before proof verification records the nonce,
+    // so an oversized chunk never burns it.
+    let (chunk, proof_bytes) = match transfer.info.direction {
+        TransferDirection::Download => {
+            let Ok(request) = serde_json::from_value::<
+                musecutor_protocol::transfer::DownloadChunkRequest,
+            >(chunk_value) else {
+                return error_response(ServerError::Malformed);
+            };
+            if request.transfer_id != transfer_id {
+                return error_response(ServerError::Malformed);
+            }
+            if request.length > musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "chunk_too_large",
+                        "max_chunk_bytes": musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+                        "transfer_id": transfer_id,
+                    })),
+                )
+                    .into_response();
+            }
+            let Ok(bytes) = request.canonical_bytes() else {
+                return error_response(ServerError::Malformed);
+            };
+            (ClientChunk::Download(request), bytes)
+        }
+        TransferDirection::Upload => {
+            let Ok(upload) = serde_json::from_value::<UploadChunkBody>(chunk_value) else {
+                return error_response(ServerError::Malformed);
+            };
+            if upload.transfer_id != transfer_id {
+                return error_response(ServerError::Malformed);
+            }
+            // Encoded-length cap before decoding: 4 MiB raw
+            // is 5,592,408 unpadded base64url chars.
+            if upload.data.len() > 5_592_408 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "chunk_too_large",
+                        "max_chunk_bytes": musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+                        "transfer_id": transfer_id,
+                    })),
+                )
+                    .into_response();
+            }
+            let Ok(data) = Base64UrlUnpadded::decode_vec(&upload.data) else {
+                return error_response(ServerError::Malformed);
+            };
+            if data.len() as u64 > musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "chunk_too_large",
+                        "max_chunk_bytes": musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+                        "transfer_id": transfer_id,
+                    })),
+                )
+                    .into_response();
+            }
+            let meta = musecutor_protocol::transfer::UploadChunkMeta {
+                transfer_id: transfer_id.clone(),
+                offset: upload.offset,
+                length: data.len() as u64,
+                sha384: Base64UrlUnpadded::encode_string(&sha2::Sha384::digest(&data)),
+            };
+            let Ok(bytes) = meta.canonical_bytes() else {
+                return error_response(ServerError::Malformed);
+            };
+            (
+                ClientChunk::Upload {
+                    offset: upload.offset,
+                    data,
+                },
+                bytes,
+            )
+        }
     };
-    // Chunk-size intake cap before proof verification
-    // records the batch nonce (#545): an oversized chunk is
-    // refused by its encoded length, without decoding it
-    // and without burning the single-use proof.
-    if batch
-        .chunks
-        .iter()
-        .any(|chunk| chunk.data.len() > musecutor_protocol::chunking::MAX_CHUNK_DATA_CHARS)
-    {
+    let path = format!("/v1/transfers/{transfer_id}/chunks");
+    if let Err(err) = crate::proxy::verify_transfer_chunk(
+        &state.store,
+        &transfer.session.jti,
+        &proof,
+        &path,
+        &proof_bytes,
+        &transfer.info.purpose,
+        now(),
+    ) {
+        return error_response(err);
+    }
+    // Bounds against the started size, after the proof: an
+    // out-of-file range is a clean refusal, never
+    // dispatched. Every chunk is non-empty; uploads are
+    // never zero-size.
+    let (offset, length) = match &chunk {
+        ClientChunk::Download(request) => (request.offset, request.length),
+        ClientChunk::Upload { offset, data } => (*offset, data.len() as u64),
+    };
+    if validate_chunk_range(offset, length, size).is_err() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "chunk_too_large",
-                "max_chunk_raw_bytes": musecutor_protocol::chunking::CHUNK_RAW_BYTES,
+                "error": "range_invalid",
+                "transfer_id": transfer_id,
+                "size": size,
             })),
         )
             .into_response();
     }
-    let mut session = session_arc.lock().await;
-    // A replacement start may have replaced this session
-    // while the batch waited for its lock (#688); a stale
-    // batch must not dispatch on the replaced relay or
-    // delete the replacement at its terminal cleanup.
-    if !lock_unpoisoned(&state.upload_sessions)
-        .get(&transfer_id)
-        .is_some_and(|held| Arc::ptr_eq(held, &session_arc))
-    {
+    let Some(mut events) = state.pending_transfers.begin_wait(&transfer_id) else {
         return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "unknown_transfer"})),
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "transfer_busy", "transfer_id": transfer_id})),
         )
             .into_response();
-    }
-    let path = format!("/v1/transfers/{transfer_id}/chunks");
-    // Signature verification runs outside the store lock
-    // (#552); the proxy locks only for registry lookup, the
-    // still-active re-check, and nonce recording.
-    let verified = crate::proxy::verify_transfer_batch(
-        &state.store,
-        &session.jti,
-        &proof,
-        &path,
-        &batch_bytes,
-        &session.purpose,
-        now(),
-    );
-    if let Err(err) = verified {
-        return error_response(err);
-    }
-    // Validate the whole batch before dispatching any of
-    // it: bounded count, this transfer, non-empty chunks
-    // within the start body size, and a trailer only as
-    // the start body's own.
-    let batch_end = batch
-        .chunks
-        .last()
-        .and_then(musecutor_protocol::transfer::TransferChunk::next_offset);
-    let valid = batch.chunks.len() <= TRANSFER_BATCH_CHUNKS
-        && batch.chunks.iter().all(|chunk| {
-            chunk.transfer_id == transfer_id
-                && chunk
-                    .next_offset()
-                    .is_some_and(|next| next > chunk.offset && next <= session.size)
-        })
-        && batch.trailer.as_ref().is_none_or(|trailer| {
-            trailer.transfer_id == transfer_id
-                && trailer.size == session.size
-                && trailer.sha384 == session.sha384
-                && batch_end.is_none_or(|end| end == session.size)
-        });
-    if !valid {
-        return error_response(ServerError::Malformed);
-    }
+    };
+    let machine = transfer.session.machine.clone();
+    let user = transfer.session.user.clone();
+    let response = match chunk {
+        ClientChunk::Download(request) => {
+            download_chunk(
+                &state,
+                &transfer_id,
+                &machine,
+                &user,
+                &request,
+                size,
+                &mut events,
+            )
+            .await
+        }
+        ClientChunk::Upload { offset, data } => {
+            upload_chunk(
+                &state,
+                &transfer_id,
+                &machine,
+                &user,
+                offset,
+                &data,
+                size,
+                &mut events,
+            )
+            .await
+        }
+    };
+    state.pending_transfers.end_wait(&transfer_id);
+    response
+}
 
-    let mut lines: Vec<axum::body::Bytes> = Vec::new();
-    let mut terminal = false;
-    for chunk in batch.chunks {
-        let next_offset = chunk.next_offset().unwrap_or(session.acked);
-        // Expect this chunk's acknowledgement even when it
-        // does not advance (gap or duplicate), registered
-        // atomically with dispatch (#710), so the batch
-        // answer is deterministic instead of waiting for an
-        // ack the relay registry would suppress.
-        let dispatched = session
-            .relay
-            .pending_transfers
-            .expect_ack_dispatch(&transfer_id, || {
-                session
-                    .relay
-                    .dispatch(ChannelFrame::TransferChunk { chunk })
-            })
-            .await;
-        if let Some(Err(error)) = dispatched {
-            let code = match error {
-                crate::channel_registry::DispatchError::QueueFull(_) => "dispatch_queue_full",
-                crate::channel_registry::DispatchError::Offline(_) => "executor_offline",
-            };
-            lines.push(transfer_error_line(code, &transfer_id));
-            terminal = true;
-            break;
-        }
-        match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
-            Some(Some(TransferEvent::Ack(ack))) => {
-                session.acked = ack.next_offset;
-                let covered = ack.next_offset >= next_offset;
-                lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
-                if !covered {
-                    // Gap or regressed retained state: answer
-                    // with this ack; the client resends the
-                    // remainder in the next batch. Remaining
-                    // chunks in this batch are not
-                    // dispatched, they would only gap again.
-                    return ndjson_lines_response(lines);
-                }
-            }
-            Some(Some(event @ TransferEvent::Abort { .. })) => {
-                lines.push(transfer_event_line(&event));
-                terminal = true;
-                break;
-            }
-            None => {
-                // No acknowledgement within the deadline
-                // (#547): answer ack_timeout and release
-                // the held upload instead of holding the
-                // session lock forever.
-                session.relay.dispatch_abort(TransferAbortReason::Cancelled);
-                lines.push(transfer_error_line("ack_timeout", &transfer_id));
-                terminal = true;
-                break;
-            }
-            _ => {
-                session.relay.dispatch_abort(TransferAbortReason::Policy);
-                let error = if session.relay.pending_transfers.take_stalled(&transfer_id) {
-                    "relay_stalled"
-                } else {
-                    "malformed"
-                };
-                lines.push(transfer_error_line(error, &transfer_id));
-                terminal = true;
-                break;
-            }
-        }
+/// Serve one download chunk: dispatch the range, collect
+/// the internal pieces into exactly the requested bytes,
+/// and answer one chunk record. Progress and completion
+/// were recorded by the frame offers; the last byte
+/// audits completion here.
+#[allow(clippy::too_many_arguments)]
+async fn download_chunk(
+    state: &AppState,
+    transfer_id: &str,
+    machine: &str,
+    user: &str,
+    request: &musecutor_protocol::transfer::DownloadChunkRequest,
+    size: u64,
+    events: &mut tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+) -> Response {
+    use crate::pending_transfers::TransferEvent;
+
+    if let Err(code) = dispatch_transfer_frame(
+        state,
+        machine,
+        user,
+        ChannelFrame::TransferRange {
+            transfer_id: transfer_id.to_owned(),
+            offset: request.offset,
+            length: request.length,
+        },
+    )
+    .await
+    {
+        return transfer_error_response(code, transfer_id);
     }
-    if !terminal {
-        if let Some(trailer) = batch.trailer {
-            if session.acked < session.size {
-                // Trailer before every byte is acknowledged:
-                // answer with the current ack and keep the
-                // upload held; the client resends from the
-                // acknowledged offset with the trailer on
-                // its final batch again.
-                if lines.is_empty() {
-                    lines.push(transfer_event_line(&TransferEvent::Ack(
-                        musecutor_protocol::transfer::TransferAck {
-                            transfer_id: transfer_id.clone(),
-                            next_offset: session.acked,
-                        },
-                    )));
-                }
-                return ndjson_lines_response(lines);
-            }
-            // The completion acknowledgement repeats the full
-            // size; expect it atomically with dispatch (#710)
-            // so it relays as the landing confirmation.
-            let dispatched = session
-                .relay
-                .pending_transfers
-                .expect_ack_dispatch(&transfer_id, || {
-                    session
-                        .relay
-                        .dispatch(ChannelFrame::TransferComplete { trailer })
-                })
-                .await;
-            if matches!(dispatched, Some(Ok(()))) {
-                match recv_transfer_event(&mut session.events, TRANSFER_ACK_DEADLINE).await {
-                    Some(Some(TransferEvent::Ack(ack))) if ack.next_offset == session.size => {
-                        session.acked = ack.next_offset;
-                        // The completion acknowledgement is the
-                        // executor-confirmed landing (#661):
-                        // record the coordinator audit entry
-                        // the running card transitions into.
-                        if let Some(running) =
-                            state.pending_transfers.running_transfer(&transfer_id)
+    state.pending_transfers.touch(transfer_id);
+    let mut data: Vec<u8> = Vec::with_capacity(usize::try_from(request.length).unwrap_or(0));
+    let deadline = Instant::now() + TRANSFER_CHUNK_DEADLINE;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match recv_transfer_event(events, remaining).await {
+            Some(Some(TransferEvent::Chunk(piece))) => {
+                // Pieces must continue the range exactly; a
+                // stray piece from an earlier timed-out
+                // attempt at another offset is dropped, one
+                // at the expected offset is the same bytes.
+                let expected = request.offset + data.len() as u64;
+                if piece.transfer_id == transfer_id && piece.offset == expected {
+                    match piece.data_bytes() {
+                        Ok(bytes)
+                            if data.len() + bytes.len()
+                                <= usize::try_from(request.length).unwrap_or(usize::MAX) =>
                         {
-                            record_transfer_audit(&state, &running, session.size, None);
+                            data.extend_from_slice(&bytes);
                         }
-                        lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
-                        lines.push(transfer_event_line(&TransferEvent::Complete(
-                            musecutor_protocol::transfer::TransferTrailer {
-                                transfer_id: transfer_id.clone(),
-                                size: session.size,
-                                sha384: session.sha384.clone(),
-                            },
-                        )));
-                        terminal = true;
-                    }
-                    Some(Some(TransferEvent::Ack(ack))) => {
-                        // Incomplete on the executor: answer
-                        // with its received offset and keep
-                        // the upload held for resend.
-                        session.acked = ack.next_offset;
-                        lines.push(transfer_event_line(&TransferEvent::Ack(ack)));
-                        return ndjson_lines_response(lines);
-                    }
-                    Some(Some(event @ TransferEvent::Abort { .. })) => {
-                        lines.push(transfer_event_line(&event));
-                        terminal = true;
-                    }
-                    None => {
-                        session.relay.dispatch_abort(TransferAbortReason::Cancelled);
-                        lines.push(transfer_error_line("ack_timeout", &transfer_id));
-                        terminal = true;
-                    }
-                    _ => {
-                        session.relay.dispatch_abort(TransferAbortReason::Policy);
-                        let error = if session.relay.pending_transfers.take_stalled(&transfer_id) {
-                            "relay_stalled"
-                        } else {
-                            "malformed"
-                        };
-                        lines.push(transfer_error_line(error, &transfer_id));
-                        terminal = true;
+                        _ => return transfer_error_response("malformed", transfer_id),
                     }
                 }
-            } else {
-                lines.push(transfer_error_line("executor_offline", &transfer_id));
-                terminal = true;
             }
-        } else if lines.is_empty() {
-            // An empty batch without a trailer still answers
-            // with the current acknowledgement, never an
-            // empty body the client would read as truncated.
-            lines.push(transfer_event_line(&TransferEvent::Ack(
-                musecutor_protocol::transfer::TransferAck {
-                    transfer_id: transfer_id.clone(),
-                    next_offset: session.acked,
-                },
-            )));
+            Some(Some(TransferEvent::Ack(ack))) => {
+                if ack.transfer_id != transfer_id
+                    || ack.next_offset != request.offset + request.length
+                    || data.len() as u64 != request.length
+                {
+                    return transfer_error_response("malformed", transfer_id);
+                }
+                if ack.next_offset >= size {
+                    audit_transfer_complete(state, transfer_id, size);
+                }
+                return transfer_json(serde_json::json!({
+                    "type": "chunk",
+                    "transfer_id": transfer_id,
+                    "offset": request.offset,
+                    "data": Base64UrlUnpadded::encode_string(&data),
+                }));
+            }
+            Some(Some(TransferEvent::Abort { reason, .. })) => {
+                return transfer_abort_response(transfer_id, reason);
+            }
+            Some(Some(TransferEvent::Started(_))) => {}
+            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
+            None => return transfer_error_response("executor_timeout", transfer_id),
         }
     }
-    if terminal {
-        drop(session);
-        remove_upload_session(&state, &transfer_id, &session_arc);
+}
+
+/// Serve one upload chunk: offer it first (pushback
+/// answers without any piece flowing), feed the accepted
+/// chunk as internal pieces, and answer the executor's
+/// next wanted offset, landed on the final byte.
+#[allow(clippy::too_many_arguments)]
+async fn upload_chunk(
+    state: &AppState,
+    transfer_id: &str,
+    machine: &str,
+    user: &str,
+    offset: u64,
+    data: &[u8],
+    size: u64,
+    events: &mut tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+) -> Response {
+    use crate::pending_transfers::TransferEvent;
+
+    if let Err(code) = dispatch_transfer_frame(
+        state,
+        machine,
+        user,
+        ChannelFrame::TransferOffer {
+            transfer_id: transfer_id.to_owned(),
+            offset,
+            length: data.len() as u64,
+        },
+    )
+    .await
+    {
+        return transfer_error_response(code, transfer_id);
     }
-    ndjson_lines_response(lines)
+    state.pending_transfers.touch(transfer_id);
+    // Offer answer: pushback (wanted != offered), accept
+    // (wanted == offered), landed (a retried final
+    // chunk), or abort.
+    let offer_ack = loop {
+        match recv_transfer_event(events, TRANSFER_CHUNK_DEADLINE).await {
+            Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => break ack,
+            Some(Some(TransferEvent::Abort { reason, .. })) => {
+                return transfer_abort_response(transfer_id, reason);
+            }
+            Some(Some(_)) => {}
+            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
+            None => return transfer_error_response("executor_timeout", transfer_id),
+        }
+    };
+    if offer_ack.landed {
+        audit_transfer_complete(state, transfer_id, size);
+        return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
+    }
+    if offer_ack.next_offset != offset {
+        // Pushback: the client adjusts to the wanted
+        // offset; no pieces flowed.
+        return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
+    }
+    // Accepted: feed internal pieces. A dispatch failure
+    // mid-chunk is retryable; the retry's offer pushback
+    // names wherever the executor got to.
+    for (index, piece) in data
+        .chunks(musecutor_protocol::chunking::CHUNK_RAW_BYTES)
+        .enumerate()
+    {
+        let piece_offset = offset
+            + u64::try_from(index * musecutor_protocol::chunking::CHUNK_RAW_BYTES)
+                .unwrap_or(u64::MAX);
+        if let Err(code) = dispatch_transfer_frame(
+            state,
+            machine,
+            user,
+            ChannelFrame::TransferChunk {
+                chunk: musecutor_protocol::transfer::TransferChunk::new(
+                    transfer_id.to_owned(),
+                    piece_offset,
+                    piece,
+                ),
+            },
+        )
+        .await
+        {
+            return transfer_error_response(code, transfer_id);
+        }
+    }
+    loop {
+        match recv_transfer_event(events, TRANSFER_CHUNK_DEADLINE).await {
+            Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => {
+                if ack.landed {
+                    audit_transfer_complete(state, transfer_id, size);
+                }
+                return transfer_json(serde_json::json!({"type": "ack", "ack": ack}));
+            }
+            Some(Some(TransferEvent::Abort { reason, .. })) => {
+                return transfer_abort_response(transfer_id, reason);
+            }
+            Some(Some(_)) => {}
+            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
+            None => return transfer_error_response("executor_timeout", transfer_id),
+        }
+    }
 }
 
 fn csrf_ok(token: &CsrfToken, presented: &str) -> bool {
@@ -2900,6 +2654,7 @@ async fn next_running(
     State(state): State<AppState>,
     ui_session: tower_sessions::Session,
 ) -> Response {
+    sweep_expired_transfers(&state);
     if !next_ui_authenticated(&ui_session).await {
         return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
@@ -3269,148 +3024,56 @@ async fn handle_stream_frame(
     }
 }
 
-/// Offer one executor transfer frame to the pending-transfer
-/// relay and return the frame to send back, if any (#58/#181).
-///
-/// Queued, duplicate, gap, and malformed download chunks are
-/// answered with a transfer ack at the receiver state, so the
-/// executor drops duplicates and resumes from the gap after a
-/// channel drop. An unknown transfer is never acknowledged.
-/// A relay consumer that is gone (client disconnect) answers
-/// with a cancelled transfer abort. Upload acknowledgements,
-/// completion trailers, and aborts relay toward the client
-/// and need no reply. Frames are bound to the authenticated
-/// instance that sent them (#542): a relay admitted for
-/// another instance refuses the frame, which is dropped
-/// unacknowledged and logged, so a forged acknowledgement
-/// cannot confirm a landing that never happened.
-async fn handle_transfer_frame(
-    state: &AppState,
-    source: &FrameSource,
-    frame: ChannelFrame,
-) -> Option<ChannelFrame> {
-    use musecutor_protocol::transfer::{TransferAbortReason, TransferAck};
+/// Offer one executor transfer frame to the waiting
+/// request for its transfer (#799). Started, piece, and
+/// acknowledgement frames deliver to the waiter and record
+/// progress; an abort delivers, removes the entry, and
+/// records the coordinator audit entry exactly once.
+/// Frames are bound to the authenticated instance the
+/// transfer was admitted for (#542): a frame from another
+/// instance is dropped and logged, so a forged
+/// acknowledgement cannot confirm a landing that never
+/// happened. No frame is ever answered here — the next
+/// client chunk is the only continuation.
+fn handle_transfer_frame(state: &AppState, source: &FrameSource, frame: ChannelFrame) {
+    use crate::pending_transfers::OfferOutcome;
 
-    use crate::pending_transfers::{AckOutcome, ChunkOutcome};
-
-    match frame {
+    let (transfer_id, outcome) = match frame {
+        ChannelFrame::TransferStarted { started } => {
+            let transfer_id = started.transfer_id.clone();
+            let outcome = state.pending_transfers.offer_started(source, started);
+            (transfer_id, outcome)
+        }
         ChannelFrame::TransferChunk { chunk } => {
             let transfer_id = chunk.transfer_id.clone();
-            match state.pending_transfers.offer_chunk(source, chunk).await {
-                ChunkOutcome::Queued { ack }
-                | ChunkOutcome::Duplicate { ack }
-                | ChunkOutcome::Gap { ack }
-                | ChunkOutcome::Malformed { ack } => Some(ChannelFrame::TransferAck {
-                    ack: TransferAck {
-                        transfer_id,
-                        next_offset: ack,
-                    },
-                }),
-                ChunkOutcome::UnknownTransfer => None,
-                ChunkOutcome::WrongInstance => {
-                    eprintln!(
-                        "musecutor-server: transfer chunk for {transfer_id} from wrong instance {}/{} dropped",
-                        source.machine, source.user
-                    );
-                    None
-                }
-                // Gone or stalled (#547): abort the transfer
-                // on the executor; the relay is already
-                // removed either way.
-                ChunkOutcome::ReceiverGone | ChunkOutcome::ReceiverStalled => {
-                    Some(ChannelFrame::TransferAbort {
-                        transfer_id,
-                        reason: TransferAbortReason::Cancelled,
-                    })
-                }
-            }
+            let outcome = state.pending_transfers.offer_chunk(source, chunk);
+            (transfer_id, outcome)
         }
         ChannelFrame::TransferAck { ack } => {
             let transfer_id = ack.transfer_id.clone();
-            match state.pending_transfers.offer_ack(source, ack).await {
-                AckOutcome::WrongInstance => {
-                    eprintln!(
-                        "musecutor-server: transfer ack from wrong instance {}/{} dropped",
-                        source.machine, source.user
-                    );
-                    None
-                }
-                // A stalled acknowledgement relay is already
-                // removed (#547); abort on the executor so
-                // it frees the upload instead of holding it
-                // for a client that stopped reading.
-                AckOutcome::ReceiverStalled => Some(ChannelFrame::TransferAbort {
-                    transfer_id,
-                    reason: TransferAbortReason::Cancelled,
-                }),
-                _ => None,
-            }
-        }
-        ChannelFrame::TransferComplete { trailer } => {
-            // Capture the running row before the terminal
-            // offer removes it (#661).
-            let running = state
-                .pending_transfers
-                .running_transfer(&trailer.transfer_id);
-            let size = trailer.size;
-            let outcome = state
-                .pending_transfers
-                .offer_complete(source, trailer)
-                .await;
-            record_transfer_terminal(state, source, running, outcome, size, None);
-            None
+            let outcome = state.pending_transfers.offer_ack(source, ack);
+            (transfer_id, outcome)
         }
         ChannelFrame::TransferAbort {
             transfer_id,
             reason,
         } => {
-            let running = state.pending_transfers.running_transfer(&transfer_id);
-            let bytes = running.as_ref().map_or(0, |row| row.bytes);
-            let outcome = state
-                .pending_transfers
-                .offer_abort(source, &transfer_id, reason)
-                .await;
-            let reason = serde_json::to_value(reason)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "policy".to_owned());
-            record_transfer_terminal(state, source, running, outcome, bytes, Some(&reason));
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Record one terminal transfer frame's outcome (#661): a
-/// queued completion or abort is the executor-confirmed
-/// outcome the coordinator audit entry records, under the
-/// running row captured before the offer removed it. An
-/// unknown or wrong-instance terminal frame records
-/// nothing, so a forged completion cannot falsify the
-/// trail; a wrong-instance frame is logged and dropped.
-fn record_transfer_terminal(
-    state: &AppState,
-    source: &FrameSource,
-    running: Option<crate::pending_transfers::RunningTransfer>,
-    outcome: crate::pending_transfers::TerminalOutcome,
-    bytes: u64,
-    rejection_reason: Option<&str>,
-) {
-    use crate::pending_transfers::TerminalOutcome;
-
-    match outcome {
-        TerminalOutcome::Queued => {
+            let (outcome, running) =
+                state
+                    .pending_transfers
+                    .offer_abort(source, &transfer_id, reason);
             if let Some(running) = running {
-                record_transfer_audit(state, &running, bytes, rejection_reason);
+                record_transfer_audit(state, &running, running.bytes, Some(reason.code()));
             }
+            (transfer_id, outcome)
         }
-        TerminalOutcome::WrongInstance => {
-            eprintln!(
-                "musecutor-server: transfer terminal frame from wrong instance {}/{} dropped",
-                source.machine, source.user
-            );
-        }
-        _ => {}
+        _ => return,
+    };
+    if outcome == OfferOutcome::WrongInstance {
+        eprintln!(
+            "musecutor-server: transfer frame for {transfer_id} from wrong instance {}/{} dropped",
+            source.machine, source.user
+        );
     }
 }
 
@@ -3678,12 +3341,10 @@ async fn handle_channel_socket(
                         ChannelFrame::Dispatch { command_id, .. } => {
                             state.pending_streams.cancel(command_id);
                         }
-                        ChannelFrame::TransferChunk { chunk } => {
-                            state.pending_transfers.cancel(&chunk.transfer_id);
-                        }
-                        ChannelFrame::TransferComplete { trailer } => {
-                            state.pending_transfers.cancel(&trailer.transfer_id);
-                        }
+                        // Transfer chunk frames are not
+                        // cancelled here: the waiting chunk
+                        // request times out retryably and the
+                        // client retry reconciles (#799).
                         ChannelFrame::UploadStart { request } => {
                             state.pending_transfers.cancel(&request.body.transfer_id);
                         }
@@ -3741,9 +3402,9 @@ async fn handle_channel_socket(
                             push_outbound(&mut outbound, reply);
                         }
                     }
-                    frame @ (ChannelFrame::TransferChunk { .. }
+                    frame @ (ChannelFrame::TransferStarted { .. }
+                    | ChannelFrame::TransferChunk { .. }
                     | ChannelFrame::TransferAck { .. }
-                    | ChannelFrame::TransferComplete { .. }
                     | ChannelFrame::TransferAbort { .. }) => {
                         if !state
                             .channel_registry
@@ -3752,9 +3413,7 @@ async fn handle_channel_socket(
                         {
                             break;
                         }
-                        if let Some(reply) = handle_transfer_frame(&state, &source, frame).await {
-                            push_outbound(&mut outbound, reply);
-                        }
+                        handle_transfer_frame(&state, &source, frame);
                     }
                     _ => {}
                 }
@@ -3900,13 +3559,11 @@ const UI_ACTION_BODY_LIMIT: usize = 4 * 1024;
 /// verification runs.
 const SIGNED_ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 
-/// Body cap for one windowed upload chunk batch (#384):
-/// `TRANSFER_BATCH_CHUNKS` chunks at the protocol chunk
-/// size of 18 KiB raw (24 KiB base64url each) plus the
-/// per-batch dual-signed proof, near 800 KiB legitimate;
-/// 1 MiB bounds the buffered body without refusing a
-/// full batch.
-const TRANSFER_BATCH_BODY_LIMIT: usize = 1024 * 1024;
+/// Body cap for one client chunk request (#799): a 4 MiB
+/// upload chunk is 5,592,408 base64url chars plus the
+/// per-chunk dual-signed proof; 6 MiB bounds the buffered
+/// body without refusing a full chunk.
+const TRANSFER_CHUNK_BODY_LIMIT: usize = 6 * 1024 * 1024;
 
 /// Whether the configured subsystems are internally complete
 /// (#554, #711): this re-checks only the pairings still
@@ -4026,7 +3683,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/transfers/{transfer_id}/chunks",
-            post(transfer_chunks).layer(DefaultBodyLimit::max(TRANSFER_BATCH_BODY_LIMIT)),
+            post(transfer_chunks).layer(DefaultBodyLimit::max(TRANSFER_CHUNK_BODY_LIMIT)),
         )
         .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
@@ -4289,6 +3946,7 @@ pub(crate) mod tests {
             ack: musecutor_protocol::transfer::TransferAck {
                 transfer_id: "t".to_owned(),
                 next_offset: 0,
+                landed: false,
             },
         }));
         assert!(!super::is_control_frame(&ChannelFrame::Ping {
@@ -4316,6 +3974,7 @@ pub(crate) mod tests {
                 musecutor_protocol::transfer::TransferAck {
                     transfer_id: "t1".to_owned(),
                     next_offset: 0,
+                    landed: false,
                 },
             ))
             .await
@@ -4332,320 +3991,18 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn upload_session_removal_is_identity_safe() {
-        // #688: a finishing attempt must not delete the
-        // newer session that replaced it under the same
-        // transfer ID; only the owning instance removes.
-        let map: Mutex<std::collections::HashMap<String, Arc<i32>>> =
-            Mutex::new(std::collections::HashMap::new());
-        let first = Arc::new(1);
-        let replacement = Arc::new(2);
-        lock_unpoisoned(&map).insert("t1".to_owned(), Arc::clone(&first));
-        // Replacement start swaps in the newer instance.
-        lock_unpoisoned(&map).insert("t1".to_owned(), Arc::clone(&replacement));
-        assert!(
-            !super::remove_if_current(&map, "t1", &first),
-            "stale attempt removed its replacement"
-        );
-        assert!(Arc::ptr_eq(
-            lock_unpoisoned(&map).get("t1").unwrap(),
-            &replacement
-        ));
-        assert!(super::remove_if_current(&map, "t1", &replacement));
-        assert!(lock_unpoisoned(&map).is_empty());
-        assert!(!super::remove_if_current(&map, "t1", &replacement));
-    }
-
     #[tokio::test]
-    async fn stream_frames_relay_ack_and_final() {
-        use musecutor_protocol::channel::AuditReport;
-        use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
-
-        let state = test_state(tower_sessions::MemoryStore::default());
-        let mut events = state.pending_streams.register("c1").unwrap();
-        let chunk = || ChannelFrame::Stream {
-            command_id: "c1".to_owned(),
-            chunk: StreamChunk::new(OutputStream::Stdout, 0, b"hello"),
-        };
-        // Queued chunk and its duplicate resend are both
-        // acknowledged at the advanced offset; only one event
-        // is relayed.
-        for _ in 0..2 {
-            let reply = handle_stream_frame(&state, &frame_source(), chunk()).await;
-            let Some(ChannelFrame::StreamAck { command_id, ack }) = reply else {
-                panic!("stream ack expected");
-            };
-            assert_eq!(command_id, "c1");
-            assert_eq!(ack.next_offset, 5);
-        }
-        assert!(matches!(
-            events.recv().await,
-            Some(crate::pending_streams::StreamEvent::Chunk(_))
-        ));
-        // Unknown commands are never acknowledged.
-        let unknown = ChannelFrame::Stream {
-            command_id: "nope".to_owned(),
-            chunk: StreamChunk::new(OutputStream::Stdout, 0, b"x"),
-        };
-        assert!(
-            handle_stream_frame(&state, &frame_source(), unknown)
-                .await
-                .is_none()
-        );
-        // The final frame relays, records audit, and is acked.
-        let reply = handle_stream_frame(
-            &state,
-            &frame_source(),
-            ChannelFrame::StreamFinal {
-                command_id: "c1".to_owned(),
-                stream_final: StreamFinal {
-                    exit_code: Some(0),
-                    timed_out: false,
-                    cancelled: false,
-                    signal: None,
-                    stdout_bytes: 5,
-                    stderr_bytes: 0,
-                    stdout_sha384_hex: "ab".repeat(48),
-                    stderr_sha384_hex: "cd".repeat(48),
-                },
-                audit: AuditReport {
-                    jti: "j".to_owned(),
-                    machine: "host-a".to_owned(),
-                    user: "carol".to_owned(),
-                    sudo: false,
-                    purpose: "Test.".to_owned(),
-                    command: "true".to_owned(),
-                    at: 0,
-                    rejection_reason: None,
-                },
-            },
-        )
-        .await;
-        assert!(matches!(reply, Some(ChannelFrame::Ack { .. })));
-        assert!(matches!(
-            events.recv().await,
-            Some(crate::pending_streams::StreamEvent::Final { complete: true, .. })
-        ));
-        // The coordinator audit entry carries the final frame's
-        // completion metadata (#367).
-        let entries = state.store.lock().unwrap().recent_audit(10).unwrap();
-        assert_eq!(entries.len(), 1);
-        let completion = entries[0].completion.as_ref().unwrap();
-        assert_eq!(completion.exit_code, Some(0));
-        assert_eq!(completion.stdout_bytes, 5);
-        assert_eq!(completion.stderr_bytes, 0);
-        assert_eq!(
-            completion.stdout_sha384_hex.as_deref(),
-            Some("ab".repeat(48).as_str())
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_and_cross_instance_finals_record_no_audit() {
-        // #542: forged finals with unique command IDs create
-        // no coordinator audit rows, and a final from another
-        // instance for a live relay is dropped unacknowledged
-        // with no audit row; the admitted instance's final
-        // still records exactly one.
-        use musecutor_protocol::channel::AuditReport;
-        use musecutor_protocol::stream::StreamFinal;
-
-        let state = test_state(tower_sessions::MemoryStore::default());
-        let final_frame = |command_id: &str, machine: &str| ChannelFrame::StreamFinal {
-            command_id: command_id.to_owned(),
-            stream_final: StreamFinal {
-                exit_code: Some(0),
-                signal: None,
-                timed_out: false,
-                cancelled: false,
-                stdout_bytes: 0,
-                stderr_bytes: 0,
-                stdout_sha384_hex: "ab".repeat(48),
-                stderr_sha384_hex: "cd".repeat(48),
-            },
-            audit: AuditReport {
-                jti: "j".to_owned(),
-                machine: machine.to_owned(),
-                user: "carol".to_owned(),
-                sudo: false,
-                purpose: "Forged.".to_owned(),
-                command: "true".to_owned(),
-                at: 0,
-                rejection_reason: None,
-            },
-        };
-        for index in 0..16 {
-            let reply = handle_stream_frame(
-                &state,
-                &frame_source(),
-                final_frame(&format!("forged-{index}"), "host-a"),
-            )
-            .await;
-            // Acked so a legitimate resent final drops from
-            // the executor buffer, but nothing is recorded.
-            assert!(matches!(reply, Some(ChannelFrame::Ack { .. })));
-        }
-        assert!(
-            state
-                .store
-                .lock()
-                .unwrap()
-                .recent_audit(100)
-                .unwrap()
-                .is_empty()
-        );
-
-        let mut events = state
-            .pending_streams
-            .register_for_session(
-                "c1",
-                crate::pending_streams::RelaySession {
-                    jti: "j".to_owned(),
-                    machine: "host-a".to_owned(),
-                    user: "carol".to_owned(),
-                },
-                running_info(),
-            )
-            .unwrap();
-        let intruder = FrameSource {
-            machine: "host-b".to_owned(),
-            user: "carol".to_owned(),
-            generation: 1,
-        };
-        assert!(
-            handle_stream_frame(&state, &intruder, final_frame("c1", "host-b"))
-                .await
-                .is_none()
-        );
-        assert!(events.try_recv().is_err());
-        assert!(
-            state
-                .store
-                .lock()
-                .unwrap()
-                .recent_audit(100)
-                .unwrap()
-                .is_empty()
-        );
-        let reply = handle_stream_frame(&state, &frame_source(), final_frame("c1", "host-a")).await;
-        assert!(matches!(reply, Some(ChannelFrame::Ack { .. })));
-        assert_eq!(
-            state.store.lock().unwrap().recent_audit(100).unwrap().len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn transfer_frames_relay_ack_and_terminal() {
+    #[allow(clippy::too_many_lines)]
+    async fn transfer_frames_deliver_to_waiter_and_abort_audits() {
         use musecutor_protocol::transfer::{
-            TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
+            TransferAbortReason, TransferAck, TransferChunk, TransferStarted,
         };
 
         let state = test_state(tower_sessions::MemoryStore::default());
-        let mut events = state.pending_transfers.register("t1").unwrap();
-        let chunk = || ChannelFrame::TransferChunk {
-            chunk: TransferChunk::new("t1".to_owned(), 0, b"hello"),
-        };
-        // Queued chunk and its duplicate resend are both
-        // acknowledged at the advanced offset; only one event
-        // is relayed.
-        for _ in 0..2 {
-            let reply = handle_transfer_frame(&state, &frame_source(), chunk()).await;
-            let Some(ChannelFrame::TransferAck { ack }) = reply else {
-                panic!("transfer ack expected");
-            };
-            assert_eq!(ack.transfer_id, "t1");
-            assert_eq!(ack.next_offset, 5);
-        }
-        assert!(matches!(
-            events.recv().await,
-            Some(crate::pending_transfers::TransferEvent::Chunk(_))
-        ));
-        // Unknown transfers are never acknowledged.
-        let unknown = ChannelFrame::TransferChunk {
-            chunk: TransferChunk::new("nope".to_owned(), 0, b"x"),
-        };
-        assert!(
-            handle_transfer_frame(&state, &frame_source(), unknown)
-                .await
-                .is_none()
-        );
-        // Upload acks and the completion trailer relay toward
-        // the client with no reply frame.
-        assert!(
-            handle_transfer_frame(
-                &state,
-                &frame_source(),
-                ChannelFrame::TransferAck {
-                    ack: TransferAck {
-                        transfer_id: "t1".to_owned(),
-                        next_offset: 5,
-                    },
-                },
-            )
-            .await
-            .is_none()
-        );
-        assert!(
-            handle_transfer_frame(
-                &state,
-                &frame_source(),
-                ChannelFrame::TransferComplete {
-                    trailer: TransferTrailer {
-                        transfer_id: "t1".to_owned(),
-                        size: 5,
-                        sha384: "A".repeat(64),
-                    },
-                },
-            )
-            .await
-            .is_none()
-        );
-        assert!(matches!(
-            events.recv().await,
-            Some(crate::pending_transfers::TransferEvent::Ack(_))
-        ));
-        assert!(matches!(
-            events.recv().await,
-            Some(crate::pending_transfers::TransferEvent::Complete(_))
-        ));
-        // A gone relay consumer answers a download chunk with
-        // a cancelled abort.
-        let gone = state.pending_transfers.register("t2").unwrap();
-        drop(gone);
-        let reply = handle_transfer_frame(
-            &state,
-            &frame_source(),
-            ChannelFrame::TransferChunk {
-                chunk: TransferChunk::new("t2".to_owned(), 0, b"x"),
-            },
-        )
-        .await;
-        assert!(matches!(
-            reply,
-            Some(ChannelFrame::TransferAbort {
-                reason: TransferAbortReason::Cancelled,
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn transfer_terminal_frames_record_audit() {
-        use musecutor_protocol::transfer::{TransferAbortReason, TransferTrailer};
-
-        let state = test_state(tower_sessions::MemoryStore::default());
-        // #661: an executor-confirmed completion of a
-        // visible transfer records the coordinator audit
-        // entry its running card transitions into, and an
-        // abort records its reason; an unknown transfer's
-        // terminal frame records nothing.
-        let _visible = state
+        state
             .pending_transfers
-            .register_at_for_session(
-                "t3",
-                0,
+            .register(
+                "t1",
                 crate::pending_transfers::RelaySession {
                     jti: "jti-3".to_owned(),
                     machine: "host-a".to_owned(),
@@ -4654,26 +4011,68 @@ pub(crate) mod tests {
                 transfer_info(),
             )
             .unwrap();
-        assert!(
-            handle_transfer_frame(
-                &state,
-                &frame_source(),
-                ChannelFrame::TransferComplete {
-                    trailer: TransferTrailer {
-                        transfer_id: "t3".to_owned(),
-                        size: 5,
-                        sha384: "A".repeat(64),
-                    },
+        let mut events = state.pending_transfers.begin_wait("t1").unwrap();
+        // Started records the download total for progress
+        // (#798) and delivers to the start waiter.
+        handle_transfer_frame(
+            &state,
+            &frame_source(),
+            ChannelFrame::TransferStarted {
+                started: TransferStarted {
+                    transfer_id: "t1".to_owned(),
+                    size: 5,
+                    sha384: "A".repeat(64),
+                    next_offset: 0,
                 },
-            )
-            .await
-            .is_none()
+            },
         );
-        let _aborted = state
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_transfers::TransferEvent::Started(_))
+        ));
+        let running = state.pending_transfers.running_snapshot();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].info.total_bytes, Some(5));
+        // Pieces and acks deliver; progress is the highest
+        // byte seen.
+        handle_transfer_frame(
+            &state,
+            &frame_source(),
+            ChannelFrame::TransferChunk {
+                chunk: TransferChunk::new("t1".to_owned(), 0, b"hello"),
+            },
+        );
+        handle_transfer_frame(
+            &state,
+            &frame_source(),
+            ChannelFrame::TransferAck {
+                ack: TransferAck {
+                    transfer_id: "t1".to_owned(),
+                    next_offset: 5,
+                    landed: false,
+                },
+            },
+        );
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_transfers::TransferEvent::Chunk(_))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(crate::pending_transfers::TransferEvent::Ack(_))
+        ));
+        // Completion at the last byte leaves the running
+        // snapshot; the audit claim fires exactly once.
+        assert!(state.pending_transfers.running_snapshot().is_empty());
+        let claimed = state.pending_transfers.claim_audit("t1").unwrap();
+        record_transfer_audit(&state, &claimed, 5, None);
+        assert!(state.pending_transfers.claim_audit("t1").is_none());
+        // An abort removes the entry and audits its reason;
+        // an unknown transfer's abort records nothing.
+        state
             .pending_transfers
-            .register_at_for_session(
+            .register(
                 "t4",
-                7,
                 crate::pending_transfers::RelaySession {
                     jti: "jti-3".to_owned(),
                     machine: "host-a".to_owned(),
@@ -4685,54 +4084,66 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-        assert!(
-            handle_transfer_frame(
-                &state,
-                &frame_source(),
-                ChannelFrame::TransferAbort {
-                    transfer_id: "t4".to_owned(),
-                    reason: TransferAbortReason::PathNotFound,
-                },
-            )
-            .await
-            .is_none()
+        handle_transfer_frame(
+            &state,
+            &frame_source(),
+            ChannelFrame::TransferAbort {
+                transfer_id: "t4".to_owned(),
+                reason: TransferAbortReason::PathNotFound,
+            },
         );
-        assert!(
-            handle_transfer_frame(
-                &state,
-                &frame_source(),
-                ChannelFrame::TransferComplete {
-                    trailer: TransferTrailer {
-                        transfer_id: "nope".to_owned(),
-                        size: 5,
-                        sha384: "A".repeat(64),
-                    },
-                },
-            )
-            .await
-            .is_none()
+        handle_transfer_frame(
+            &state,
+            &frame_source(),
+            ChannelFrame::TransferAbort {
+                transfer_id: "nope".to_owned(),
+                reason: TransferAbortReason::PathNotFound,
+            },
         );
         let entries = state.store.lock().unwrap().recent_audit(10).unwrap();
         assert_eq!(entries.len(), 2);
-        let aborted = &entries[0];
-        assert_eq!(aborted.command_id, "audit-t4");
-        assert_eq!(aborted.command, "download /srv/report.txt");
-        assert_eq!(aborted.purpose, "Fetch the fictional report.");
-        assert_eq!(aborted.rejection_reason.as_deref(), Some("path_not_found"));
-        let completed = &entries[1];
-        assert_eq!(completed.command_id, "audit-t1");
-        assert_eq!(completed.jti, "jti-3");
-        assert_eq!(completed.machine, "host-a");
-        assert_eq!(completed.command, "download /srv/report.txt");
-        assert!(completed.rejection_reason.is_none());
+        assert_eq!(entries[0].command_id, "audit-t4");
         assert_eq!(
-            completed.completion.as_ref().map(|c| c.exit_code),
-            Some(Some(0))
+            entries[0].rejection_reason.as_deref(),
+            Some("path_not_found")
         );
+        assert_eq!(entries[1].command_id, "audit-t1");
+        assert!(entries[1].rejection_reason.is_none());
         assert_eq!(
-            completed.completion.as_ref().map(|c| c.stdout_bytes),
+            entries[1].completion.as_ref().map(|c| c.stdout_bytes),
             Some(5)
         );
+    }
+
+    #[tokio::test]
+    async fn expired_transfer_audits_aborted_with_bytes() {
+        // #799: an unanswered start expires on the start
+        // deadline plus grace (190s), not the 60s idle
+        // timeout; the sweep audits incomplete transfers
+        // as expired with bytes moved, completed ones
+        // silently.
+        let state = test_state(tower_sessions::MemoryStore::default());
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(191))
+            .unwrap();
+        state
+            .pending_transfers
+            .register_at(
+                "t-old",
+                crate::pending_transfers::RelaySession {
+                    jti: "jti-3".to_owned(),
+                    machine: "host-a".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                transfer_info(),
+                past,
+            )
+            .unwrap();
+        sweep_expired_transfers(&state);
+        assert!(state.pending_transfers.state("t-old").is_none());
+        let entries = state.store.lock().unwrap().recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rejection_reason.as_deref(), Some("expired"));
     }
 
     #[tokio::test]
@@ -4774,13 +4185,14 @@ pub(crate) mod tests {
             machine: "host-a".to_owned(),
             user: "carol".to_owned(),
         };
-        let mut download_events = state
+        state
             .pending_transfers
-            .register_at_for_session("t1", 0, transfer_session("jti-1"), transfer_info())
+            .register("t1", transfer_session("jti-1"), transfer_info())
             .unwrap();
-        let _other_download = state
+        let mut download_events = state.pending_transfers.begin_wait("t1").unwrap();
+        state
             .pending_transfers
-            .register_at_for_session("t2", 0, transfer_session("jti-2"), transfer_info())
+            .register("t2", transfer_session("jti-2"), transfer_info())
             .unwrap();
         let response = command_relay_response(
             &state,
@@ -4886,71 +4298,6 @@ pub(crate) mod tests {
             Some(ChannelFrame::Cancel { command_id }) if command_id == "c1"
         ));
         assert!(!state.pending_streams.cancel("c1"), "relay unregistered");
-    }
-
-    #[tokio::test]
-    async fn download_expiry_aborts_and_ends_body() {
-        // #428: session expiry bounds an in-flight download
-        // like revocation does: a cancelled abort reaches
-        // the executor, the body ends with an explicit
-        // session_expired error, and the relay unregisters.
-        let state = test_state(tower_sessions::MemoryStore::default());
-        let (sender, receiver) =
-            std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
-        state.channel_registry.lock().unwrap().register(
-            "host-a",
-            "carol",
-            false,
-            1,
-            "0.1.0",
-            0,
-            sender,
-            Arc::new(tokio::sync::Notify::new()),
-        );
-        let events = state
-            .pending_transfers
-            .register_at_for_session(
-                "t1",
-                0,
-                crate::pending_transfers::RelaySession {
-                    jti: "jti-1".to_owned(),
-                    machine: "host-a".to_owned(),
-                    user: "carol".to_owned(),
-                },
-                transfer_info(),
-            )
-            .unwrap();
-        let relay = TransferRelay {
-            channel_registry: Arc::clone(&state.channel_registry),
-            pending_transfers: Arc::clone(&state.pending_transfers),
-            machine: "host-a".to_owned(),
-            user: "carol".to_owned(),
-            transfer_id: "t1".to_owned(),
-        };
-        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel(8);
-        let task = tokio::spawn(transfer_download_task(
-            relay,
-            events,
-            line_tx,
-            Duration::from_millis(20),
-        ));
-        let line = tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
-            .await
-            .expect("expiry ends the download promptly")
-            .expect("error line");
-        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(value["type"], "error");
-        assert_eq!(value["error"], "session_expired");
-        assert_eq!(value["transfer_id"], "t1");
-        task.await.unwrap();
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(ChannelFrame::TransferAbort {
-                transfer_id,
-                reason: musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-            }) if transfer_id == "t1"
-        ));
-        assert!(!state.pending_transfers.cancel("t1"));
     }
 
     #[test]
@@ -5184,7 +4531,6 @@ pub(crate) mod tests {
                 Arc::clone(&ui_events),
             )),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
-            upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
             ui_events,
@@ -5817,7 +5163,7 @@ pub(crate) mod tests {
     ) -> (
         String,
         tokio::sync::mpsc::Receiver<crate::pending_streams::StreamEvent>,
-        tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+        (),
     ) {
         let at = now();
         let mut store = lock_unpoisoned(&state.store);
@@ -5903,7 +5249,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-        let transfer_events = seed_running_transfer(state, at);
+        seed_running_transfer(state, at);
         let (sender, _receiver) =
             std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
         lock_unpoisoned(&state.channel_registry).register(
@@ -5916,20 +5262,20 @@ pub(crate) mod tests {
             sender,
             Arc::new(tokio::sync::Notify::new()),
         );
-        (token, running_events, transfer_events)
+        (token, running_events, ())
     }
 
     /// Seed one in-flight download for the running
-    /// snapshot (#661), resumed at 1234 confirmed bytes.
-    fn seed_running_transfer(
-        state: &AppState,
-        at: i64,
-    ) -> tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent> {
+    /// snapshot (#661, #798): started at 4096 total bytes,
+    /// 1234 confirmed so far, so the card has a progress
+    /// bar denominator.
+    fn seed_running_transfer(state: &AppState, at: i64) {
+        use musecutor_protocol::transfer::{TransferChunk, TransferStarted};
+
         state
             .pending_transfers
-            .register_at_for_session(
+            .register(
                 "transfer-running",
-                1234,
                 crate::pending_transfers::RelaySession {
                     jti: "jti-1".to_owned(),
                     machine: "host-b".to_owned(),
@@ -5942,7 +5288,25 @@ pub(crate) mod tests {
                     ..transfer_info()
                 },
             )
-            .unwrap()
+            .unwrap();
+        let source = FrameSource {
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            generation: 1,
+        };
+        state.pending_transfers.offer_started(
+            &source,
+            TransferStarted {
+                transfer_id: "transfer-running".to_owned(),
+                size: 4096,
+                sha384: "A".repeat(64),
+                next_offset: 0,
+            },
+        );
+        state.pending_transfers.offer_chunk(
+            &source,
+            TransferChunk::new("transfer-running".to_owned(), 1229, b"hello"),
+        );
     }
 
     async fn next_ui_session_cookie(session_store: &tower_sessions::MemoryStore) -> String {
@@ -6058,7 +5422,7 @@ pub(crate) mod tests {
         assert_eq!(transfer["purpose"], "Fetch the fictional report.");
         assert_eq!(transfer["path"], "/srv/report.txt");
         assert_eq!(transfer["bytes"], 1234);
-        assert!(transfer["total_bytes"].is_null());
+        assert_eq!(transfer["total_bytes"], 4096);
         let executor = &bodies["/ui/next/api/executors"]["executors"][0];
         assert_eq!(executor["machine"], "host-b");
         assert_eq!(executor["elevation_available"], true);
@@ -6298,7 +5662,7 @@ pub(crate) mod tests {
         for (path, limit) in [
             ("/v1/commands", SIGNED_ENVELOPE_BODY_LIMIT),
             ("/v1/transfers", SIGNED_ENVELOPE_BODY_LIMIT),
-            ("/v1/transfers/transfer-1/chunks", TRANSFER_BATCH_BODY_LIMIT),
+            ("/v1/transfers/transfer-1/chunks", TRANSFER_CHUNK_BODY_LIMIT),
         ] {
             let response = app
                 .clone()
@@ -6433,7 +5797,6 @@ pub(crate) mod tests {
                 Arc::clone(&ui_events),
             )),
             pending_transfers: Arc::new(crate::pending_transfers::PendingTransfers::default()),
-            upload_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             channel_handshakes: Arc::new(ChannelHandshakeGate::default()),
             ui_events,
@@ -6803,7 +6166,7 @@ pub(crate) mod tests {
         .to_string()
     }
 
-    fn download_start_body(token: &str, jti: &str, offset: u64, nonce: u8) -> String {
+    fn download_start_body(token: &str, jti: &str, nonce: u8) -> String {
         use musecutor_protocol::pop::sign_pop;
         use musecutor_protocol::transfer::{DownloadStart, TRANSFER_START_PATH};
 
@@ -6811,7 +6174,6 @@ pub(crate) mod tests {
         let body = DownloadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[7; 16]),
             path: "/home/carol/report.txt".to_owned(),
-            offset,
         };
         let proof = sign_pop(
             &crate::tests::session(),
@@ -6839,29 +6201,73 @@ pub(crate) mod tests {
         .to_string()
     }
 
-    fn transfer_batch_body(
+    fn upload_chunk_body(
         jti: &str,
         transfer_id: &str,
-        chunks: &[musecutor_protocol::transfer::TransferChunk],
-        trailer: Option<&musecutor_protocol::transfer::TransferTrailer>,
+        offset: u64,
+        data: &[u8],
         nonce: u8,
+        purpose: &str,
     ) -> String {
         use musecutor_protocol::pop::sign_pop;
+        use musecutor_protocol::transfer::UploadChunkMeta;
+        use sha2::{Digest, Sha384};
 
-        let batch = serde_json::json!({"chunks": chunks, "trailer": trailer});
-        let batch_bytes = serde_json::to_vec(&batch).unwrap();
+        let meta = UploadChunkMeta {
+            transfer_id: transfer_id.to_owned(),
+            offset,
+            length: data.len() as u64,
+            sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(data)),
+        };
         let proof = sign_pop(
             &crate::tests::session(),
             jti,
             "POST",
             &format!("/v1/transfers/{transfer_id}/chunks"),
-            &batch_bytes,
+            &meta.canonical_bytes().unwrap(),
+            now(),
+            &[nonce; 16],
+            purpose,
+        )
+        .unwrap();
+        serde_json::json!({
+            "proof": proof,
+            "chunk": {
+                "transfer_id": transfer_id,
+                "offset": offset,
+                "data": Base64UrlUnpadded::encode_string(data),
+            },
+        })
+        .to_string()
+    }
+
+    fn download_chunk_body(
+        jti: &str,
+        transfer_id: &str,
+        offset: u64,
+        length: u64,
+        nonce: u8,
+    ) -> String {
+        use musecutor_protocol::pop::sign_pop;
+        use musecutor_protocol::transfer::DownloadChunkRequest;
+
+        let request = DownloadChunkRequest {
+            transfer_id: transfer_id.to_owned(),
+            offset,
+            length,
+        };
+        let proof = sign_pop(
+            &crate::tests::session(),
+            jti,
+            "POST",
+            &format!("/v1/transfers/{transfer_id}/chunks"),
+            &request.canonical_bytes().unwrap(),
             now(),
             &[nonce; 16],
             "Transfer the report for review.",
         )
         .unwrap();
-        serde_json::json!({"proof": proof, "batch": batch}).to_string()
+        serde_json::json!({"proof": proof, "chunk": request}).to_string()
     }
 
     async fn next_dispatched_frame(
@@ -6881,15 +6287,23 @@ pub(crate) mod tests {
         panic!("no executor frame dispatched");
     }
 
-    async fn response_lines(response: Response) -> Vec<serde_json::Value> {
+    async fn response_json(response: Response) -> serde_json::Value {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        String::from_utf8(body.to_vec())
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn spawn_post(
+        app: axum::Router,
+        path: String,
+        body: String,
+    ) -> tokio::task::JoinHandle<Response> {
+        tokio::spawn(async move {
+            app.oneshot(Request::post(path).body(Body::from(body)).unwrap())
+                .await
+                .unwrap()
+        })
     }
 
     #[test]
@@ -6899,93 +6313,72 @@ pub(crate) mod tests {
         assert!(serde_json::from_value::<TransferStartBody>(start.clone()).is_ok());
         start["extra"] = serde_json::json!(true);
         assert!(serde_json::from_value::<TransferStartBody>(start).is_err());
+        // The old download start offset field is refused
+        // cleanly (#799).
+        let mut download: serde_json::Value =
+            serde_json::from_str(&download_start_body("token", "jti", 70)).unwrap();
+        download["request"]["body"]["offset"] = serde_json::json!(2);
+        assert!(serde_json::from_value::<TransferStartBody>(download).is_err());
 
-        let batch = serde_json::json!({"chunks": [], "trailer": null});
-        assert!(serde_json::from_value::<UploadBatch>(batch.clone()).is_ok());
-        let mut extra = batch;
+        let chunk = serde_json::json!({
+            "transfer_id": "t", "offset": 0, "data": "aGVsbG8"
+        });
+        assert!(serde_json::from_value::<UploadChunkBody>(chunk.clone()).is_ok());
+        let mut extra = chunk;
         extra["extra"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<UploadBatch>(extra).is_err());
+        assert!(serde_json::from_value::<UploadChunkBody>(extra).is_err());
     }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn upload_start_and_windowed_batches_relay_acks_and_completion() {
-        use musecutor_protocol::transfer::{TransferAck, TransferChunk, TransferTrailer};
+    async fn upload_start_chunks_pushback_and_landing() {
+        use musecutor_protocol::transfer::{TransferAck, TransferStarted};
 
         let (state, token, jti, mut frames) = approved_transfer_state(true);
         let pending = Arc::clone(&state.pending_transfers);
+        let store = Arc::clone(&state.store);
         let body = upload_body(b"hello");
         let transfer_id = body.transfer_id.clone();
-        let trailer = TransferTrailer {
-            transfer_id: transfer_id.clone(),
-            size: 5,
-            sha384: body.sha384.clone(),
-        };
         let app = router(state);
-        // Start is its own request; the response waits for
-        // the executor's initial acknowledgement, so drive
-        // it concurrently with the fake executor.
-        let start_app = app.clone();
-        let start_body = upload_start_body(&token, &jti, b"hello", 72);
-        let start = tokio::spawn(async move {
-            start_app
-                .oneshot(
-                    Request::post("/v1/transfers")
-                        .header("content-type", "application/json")
-                        .body(Body::from(start_body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
+        let start = spawn_post(
+            app.clone(),
+            "/v1/transfers".to_owned(),
+            upload_start_body(&token, &jti, b"hello", 72),
+        );
         let frame = next_dispatched_frame(&mut frames).await;
         let ChannelFrame::UploadStart { request } = frame else {
             panic!("upload start expected, got {frame:?}");
         };
         assert_eq!(request.body, body);
-        pending
-            .offer_ack(
-                &transfer_frame_source(),
-                TransferAck {
-                    transfer_id: transfer_id.clone(),
-                    next_offset: 0,
-                },
-            )
-            .await;
+        pending.offer_started(
+            &transfer_frame_source(),
+            TransferStarted {
+                transfer_id: transfer_id.clone(),
+                size: 5,
+                sha384: body.sha384.clone(),
+                next_offset: 0,
+            },
+        );
         let response = start.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "application/x-ndjson"
-        );
-        let lines = response_lines(response).await;
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["type"], "ack");
-        assert_eq!(lines[0]["ack"]["next_offset"], 0);
+        let value = response_json(response).await;
+        assert_eq!(value["type"], "started");
+        assert_eq!(value["started"]["size"], 5);
 
-        // A batch with a proof for another purpose is
-        // refused and dispatches nothing.
-        let bad = {
-            use musecutor_protocol::pop::sign_pop;
-            let batch = serde_json::json!({"chunks": [], "trailer": null});
-            let proof = sign_pop(
-                &crate::tests::session(),
-                &jti,
-                "POST",
-                &format!("/v1/transfers/{transfer_id}/chunks"),
-                &serde_json::to_vec(&batch).unwrap(),
-                now(),
-                &[41; 16],
-                "Another purpose entirely.",
-            )
-            .unwrap();
-            serde_json::json!({"proof": proof, "batch": batch}).to_string()
-        };
+        // A chunk proof for another purpose is refused and
+        // dispatches nothing.
         let response = app
             .clone()
             .oneshot(
                 Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
-                    .body(Body::from(bad))
+                    .body(Body::from(upload_chunk_body(
+                        &jti,
+                        &transfer_id,
+                        0,
+                        b"hello",
+                        41,
+                        "Another purpose entirely.",
+                    )))
                     .unwrap(),
             )
             .await
@@ -6993,184 +6386,148 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(frames.try_recv().is_err());
 
-        // A gap chunk batch answers with the expected offset
-        // and keeps the upload held for resend.
-        let gap = TransferChunk::new(transfer_id.clone(), 3, b"lo");
-        let batch_app = app.clone();
-        let batch_body = transfer_batch_body(&jti, &transfer_id, &[gap], None, 42);
-        let batch_path = format!("/v1/transfers/{transfer_id}/chunks");
-        let batch = tokio::spawn(async move {
-            batch_app
-                .oneshot(
-                    Request::post(batch_path)
-                        .body(Body::from(batch_body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
+        // A chunk offered past the wanted offset pushes
+        // back the wanted offset; no pieces flow.
+        let chunk = spawn_post(
+            app.clone(),
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            upload_chunk_body(
+                &jti,
+                &transfer_id,
+                3,
+                b"lo",
+                42,
+                "Transfer the report for review.",
+            ),
+        );
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferChunk { .. }
+            ChannelFrame::TransferOffer {
+                offset: 3,
+                length: 2,
+                ..
+            }
         ));
-        pending
-            .offer_ack(
-                &transfer_frame_source(),
-                TransferAck {
-                    transfer_id: transfer_id.clone(),
-                    next_offset: 0,
-                },
-            )
-            .await;
-        let lines = response_lines(batch.await.unwrap()).await;
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["ack"]["next_offset"], 0);
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+                landed: false,
+            },
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["type"], "ack");
+        assert_eq!(value["ack"]["next_offset"], 0);
+        assert!(frames.try_recv().is_err(), "pushback sends no pieces");
 
-        // The real chunk plus trailer in one batch: chunk
-        // ack, completion ack, terminal complete record.
-        let chunk = TransferChunk::new(transfer_id.clone(), 0, b"hello");
-        let batch_app = app.clone();
-        let batch_body = transfer_batch_body(&jti, &transfer_id, &[chunk], Some(&trailer), 43);
-        let batch_path = format!("/v1/transfers/{transfer_id}/chunks");
-        let batch = tokio::spawn(async move {
-            batch_app
-                .oneshot(
-                    Request::post(batch_path)
-                        .body(Body::from(batch_body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
+        // The wanted chunk: offer accepted, pieces fed
+        // internally, landed ack at the last byte audits
+        // completion exactly once.
+        let chunk = spawn_post(
+            app.clone(),
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            upload_chunk_body(
+                &jti,
+                &transfer_id,
+                0,
+                b"hello",
+                43,
+                "Transfer the report for review.",
+            ),
+        );
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferChunk { .. }
+            ChannelFrame::TransferOffer {
+                offset: 0,
+                length: 5,
+                ..
+            }
         ));
-        pending
-            .offer_ack(
-                &transfer_frame_source(),
-                TransferAck {
-                    transfer_id: transfer_id.clone(),
-                    next_offset: 5,
-                },
-            )
-            .await;
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+                landed: false,
+            },
+        );
+        let frame = next_dispatched_frame(&mut frames).await;
+        let ChannelFrame::TransferChunk { chunk: piece } = frame else {
+            panic!("internal piece expected, got {frame:?}");
+        };
+        assert_eq!(piece.offset, 0);
+        assert_eq!(piece.data_bytes().unwrap(), b"hello");
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 5,
+                landed: true,
+            },
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["ack"]["next_offset"], 5);
+        assert_eq!(value["ack"]["landed"], true);
+        let entries = store.lock().unwrap().recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].rejection_reason.is_none());
+        assert_eq!(
+            entries[0].completion.as_ref().map(|c| c.stdout_bytes),
+            Some(5)
+        );
+        // Completed state lingers until idle expiry so a
+        // retried final chunk reconciles as landed, with
+        // no second audit entry.
+        let chunk = spawn_post(
+            app,
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            upload_chunk_body(
+                &jti,
+                &transfer_id,
+                0,
+                b"hello",
+                44,
+                "Transfer the report for review.",
+            ),
+        );
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferComplete { .. }
+            ChannelFrame::TransferOffer { .. }
         ));
-        pending
-            .offer_ack(
-                &transfer_frame_source(),
-                TransferAck {
-                    transfer_id: transfer_id.clone(),
-                    next_offset: 5,
-                },
-            )
-            .await;
-        let lines = response_lines(batch.await.unwrap()).await;
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["ack"]["next_offset"], 5);
-        assert_eq!(lines[1]["ack"]["next_offset"], 5);
-        assert_eq!(lines[2]["type"], "complete");
-        assert_eq!(lines[2]["trailer"]["size"], 5);
-
-        // Completion removed the held upload: a further
-        // batch is an unknown transfer.
-        let response = app
-            .oneshot(
-                Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
-                    .body(Body::from(transfer_batch_body(
-                        &jti,
-                        &transfer_id,
-                        &[],
-                        None,
-                        44,
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 5,
+                landed: true,
+            },
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["ack"]["landed"], true);
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn upload_start_fresh_proof_resumes_held_upload_and_replay_refuses() {
-        use musecutor_protocol::transfer::TransferAck;
-
-        let (state, token, jti, mut frames) = approved_transfer_state(true);
-        let pending = Arc::clone(&state.pending_transfers);
-        let transfer_id = upload_body(b"hello").transfer_id;
-        let app = router(state);
-        let mut last_start_body = String::new();
-        for (nonce, retained) in [(73_u8, 0_u64), (74, 3)] {
-            let start_app = app.clone();
-            let start_body = upload_start_body(&token, &jti, b"hello", nonce);
-            last_start_body.clone_from(&start_body);
-            let start = tokio::spawn(async move {
-                start_app
-                    .oneshot(
-                        Request::post("/v1/transfers")
-                            .body(Body::from(start_body))
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap()
-            });
-            assert!(matches!(
-                next_dispatched_frame(&mut frames).await,
-                ChannelFrame::UploadStart { .. }
-            ));
-            pending
-                .offer_ack(
-                    &transfer_frame_source(),
-                    TransferAck {
-                        transfer_id: transfer_id.clone(),
-                        next_offset: retained,
-                    },
-                )
-                .await;
-            let lines = response_lines(start.await.unwrap()).await;
-            assert_eq!(lines.len(), 1);
-            assert_eq!(lines[0]["ack"]["next_offset"], retained);
-        }
-        // Replaying the captured start refuses on the proof
-        // nonce (#550) and dispatches nothing.
-        let replay = app
-            .oneshot(
-                Request::post("/v1/transfers")
-                    .body(Body::from(last_start_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-        assert!(frames.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn download_start_streams_chunks_from_resume_offset() {
-        use musecutor_protocol::transfer::{TransferChunk, TransferTrailer};
+    async fn download_start_range_chunk_and_progress() {
+        use musecutor_protocol::transfer::{TransferAck, TransferChunk, TransferStarted};
         use sha2::{Digest, Sha384};
 
         let (state, token, jti, mut frames) = approved_transfer_state(true);
         let pending = Arc::clone(&state.pending_transfers);
         let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
         let app = router(state);
-        let start_body = download_start_body(&token, &jti, 2, 61);
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post("/v1/transfers")
-                    .body(Body::from(start_body.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        // Replaying the captured start body refuses on the
-        // proof nonce (#549) and dispatches nothing new.
+        let start_body = download_start_body(&token, &jti, 61);
+        let start = spawn_post(app.clone(), "/v1/transfers".to_owned(), start_body.clone());
+        let frame = next_dispatched_frame(&mut frames).await;
+        let ChannelFrame::DownloadStart { request } = frame else {
+            panic!("download start expected, got {frame:?}");
+        };
+        assert_eq!(request.body.transfer_id, transfer_id);
+        // Replaying the captured start refuses on the proof
+        // nonce and dispatches nothing new.
         let replay = app
+            .clone()
             .oneshot(
                 Request::post("/v1/transfers")
                     .body(Body::from(start_body))
@@ -7179,49 +6536,83 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-        // The dispatched start carries the proof-bound offset
-        // so the executor streams only the tail.
-        let frame = next_dispatched_frame(&mut frames).await;
-        let ChannelFrame::DownloadStart { request } = frame else {
-            panic!("download start expected, got {frame:?}");
-        };
-        assert_eq!(request.body.offset, 2);
-        assert_eq!(request.body.transfer_id, transfer_id);
-        // A resent chunk at or below the resume offset
-        // dedups in the relay; only the next chunk streams.
-        assert_eq!(
-            pending
-                .offer_chunk(
-                    &transfer_frame_source(),
-                    TransferChunk::new(transfer_id.clone(), 0, b"he")
-                )
-                .await,
-            crate::pending_transfers::ChunkOutcome::Duplicate { ack: 2 }
+        pending.offer_started(
+            &transfer_frame_source(),
+            TransferStarted {
+                transfer_id: transfer_id.clone(),
+                size: 5,
+                sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
+                next_offset: 0,
+            },
         );
-        pending
-            .offer_chunk(
-                &transfer_frame_source(),
-                TransferChunk::new(transfer_id.clone(), 2, b"llo"),
+        let value = response_json(start.await.unwrap()).await;
+        assert_eq!(value["type"], "started");
+        assert_eq!(value["started"]["size"], 5);
+        // Progress denominator is known from the start
+        // answer (#798).
+        let running = pending.running_snapshot();
+        assert_eq!(running[0].info.total_bytes, Some(5));
+
+        // An over-cap chunk refuses before dispatch.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
+                    .body(Body::from(download_chunk_body(
+                        &jti,
+                        &transfer_id,
+                        0,
+                        musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES + 1,
+                        45,
+                    )))
+                    .unwrap(),
             )
-            .await;
-        pending
-            .offer_complete(
-                &transfer_frame_source(),
-                TransferTrailer {
-                    transfer_id,
-                    size: 5,
-                    sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"hello")),
-                },
-            )
-            .await;
-        let lines = response_lines(response).await;
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["type"], "chunk");
-        let chunk: TransferChunk = serde_json::from_value(lines[0]["chunk"].clone()).unwrap();
-        assert_eq!(chunk.offset, 2);
-        assert_eq!(chunk.data_bytes().unwrap(), b"llo");
-        assert_eq!(lines[1]["type"], "complete");
-        assert_eq!(lines[1]["trailer"]["size"], 5);
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(response).await["error"], "chunk_too_large");
+        assert!(frames.try_recv().is_err());
+
+        // One range request reassembles internal pieces
+        // into exactly the requested bytes.
+        let chunk = spawn_post(
+            app,
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            download_chunk_body(&jti, &transfer_id, 0, 5, 46),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferRange {
+                offset: 0,
+                length: 5,
+                ..
+            }
+        ));
+        pending.offer_chunk(
+            &transfer_frame_source(),
+            TransferChunk::new(transfer_id.clone(), 0, b"hel"),
+        );
+        pending.offer_chunk(
+            &transfer_frame_source(),
+            TransferChunk::new(transfer_id.clone(), 3, b"lo"),
+        );
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 5,
+                landed: false,
+            },
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["type"], "chunk");
+        assert_eq!(value["offset"], 0);
+        assert_eq!(
+            Base64UrlUnpadded::decode_vec(value["data"].as_str().unwrap()).unwrap(),
+            b"hello"
+        );
+        // Last byte completes: out of the running snapshot.
+        assert!(pending.running_snapshot().is_empty());
     }
 
     #[tokio::test]
@@ -7237,25 +6628,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        // An upload start naming a resume offset is
-        // malformed: the executor reports the upload resume
-        // offset in the start acknowledgement, and unknown
-        // fields do not deserialize.
-        let (state, token, jti, frames) = approved_transfer_state(true);
-        let mut start: serde_json::Value =
-            serde_json::from_str(&upload_start_body(&token, &jti, b"hello", 75)).unwrap();
-        start["resume_offset"] = serde_json::json!(3);
-        let response = router(state)
-            .oneshot(
-                Request::post("/v1/transfers")
-                    .body(Body::from(start.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(frames.try_recv().is_err());
-        // Executor offline fails fast and frees the relay
+        // Executor offline fails fast and frees the
         // registration.
         let (state, token, jti, _frames) = approved_transfer_state(false);
         let pending = Arc::clone(&state.pending_transfers);
@@ -7263,47 +6636,66 @@ pub(crate) mod tests {
         let response = router(state)
             .oneshot(
                 Request::post("/v1/transfers")
-                    .body(Body::from(download_start_body(&token, &jti, 0, 62)))
+                    .body(Body::from(download_start_body(&token, &jti, 62)))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = response_json(response).await;
         assert_eq!(value["error"], "executor_offline");
         assert_eq!(value["verified"], true);
-        assert!(pending.register(&transfer_id).is_ok());
-        // A relay already registered for the transfer ID is a
-        // conflict, and nothing dispatches.
+        assert!(
+            pending
+                .register(
+                    &transfer_id,
+                    crate::pending_transfers::RelaySession {
+                        jti: jti.clone(),
+                        machine: "host-b".to_owned(),
+                        user: "carol".to_owned(),
+                    },
+                    transfer_info(),
+                )
+                .is_ok()
+        );
+        // A live transfer with the same ID is a conflict,
+        // and nothing dispatches.
         let (state, token, jti, frames) = approved_transfer_state(true);
-        let _held = state
+        state
             .pending_transfers
-            .register(&Base64UrlUnpadded::encode_string(&[7; 16]))
+            .register(
+                &Base64UrlUnpadded::encode_string(&[7; 16]),
+                crate::pending_transfers::RelaySession {
+                    jti: jti.clone(),
+                    machine: "host-b".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                transfer_info(),
+            )
             .unwrap();
         let response = router(state)
             .oneshot(
                 Request::post("/v1/transfers")
-                    .body(Body::from(download_start_body(&token, &jti, 0, 63)))
+                    .body(Body::from(download_start_body(&token, &jti, 63)))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert!(frames.try_recv().is_err());
-        // A batch for an unknown transfer is a 404.
+        // A chunk for an unknown (or expired) transfer is
+        // a 404.
         let (state, _token, jti, _frames) = approved_transfer_state(true);
         let response = router(state)
             .oneshot(
                 Request::post("/v1/transfers/unknown-transfer-id/chunks")
-                    .body(Body::from(transfer_batch_body(
+                    .body(Body::from(upload_chunk_body(
                         &jti,
                         "unknown-transfer-id",
-                        &[],
-                        None,
+                        0,
+                        b"x",
                         45,
+                        "Transfer the report for review.",
                     )))
                     .unwrap(),
             )
@@ -7379,32 +6771,5 @@ pub(crate) mod tests {
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             assert!(frames.try_recv().is_err(), "replay dispatched nothing");
         }
-    }
-
-    #[tokio::test]
-    async fn download_disconnect_cancels_on_executor() {
-        use musecutor_protocol::transfer::TransferAbortReason;
-
-        let (state, token, jti, mut frames) = approved_transfer_state(true);
-        let response = router(state)
-            .oneshot(
-                Request::post("/v1/transfers")
-                    .body(Body::from(download_start_body(&token, &jti, 0, 64)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            next_dispatched_frame(&mut frames).await,
-            ChannelFrame::DownloadStart { .. }
-        ));
-        drop(response);
-        assert!(matches!(
-            next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferAbort {
-                reason: TransferAbortReason::Cancelled,
-                ..
-            }
-        ));
     }
 }

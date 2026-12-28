@@ -1,306 +1,114 @@
-//! Client-side transfer preparation (#58).
+//! Client-side transfers (#58, #799): client-driven
+//! sequential chunks with a dumb executor.
 //!
-//! Preparing an upload hashes the local source file by
-//! streaming it (never buffering it whole), dual-signs a
-//! proof of possession over the `{transfer_id, path, size,
-//! sha384, mode, overwrite}` start body (#550) with the
-//! ephemeral session key, and yields offset-tagged chunks
-//! on demand. The proof is the authentication; chunks carry
-//! only the transfer ID and offset, and the executor
-//! verifies the whole-file SHA-384 before the file lands,
-//! so a source file changed between hashing and sending
-//! fails the executor hash check instead of landing wrong
-//! bytes.
+//! Preparing an upload streams the local source through
+//! SHA-384 (never buffering it whole, refusing past the
+//! 4 GiB cap) and dual-signs the start body. Preparing a
+//! download dual-signs `{transfer_id, path}` and opens a
+//! fresh local temp file; the start answer then names the
+//! whole-file size and SHA-384 the executor measured and
+//! hashed, and the client verifies that hash before the
+//! atomic landing.
 //!
-//! Preparing a download dual-signs a proof of possession
-//! over the `{transfer_id, path, offset}` start body (#549;
-//! size and hash are executor facts reported in the trailer)
-//! and opens the local
-//! receiver: bytes land in a temp file in the destination
-//! directory, sequential chunks append, exact resends dedup
-//! against the stored bytes, gaps name the expected offset,
-//! and the trailer size and whole-file SHA-384 verify
-//! before the atomic landing. A retained temp file plus the
-//! same transfer ID is the resume state; abort and hash
-//! mismatch delete it, dropping the receiver retains it.
-//!
-//! The HTTP transport half lives here too: a prepared
-//! request starts at `POST /v1/transfers`, a download
-//! streams NDJSON chunk records back into the receiver,
-//! and an upload streams windowed, proof-signed chunk
-//! batches to `POST /v1/transfers/{transfer_id}/chunks`
-//! following the executor's acknowledged offset.
-//!
-//! Resume is by transfer ID plus offset (#181): either
-//! direction re-prepares under the same transfer ID, an
-//! upload then records the executor's acknowledged next
-//! offset monotonically (stale acknowledgements dedup and
-//! never move the resume point backwards) and yields only
-//! unacknowledged chunks, and a download reopens its
-//! retained temp file and acknowledges its received length
-//! while exact resends dedup against the stored bytes.
+//! The client drives chunks of at most 4 MiB sequentially
+//! to `POST /v1/transfers/{transfer_id}/chunks`, each
+//! dual-signed fresh over its metadata. An upload offer is
+//! answered with the executor's wanted offset (pushback
+//! when it differs); a download range is answered with
+//! exactly those bytes. Executor-offline and timeout
+//! answers retry the same chunk with backoff until the
+//! 60-second idle timeout, when both sides' state expires;
+//! there is no close message and no resume identity — a
+//! failed transfer starts fresh.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use base64ct::{Base64UrlUnpadded, Encoding as _};
-use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use musecutor_protocol::pop::{PopError, sign_pop};
 use musecutor_protocol::transfer::{
-    DownloadRequest, DownloadStart, MAX_TRANSFER_MODE, TRANSFER_START_PATH, TransferAbortReason,
-    TransferAck, TransferChunk, TransferStartError, TransferTrailer, UploadRequest, UploadStart,
-    validate_download_start, validate_upload_start,
+    DownloadChunkRequest, DownloadRequest, DownloadStart, MAX_CLIENT_CHUNK_BYTES,
+    MAX_TRANSFER_BYTES, MAX_TRANSFER_MODE, TRANSFER_IDLE_TIMEOUT_SECS, TRANSFER_START_PATH,
+    TransferAbortReason, TransferAck, TransferStartError, TransferStarted, UploadChunkMeta,
+    UploadRequest, UploadStart, validate_download_start, validate_upload_start,
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
 
-use crate::{ClientError, Session, bounded_lines};
+use crate::{ClientError, Session};
 
-/// Linux `O_NOFOLLOW`: refuse a symlink at open time
-/// instead of following it (#555). This client is
-/// Unix-only by design and has no libc dependency.
-const O_NOFOLLOW: i32 = 0o400_000;
-/// Linux `O_NONBLOCK`: a FIFO at the path cannot block
-/// the open before the regular-file check refuses it.
-const O_NONBLOCK: i32 = 0o4_000;
-
-/// Hash read block size; hashing streams, so this bounds
-/// memory regardless of file size.
 const HASH_BLOCK_BYTES: usize = 64 * 1024;
 
-/// Inputs for one upload preparation. `path` is the
-/// destination on the executor; `source` is the local file
-/// whose bytes and hash the start body names.
+/// Inputs for one upload preparation.
 pub struct UploadParams<'a> {
     /// Approved session identifier the proof binds to.
     pub jti: &'a str,
-    /// Proof issued-at time, seconds since the Unix epoch;
-    /// the start must be presented inside the freshness
-    /// window, so preparation and transport stay adjacent.
+    /// Proof issued-at time, seconds since the Unix epoch.
     pub iat: i64,
-    /// Unix user on the target machine; must match the
-    /// session scope and must not be `root` in v1. Machine
-    /// and user authority come from the token claims; the
-    /// user is checked here only to refuse root before
-    /// anything is sent.
+    /// Unix user on the target machine; `root` is refused.
     pub user: &'a str,
     /// Absolute destination path on the executor.
     pub path: &'a str,
     /// Local source file to upload.
     pub source: &'a Path,
-    /// Permission bits for the landed file, at most
-    /// `0o777`; `None` lets the executor umask decide.
+    /// Permission bits for the landed file, at most `0o777`.
     pub mode: Option<u32>,
     /// Whether an existing destination may be replaced.
-    /// Default refuse: `false` unless the caller decided.
     pub overwrite: bool,
-    /// Existing transfer ID to resume the executor's
-    /// retained temp file under, or `None` to generate a
-    /// fresh one. A supplied ID must be unpadded base64url
-    /// for 16 to 32 bytes, exactly as a generated one
-    /// is. Re-preparing under the same ID re-presents the
-    /// identical body under a fresh proof, a fresh session
-    /// included; the executor's first acknowledgement then
-    /// names the retained offset. A changed source under
-    /// the same ID conflicts and names the fresh-ID remedy.
-    pub transfer_id: Option<&'a str>,
-    /// Mandatory one-sentence purpose summary, inside both
-    /// proof signatures.
+    /// Mandatory one-sentence purpose summary.
     pub purpose: &'a str,
 }
 
-/// Outcome of recording one upload acknowledgement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UploadAckOutcome {
-    /// Acknowledgement advanced the resume offset; send
-    /// only chunks from `next_offset` on.
-    Advanced {
-        /// Next byte offset to send.
-        next_offset: u64,
-    },
-    /// Acknowledgement resent or regressed past the
-    /// recorded offset; nothing moved, and already
-    /// acknowledged chunks are not resent.
-    Duplicate {
-        /// Next byte offset to send.
-        next_offset: u64,
-    },
-}
-
-/// One prepared upload: the signed request ready for the
-/// transfer route, plus the local source the chunks are
-/// read from. The transfer ID inside the start body names
-/// the transfer for acknowledgements and resume.
+/// One prepared upload: signed start plus local source.
 pub struct PreparedUpload {
     request: UploadRequest,
     source: PathBuf,
-    size: u64,
-    acked: u64,
+    purpose: String,
 }
 
 impl PreparedUpload {
-    /// The signed upload request: capability token,
-    /// dual-signed proof over the start body, and session
-    /// public keys.
+    /// The signed upload request.
     #[must_use]
     pub const fn request(&self) -> &UploadRequest {
         &self.request
     }
-
-    /// Client-generated transfer identifier from the start
-    /// body.
+    /// Client-generated transfer identifier.
     #[must_use]
     pub fn transfer_id(&self) -> &str {
         &self.request.body.transfer_id
     }
-
-    /// Retained temp path on the executor for this transfer,
-    /// derived from the destination and transfer ID; named
-    /// in conflict errors so the operator can find it.
-    #[must_use]
-    pub fn retained_temp_path(&self) -> String {
-        let path = &self.request.body.path;
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        format!("{parent}/.musecutor-upload-{}.part", self.transfer_id())
-    }
-
-    /// Source file size in bytes, as named in the start body.
+    /// Whole-file size named in the signed start.
     #[must_use]
     pub const fn size(&self) -> u64 {
-        self.size
+        self.request.body.size
     }
-
-    /// Acknowledged resume offset: bytes the executor has
-    /// confirmed holding under this transfer ID, which are
-    /// never resent. Zero until the first acknowledgement,
-    /// including on a resumed transfer, whose first
-    /// acknowledgement names the retained temp length.
-    #[must_use]
-    pub const fn resume_offset(&self) -> u64 {
-        self.acked
-    }
-
-    /// Whether every signed byte is acknowledged.
-    #[must_use]
-    pub const fn is_fully_acked(&self) -> bool {
-        self.acked == self.size
-    }
-
-    /// Record one executor acknowledgement. Only an
-    /// acknowledgement past the recorded offset advances
-    /// it; an equal or regressed acknowledgement is a
-    /// duplicate and moves nothing, so a resent ack cannot
-    /// make the client resend acknowledged chunks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Invalid`] when the
-    /// acknowledgement names another transfer or an offset
-    /// past the start body size; the recorded offset is
-    /// unchanged.
-    pub fn acknowledge(&mut self, ack: &TransferAck) -> Result<UploadAckOutcome, ClientError> {
-        if ack.transfer_id != self.transfer_id() || ack.next_offset > self.size {
-            return Err(ClientError::Invalid);
-        }
-        if ack.next_offset <= self.acked {
-            return Ok(UploadAckOutcome::Duplicate {
-                next_offset: self.acked,
-            });
-        }
-        self.acked = ack.next_offset;
-        Ok(UploadAckOutcome::Advanced {
-            next_offset: self.acked,
-        })
-    }
-
-    /// Iterate only the chunks not yet acknowledged, from
-    /// the recorded resume offset. This is the send set
-    /// after a channel drop and re-preparation under the
-    /// same transfer ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Io`] when the source cannot
-    /// be opened or sought.
-    pub fn chunks_to_send(&self) -> Result<UploadChunks, ClientError> {
-        self.chunks_from(self.acked)
-    }
-
-    /// Iterate chunks from `offset`, the acknowledged
-    /// resume point (`0` for a fresh upload). Each chunk
-    /// carries at most the protocol raw chunk size; an
-    /// empty file, or an offset exactly at end of file,
-    /// yields no chunks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Invalid`] when `offset` is
-    /// past the start body size, and [`ClientError::Io`] when
-    /// the source cannot be opened or sought.
-    pub fn chunks_from(&self, offset: u64) -> Result<UploadChunks, ClientError> {
-        if offset > self.size {
-            return Err(ClientError::Invalid);
-        }
+    /// Read the chunk at `offset`, at most the client cap
+    /// and never past the signed size.
+    fn read_chunk(&self, offset: u64) -> Result<Vec<u8>, ClientError> {
+        let length = MAX_CLIENT_CHUNK_BYTES.min(self.size().saturating_sub(offset));
         let mut file = File::open(&self.source).map_err(|_| ClientError::Io)?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| ClientError::Io)?;
-        Ok(UploadChunks {
-            file,
-            transfer_id: self.transfer_id().to_owned(),
-            offset,
-            remaining: self.size - offset,
-        })
+        let mut data = vec![0_u8; usize::try_from(length).unwrap_or(0)];
+        file.read_exact(&mut data).map_err(|_| ClientError::Io)?;
+        Ok(data)
     }
 }
 
-/// Offset-tagged upload chunks read from the source file
-/// on demand. A source that shrank after preparation
-/// yields one [`ClientError::Io`] item instead of a short
-/// chunk the executor would reject as a gap.
-pub struct UploadChunks {
-    file: File,
-    transfer_id: String,
-    offset: u64,
-    remaining: u64,
+fn generate_transfer_id() -> Result<String, ClientError> {
+    let mut id = [0_u8; 16];
+    getrandom::fill(&mut id).map_err(|_| ClientError::Random)?;
+    Ok(Base64UrlUnpadded::encode_string(&id))
 }
 
-impl Iterator for UploadChunks {
-    type Item = Result<TransferChunk, ClientError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let want =
-            usize::try_from(self.remaining.min(CHUNK_RAW_BYTES as u64)).unwrap_or(CHUNK_RAW_BYTES);
-        let mut data = vec![0_u8; want];
-        if self.file.read_exact(&mut data).is_err() {
-            self.remaining = 0;
-            return Some(Err(ClientError::Io));
-        }
-        let chunk = TransferChunk::new(self.transfer_id.clone(), self.offset, &data);
-        self.offset += want as u64;
-        self.remaining -= want as u64;
-        Some(Ok(chunk))
-    }
-}
-
-/// Prepare one upload: stream-hash the local source,
-/// generate the transfer ID, and dual-sign a proof of
-/// possession over the start body with the session key.
-/// Preparation refuses a malformed body and a `root` user
-/// before anything is sent; executor verification
-/// re-checks both and is authoritative.
+/// Prepare one upload: hash the source, refuse root and
+/// over-cap sources before anything is sent, dual-sign.
 ///
 /// # Errors
-///
-/// Returns [`ClientError::Invalid`] when the source is not
-/// a regular file or the start body is malformed,
-/// [`ClientError::Io`] on source read failure, and
-/// [`ClientError::Random`] when transfer-ID or nonce
-/// generation fails.
+/// Enumerated [`ClientError::Refused`] for root, a
+/// non-regular or over-cap source, and invalid path/mode.
 pub fn prepare_upload(
     session: &Session,
     token: &str,
@@ -311,23 +119,22 @@ pub fn prepare_upload(
             TransferAbortReason::RootRefused.message().to_owned(),
         ));
     }
-    let transfer_id = match params.transfer_id {
-        Some(id) => {
-            validate_transfer_id(id).map_err(|_| {
-                ClientError::Refused(
-                    "transfer_id_invalid: transfer ID must be unpadded base64url for 16 to 32 bytes, as printed by the failed run"
-                        .to_owned(),
-                )
-            })?;
-            id.to_owned()
-        }
-        None => generate_transfer_id().map_err(|_| ClientError::Random)?,
-    };
     let mut file = File::open(params.source).map_err(|_| ClientError::Io)?;
-    if !file.metadata().map_err(|_| ClientError::Io)?.is_file() {
+    let meta = file.metadata().map_err(|_| ClientError::Io)?;
+    if !meta.is_file() {
         return Err(ClientError::Refused(
-            "not_regular_file: upload source is not a regular file; name the file directly"
+            TransferAbortReason::NotRegularFile.message().to_owned(),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(ClientError::Refused(
+            "empty_upload: upload size must be greater than 0; an empty file needs no transfer"
                 .to_owned(),
+        ));
+    }
+    if meta.len() > MAX_TRANSFER_BYTES {
+        return Err(ClientError::Refused(
+            TransferAbortReason::SizeCapExceeded.message().to_owned(),
         ));
     }
     let mut hasher = Sha384::new();
@@ -340,9 +147,14 @@ pub fn prepare_upload(
         }
         hasher.update(&block[..read]);
         size = size.checked_add(read as u64).ok_or(ClientError::Invalid)?;
+        if size > MAX_TRANSFER_BYTES {
+            return Err(ClientError::Refused(
+                TransferAbortReason::SizeCapExceeded.message().to_owned(),
+            ));
+        }
     }
     let body = UploadStart {
-        transfer_id,
+        transfer_id: generate_transfer_id()?,
         path: params.path.to_owned(),
         size,
         sha384: Base64UrlUnpadded::encode_string(&hasher.finalize()),
@@ -354,7 +166,10 @@ pub fn prepare_upload(
             match error {
                 TransferStartError::PathInvalid => TransferAbortReason::PathInvalid.message(),
                 TransferStartError::ModeInvalid => TransferAbortReason::ModeInvalid.message(),
-                TransferStartError::Malformed => "malformed: upload start body is malformed",
+                TransferStartError::SizeCapExceeded => {
+                    TransferAbortReason::SizeCapExceeded.message()
+                }
+                _ => "malformed: upload start body is malformed",
             }
             .to_owned(),
         )
@@ -382,147 +197,66 @@ pub fn prepare_upload(
             session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
         },
         source: params.source.to_path_buf(),
-        size,
-        acked: 0,
+        purpose: params.purpose.to_owned(),
     })
 }
 
-/// A supplied resume transfer ID has exactly the shape a
-/// generated one does: canonical unpadded base64url for
-/// 16..=32 bytes decoded, the same bound the coordinator
-/// and executor enforce (#704). The ID names retained temp
-/// files on both sides, so nothing path-like may pass, and
-/// an oversized ID refuses here instead of failing late as
-/// a transport error.
-fn validate_transfer_id(id: &str) -> Result<(), DownloadReceiveError> {
-    musecutor_protocol::transfer::validate_transfer_id(id)
-        .map_err(|_| DownloadReceiveError::TransferIdInvalid)
-}
-
-fn generate_transfer_id() -> Result<String, DownloadReceiveError> {
-    let mut transfer_id = [0_u8; 16];
-    getrandom::fill(&mut transfer_id).map_err(|_| DownloadReceiveError::Random)?;
-    Ok(Base64UrlUnpadded::encode_string(&transfer_id))
-}
-
-/// Inputs for one download preparation. `path` is the source
-/// on the executor; `destination` is the local file the
-/// verified bytes land at.
+/// Inputs for one download preparation.
 pub struct DownloadParams<'a> {
     /// Approved session identifier the proof binds to.
     pub jti: &'a str,
-    /// Proof issued-at time, seconds since the Unix epoch;
-    /// the start must be presented inside the freshness
-    /// window, so preparation and transport stay adjacent.
+    /// Proof issued-at time, seconds since the Unix epoch.
     pub iat: i64,
-    /// Unix user on the target machine; must match the
-    /// session scope and must not be `root` in v1. Machine
-    /// and user authority come from the token claims; the
-    /// user is checked here only to refuse root before any
-    /// temp file is created.
+    /// Unix user on the target machine; `root` is refused.
     pub user: &'a str,
     /// Absolute source path on the executor.
     pub path: &'a str,
-    /// Local destination file. Its parent must already
-    /// exist; nothing creates directories.
+    /// Local destination file; parent must exist.
     pub destination: &'a Path,
-    /// Permission bits for the landed local file, at most
-    /// `0o777`; `None` lets the local umask decide at temp
-    /// creation. This is a local decision only and never
-    /// enters the signed start body.
+    /// Permission bits for the landed file, at most `0o777`.
     pub mode: Option<u32>,
-    /// Whether an existing local destination may be
-    /// replaced. Default refuse: `false` unless the caller
-    /// decided. Local only; it never enters the start body.
+    /// Whether an existing destination may be replaced.
     pub overwrite: bool,
-    /// Largest download the caller accepts, in bytes. A
-    /// chunk crossing the cap aborts and deletes the temp
-    /// file, so an unbounded sender cannot fill the disk
-    /// before the trailer arrives. `None` is the caller's
-    /// explicit decision to accept any size; there is no
-    /// invented default.
+    /// Largest download accepted; the start answer's size
+    /// is checked against it before any chunk flows.
     pub max_bytes: Option<u64>,
-    /// Existing transfer ID to resume a retained temp file
-    /// under, or `None` to generate a fresh one. A supplied
-    /// ID must be unpadded base64url for 16 to 32 bytes,
-    /// exactly as a generated one is.
-    pub transfer_id: Option<&'a str>,
-    /// Mandatory one-sentence purpose summary, inside both
-    /// proof signatures.
+    /// Mandatory one-sentence purpose summary.
     pub purpose: &'a str,
 }
 
-/// Outcome of offering one download chunk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DownloadChunkOutcome {
-    /// Chunk appended; acknowledge `next_offset`.
-    Accepted {
-        /// Next expected byte offset.
-        next_offset: u64,
-    },
-    /// Chunk resends already-received bytes exactly; nothing
-    /// was written, acknowledge `next_offset`.
-    Duplicate {
-        /// Next expected byte offset.
-        next_offset: u64,
-    },
-    /// Chunk starts past the expected offset; nothing was
-    /// written, resume from `expected_offset`.
-    Gap {
-        /// Offset the receiver is waiting for.
-        expected_offset: u64,
-    },
-}
-
-/// Why a download was refused or failed.
+/// Why a download was refused or failed locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadReceiveError {
-    /// Random generation for a fresh transfer ID failed.
+    /// Random generation failed.
     Random,
-    /// The start body is malformed (including a `root` user),
-    /// the destination parent is missing or not a directory,
-    /// the destination or retained temp file is not a
-    /// regular file, the supplied transfer ID or local mode
-    /// is malformed, or a chunk or trailer names another
-    /// transfer or is empty, partially overlapping,
-    /// inconsistent with stored bytes, or undecodable.
+    /// Start, chunk, or started answer is malformed.
     Malformed,
-    /// Destination exists and the caller did not explicitly
-    /// overwrite it.
+    /// Destination exists without explicit overwrite.
     Exists,
-    /// Purpose missing, empty, multi-line, or over the cap.
+    /// Purpose invalid.
     PurposeInvalid,
-    /// File transfer as root is refused.
+    /// Root refused.
     RootRefused,
-    /// Executor path is not one absolute regular-file path,
-    /// or the local destination names no file.
+    /// Path invalid.
     PathInvalid,
-    /// Local mode exceeds the permission-bit cap.
+    /// Mode invalid.
     ModeInvalid,
-    /// Destination parent directory is missing or not a
-    /// directory.
+    /// Destination parent missing.
     ParentMissing,
-    /// Supplied transfer ID is not unpadded base64url for
-    /// at least 16 bytes, the shape a generated one has.
-    TransferIdInvalid,
-    /// A retained temp file exists but is not a regular
-    /// file with one link (a symlink is never followed).
-    RetainedTempInvalid,
-    /// A chunk would cross the caller's `max_bytes` cap;
-    /// the temp file was deleted.
+    /// Started size crosses the caller's cap or the 4 GiB
+    /// transfer cap; temp deleted.
     TooLarge,
-    /// Received bytes do not match the trailer size and
-    /// SHA-384; the temp file was deleted.
+    /// Received bytes do not match the started size/hash;
+    /// temp deleted.
     HashMismatch,
-    /// Finish was called before every trailer byte arrived;
-    /// the temp file is retained for resume.
+    /// Finish before all bytes arrived.
     Incomplete {
         /// Bytes received so far.
         received: u64,
-        /// Trailer total size.
+        /// Started total size.
         size: u64,
     },
-    /// Filesystem operation failed.
+    /// Filesystem failure.
     Io,
 }
 
@@ -532,7 +266,7 @@ impl std::fmt::Display for DownloadReceiveError {
             Self::Random => write!(f, "random generation failed"),
             Self::Malformed => write!(
                 f,
-                "malformed: download start, chunk, or trailer is malformed"
+                "malformed: download start, chunk, or started answer is malformed"
             ),
             Self::Exists => write!(
                 f,
@@ -542,37 +276,17 @@ impl std::fmt::Display for DownloadReceiveError {
                 f,
                 "purpose_invalid: purpose must be one non-empty line within the length cap; shorten it and retry"
             ),
-            Self::RootRefused => write!(
-                f,
-                "root_refused: file transfer as root is refused; use a session for the file-owning user"
-            ),
-            Self::PathInvalid => write!(
-                f,
-                "path_invalid: path must be one absolute regular-file path; fix the path and retry"
-            ),
-            Self::ModeInvalid => write!(
-                f,
-                "mode_invalid: mode must be octal permission bits at most 777; fix --mode and retry"
-            ),
-            Self::ParentMissing => write!(
-                f,
-                "parent_missing: destination parent directory does not exist; create it first, nothing creates directories"
-            ),
-            Self::TransferIdInvalid => write!(
-                f,
-                "transfer_id_invalid: transfer ID must be unpadded base64url for at least 16 bytes, as printed by the failed run"
-            ),
-            Self::RetainedTempInvalid => write!(
-                f,
-                "retained_temp_invalid: retained temp file is not a regular file; remove it and start over"
-            ),
+            Self::RootRefused => write!(f, "{}", TransferAbortReason::RootRefused.message()),
+            Self::PathInvalid => write!(f, "{}", TransferAbortReason::PathInvalid.message()),
+            Self::ModeInvalid => write!(f, "{}", TransferAbortReason::ModeInvalid.message()),
+            Self::ParentMissing => write!(f, "{}", TransferAbortReason::ParentMissing.message()),
             Self::TooLarge => write!(
                 f,
-                "too_large: download exceeds the accepted size; temp file deleted"
+                "size_cap_exceeded: download size exceeds the accepted cap; temp file deleted"
             ),
             Self::HashMismatch => write!(
                 f,
-                "hash_mismatch: received bytes do not match the trailer; temp file deleted"
+                "hash_mismatch: received bytes do not match the started size and SHA-384; temp file deleted"
             ),
             Self::Incomplete { received, size } => {
                 write!(f, "download incomplete: {received} of {size} bytes")
@@ -588,185 +302,89 @@ fn download_io<T>(result: std::io::Result<T>) -> Result<T, DownloadReceiveError>
     result.map_err(|_| DownloadReceiveError::Io)
 }
 
-/// One prepared download: the proof-signed request ready
-/// for the transfer route, plus the local temp file chunks
-/// land in until the trailer verifies. The transfer ID
-/// inside the start body names the transfer for
-/// acknowledgements and resume.
+/// One prepared download: signed start plus fresh temp.
 pub struct PreparedDownload {
     request: DownloadRequest,
     destination: PathBuf,
     temp_path: PathBuf,
     file: File,
     mode: Option<u32>,
-    /// Landed mode when no local mode is named: the umask
-    /// result captured at temp creation.
     landed_mode: u32,
     overwrite: bool,
     max_bytes: Option<u64>,
+    purpose: String,
     received: u64,
     hasher: Sha384,
     finished: bool,
 }
 
 impl PreparedDownload {
-    /// The download request: capability token, dual-signed
-    /// proof of possession over the start body, and session
-    /// public keys.
+    /// The signed download request.
     #[must_use]
     pub const fn request(&self) -> &DownloadRequest {
         &self.request
     }
-
-    /// Client-generated transfer identifier from the start
-    /// body.
+    /// Client-generated transfer identifier.
     #[must_use]
     pub fn transfer_id(&self) -> &str {
         &self.request.body.transfer_id
     }
-
-    /// Local destination the verified bytes land at.
+    /// Local destination.
     #[must_use]
     pub fn destination(&self) -> &Path {
         &self.destination
     }
-
-    /// Retained temp file holding the bytes received so
-    /// far, in the destination directory.
-    #[must_use]
-    pub fn temp_path(&self) -> &Path {
-        &self.temp_path
-    }
-
-    /// Next expected byte offset: bytes received so far,
-    /// which is also the resume offset after a channel drop.
+    /// Bytes received so far.
     #[must_use]
     pub const fn received(&self) -> u64 {
         self.received
     }
 
-    /// Resume offset after a channel drop: the retained
-    /// temp length on re-preparation under the same
-    /// transfer ID, advancing as chunks append. Chunks at
-    /// or below it dedup; only bytes from it on are wanted.
-    #[must_use]
-    pub const fn resume_offset(&self) -> u64 {
-        self.received
-    }
-
-    /// Acknowledgement naming the resume offset, for the
-    /// sender to resume from without resending received
-    /// bytes.
-    #[must_use]
-    pub fn ack(&self) -> TransferAck {
-        TransferAck {
-            transfer_id: self.transfer_id().to_owned(),
-            next_offset: self.resume_offset(),
-        }
-    }
-
-    /// Offer one chunk. Only the next expected chunk
-    /// appends; duplicates are verified byte-for-byte
-    /// against the temp file before being acknowledged, and
-    /// a gap is answered with the expected offset.
+    /// Append one chunk at exactly the expected offset.
     ///
     /// # Errors
+    /// Malformed for a wrong offset or empty chunk; the
+    /// temp file is deleted on cap/hash failures in
+    /// [`Self::finish`], not here.
+    pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), DownloadReceiveError> {
+        if self.finished || offset != self.received || data.is_empty() {
+            return Err(DownloadReceiveError::Malformed);
+        }
+        download_io(self.file.write_all(data))?;
+        self.hasher.update(data);
+        self.received += data.len() as u64;
+        Ok(())
+    }
+
+    /// Verify received bytes against the started size and
+    /// SHA-384, fsync, apply mode, land atomically. Without
+    /// overwrite the landing is a hard link that fails if
+    /// the destination appeared meanwhile.
     ///
-    /// [`DownloadReceiveError::Malformed`] for a chunk
-    /// naming another transfer or an empty, partially
-    /// overlapping, inconsistent, or undecodable chunk (a
-    /// malformed chunk writes nothing),
-    /// [`DownloadReceiveError::TooLarge`] when the chunk
-    /// crosses the caller's cap (the temp file is deleted),
-    /// and [`DownloadReceiveError::Io`] on filesystem
-    /// failure.
-    pub fn write_chunk(
-        &mut self,
-        chunk: &TransferChunk,
-    ) -> Result<DownloadChunkOutcome, DownloadReceiveError> {
-        if self.finished || chunk.transfer_id != self.transfer_id() {
+    /// # Errors
+    /// HashMismatch/TooLarge delete the temp file.
+    pub fn finish(&mut self, started: &TransferStarted) -> Result<PathBuf, DownloadReceiveError> {
+        if self.finished
+            || started.transfer_id != self.transfer_id()
+            || !started.sha384_well_formed()
+        {
             return Err(DownloadReceiveError::Malformed);
         }
-        let data = chunk
-            .data_bytes()
-            .map_err(|_| DownloadReceiveError::Malformed)?;
-        if data.is_empty() {
-            return Err(DownloadReceiveError::Malformed);
-        }
-        let len = u64::try_from(data.len()).map_err(|_| DownloadReceiveError::Malformed)?;
-        let end = chunk
-            .offset
-            .checked_add(len)
-            .ok_or(DownloadReceiveError::Malformed)?;
-        if chunk.offset > self.received {
-            return Ok(DownloadChunkOutcome::Gap {
-                expected_offset: self.received,
-            });
-        }
-        if chunk.offset < self.received {
-            if end > self.received {
-                return Err(DownloadReceiveError::Malformed);
-            }
-            // Duplicate: prove the resend matches what is
-            // stored instead of trusting the offset alone.
-            download_io(self.file.seek(SeekFrom::Start(chunk.offset)))?;
-            let mut stored = vec![0_u8; data.len()];
-            download_io(self.file.read_exact(&mut stored))?;
-            download_io(self.file.seek(SeekFrom::End(0)))?;
-            if stored != data {
-                return Err(DownloadReceiveError::Malformed);
-            }
-            return Ok(DownloadChunkOutcome::Duplicate {
-                next_offset: self.received,
-            });
-        }
-        if self.max_bytes.is_some_and(|max| end > max) {
+        if started.size > MAX_TRANSFER_BYTES || self.max_bytes.is_some_and(|max| started.size > max)
+        {
             let _ = std::fs::remove_file(&self.temp_path);
             self.finished = true;
             return Err(DownloadReceiveError::TooLarge);
         }
-        download_io(self.file.write_all(&data))?;
-        self.hasher.update(&data);
-        self.received = end;
-        Ok(DownloadChunkOutcome::Accepted { next_offset: end })
-    }
-
-    /// Verify the trailer size and whole-file SHA-384
-    /// against the received bytes, fsync, apply any local
-    /// mode, and atomically land the file at the
-    /// destination. Without explicit overwrite the landing
-    /// is a hard link that fails if the destination appeared
-    /// meanwhile, never a replacing rename.
-    ///
-    /// # Errors
-    ///
-    /// [`DownloadReceiveError::Malformed`] for a trailer
-    /// naming another transfer or with a malformed hash,
-    /// [`DownloadReceiveError::Incomplete`] before all
-    /// trailer bytes arrive (temp retained),
-    /// [`DownloadReceiveError::HashMismatch`] when the
-    /// received bytes do not match the trailer (temp
-    /// deleted), [`DownloadReceiveError::Exists`] when the
-    /// destination appeared without overwrite, and
-    /// [`DownloadReceiveError::Io`] on filesystem failure. A
-    /// second finish is
-    /// [`DownloadReceiveError::Malformed`].
-    pub fn finish(&mut self, trailer: &TransferTrailer) -> Result<PathBuf, DownloadReceiveError> {
-        if self.finished
-            || trailer.transfer_id != self.transfer_id()
-            || !trailer.sha384_well_formed()
-        {
-            return Err(DownloadReceiveError::Malformed);
-        }
-        if self.received < trailer.size {
+        if self.received < started.size {
             return Err(DownloadReceiveError::Incomplete {
                 received: self.received,
-                size: trailer.size,
+                size: started.size,
             });
         }
-        let expected = Base64UrlUnpadded::decode_vec(&trailer.sha384)
+        let expected = Base64UrlUnpadded::decode_vec(&started.sha384)
             .map_err(|_| DownloadReceiveError::Malformed)?;
-        if self.received != trailer.size
+        if self.received != started.size
             || self.hasher.clone().finalize().as_slice() != expected.as_slice()
         {
             let _ = std::fs::remove_file(&self.temp_path);
@@ -775,16 +393,11 @@ impl PreparedDownload {
         }
         check_download_destination(&self.destination, self.overwrite)?;
         download_io(self.file.sync_all())?;
-        {
-            // Apply the local mode exactly, or the captured
-            // umask mode when none was named; the temp file
-            // was 0600 until this moment (#555).
-            let mode = self.mode.unwrap_or(self.landed_mode);
-            download_io(
-                self.file
-                    .set_permissions(std::fs::Permissions::from_mode(mode)),
-            )?;
-        }
+        let mode = self.mode.unwrap_or(self.landed_mode);
+        download_io(
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(mode)),
+        )?;
         if self.overwrite {
             download_io(std::fs::rename(&self.temp_path, &self.destination))?;
         } else {
@@ -797,26 +410,13 @@ impl PreparedDownload {
             }
         }
         self.finished = true;
-        // Make the landing itself durable, not just the bytes.
-        if let Some(parent) = self.destination.parent()
-            && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            })
-        {
-            let _ = dir.sync_all();
-        }
         Ok(self.destination.clone())
     }
 
-    /// Abandon the download and delete the temp file, so no
-    /// resume state survives a cancel.
+    /// Delete the temp file; no resume state survives.
     ///
     /// # Errors
-    ///
-    /// [`DownloadReceiveError::Io`] when the temp file
-    /// cannot be removed.
+    /// Io when removal fails.
     pub fn abort(mut self) -> Result<(), DownloadReceiveError> {
         self.finished = true;
         match std::fs::remove_file(&self.temp_path) {
@@ -827,9 +427,6 @@ impl PreparedDownload {
     }
 }
 
-/// Refuse a destination that exists without explicit
-/// overwrite, and any existing destination that is not a
-/// regular file (a symlink is never followed into place).
 fn check_download_destination(
     destination: &Path,
     overwrite: bool,
@@ -850,126 +447,11 @@ fn check_download_destination(
     }
 }
 
-/// Open and rehash a retained download temp file, resuming
-/// from its length. Absent temp file is a fresh download.
-fn open_retained_download_temp(
-    temp_path: &Path,
-    max_bytes: Option<u64>,
-) -> Result<Option<(File, u64, Sha384, u32)>, DownloadReceiveError> {
-    let meta = match std::fs::symlink_metadata(temp_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(DownloadReceiveError::Io),
-    };
-    if !meta.file_type().is_file() {
-        return Err(DownloadReceiveError::RetainedTempInvalid);
-    }
-    if max_bytes.is_some_and(|max| meta.len() > max) {
-        return Err(DownloadReceiveError::TooLarge);
-    }
-    // O_NOFOLLOW | O_NONBLOCK plus fstat identity (#555):
-    // the retained temp checked is the file opened, with
-    // one link, never a symlink swapped in after the check.
-    // Linux flag values; this client is Unix-only by design.
-    let mut file = download_io(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(temp_path),
-    )?;
-    {
-        let opened = download_io(file.metadata())?;
-        if !opened.is_file()
-            || opened.dev() != meta.dev()
-            || opened.ino() != meta.ino()
-            || opened.nlink() != 1
-        {
-            return Err(DownloadReceiveError::RetainedTempInvalid);
-        }
-    }
-    // A retained temp from before the 0600 rule carries
-    // its umask mode; remember it as the landed mode, then
-    // tighten before any new byte lands.
-    let landed_mode = download_io(file.metadata())?.permissions().mode() & 0o777;
-    download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
-    let mut hasher = Sha384::new();
-    let mut received: u64 = 0;
-    let mut block = vec![0_u8; HASH_BLOCK_BYTES];
-    loop {
-        let read = download_io(file.read(&mut block))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&block[..read]);
-        received = received
-            .checked_add(read as u64)
-            .ok_or(DownloadReceiveError::Malformed)?;
-    }
-    if received != meta.len() {
-        return Err(DownloadReceiveError::Malformed);
-    }
-    Ok(Some((file, received, hasher, landed_mode)))
-}
-
-/// Whether an executor source path is not one absolute
-/// regular-file path, mirroring the start-body validation
-/// so the refusal names the path reason instead of a bare
-/// malformed body (#700).
-fn download_path_invalid(path: &str) -> bool {
-    !path.starts_with('/') || path == "/" || path.ends_with('/') || path.contains('\0')
-}
-
-/// Create a fresh download temp `0o600` from the start
-/// (#686): no window where it is group/other readable and
-/// an fd opened in that window stays usable. The landed
-/// mode is the umask mode read without creating a readable
-/// file; the partial is never readable by anyone else.
-fn create_download_temp(
-    temp_path: &Path,
-) -> Result<(File, u64, Sha384, u32), DownloadReceiveError> {
-    let file = download_io(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(temp_path),
-    )?;
-    download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
-    Ok((
-        file,
-        0,
-        Sha384::new(),
-        musecutor_protocol::transfer::umask_landed_mode(),
-    ))
-}
-
-/// Prepare one download: dual-sign the proof of possession
-/// over the start body with the session key and open the
-/// local receiver. Preparation refuses a malformed body, a
-/// malformed purpose, and a `root` user before any temp
-/// file is created; coordinator and executor verification
-/// re-check all of it and are authoritative. A retained
-/// temp file under a supplied transfer ID is rehashed and
-/// resumed from its length, which becomes the body offset.
+/// Prepare one download: dual-sign and open a fresh temp.
 ///
 /// # Errors
-///
-/// Returns the enumerated refusal for each cause:
-/// [`DownloadReceiveError::PurposeInvalid`],
-/// [`DownloadReceiveError::PathInvalid`],
-/// [`DownloadReceiveError::TransferIdInvalid`],
-/// [`DownloadReceiveError::ModeInvalid`],
-/// [`DownloadReceiveError::ParentMissing`], and
-/// [`DownloadReceiveError::RetainedTempInvalid`],
-/// [`DownloadReceiveError::Exists`] when the destination
-/// exists without explicit overwrite,
-/// [`DownloadReceiveError::TooLarge`] when a retained temp
-/// file already crosses the caller's cap,
-/// [`DownloadReceiveError::Random`] when transfer-ID
-/// generation fails, and [`DownloadReceiveError::Io`] on
-/// filesystem failure.
+/// Enumerated refusal per cause; nothing is created for a
+/// refused preparation.
 pub fn prepare_download(
     session: &Session,
     token: &str,
@@ -981,47 +463,31 @@ pub fn prepare_download(
     if params.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
         return Err(DownloadReceiveError::ModeInvalid);
     }
-    if params.destination.file_name().is_none() || download_path_invalid(params.path) {
+    if params.destination.file_name().is_none() {
         return Err(DownloadReceiveError::PathInvalid);
     }
-    let transfer_id = match params.transfer_id {
-        Some(id) => {
-            validate_transfer_id(id)?;
-            id.to_owned()
-        }
-        None => generate_transfer_id()?,
-    };
+    let transfer_id = generate_transfer_id().map_err(|_| DownloadReceiveError::Random)?;
     let destination = params.destination.to_path_buf();
     let parent = match destination.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let parent_meta = match std::fs::metadata(&parent) {
-        Ok(meta) => meta,
+    match std::fs::metadata(&parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(DownloadReceiveError::ParentMissing),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(DownloadReceiveError::ParentMissing);
         }
         Err(_) => return Err(DownloadReceiveError::Io),
-    };
-    if !parent_meta.is_dir() {
-        return Err(DownloadReceiveError::ParentMissing);
     }
     check_download_destination(&destination, params.overwrite)?;
-    let temp_path = parent.join(format!(".musecutor-download-{transfer_id}.part"));
-
-    // Validate and rehash any retained temp file before
-    // signing, so a refused preparation mutates nothing.
-    let retained = open_retained_download_temp(&temp_path, params.max_bytes)?;
-
     let body = DownloadStart {
-        transfer_id,
+        transfer_id: transfer_id.clone(),
         path: params.path.to_owned(),
-        offset: retained.as_ref().map_or(0, |(_, received, _, _)| *received),
     };
     validate_download_start(&body).map_err(|error| match error {
         TransferStartError::PathInvalid => DownloadReceiveError::PathInvalid,
-        TransferStartError::ModeInvalid => DownloadReceiveError::ModeInvalid,
-        TransferStartError::Malformed => DownloadReceiveError::Malformed,
+        _ => DownloadReceiveError::Malformed,
     })?;
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| DownloadReceiveError::Random)?;
@@ -1049,1652 +515,563 @@ pub fn prepare_download(
         session_ed25519_public_key: Base64UrlUnpadded::encode_string(&public.ed25519),
         session_ml_dsa_65_public_key: Base64UrlUnpadded::encode_string(&*public.ml_dsa_65),
     };
-
-    let (mut file, received, hasher, landed_mode) = match retained {
-        Some(retained) => retained,
-        None => create_download_temp(&temp_path)?,
-    };
-    download_io(file.seek(SeekFrom::End(0)))?;
+    let temp_path = parent.join(format!(".musecutor-download-{transfer_id}.part"));
+    let file = download_io(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path),
+    )?;
+    download_io(file.set_permissions(std::fs::Permissions::from_mode(0o600)))?;
     Ok(PreparedDownload {
         request,
         destination,
         temp_path,
         file,
         mode: params.mode,
-        landed_mode,
+        landed_mode: musecutor_protocol::transfer::umask_landed_mode(),
         overwrite: params.overwrite,
         max_bytes: params.max_bytes,
-        received,
-        hasher,
+        purpose: params.purpose.to_owned(),
+        received: 0,
+        hasher: Sha384::new(),
         finished: false,
     })
 }
 
-/// Upload chunks per chunk-batch request. At the protocol
-/// chunk size of 18 KiB raw this bounds one batch near
-/// 576 KiB raw (about 768 KiB of base64url JSON), so the
-/// client never buffers a whole file and the coordinator
-/// never holds an unbounded request body, while still
-/// amortizing one HTTP request over many chunks.
-pub const UPLOAD_BATCH_CHUNKS: usize = 32;
-
-/// Regressed acknowledgements tolerated in one upload
-/// drive before erroring (#700): a regression restarts
-/// from the acknowledged offset when the executor lost its
-/// retained temp file, which is a once-per-drive event;
-/// an alternating advance/regress stream would otherwise
-/// loop forever without converging.
-pub const MAX_UPLOAD_ACK_REGRESSIONS: u32 = 3;
-
-/// One coordinator-to-client transfer record, one JSON
-/// object per NDJSON line on the transfer routes. The
-/// shapes mirror the command relay records: a `type` tag
-/// plus the protocol payload unchanged.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum TransferRecord {
-    Ack {
-        ack: TransferAck,
-    },
-    Chunk {
-        chunk: TransferChunk,
-    },
-    Complete {
-        trailer: TransferTrailer,
-    },
-    Abort {
-        transfer_id: String,
-        reason: TransferAbortReason,
-    },
-    Error {
-        error: String,
-    },
-}
-
-fn abort_reason_name(reason: TransferAbortReason) -> &'static str {
-    reason.message()
-}
-
-/// Iterate NDJSON transfer records from a response body,
-/// skipping blank lines. Lines are read through the shared
-/// bounded relay-line reader (#366), so an over-cap line is a
-/// transport error with bounded allocation. A malformed line
-/// is likewise a transport error, never silently dropped: a
-/// dropped chunk or ack would corrupt offset accounting.
-fn transfer_records(
-    reader: impl BufRead,
-) -> impl Iterator<Item = Result<TransferRecord, ClientError>> {
-    bounded_lines(reader).filter_map(|line| match line {
-        Ok(line) if line.trim().is_empty() => None,
-        Ok(line) => Some(
-            serde_json::from_str(&line)
-                .map_err(|e| ClientError::Transport(format!("malformed transfer record: {e}"))),
-        ),
-        Err(e) => Some(Err(e)),
-    })
-}
-
-/// Body of `POST /v1/transfers` for an upload (#550): the
-/// command-shaped proof request; the executor reports the
-/// resume offset in the start acknowledgement.
+/// `POST /v1/transfers` body for an upload start.
 #[must_use]
 pub fn upload_start_body(request: &UploadRequest) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "upload",
-        "request": request,
-    })
+    serde_json::json!({"kind": "upload", "request": request})
 }
 
-/// Body of `POST /v1/transfers` for a download (#549): the
-/// command-shaped proof request, whose body carries the
-/// resume offset inside the proof hash.
+/// `POST /v1/transfers` body for a download start.
 #[must_use]
 pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "download",
-        "request": request,
-    })
+    serde_json::json!({"kind": "download", "request": request})
 }
 
-/// Consume the upload start response: exactly one record,
-/// the executor's initial acknowledgement naming the
-/// offset to stream from (its retained temp-file length
-/// on resume, `0` fresh), or a terminal abort/error.
-/// Anything else, including end of body with no record,
-/// is a transport error.
-///
-/// # Errors
-///
-/// Returns [`ClientError::Transport`] on abort, error,
-/// malformed, truncated, or unexpected records, and on
-/// an acknowledgement naming another transfer or an
-/// offset past the start body size.
-pub fn consume_upload_start(
-    reader: impl BufRead,
-    prepared: &PreparedUpload,
-) -> Result<u64, ClientError> {
-    let mut records = transfer_records(reader);
-    let first = records.next().ok_or_else(|| {
-        ClientError::Transport("transfer start ended without an acknowledgement".to_owned())
-    })??;
-    if records.next().is_some() {
-        return Err(ClientError::Transport(
-            "transfer start returned more than one record".to_owned(),
-        ));
-    }
-    match first {
-        TransferRecord::Ack { ack } => {
-            if ack.transfer_id != prepared.transfer_id() {
-                return Err(ClientError::Transport(
-                    "transfer start acknowledgement names another transfer".to_owned(),
-                ));
+/// One coordinator answer record.
+enum Record {
+    Started(TransferStarted),
+    Ack(TransferAck),
+    Chunk { offset: u64, data: Vec<u8> },
+    Abort(TransferAbortReason),
+    Error(String),
+}
+
+fn parse_record(value: &serde_json::Value, transfer_id: &str) -> Result<Record, ClientError> {
+    let malformed = || ClientError::Transport("malformed transfer answer record".to_owned());
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("started") => {
+            let started: TransferStarted =
+                serde_json::from_value(value.get("started").cloned().ok_or_else(malformed)?)
+                    .map_err(|_| malformed())?;
+            if started.transfer_id != transfer_id || !started.sha384_well_formed() {
+                return Err(malformed());
             }
-            if ack.next_offset > prepared.size() {
-                return Err(ClientError::Transport(format!(
-                    "transfer start acknowledgement offset {} past start body size {}",
-                    ack.next_offset,
-                    prepared.size()
-                )));
-            }
-            Ok(ack.next_offset)
+            Ok(Record::Started(started))
         }
-        TransferRecord::Abort {
-            transfer_id,
-            reason,
-        } => Err(upload_abort_error(&transfer_id, reason, prepared)),
-        TransferRecord::Error { error } => Err(ClientError::Transport(format!(
-            "transfer relay error: {error}"
-        ))),
-        TransferRecord::Chunk { .. } | TransferRecord::Complete { .. } => Err(
-            ClientError::Transport("unexpected record in transfer start response".to_owned()),
-        ),
+        Some("ack") => {
+            let ack: TransferAck =
+                serde_json::from_value(value.get("ack").cloned().ok_or_else(malformed)?)
+                    .map_err(|_| malformed())?;
+            if ack.transfer_id != transfer_id {
+                return Err(malformed());
+            }
+            Ok(Record::Ack(ack))
+        }
+        Some("chunk") => {
+            if value.get("transfer_id").and_then(serde_json::Value::as_str) != Some(transfer_id) {
+                return Err(malformed());
+            }
+            let offset = value
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(malformed)?;
+            let data = value
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(malformed)?;
+            if data.len() > 5_592_408 {
+                return Err(malformed());
+            }
+            let data = Base64UrlUnpadded::decode_vec(data).map_err(|_| malformed())?;
+            if data.len() as u64 > MAX_CLIENT_CHUNK_BYTES {
+                return Err(malformed());
+            }
+            Ok(Record::Chunk { offset, data })
+        }
+        Some("abort") => {
+            let reason: TransferAbortReason =
+                serde_json::from_value(value.get("reason").cloned().ok_or_else(malformed)?)
+                    .map_err(|_| malformed())?;
+            Ok(Record::Abort(reason))
+        }
+        Some("error") => Ok(Record::Error(
+            value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("malformed")
+                .to_owned(),
+        )),
+        _ => Err(malformed()),
     }
 }
 
-fn abort_error(transfer_id: &str, reason: TransferAbortReason, expected_id: &str) -> ClientError {
-    if transfer_id == expected_id {
-        ClientError::Transport(format!("transfer aborted: {}", abort_reason_name(reason)))
-    } else {
-        ClientError::Transport("transfer abort names another transfer".to_owned())
+fn retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "executor_offline" | "executor_timeout" | "dispatch_queue_full" | "transfer_busy"
+    )
+}
+
+/// Retry state for one chunk: backoff until the idle
+/// timeout since the last successful chunk.
+struct Retry {
+    last_success: Instant,
+    delay: Duration,
+}
+
+impl Retry {
+    fn new() -> Self {
+        Self {
+            last_success: Instant::now(),
+            delay: Duration::from_millis(200),
+        }
+    }
+    fn succeeded(&mut self) {
+        self.last_success = Instant::now();
+        self.delay = Duration::from_millis(200);
+    }
+    /// Sleep one backoff step, or error when the idle
+    /// timeout has run out.
+    fn backoff(&mut self, what: &str) -> Result<(), ClientError> {
+        let deadline = self.last_success + Duration::from_secs(TRANSFER_IDLE_TIMEOUT_SECS as u64);
+        if Instant::now() + self.delay >= deadline {
+            return Err(ClientError::Transport(format!(
+                "expired: {what} did not succeed within the 60s idle timeout; start a fresh transfer"
+            )));
+        }
+        std::thread::sleep(self.delay);
+        self.delay = (self.delay * 2).min(Duration::from_secs(5));
+        Ok(())
     }
 }
 
-/// Upload abort error: a transfer-ID conflict additionally
-/// names the retained temp path on the executor, so the
-/// operator can find the original upload's resume state.
-fn upload_abort_error(
+fn chunk_proof(
+    session: &Session,
+    jti: &str,
     transfer_id: &str,
-    reason: TransferAbortReason,
-    prepared: &PreparedUpload,
-) -> ClientError {
-    if transfer_id == prepared.transfer_id() && reason == TransferAbortReason::TransferIdConflict {
-        ClientError::Transport(format!(
-            "transfer aborted: {}; retained temp file: {}",
-            abort_reason_name(reason),
-            prepared.retained_temp_path()
-        ))
-    } else {
-        abort_error(transfer_id, reason, prepared.transfer_id())
-    }
+    purpose: &str,
+    proof_bytes: &[u8],
+    now_secs: i64,
+) -> Result<musecutor_protocol::pop::ProofOfPossession, ClientError> {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| ClientError::Random)?;
+    sign_pop(
+        &session.signing_key,
+        jti,
+        "POST",
+        &format!("/v1/transfers/{transfer_id}/chunks"),
+        proof_bytes,
+        now_secs,
+        &nonce,
+        purpose,
+    )
+    .map_err(crate::proof_error(purpose))
 }
 
-/// One upload chunk batch as sent to
-/// `POST /v1/transfers/{transfer_id}/chunks`, before the
-/// proof envelope. The trailer rides the final batch and
-/// repeats the start body size and SHA-384; the
-/// executor confirms both before landing.
-#[derive(Serialize)]
-struct UploadBatch {
-    chunks: Vec<TransferChunk>,
-    trailer: Option<TransferTrailer>,
-}
-
-/// Outcome of one upload batch response.
-#[derive(Debug)]
-pub enum UploadBatchOutcome {
-    /// Batch acknowledged up to this offset; stream the
-    /// next batch from here. The offset may lag the batch
-    /// end (resend the remainder) or regress below the
-    /// batch start (the executor lost its retained temp
-    /// file; restart from the acknowledged offset).
-    Acked(u64),
-    /// Executor confirmed the landed file; terminal.
-    Complete(TransferTrailer),
-}
-
-/// Consumer of one batch response body, handed to the
-/// batch sender so the HTTP layer can stream the response
-/// into it without buffering or returning a borrowed
-/// reader.
-pub type BatchResponseConsumer<'a> =
-    &'a mut dyn FnMut(&mut dyn BufRead) -> Result<UploadBatchOutcome, ClientError>;
-
-/// Consume one upload batch response: advancing
-/// acknowledgement records, then either end of body
-/// (batch acknowledged, possibly partially) or a
-/// terminal complete/abort/error record. Acknowledgements
-/// must name this transfer, never regress within the
-/// response, and never pass the batch end or the signed
-/// size; a completion must match the start body
-/// size and SHA-384 and may only answer a batch that
-/// carried the trailer.
+/// Drive one upload: start, then sequential chunks
+/// following pushback, retrying offline/timeout answers
+/// with backoff until the idle timeout. `post` sends one
+/// JSON body to a path and returns the answer record.
 ///
 /// # Errors
-///
-/// Returns [`ClientError::Transport`] on abort, error,
-/// malformed or truncated records, offset violations,
-/// and a completion that does not match the start body.
-pub fn consume_upload_batch(
-    reader: impl BufRead,
-    prepared: &PreparedUpload,
-    batch_end: u64,
-    sent_trailer: bool,
-) -> Result<UploadBatchOutcome, ClientError> {
-    let mut acked: Option<u64> = None;
-    for record in transfer_records(reader) {
-        match record? {
-            TransferRecord::Ack { ack } => {
-                if ack.transfer_id != prepared.transfer_id() {
-                    return Err(ClientError::Transport(
-                        "transfer acknowledgement names another transfer".to_owned(),
-                    ));
-                }
-                if ack.next_offset > batch_end || ack.next_offset > prepared.size() {
-                    return Err(ClientError::Transport(format!(
-                        "transfer acknowledgement offset {} past batch end {batch_end}",
-                        ack.next_offset
-                    )));
-                }
-                if acked.is_some_and(|previous| ack.next_offset < previous) {
-                    return Err(ClientError::Transport(
-                        "transfer acknowledgement regressed within one response".to_owned(),
-                    ));
-                }
-                acked = Some(ack.next_offset);
-            }
-            TransferRecord::Complete { trailer } => {
-                let body = &prepared.request().body;
-                if !sent_trailer
-                    || trailer.transfer_id != prepared.transfer_id()
-                    || trailer.size != body.size
-                    || trailer.sha384 != body.sha384
-                {
-                    return Err(ClientError::Transport(
-                        "transfer completion does not match the start body".to_owned(),
-                    ));
-                }
-                return Ok(UploadBatchOutcome::Complete(trailer));
-            }
-            TransferRecord::Abort {
-                transfer_id,
-                reason,
-            } => return Err(upload_abort_error(&transfer_id, reason, prepared)),
-            TransferRecord::Error { error } => {
-                return Err(ClientError::Transport(format!(
-                    "transfer relay error: {error}"
-                )));
-            }
-            TransferRecord::Chunk { .. } => {
-                return Err(ClientError::Transport(
-                    "unexpected chunk record in upload response".to_owned(),
-                ));
-            }
-        }
-    }
-    acked.map(UploadBatchOutcome::Acked).ok_or_else(|| {
-        ClientError::Transport(
-            "transfer batch response ended without an acknowledgement".to_owned(),
-        )
-    })
-}
-
-/// Drive one prepared upload from the executor's initial
-/// acknowledged offset: stream windowed chunk batches
-/// through `send_batch`, each batch dual-signed with a
-/// fresh proof of possession over the batch object (the
-/// transfer ID in the route alone is never the authority
-/// to inject chunks), and follow the acknowledged offset
-/// until the executor confirms completion. A batch whose
-/// acknowledgement does not advance is an error rather
-/// than an infinite resend; re-running the upload with
-/// the same prepared request resumes from the executor's
-/// retained offset. `now` is called per batch so every
-/// proof is fresh however long the upload runs.
-///
-/// # Errors
-///
-/// Returns [`ClientError::Transport`] on abort, relay
-/// error, malformed or truncated responses, offset
-/// violations, and no-progress acknowledgements;
-/// [`ClientError::Io`] when the source cannot be read;
-/// and [`ClientError::Invalid`] when the initial offset
-/// is past the start body size.
+/// Abort reasons and non-retryable errors are terminal;
+/// expiry after the idle timeout names the fresh-start
+/// remedy.
+#[allow(clippy::too_many_lines)]
 pub fn drive_upload(
     session: &Session,
     jti: &str,
     prepared: &PreparedUpload,
-    initial_offset: u64,
-    mut now: impl FnMut() -> i64,
-    mut send_batch: impl FnMut(
-        &[u8],
-        BatchResponseConsumer<'_>,
-    ) -> Result<UploadBatchOutcome, ClientError>,
-) -> Result<TransferTrailer, ClientError> {
-    if initial_offset > prepared.size() {
-        return Err(ClientError::Invalid);
-    }
-    let body = &prepared.request().body;
-    let trailer = TransferTrailer {
-        transfer_id: prepared.transfer_id().to_owned(),
-        size: body.size,
-        sha384: body.sha384.clone(),
+    now_secs: impl Fn() -> i64,
+    mut post: impl FnMut(&str, &[u8]) -> Result<serde_json::Value, ClientError>,
+) -> Result<TransferStarted, ClientError> {
+    let transfer_id = prepared.transfer_id().to_owned();
+    let body = serde_json::to_vec(&upload_start_body(prepared.request()))
+        .map_err(|_| ClientError::Serialize)?;
+    let started = match parse_record(&post("/v1/transfers", &body)?, &transfer_id)? {
+        Record::Started(started) => started,
+        Record::Abort(reason) => {
+            return Err(ClientError::Refused(reason.message().to_owned()));
+        }
+        Record::Error(code) => {
+            return Err(ClientError::Transport(format!(
+                "{code}: upload start was not answered; retry the transfer"
+            )));
+        }
+        _ => {
+            return Err(ClientError::Transport(
+                "malformed upload start answer".into(),
+            ));
+        }
     };
-    let path = format!("/v1/transfers/{}/chunks", prepared.transfer_id());
-    let mut offset = initial_offset;
-    // Regressions are bounded (#700): one restart covers an
-    // executor that lost its retained temp file, but an
-    // alternating advance/regress acknowledgement stream
-    // must error instead of looping forever.
-    let mut regressions = 0_u32;
+    if started.size != prepared.size() || started.sha384 != prepared.request.body.sha384 {
+        return Err(ClientError::Transport(
+            "malformed: started answer does not echo the signed upload".into(),
+        ));
+    }
+    let chunks_path = format!("/v1/transfers/{transfer_id}/chunks");
+    let mut offset: u64 = 0;
+    let mut retry = Retry::new();
     loop {
-        let chunks: Vec<TransferChunk> = prepared
-            .chunks_from(offset)?
-            .take(UPLOAD_BATCH_CHUNKS)
-            .collect::<Result<_, _>>()?;
-        let batch_end = match chunks.last() {
-            Some(last) => {
-                let len = last
-                    .data_bytes()
-                    .map_err(|_| ClientError::Transport("malformed local chunk".to_owned()))?
-                    .len();
-                last.offset + len as u64
-            }
-            None => offset,
+        let data = prepared.read_chunk(offset)?;
+        let meta = UploadChunkMeta {
+            transfer_id: transfer_id.clone(),
+            offset,
+            length: data.len() as u64,
+            sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(&data)),
         };
-        let sent_trailer = batch_end == prepared.size();
-        let batch = UploadBatch {
-            chunks,
-            trailer: sent_trailer.then(|| trailer.clone()),
-        };
-        // Serialize through a JSON value so the proof body
-        // hash covers exactly the canonical re-serialization
-        // the coordinator verifies, as on the command route.
-        let batch_value = serde_json::to_value(&batch).map_err(|_| ClientError::Serialize)?;
-        let batch_bytes = serde_json::to_vec(&batch_value).map_err(|_| ClientError::Serialize)?;
-        let proof = crate::build_proof(
+        let proof = chunk_proof(
             session,
             jti,
-            &path,
-            &batch_bytes,
-            &prepared.request().proof.payload.purpose,
-            now(),
+            &transfer_id,
+            &prepared.purpose,
+            &meta.canonical_bytes().map_err(|_| ClientError::Invalid)?,
+            now_secs(),
         )?;
-        let envelope = serde_json::json!({ "proof": proof, "batch": batch_value });
-        let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
-        let mut consume = |reader: &mut dyn BufRead| {
-            consume_upload_batch(reader, prepared, batch_end, sent_trailer)
-        };
-        let outcome = send_batch(&envelope_bytes, &mut consume)?;
-        match outcome {
-            UploadBatchOutcome::Complete(trailer) => return Ok(trailer),
-            UploadBatchOutcome::Acked(next) => {
-                if next == offset {
-                    return Err(ClientError::Transport(format!(
-                        "transfer acknowledgement made no progress at offset {offset}; \
-                         re-run the upload to resume"
-                    )));
-                }
-                // Advance to the acknowledged offset, resend
-                // a partially acknowledged remainder, or
-                // restart from a regressed offset when the
-                // executor lost its retained temp file.
-                // Regressions are counted across the whole
-                // drive: past the cap the acknowledgement
-                // stream is alternating instead of
-                // converging, so error rather than loop.
-                if next < offset {
-                    regressions += 1;
-                    if regressions > MAX_UPLOAD_ACK_REGRESSIONS {
-                        return Err(ClientError::Transport(format!(
-                            "transfer acknowledgement regressed {regressions} times \
-                             (last to offset {next}); re-run the upload to resume"
-                        )));
-                    }
-                }
-                offset = next;
-            }
-        }
-    }
-}
-
-/// The one-line failure report for a download: names the
-/// transfer ID and the temp file's actual state (#700).
-/// A temp file still on disk is retained resume state and
-/// the report says how to resume it; a deleted temp file
-/// (abort, hash mismatch, size cap) is named as deleted,
-/// so no printed resume claim is false for the failure
-/// that printed it.
-#[must_use]
-pub fn download_failure_message(prepared: &PreparedDownload, error: &ClientError) -> String {
-    if prepared.temp_path().exists() {
-        format!(
-            "download failed (transfer_id {}, retained temp {}): {error}; \
-             re-run with --transfer-id {} to resume",
-            prepared.transfer_id(),
-            prepared.temp_path().display(),
-            prepared.transfer_id()
-        )
-    } else {
-        format!(
-            "download failed (transfer_id {}, temp deleted): {error}; \
-             re-running starts over",
-            prepared.transfer_id()
-        )
-    }
-}
-
-/// Receive one download response into the prepared
-/// receiver: chunk records append or dedup by byte
-/// offset, a gap fails naming the expected offset with
-/// the temp file retained for resume, an abort record
-/// deletes the temp file (resume is only for channel
-/// drops, never for an aborted transfer), and only a
-/// completion trailer whose size and whole-file SHA-384
-/// verify lands the file at the destination. End of body
-/// without a completion is a truncated transfer; the
-/// temp file is retained and re-preparing with the same
-/// transfer ID resumes from [`PreparedDownload::received`].
-///
-/// # Errors
-///
-/// Returns [`ClientError::Transport`] on abort, relay
-/// error, malformed, gap, or truncated records, and on
-/// receiver refusal (including hash mismatch, which
-/// deletes the temp file).
-pub fn receive_download(
-    prepared: &mut PreparedDownload,
-    reader: impl BufRead,
-) -> Result<(PathBuf, TransferTrailer), ClientError> {
-    for record in transfer_records(reader) {
-        match record? {
-            TransferRecord::Chunk { chunk } => match prepared.write_chunk(&chunk) {
-                Ok(
-                    DownloadChunkOutcome::Accepted { .. } | DownloadChunkOutcome::Duplicate { .. },
-                ) => {}
-                Ok(DownloadChunkOutcome::Gap { expected_offset }) => {
-                    return Err(ClientError::Transport(format!(
-                        "download chunk gap: expected offset {expected_offset}, got {}; \
-                         temp file retained for resume",
-                        chunk.offset
-                    )));
-                }
-                Err(error) => {
-                    return Err(ClientError::Transport(format!(
-                        "download receive failed at offset {}: {error}",
-                        prepared.received()
-                    )));
-                }
+        let envelope = serde_json::json!({
+            "proof": proof,
+            "chunk": {
+                "transfer_id": transfer_id,
+                "offset": offset,
+                "data": Base64UrlUnpadded::encode_string(&data),
             },
-            TransferRecord::Complete { trailer } => {
-                let landed = prepared.finish(&trailer).map_err(|error| {
-                    ClientError::Transport(format!(
-                        "download finish failed at offset {}: {error}",
-                        prepared.received()
-                    ))
-                })?;
-                return Ok((landed, trailer));
+        });
+        let body = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
+        let answer = match post(&chunks_path, &body) {
+            Ok(value) => parse_record(&value, &transfer_id)?,
+            Err(error) if error.is_transient() => {
+                retry.backoff("upload chunk")?;
+                continue;
             }
-            TransferRecord::Abort {
-                transfer_id,
-                reason,
-            } => {
-                if transfer_id != prepared.transfer_id() {
+            Err(error) => return Err(error),
+        };
+        match answer {
+            Record::Ack(ack) if ack.landed => {
+                if ack.next_offset != prepared.size() {
                     return Err(ClientError::Transport(
-                        "transfer abort names another transfer".to_owned(),
+                        "malformed: landed offset does not match the signed size".into(),
                     ));
                 }
-                // An aborted transfer never resumes: delete
-                // the retained temp file like the executor
-                // receiver does on abort.
-                let _ = std::fs::remove_file(prepared.temp_path());
-                prepared.finished = true;
+                return Ok(started);
+            }
+            Record::Ack(ack) => {
+                if ack.next_offset > prepared.size() {
+                    return Err(ClientError::Transport(
+                        "malformed: wanted offset past the signed size".into(),
+                    ));
+                }
+                // Pushback or progress: send from the wanted
+                // offset next. A wanted offset equal to the
+                // offered one without landing would loop, so
+                // it is malformed (accept answers only
+                // precede pieces inside the coordinator).
+                if ack.next_offset == offset {
+                    return Err(ClientError::Transport(
+                        "malformed: upload chunk made no progress".into(),
+                    ));
+                }
+                offset = ack.next_offset;
+                retry.succeeded();
+            }
+            Record::Abort(reason) => {
+                return Err(ClientError::Refused(reason.message().to_owned()));
+            }
+            Record::Error(code) if retryable(&code) => {
+                retry.backoff("upload chunk")?;
+            }
+            Record::Error(code) => {
                 return Err(ClientError::Transport(format!(
-                    "transfer aborted: {}",
-                    abort_reason_name(reason)
+                    "{code}: upload chunk refused; start a fresh transfer"
                 )));
             }
-            TransferRecord::Error { error } => {
-                return Err(ClientError::Transport(format!(
-                    "transfer relay error at offset {}: {error}; temp file retained for resume",
-                    prepared.received()
-                )));
-            }
-            TransferRecord::Ack { .. } => {
+            _ => {
                 return Err(ClientError::Transport(
-                    "unexpected acknowledgement record in download response".to_owned(),
+                    "malformed upload chunk answer".into(),
                 ));
             }
         }
     }
-    Err(ClientError::Transport(format!(
-        "download ended without a completion record at offset {}; \
-         temp file retained for resume",
-        prepared.received()
-    )))
+}
+
+/// Drive one download: start (size and SHA-384 answer),
+/// sequential ranges, hash verification, atomic landing.
+/// Retry and expiry semantics mirror [`drive_upload`].
+///
+/// # Errors
+/// As [`drive_upload`], plus local receiver refusals.
+pub fn drive_download(
+    session: &Session,
+    jti: &str,
+    prepared: &mut PreparedDownload,
+    now_secs: impl Fn() -> i64,
+    mut post: impl FnMut(&str, &[u8]) -> Result<serde_json::Value, ClientError>,
+) -> Result<(PathBuf, TransferStarted), ClientError> {
+    let transfer_id = prepared.transfer_id().to_owned();
+    let body = serde_json::to_vec(&download_start_body(prepared.request()))
+        .map_err(|_| ClientError::Serialize)?;
+    let started = match parse_record(&post("/v1/transfers", &body)?, &transfer_id)? {
+        Record::Started(started) => started,
+        Record::Abort(reason) => {
+            return Err(ClientError::Refused(reason.message().to_owned()));
+        }
+        Record::Error(code) => {
+            return Err(ClientError::Transport(format!(
+                "{code}: download start was not answered; retry the transfer"
+            )));
+        }
+        _ => {
+            return Err(ClientError::Transport(
+                "malformed download start answer".into(),
+            ));
+        }
+    };
+    if started.size > MAX_TRANSFER_BYTES || prepared.max_bytes.is_some_and(|max| started.size > max)
+    {
+        let _ = std::fs::remove_file(&prepared.temp_path);
+        prepared.finished = true;
+        return Err(ClientError::Refused(
+            DownloadReceiveError::TooLarge.to_string(),
+        ));
+    }
+    let chunks_path = format!("/v1/transfers/{transfer_id}/chunks");
+    let mut retry = Retry::new();
+    while prepared.received() < started.size {
+        let offset = prepared.received();
+        let length = MAX_CLIENT_CHUNK_BYTES.min(started.size - offset);
+        let request = DownloadChunkRequest {
+            transfer_id: transfer_id.clone(),
+            offset,
+            length,
+        };
+        let proof = chunk_proof(
+            session,
+            jti,
+            &transfer_id,
+            &prepared.purpose,
+            &request
+                .canonical_bytes()
+                .map_err(|_| ClientError::Invalid)?,
+            now_secs(),
+        )?;
+        let envelope = serde_json::json!({"proof": proof, "chunk": request});
+        let body = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
+        let answer = match post(&chunks_path, &body) {
+            Ok(value) => parse_record(&value, &transfer_id)?,
+            Err(error) if error.is_transient() => {
+                retry.backoff("download chunk")?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        match answer {
+            Record::Chunk {
+                offset: chunk_offset,
+                data,
+            } => {
+                if chunk_offset != offset || data.len() as u64 != length {
+                    return Err(ClientError::Transport(
+                        "malformed: download chunk does not match the requested range".into(),
+                    ));
+                }
+                prepared
+                    .write_chunk(offset, &data)
+                    .map_err(|error| ClientError::Refused(error.to_string()))?;
+                retry.succeeded();
+            }
+            Record::Abort(reason) => {
+                return Err(ClientError::Refused(reason.message().to_owned()));
+            }
+            Record::Error(code) if retryable(&code) => {
+                retry.backoff("download chunk")?;
+            }
+            Record::Error(code) => {
+                return Err(ClientError::Transport(format!(
+                    "{code}: download chunk refused; start a fresh transfer"
+                )));
+            }
+            _ => {
+                return Err(ClientError::Transport(
+                    "malformed download chunk answer".into(),
+                ));
+            }
+        }
+    }
+    let landed = prepared
+        .finish(&started)
+        .map_err(|error| ClientError::Refused(error.to_string()))?;
+    Ok((landed, started))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
 
-    fn temp_source(bytes: &[u8]) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "musecutor-client-transfer-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = File::create(&path).unwrap();
-        file.write_all(bytes).unwrap();
-        path
-    }
-
-    fn params<'a>(source: &'a Path, user: &'a str) -> UploadParams<'a> {
-        UploadParams {
-            jti: "session-1",
-            iat: 1_700_000_000,
-            user,
-            path: "/home/carol/report.bin",
-            source,
-            mode: Some(0o640),
-            overwrite: false,
-            transfer_id: None,
-            purpose: "Upload the report for review.",
-        }
-    }
-
-    #[test]
-    fn prepared_upload_signs_proof_and_streams_chunks() {
-        // Binary content past one chunk, so chunk offsets
-        // and reassembly are exercised, not just one frame.
-        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 5)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        let source = temp_source(&bytes);
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-
-        assert_eq!(prepared.size(), bytes.len() as u64);
-        let body = &prepared.request().body;
-        assert_eq!(body.size, bytes.len() as u64);
-        assert_eq!(
-            body.sha384,
-            Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes))
-        );
-        // The proof binds jti, POST, the start route, and the
-        // body hash; verifying it is the coordinator and
-        // executor check.
-        let mut nonces = musecutor_protocol::pop::MemoryNonceStore::default();
-        musecutor_protocol::pop::verify_pop(
-            &session.signing_key.verifying_key(),
-            &prepared.request().proof,
-            &musecutor_protocol::pop::ExpectedProof {
-                jti: "session-1",
-                method: "POST",
-                path: TRANSFER_START_PATH,
-            },
-            &body.canonical_bytes().unwrap(),
-            1_700_000_000,
-            &mut nonces,
-        )
-        .unwrap();
-        assert_eq!(prepared.request().proof.payload.jti, "session-1");
-        assert_eq!(prepared.request().proof.payload.path, TRANSFER_START_PATH);
-
-        let chunks: Vec<TransferChunk> = prepared
-            .chunks_from(0)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].offset, 0);
-        assert_eq!(chunks[1].offset, CHUNK_RAW_BYTES as u64);
-        assert!(
-            chunks
-                .iter()
-                .all(|chunk| chunk.transfer_id == prepared.transfer_id())
-        );
-        let reassembled: Vec<u8> = chunks
-            .iter()
-            .flat_map(|chunk| chunk.data_bytes().unwrap())
-            .collect();
-        assert_eq!(reassembled, bytes);
-
-        // Resume from the acknowledged offset yields only
-        // the unacknowledged tail.
-        let tail: Vec<TransferChunk> = prepared
-            .chunks_from(CHUNK_RAW_BYTES as u64)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(tail.len(), 1);
-        assert_eq!(tail[0].data_bytes().unwrap(), &bytes[CHUNK_RAW_BYTES..]);
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    #[test]
-    fn prepared_upload_refuses_root_directory_and_past_end_offset() {
-        let source = temp_source(b"hello");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        assert!(matches!(
-            prepare_upload(&session, "token", &params(&source, "root")),
-            Err(ClientError::Refused(message)) if message.starts_with("root_refused:")
-        ));
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        assert!(matches!(
-            prepared.chunks_from(prepared.size() + 1),
-            Err(ClientError::Invalid)
-        ));
-        assert_eq!(prepared.chunks_from(prepared.size()).unwrap().count(), 0);
-        std::fs::remove_file(&source).unwrap();
-
-        let directory = std::env::temp_dir();
-        assert!(matches!(
-            prepare_upload(&session, "token", &params(&directory, "carol")),
-            Err(ClientError::Refused(message)) if message.starts_with("not_regular_file:")
-        ));
-    }
-
-    #[test]
-    fn conflict_abort_names_retained_temp_path() {
-        let source = temp_source(b"hello");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        let record = format!(
-            "{{\"type\":\"abort\",\"transfer_id\":\"{}\",\"reason\":\"transfer_id_conflict\"}}\n",
-            prepared.transfer_id()
-        );
-        let error = consume_upload_start(record.as_bytes(), &prepared).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("transfer_id_conflict"), "{message}");
-        assert!(message.contains("fresh transfer ID"), "{message}");
-        assert!(
-            message.contains(&format!(
-                "/home/carol/.musecutor-upload-{}.part",
-                prepared.transfer_id()
-            )),
-            "{message}"
-        );
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    #[test]
-    fn preparation_refusals_name_the_enumerated_reason() {
-        fn download(destination: &Path, mode: Option<u32>) -> DownloadParams<'_> {
-            DownloadParams {
-                jti: "session-1",
-                iat: 1_700_000_000,
-                user: "carol",
-                path: "/home/carol/report.bin",
-                destination,
-                mode,
-                overwrite: false,
-                max_bytes: None,
-                transfer_id: None,
-                purpose: "Download the report for review.",
-            }
-        }
-        let source = temp_source(b"hello");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let refused = |params: &UploadParams<'_>| match prepare_upload(&session, "token", params) {
-            Err(ClientError::Refused(message)) => message,
-            Err(other) => panic!("expected enumerated refusal, got {other}"),
-            Ok(_) => panic!("expected refusal"),
-        };
-        let mut bad_path = params(&source, "carol");
-        bad_path.path = "relative/path.bin";
-        assert!(refused(&bad_path).starts_with("path_invalid:"));
-        let mut bad_mode = params(&source, "carol");
-        bad_mode.mode = Some(0o1000);
-        assert!(refused(&bad_mode).starts_with("mode_invalid:"));
-        let mut bad_purpose = params(&source, "carol");
-        bad_purpose.purpose = "two\nlines";
-        assert!(refused(&bad_purpose).starts_with("purpose_invalid:"));
-        std::fs::remove_file(&source).unwrap();
-
-        // Download preparation: missing parent, bad mode,
-        // and existing destination are distinct reasons.
-        let dir =
-            std::env::temp_dir().join(format!("musecutor-client-reasons-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let destination = dir.join("out.bin");
-        assert_eq!(
-            prepare_download(
-                &session,
-                "token",
-                &download(&dir.join("nope/out.bin"), None)
-            )
-            .err(),
-            Some(DownloadReceiveError::ParentMissing)
-        );
-        assert_eq!(
-            prepare_download(&session, "token", &download(&destination, Some(0o1000))).err(),
-            Some(DownloadReceiveError::ModeInvalid)
-        );
-        std::fs::write(&destination, b"existing").unwrap();
-        assert_eq!(
-            prepare_download(&session, "token", &download(&destination, None)).err(),
-            Some(DownloadReceiveError::Exists)
-        );
-        // Bad purpose, bad source path, and a malformed
-        // transfer ID are enumerated reasons, never a bare
-        // malformed download (#700).
-        let fresh = dir.join("fresh.bin");
-        let mut bad_purpose = download(&fresh, None);
-        bad_purpose.purpose = "two\nlines";
-        assert_eq!(
-            prepare_download(&session, "token", &bad_purpose).err(),
-            Some(DownloadReceiveError::PurposeInvalid)
-        );
-        let mut bad_path = download(&fresh, None);
-        bad_path.path = "relative/report.bin";
-        assert_eq!(
-            prepare_download(&session, "token", &bad_path).err(),
-            Some(DownloadReceiveError::PathInvalid)
-        );
-        let mut bad_id = download(&fresh, None);
-        bad_id.transfer_id = Some("short");
-        assert_eq!(
-            prepare_download(&session, "token", &bad_id).err(),
-            Some(DownloadReceiveError::TransferIdInvalid)
-        );
-        assert!(!fresh.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn upload_resume_by_transfer_id_never_resends_acked_chunks() {
-        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 5)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        let source = temp_source(&bytes);
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
-        let mut resume_params = params(&source, "carol");
-        resume_params.transfer_id = Some(&transfer_id);
-
-        // Re-preparing under the same ID re-signs the same
-        // start body facts and starts unacknowledged; the
-        // executor's ack of its retained temp length is
-        // what moves the resume point.
-        let mut prepared = prepare_upload(&session, "token", &resume_params).unwrap();
-        assert_eq!(prepared.transfer_id(), transfer_id);
-        assert_eq!(prepared.resume_offset(), 0);
-        assert!(!prepared.is_fully_acked());
-        let ack = |next_offset| TransferAck {
-            transfer_id: transfer_id.clone(),
-            next_offset,
-        };
-        assert_eq!(
-            prepared.acknowledge(&ack(CHUNK_RAW_BYTES as u64)).unwrap(),
-            UploadAckOutcome::Advanced {
-                next_offset: CHUNK_RAW_BYTES as u64,
-            }
-        );
-        // Resent and regressed acks dedup: the resume
-        // point never moves backwards.
-        assert_eq!(
-            prepared.acknowledge(&ack(CHUNK_RAW_BYTES as u64)).unwrap(),
-            UploadAckOutcome::Duplicate {
-                next_offset: CHUNK_RAW_BYTES as u64,
-            }
-        );
-        assert_eq!(
-            prepared.acknowledge(&ack(0)).unwrap(),
-            UploadAckOutcome::Duplicate {
-                next_offset: CHUNK_RAW_BYTES as u64,
-            }
-        );
-        // Only the unacknowledged tail is in the send set.
-        let tail: Vec<TransferChunk> = prepared
-            .chunks_to_send()
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(tail.len(), 1);
-        assert_eq!(tail[0].offset, CHUNK_RAW_BYTES as u64);
-        assert_eq!(tail[0].data_bytes().unwrap(), &bytes[CHUNK_RAW_BYTES..]);
-
-        // A wrong-transfer or past-size ack is refused and
-        // moves nothing.
-        assert!(matches!(
-            prepared.acknowledge(&TransferAck {
-                transfer_id: Base64UrlUnpadded::encode_string(&[8; 16]),
-                next_offset: prepared.size(),
-            }),
-            Err(ClientError::Invalid)
-        ));
-        assert!(matches!(
-            prepared.acknowledge(&ack(prepared.size() + 1)),
-            Err(ClientError::Invalid)
-        ));
-        assert_eq!(prepared.resume_offset(), CHUNK_RAW_BYTES as u64);
-
-        assert_eq!(
-            prepared.acknowledge(&ack(prepared.size())).unwrap(),
-            UploadAckOutcome::Advanced {
-                next_offset: prepared.size(),
-            }
-        );
-        assert!(prepared.is_fully_acked());
-        assert_eq!(prepared.chunks_to_send().unwrap().count(), 0);
-
-        // A malformed or oversized supplied resume ID is
-        // refused before transport (#704).
-        for supplied in ["short".to_owned(), "A".repeat(4096)] {
-            let mut bad = params(&source, "carol");
-            bad.transfer_id = Some(&supplied);
-            assert!(matches!(
-                prepare_upload(&session, "token", &bad),
-                Err(ClientError::Refused(message)) if message.starts_with("transfer_id_invalid:")
-            ));
-        }
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    #[test]
-    fn empty_upload_signs_zero_size_and_yields_no_chunks() {
-        let source = temp_source(b"");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        assert_eq!(prepared.size(), 0);
-        assert_eq!(prepared.chunks_from(0).unwrap().count(), 0);
-        std::fs::remove_file(&source).unwrap();
-    }
     fn temp_dir() -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "musecutor-client-download-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            "musecutor-client-transfer-{}",
+            Base64UrlUnpadded::encode_string(&bytes)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn download_params<'a>(
-        destination: &'a Path,
-        user: &'a str,
-        transfer_id: Option<&'a str>,
-    ) -> DownloadParams<'a> {
-        DownloadParams {
+    fn upload_params(source: &Path) -> UploadParams<'_> {
+        UploadParams {
             jti: "jti-1",
-            iat: 1_800_000_000,
-            user,
-            path: "/home/carol/report.bin",
-            destination,
+            iat: 1_700_000_000,
+            user: "alice",
+            path: "/srv/file.bin",
+            source,
+            mode: None,
+            overwrite: false,
+            purpose: "upload the file",
+        }
+    }
+
+    #[test]
+    fn drive_upload_pushback_and_offline_retry_land_once() {
+        let dir = temp_dir();
+        let source = dir.join("source.bin");
+        std::fs::write(&source, b"hello world").unwrap();
+        let session = Session::generate().unwrap();
+        let prepared = prepare_upload(&session, "token", &upload_params(&source)).unwrap();
+        let transfer_id = prepared.transfer_id().to_owned();
+        let mut calls = 0;
+        let mut offsets = Vec::new();
+        let started = drive_upload(&session, "jti-1", &prepared, || 1_700_000_000, |path, body| {
+            calls += 1;
+            if path == "/v1/transfers" {
+                return Ok(serde_json::json!({"type":"started","started":{
+                    "transfer_id": transfer_id, "size": 11,
+                    "sha384": prepared.request.body.sha384, "next_offset": 0}}));
+            }
+            let envelope: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let offset = envelope["chunk"]["offset"].as_u64().unwrap();
+            offsets.push(offset);
+            Ok(match calls {
+                // Simulated offline, then pushback to 5
+                // (executor already holds 5 bytes), then land.
+                2 => serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id}),
+                3 => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":5}}),
+                _ => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":11,"landed":true}}),
+            })
+        })
+        .unwrap();
+        assert_eq!(started.size, 11);
+        assert_eq!(offsets, vec![0, 0, 5]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drive_download_verifies_started_hash_and_lands() {
+        let dir = temp_dir();
+        let destination = dir.join("out.bin");
+        let session = Session::generate().unwrap();
+        let params = DownloadParams {
+            jti: "jti-1",
+            iat: 1_700_000_000,
+            user: "alice",
+            path: "/srv/file.bin",
+            destination: &destination,
             mode: Some(0o640),
             overwrite: false,
             max_bytes: None,
-            transfer_id,
-            purpose: "Download the report for review.",
-        }
-    }
-
-    fn trailer(prepared: &PreparedDownload, bytes: &[u8]) -> TransferTrailer {
-        TransferTrailer {
-            transfer_id: prepared.transfer_id().to_owned(),
-            size: bytes.len() as u64,
-            sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(bytes)),
-        }
-    }
-
-    fn chunk(prepared: &PreparedDownload, offset: u64, bytes: &[u8]) -> TransferChunk {
-        TransferChunk::new(prepared.transfer_id().to_owned(), offset, bytes)
-    }
-
-    #[test]
-    fn prepared_download_signs_proof_receives_and_lands() {
-        let dir = temp_dir();
-        let destination = dir.join("report.bin");
-        std::fs::write(&destination, b"old").unwrap();
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let mut params = download_params(&destination, "carol", None);
-        params.overwrite = true;
+            purpose: "download the file",
+        };
         let mut prepared = prepare_download(&session, "token", &params).unwrap();
-
-        let request = prepared.request();
-        assert_eq!(request.body.path, "/home/carol/report.bin");
-        assert_eq!(request.body.offset, 0);
-        assert_eq!(request.proof.payload.jti, "jti-1");
-        assert_eq!(request.proof.payload.method, "POST");
-        assert_eq!(request.proof.payload.path, TRANSFER_START_PATH);
-        assert_eq!(
-            request.proof.payload.purpose,
-            "Download the report for review."
-        );
-        assert!(!request.proof.payload.elevate);
-        musecutor_protocol::pop::verify_pop(
-            &session.signing_key.verifying_key(),
-            &request.proof,
-            &musecutor_protocol::pop::ExpectedProof {
-                jti: "jti-1",
-                method: "POST",
-                path: TRANSFER_START_PATH,
-            },
-            &request.body.canonical_bytes().unwrap(),
-            1_800_000_000,
-            &mut musecutor_protocol::pop::MemoryNonceStore::default(),
-        )
-        .unwrap();
-        assert_eq!(prepared.received(), 0);
-        assert_eq!(prepared.ack().next_offset, 0);
-
-        // Binary content past one chunk, with a gap and an
-        // exact duplicate before the tail lands.
-        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 5)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        assert_eq!(
-            prepared
-                .write_chunk(&chunk(
-                    &prepared,
-                    CHUNK_RAW_BYTES as u64,
-                    &bytes[CHUNK_RAW_BYTES..],
-                ))
-                .unwrap(),
-            DownloadChunkOutcome::Gap { expected_offset: 0 }
-        );
-        assert_eq!(
-            prepared
-                .write_chunk(&chunk(&prepared, 0, &bytes[..CHUNK_RAW_BYTES]))
-                .unwrap(),
-            DownloadChunkOutcome::Accepted {
-                next_offset: CHUNK_RAW_BYTES as u64,
-            }
-        );
-        assert_eq!(
-            prepared
-                .write_chunk(&chunk(&prepared, 0, &bytes[..CHUNK_RAW_BYTES]))
-                .unwrap(),
-            DownloadChunkOutcome::Duplicate {
-                next_offset: CHUNK_RAW_BYTES as u64,
-            }
-        );
-        assert!(matches!(
-            prepared.write_chunk(&chunk(&prepared, 0, b"wrong")),
-            Err(DownloadReceiveError::Malformed)
-        ));
-        assert!(matches!(
-            prepared.write_chunk(&chunk(
-                &prepared,
-                CHUNK_RAW_BYTES as u64 - 1,
-                &bytes[CHUNK_RAW_BYTES - 1..],
-            )),
-            Err(DownloadReceiveError::Malformed)
-        ));
-        // Incomplete finish retains the temp file for resume.
-        assert!(matches!(
-            prepared.finish(&trailer(&prepared, &bytes)),
-            Err(DownloadReceiveError::Incomplete { .. })
-        ));
-        assert!(prepared.temp_path().exists());
-
-        prepared
-            .write_chunk(&chunk(
-                &prepared,
-                CHUNK_RAW_BYTES as u64,
-                &bytes[CHUNK_RAW_BYTES..],
-            ))
+        let transfer_id = prepared.transfer_id().to_owned();
+        let bytes = b"hello world";
+        let sha384 = Base64UrlUnpadded::encode_string(&Sha384::digest(bytes));
+        let mut calls = 0;
+        let (landed, started) =
+            drive_download(&session, "jti-1", &mut prepared, || 1_700_000_000, |path, _| {
+                calls += 1;
+                Ok(if path == "/v1/transfers" {
+                    serde_json::json!({"type":"started","started":{
+                        "transfer_id": transfer_id, "size": 11,
+                        "sha384": sha384, "next_offset": 0}})
+                } else if calls == 2 {
+                    serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id})
+                } else {
+                    serde_json::json!({"type":"chunk","transfer_id":transfer_id,"offset":0,
+                        "data": Base64UrlUnpadded::encode_string(bytes)})
+                })
+            })
             .unwrap();
-        let landed = prepared.finish(&trailer(&prepared, &bytes)).unwrap();
-        assert_eq!(landed, destination);
-        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        assert!(!prepared.temp_path().exists());
+        assert_eq!(started.size, 11);
+        assert_eq!(std::fs::read(&landed).unwrap(), bytes);
         assert_eq!(
-            std::fs::metadata(&destination)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            std::fs::metadata(&landed).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn prepared_download_resumes_retained_temp_by_transfer_id() {
+    fn prepare_upload_refuses_over_cap_sparse_source() {
         let dir = temp_dir();
-        let destination = dir.join("report.bin");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let transfer_id = Base64UrlUnpadded::encode_string(&[9; 16]);
-        let bytes = b"resume me please";
-        {
-            let mut prepared = prepare_download(
-                &session,
-                "token",
-                &download_params(&destination, "carol", Some(&transfer_id)),
-            )
+        let source = dir.join("big.bin");
+        let file = File::create(&source).unwrap();
+        file.set_len(MAX_TRANSFER_BYTES + 1).unwrap();
+        drop(file);
+        let session = Session::generate().unwrap();
+        let error = prepare_upload(&session, "token", &upload_params(&source))
+            .err()
             .unwrap();
-            prepared
-                .write_chunk(&chunk(&prepared, 0, &bytes[..6]))
-                .unwrap();
-            // Dropping without finishing retains the temp file.
-        }
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", Some(&transfer_id)),
-        )
-        .unwrap();
-        assert_eq!(prepared.received(), 6);
-        assert_eq!(prepared.resume_offset(), 6);
-        // The resume offset rides inside the proof-bound body.
-        assert_eq!(prepared.request().body.offset, 6);
-        assert_eq!(prepared.ack().next_offset, 6);
-        assert_eq!(prepared.ack().transfer_id, transfer_id);
-        assert_eq!(
-            prepared
-                .write_chunk(&chunk(&prepared, 0, &bytes[..6]))
-                .unwrap(),
-            DownloadChunkOutcome::Duplicate { next_offset: 6 }
-        );
-        prepared
-            .write_chunk(&chunk(&prepared, 6, &bytes[6..]))
-            .unwrap();
-        prepared.finish(&trailer(&prepared, bytes)).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn prepared_download_refusals_and_abort() {
-        let dir = temp_dir();
-        let destination = dir.join("report.bin");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-
-        // Root is refused before any temp file is created.
-        assert!(matches!(
-            prepare_download(
-                &session,
-                "token",
-                &download_params(&destination, "root", None),
-            ),
-            Err(DownloadReceiveError::RootRefused)
-        ));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-
-        // Existing destination without explicit overwrite,
-        // a missing parent, a malformed transfer ID, and a
-        // malformed local mode are all refused.
-        std::fs::write(&destination, b"old").unwrap();
-        assert!(matches!(
-            prepare_download(
-                &session,
-                "token",
-                &download_params(&destination, "carol", None),
-            ),
-            Err(DownloadReceiveError::Exists)
-        ));
-        assert_eq!(std::fs::read(&destination).unwrap(), b"old");
-        let missing = dir.join("nope/report.bin");
-        assert!(matches!(
-            prepare_download(&session, "token", &download_params(&missing, "carol", None),),
-            Err(DownloadReceiveError::ParentMissing)
-        ));
-        let other = dir.join("other.bin");
-        assert!(matches!(
-            prepare_download(
-                &session,
-                "token",
-                &download_params(&other, "carol", Some("short")),
-            ),
-            Err(DownloadReceiveError::TransferIdInvalid)
-        ));
-        let mut params = download_params(&other, "carol", None);
-        params.mode = Some(0o1000);
-        assert!(matches!(
-            prepare_download(&session, "token", &params),
-            Err(DownloadReceiveError::ModeInvalid)
-        ));
-
-        // Abort deletes the temp file and lands nothing.
-        let mut prepared =
-            prepare_download(&session, "token", &download_params(&other, "carol", None)).unwrap();
-        prepared
-            .write_chunk(&chunk(&prepared, 0, b"partial"))
-            .unwrap();
-        let temp_path = prepared.temp_path().to_path_buf();
-        prepared.abort().unwrap();
-        assert!(!temp_path.exists());
-        assert!(!other.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn prepared_download_hash_mismatch_and_cap_delete_temp() {
-        let dir = temp_dir();
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-
-        let destination = dir.join("report.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        prepared
-            .write_chunk(&chunk(&prepared, 0, b"hello"))
-            .unwrap();
-        let temp_path = prepared.temp_path().to_path_buf();
-        assert!(matches!(
-            prepared.finish(&trailer(&prepared, b"world")),
-            Err(DownloadReceiveError::HashMismatch)
-        ));
-        assert!(!temp_path.exists());
-        assert!(!destination.exists());
-
-        let capped = dir.join("capped.bin");
-        let mut params = download_params(&capped, "carol", None);
-        params.max_bytes = Some(5);
-        let mut prepared = prepare_download(&session, "token", &params).unwrap();
-        let temp_path = prepared.temp_path().to_path_buf();
-        assert!(matches!(
-            prepared.write_chunk(&chunk(&prepared, 0, b"123456")),
-            Err(DownloadReceiveError::TooLarge)
-        ));
-        assert!(!temp_path.exists());
-        assert!(!capped.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.to_string().contains("size_cap_exceeded"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn empty_download_lands_zero_bytes() {
         let dir = temp_dir();
         let destination = dir.join("empty.bin");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        prepared.finish(&trailer(&prepared, b"")).unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    const TRANSPORT_NOW: i64 = 1_800_000_000;
-
-    fn ack_record(transfer_id: &str, next_offset: u64) -> String {
-        serde_json::json!({
-            "type": "ack",
-            "ack": { "transfer_id": transfer_id, "next_offset": next_offset },
-        })
-        .to_string()
-    }
-
-    #[test]
-    fn upload_start_consumes_initial_ack_and_refuses_abort() {
-        let source = temp_source(b"hello world");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        let id = prepared.transfer_id().to_owned();
-
-        let body = ack_record(&id, 5);
-        assert_eq!(
-            consume_upload_start(std::io::Cursor::new(body), &prepared).unwrap(),
-            5
-        );
-        // Abort, truncation, wrong transfer, and past-end
-        // acknowledgements all fail before any chunk sends.
-        let abort = serde_json::json!({
-            "type": "abort", "transfer_id": id, "reason": "policy",
-        })
-        .to_string();
-        let err = consume_upload_start(std::io::Cursor::new(abort), &prepared).unwrap_err();
-        assert!(err.to_string().contains("aborted: policy"), "{err}");
-        assert!(consume_upload_start(std::io::Cursor::new(""), &prepared).is_err());
-        let wrong = ack_record("AAAAAAAAAAAAAAAAAAAAAA", 0);
-        assert!(consume_upload_start(std::io::Cursor::new(wrong), &prepared).is_err());
-        let past_end = ack_record(&id, prepared.size() + 1);
-        assert!(consume_upload_start(std::io::Cursor::new(past_end), &prepared).is_err());
-        // An over-cap relay line is refused with bounded
-        // allocation instead of being buffered whole (#366).
-        let oversized = "x".repeat(crate::MAX_RELAY_LINE_BYTES + 1);
-        let err = consume_upload_start(std::io::Cursor::new(oversized), &prepared).unwrap_err();
-        assert!(err.to_string().contains("exceeds"), "{err}");
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    #[test]
-    fn drive_upload_streams_batches_with_verified_proofs() {
-        use musecutor_protocol::pop::{ExpectedProof, MemoryNonceStore, verify_pop};
-
-        // Past one batch window, so batching, per-batch
-        // proofs, and reassembly are all exercised.
-        let bytes: Vec<u8> = (0..UPLOAD_BATCH_CHUNKS * CHUNK_RAW_BYTES + 7)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        let source = temp_source(&bytes);
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        let id = prepared.transfer_id().to_owned();
-
-        let mut received: Vec<u8> = Vec::new();
-        let mut batches = 0_usize;
-        let mut nonces = MemoryNonceStore::default();
-        let trailer = drive_upload(
-            &session,
-            "test-jti",
-            &prepared,
-            0,
-            || TRANSPORT_NOW,
-            |envelope, consume| {
-                batches += 1;
-                let envelope: serde_json::Value = serde_json::from_slice(envelope).unwrap();
-                // Every batch proof verifies over the batch
-                // object exactly as the coordinator would
-                // re-serialize it, bound to the chunks route.
-                let proof: musecutor_protocol::pop::ProofOfPossession =
-                    serde_json::from_value(envelope["proof"].clone()).unwrap();
-                assert_eq!(proof.payload.path, format!("/v1/transfers/{id}/chunks"));
-                verify_pop(
-                    &session.signing_key.verifying_key(),
-                    &proof,
-                    &ExpectedProof {
-                        jti: "test-jti",
-                        method: "POST",
-                        path: &format!("/v1/transfers/{id}/chunks"),
-                    },
-                    &serde_json::to_vec(&envelope["batch"]).unwrap(),
-                    TRANSPORT_NOW,
-                    &mut nonces,
-                )
-                .unwrap();
-                let chunks: Vec<TransferChunk> =
-                    serde_json::from_value(envelope["batch"]["chunks"].clone()).unwrap();
-                assert!(chunks.len() <= UPLOAD_BATCH_CHUNKS);
-                for chunk in &chunks {
-                    assert_eq!(chunk.offset, received.len() as u64);
-                    received.extend_from_slice(&chunk.data_bytes().unwrap());
-                }
-                let response = if envelope["batch"]["trailer"].is_null() {
-                    ack_record(&id, received.len() as u64)
-                } else {
-                    let trailer: TransferTrailer =
-                        serde_json::from_value(envelope["batch"]["trailer"].clone()).unwrap();
-                    assert_eq!(trailer.size, bytes.len() as u64);
-                    format!(
-                        "{}\n{}",
-                        ack_record(&id, received.len() as u64),
-                        serde_json::json!({ "type": "complete", "trailer": trailer }),
-                    )
-                };
-                consume(&mut std::io::Cursor::new(response))
-            },
-        )
-        .unwrap();
-        assert_eq!(batches, 2);
-        assert_eq!(received, bytes);
-        assert_eq!(trailer.size, bytes.len() as u64);
-        assert_eq!(
-            trailer.sha384,
-            Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes))
-        );
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    #[test]
-    fn drive_upload_resumes_partial_ack_and_refuses_no_progress() {
-        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 100)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        let source = temp_source(&bytes);
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        let id = prepared.transfer_id().to_owned();
-
-        // Resume from a retained offset; the first batch is
-        // acknowledged only partially, so the remainder is
-        // resent from the acknowledged offset before the
-        // trailer batch completes.
-        let mut sent_offsets: Vec<u64> = Vec::new();
-        let mut calls = 0_usize;
-        let trailer = drive_upload(
-            &session,
-            "test-jti",
-            &prepared,
-            CHUNK_RAW_BYTES as u64,
-            || TRANSPORT_NOW,
-            |envelope, consume| {
-                calls += 1;
-                let envelope: serde_json::Value = serde_json::from_slice(envelope).unwrap();
-                let chunks: Vec<TransferChunk> =
-                    serde_json::from_value(envelope["batch"]["chunks"].clone()).unwrap();
-                sent_offsets.push(chunks.first().map_or(bytes.len() as u64, |c| c.offset));
-                let response = if calls == 1 {
-                    ack_record(&id, CHUNK_RAW_BYTES as u64 + 40)
-                } else {
-                    let trailer: TransferTrailer =
-                        serde_json::from_value(envelope["batch"]["trailer"].clone()).unwrap();
-                    serde_json::json!({ "type": "complete", "trailer": trailer }).to_string()
-                };
-                consume(&mut std::io::Cursor::new(response))
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            sent_offsets,
-            [CHUNK_RAW_BYTES as u64, CHUNK_RAW_BYTES as u64 + 40]
-        );
-        assert_eq!(trailer.size, bytes.len() as u64);
-
-        // An acknowledgement that does not advance errors
-        // instead of resending forever, and an abort record
-        // surfaces its reason.
-        let err = drive_upload(
-            &session,
-            "test-jti",
-            &prepared,
-            0,
-            || TRANSPORT_NOW,
-            |_envelope, consume| consume(&mut std::io::Cursor::new(ack_record(&id, 0))),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("no progress"), "{err}");
-        let abort = serde_json::json!({
-            "type": "abort", "transfer_id": id, "reason": "hash_mismatch",
-        })
-        .to_string();
-        let err = drive_upload(
-            &session,
-            "test-jti",
-            &prepared,
-            0,
-            || TRANSPORT_NOW,
-            |_envelope, consume| consume(&mut std::io::Cursor::new(abort.clone())),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("aborted: hash_mismatch"), "{err}");
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    fn chunk_record(prepared: &PreparedDownload, offset: u64, data: &[u8]) -> String {
-        serde_json::json!({
-            "type": "chunk",
-            "chunk": TransferChunk::new(prepared.transfer_id().to_owned(), offset, data),
-        })
-        .to_string()
-    }
-
-    #[test]
-    fn receive_download_streams_dedups_and_lands() {
-        let dir = temp_dir();
-        let destination = dir.join("report.bin");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 9)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        let body = [
-            chunk_record(&prepared, 0, &bytes[..CHUNK_RAW_BYTES]),
-            // Exact resend dedups instead of appending twice.
-            chunk_record(&prepared, 0, &bytes[..CHUNK_RAW_BYTES]),
-            chunk_record(&prepared, CHUNK_RAW_BYTES as u64, &bytes[CHUNK_RAW_BYTES..]),
-            serde_json::json!({
-                "type": "complete",
-                "trailer": trailer(&prepared, &bytes),
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        let (landed, trailer) =
-            receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap();
-        assert_eq!(landed, destination);
-        assert_eq!(trailer.size, bytes.len() as u64);
-        assert_eq!(
-            trailer.sha384,
-            Base64UrlUnpadded::encode_string(&Sha384::digest(&bytes))
-        );
-        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn receive_download_gap_and_truncation_retain_abort_deletes() {
-        let dir = temp_dir();
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-
-        // Gap: nothing lands, temp retained for resume.
-        let destination = dir.join("gap.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        let temp_path = prepared.temp_path().to_path_buf();
-        let body = chunk_record(&prepared, 5, b"world");
-        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
-        assert!(err.to_string().contains("expected offset 0"), "{err}");
-        assert!(temp_path.exists());
-        assert!(!destination.exists());
-        drop(prepared);
-        std::fs::remove_file(&temp_path).unwrap();
-
-        // Truncation after a chunk: temp retained with the
-        // received offset for resume.
-        let destination = dir.join("truncated.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        let temp_path = prepared.temp_path().to_path_buf();
-        let body = chunk_record(&prepared, 0, b"hello");
-        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
-        assert!(err.to_string().contains("offset 5"), "{err}");
-        assert_eq!(prepared.received(), 5);
-        assert!(temp_path.exists());
-        drop(prepared);
-        std::fs::remove_file(&temp_path).unwrap();
-
-        // Abort: temp deleted, resume is never offered for
-        // an aborted transfer.
-        let destination = dir.join("aborted.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        let temp_path = prepared.temp_path().to_path_buf();
-        let body = [
-            chunk_record(&prepared, 0, b"hello"),
-            serde_json::json!({
-                "type": "abort",
-                "transfer_id": prepared.transfer_id(),
-                "reason": "changed_while_reading",
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
-        assert!(
-            err.to_string().contains("aborted: changed_while_reading"),
-            "{err}"
-        );
-        assert!(!temp_path.exists());
-        assert!(!destination.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn download_failure_message_names_actual_temp_state() {
-        // #700: retained failures offer resume, deleted-temp
-        // failures say the temp is gone and re-running
-        // starts over; neither claim is printed for the
-        // other state.
-        let dir = temp_dir();
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-
-        // Truncation retains: message names the retained
-        // temp path and the resume flag.
-        let destination = dir.join("truncated.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        let body = chunk_record(&prepared, 0, b"hello");
-        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
-        let message = download_failure_message(&prepared, &err);
-        assert!(message.contains("retained temp"), "{message}");
-        assert!(message.contains("--transfer-id"), "{message}");
-        let temp_path = prepared.temp_path().to_path_buf();
-        drop(prepared);
-        std::fs::remove_file(&temp_path).unwrap();
-
-        // Abort deletes: message says temp deleted and
-        // offers no resume.
-        let destination = dir.join("aborted.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        let body = serde_json::json!({
-            "type": "abort",
-            "transfer_id": prepared.transfer_id(),
-            "reason": "policy",
-        })
-        .to_string();
-        let err = receive_download(&mut prepared, std::io::Cursor::new(body)).unwrap_err();
-        let message = download_failure_message(&prepared, &err);
-        assert!(message.contains("temp deleted"), "{message}");
-        assert!(!message.contains("retained"), "{message}");
-        assert!(!message.contains("--transfer-id"), "{message}");
-
-        // Hash mismatch deletes too.
-        let destination = dir.join("mismatch.bin");
-        let mut prepared = prepare_download(
-            &session,
-            "token",
-            &download_params(&destination, "carol", None),
-        )
-        .unwrap();
-        prepared
-            .write_chunk(&chunk(&prepared, 0, b"hello"))
-            .unwrap();
-        let err = ClientError::Transport(
-            prepared
-                .finish(&trailer(&prepared, b"world"))
-                .unwrap_err()
-                .to_string(),
-        );
-        let message = download_failure_message(&prepared, &err);
-        assert!(message.contains("temp deleted"), "{message}");
-        assert!(message.contains("hash_mismatch:"), "{message}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn drive_upload_bounds_alternating_regressed_acks() {
-        // #700: acknowledgements alternating advance/regress
-        // error after the regression cap instead of looping.
-        let bytes: Vec<u8> = (0..CHUNK_RAW_BYTES + 100)
-            .map(|index| u8::try_from(index % 251).unwrap())
-            .collect();
-        let source = temp_source(&bytes);
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let prepared = prepare_upload(&session, "token", &params(&source, "carol")).unwrap();
-        let id = prepared.transfer_id().to_owned();
-        let mut calls = 0_usize;
-        let err = drive_upload(
-            &session,
-            "test-jti",
-            &prepared,
-            0,
-            || TRANSPORT_NOW,
-            |_envelope, consume| {
-                calls += 1;
-                // Advance to one chunk, regress to zero,
-                // repeat: never converges, never completes.
-                let next = if calls % 2 == 1 {
-                    CHUNK_RAW_BYTES as u64
-                } else {
-                    0
-                };
-                consume(&mut std::io::Cursor::new(ack_record(&id, next)))
-            },
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("regressed"), "{err}");
-        assert!(calls <= 12, "bounded calls, got {calls}");
-        std::fs::remove_file(&source).unwrap();
-    }
-
-    #[test]
-    fn no_mode_download_temp_is_0600_until_landing_and_symlink_temp_refused() {
-        // #555: without a local mode the partial is still
-        // owner-only while bytes land.
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = temp_dir();
-        let destination = dir.join("report.bin");
-        let session = Session::from_seeds("request".to_owned(), [3; 32], [4; 32]);
-        let mut params = download_params(&destination, "carol", None);
-        params.mode = None;
+        let session = Session::generate().unwrap();
+        let params = DownloadParams {
+            jti: "jti-1",
+            iat: 1_700_000_000,
+            user: "alice",
+            path: "/srv/empty.bin",
+            destination: &destination,
+            mode: None,
+            overwrite: false,
+            max_bytes: None,
+            purpose: "download the file",
+        };
         let mut prepared = prepare_download(&session, "token", &params).unwrap();
-        let bytes = b"partial secret";
-        assert_eq!(
-            std::fs::metadata(prepared.temp_path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        prepared.write_chunk(&chunk(&prepared, 0, bytes)).unwrap();
-        assert_eq!(
-            std::fs::metadata(prepared.temp_path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        let landed = prepared.finish(&trailer(&prepared, bytes)).unwrap();
-        assert_eq!(std::fs::read(&landed).unwrap(), bytes);
-        assert_eq!(
-            std::fs::metadata(&landed).unwrap().permissions().mode() & 0o600,
-            0o600
-        );
-
-        // A symlink planted at the retained temp path is
-        // refused, never followed.
-        let destination = dir.join("other.bin");
-        let transfer_id = Base64UrlUnpadded::encode_string(&[11; 16]);
-        let temp = dir.join(format!(".musecutor-download-{transfer_id}.part"));
-        std::os::unix::fs::symlink(&landed, &temp).unwrap();
-        assert!(matches!(
-            prepare_download(
-                &session,
-                "token",
-                &download_params(&destination, "carol", Some(&transfer_id)),
-            ),
-            Err(DownloadReceiveError::RetainedTempInvalid)
-        ));
-        std::fs::remove_dir_all(&dir).unwrap();
+        let transfer_id = prepared.transfer_id().to_owned();
+        let sha384 = Base64UrlUnpadded::encode_string(&Sha384::digest(b""));
+        let (landed, _) = drive_download(
+            &session,
+            "jti-1",
+            &mut prepared,
+            || 1_700_000_000,
+            |_, _| {
+                Ok(serde_json::json!({"type":"started","started":{
+                    "transfer_id": transfer_id, "size": 0,
+                    "sha384": sha384, "next_offset": 0}}))
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(landed).unwrap(), b"");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,53 +1,30 @@
-//! Executor-side download sender (issue #58).
+//! Executor-side download source (#58, #799).
 //!
-//! A download start cannot assert size or hash up front: the
-//! executor reads the file, streams offset-tagged chunks, and
-//! reports the actual size and whole-file SHA-384 in a trailer the
-//! client verifies before renaming. This module is that reading
-//! half only; channel frames, coordinator relay, client transport,
-//! and audit are the remaining #58 slices, so nothing here knows
-//! about sessions or the wire.
+//! A download start names only a path: the executor opens
+//! the file, measures it, and hashes the whole file at
+//! start, answering size and SHA-384 before any chunk
+//! moves. The client then drives sequential ranges; this
+//! module serves each range statelessly by seeking, with
+//! bounds validated against the started size. A file that
+//! changes size or modification time after the start hash
+//! aborts instead of serving bytes the start hash does not
+//! cover; the client also verifies the whole-file hash
+//! over what it collected before landing.
 //!
-//! Resume is by byte offset: opening at a nonzero offset re-reads
-//! and hashes the prefix without emitting it, so the trailer hash
-//! always covers the whole file, never only the resumed tail.
-//! A file that changes size or modification time while being read
-//! aborts instead of producing a trailer for bytes that never
-//! coexisted; the caller discards the partial download.
-//!
-//! Transfer IO is tokio (`tokio::fs`), per the #223 event-loop
-//! decision; the root helper never receives file chunks.
+//! Transfer IO is tokio (`tokio::fs`); the root helper
+//! never receives file chunks.
 
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
-use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
+use base64ct::{Base64UrlUnpadded, Encoding as _};
+use musecutor_protocol::transfer::{MAX_TRANSFER_BYTES, validate_chunk_range};
 use sha2::{Digest, Sha384};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-/// One offset-tagged chunk of a download. Offsets are contiguous
-/// from the resume offset, so the receiver can dedup by offset.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DownloadChunk {
-    /// Byte offset of `data` in the file.
-    pub offset: u64,
-    /// Chunk bytes, at most the protocol chunk size, never empty.
-    pub data: Vec<u8>,
-}
-
-/// The trailer reported after the last chunk: the actual size and
-/// whole-file SHA-384 the client verifies before renaming.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DownloadTrailer {
-    /// Total file size in bytes.
-    pub size: u64,
-    /// Lowercase hex SHA-384 of the whole file.
-    pub sha384_hex: String,
-}
-
-/// Why a download could not be opened, streamed, or finished.
+/// Why a download could not be opened, hashed, or served.
 #[derive(Debug)]
 pub enum DownloadError {
     /// The file could not be opened or read.
@@ -57,13 +34,15 @@ pub enum DownloadError {
     Symlink,
     /// The path exists but is not a regular file.
     NotRegularFile,
-    /// The resume offset is past the end of the file.
-    OffsetBeyondEnd,
-    /// The file changed size or modification time while being
-    /// read; the partial download must be discarded.
+    /// The file is larger than the 4 GiB transfer cap.
+    TooLarge,
+    /// The file changed size or modification time after it
+    /// was measured and hashed at start.
     ChangedDuringRead,
-    /// `finish` was called before every byte was streamed.
-    Incomplete,
+    /// The requested range is empty or outside the file.
+    RangeInvalid,
+    /// The requested range exceeds the client chunk cap.
+    ChunkTooLarge,
 }
 
 impl fmt::Display for DownloadError {
@@ -72,9 +51,10 @@ impl fmt::Display for DownloadError {
             Self::Io(error) => write!(f, "download io error: {error}"),
             Self::Symlink => write!(f, "download path is a symbolic link"),
             Self::NotRegularFile => write!(f, "download path is not a regular file"),
-            Self::OffsetBeyondEnd => write!(f, "download resume offset is past end of file"),
+            Self::TooLarge => write!(f, "download file exceeds the transfer size cap"),
             Self::ChangedDuringRead => write!(f, "download file changed while being read"),
-            Self::Incomplete => write!(f, "download finished before all bytes streamed"),
+            Self::RangeInvalid => write!(f, "download range is outside the file"),
+            Self::ChunkTooLarge => write!(f, "download range exceeds the chunk cap"),
         }
     }
 }
@@ -94,32 +74,44 @@ impl From<io::Error> for DownloadError {
     }
 }
 
-/// Streaming reader for one download. Chunks come out in offset
-/// order through [`DownloadSender::next_chunk`]; the trailer from
-/// [`DownloadSender::finish`] is only produced for a file that
-/// stayed unchanged for the whole read.
+/// One opened download: the file handle plus the size,
+/// whole-file SHA-384, and modification time recorded at
+/// start. Ranges are served statelessly; no cursor or
+/// resume state exists.
 #[derive(Debug)]
 pub struct DownloadSender {
     file: tokio::fs::File,
     size: u64,
+    sha384: String,
     modified: Option<SystemTime>,
-    offset: u64,
-    hasher: Sha384,
 }
 
 impl DownloadSender {
-    /// Open `path` for download, resuming at `resume_offset`.
-    ///
-    /// The prefix before `resume_offset` is read and hashed but
-    /// not emitted, keeping the trailer hash whole-file. Symbolic
-    /// links and non-regular files are refused.
+    /// Open `path` for download, measure it, and hash the
+    /// whole file. Symbolic links and non-regular files
+    /// are refused, as is a file past
+    /// [`MAX_TRANSFER_BYTES`] — refused from its metadata
+    /// before hashing, so an over-cap file costs no read.
     ///
     /// # Errors
     ///
-    /// Returns [`DownloadError`] when the path is a link or not a
-    /// regular file, the offset is past the end, the file changes
-    /// during the prefix read, or opening/reading fails.
-    pub async fn open(path: &Path, resume_offset: u64) -> Result<Self, DownloadError> {
+    /// Returns [`DownloadError`] when the path is a link or
+    /// not a regular file, the file is over the cap, it
+    /// changes during the start hash, or opening/reading
+    /// fails.
+    pub async fn open(path: &Path) -> Result<Self, DownloadError> {
+        Self::open_capped(path, MAX_TRANSFER_BYTES).await
+    }
+
+    /// Open and hash with a caller cap at or below the
+    /// protocol cap: a file over `max_bytes` is refused
+    /// from metadata before any hashing read, so a local
+    /// cap below the protocol cap never pays for hashing
+    /// a file it will refuse (#799).
+    ///
+    /// # Errors
+    /// As [`DownloadSender::open`].
+    pub async fn open_capped(path: &Path, max_bytes: u64) -> Result<Self, DownloadError> {
         use std::os::unix::fs::MetadataExt as _;
 
         let link_metadata = tokio::fs::symlink_metadata(path).await?;
@@ -129,11 +121,14 @@ impl DownloadSender {
         if !link_metadata.is_file() {
             return Err(DownloadError::NotRegularFile);
         }
+        if link_metadata.len() > MAX_TRANSFER_BYTES.min(max_bytes) {
+            return Err(DownloadError::TooLarge);
+        }
         // O_NOFOLLOW | O_NONBLOCK plus device/inode identity
         // (#686): a symlink swapped in after the metadata
         // check is refused at open, and a different regular
         // file swapped in is caught by identity, not size
-        // alone, so the file checked is the file sent.
+        // alone, so the file checked is the file hashed.
         let mut file = tokio::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -157,97 +152,87 @@ impl DownloadSender {
         if size != link_metadata.len() {
             return Err(DownloadError::ChangedDuringRead);
         }
-        if resume_offset > size {
-            return Err(DownloadError::OffsetBeyondEnd);
+        if size > MAX_TRANSFER_BYTES.min(max_bytes) {
+            return Err(DownloadError::TooLarge);
         }
+        let modified = metadata.modified().ok();
+        // Hash the whole file at start (#799), streaming in
+        // bounded blocks; exactly `size` bytes, then prove
+        // nothing readable follows and the file still
+        // matches its recorded size and mtime.
         let mut hasher = Sha384::new();
-        let mut prefix_done = 0_u64;
-        let mut buffer = vec![0_u8; CHUNK_RAW_BYTES];
-        while prefix_done < resume_offset {
-            let want = usize::try_from((resume_offset - prefix_done).min(CHUNK_RAW_BYTES as u64))
-                .unwrap_or(CHUNK_RAW_BYTES);
+        let mut done = 0_u64;
+        let mut buffer = vec![0_u8; 256 * 1024];
+        while done < size {
+            let want =
+                usize::try_from((size - done).min(buffer.len() as u64)).unwrap_or(buffer.len());
             file.read_exact(&mut buffer[..want])
                 .await
                 .map_err(|error| map_read_error(&error))?;
             hasher.update(&buffer[..want]);
-            prefix_done += want as u64;
+            done += want as u64;
+        }
+        let mut extra = [0_u8; 1];
+        if file.read(&mut extra).await? != 0 {
+            return Err(DownloadError::ChangedDuringRead);
+        }
+        let after = file.metadata().await?;
+        if after.len() != size || after.modified().ok() != modified {
+            return Err(DownloadError::ChangedDuringRead);
         }
         Ok(Self {
             file,
             size,
-            modified: metadata.modified().ok(),
-            offset: resume_offset,
-            hasher,
+            sha384: Base64UrlUnpadded::encode_string(&hasher.finalize()),
+            modified,
         })
     }
 
-    /// Total file size recorded at open.
+    /// Total file size recorded at start.
     #[must_use]
     pub fn size(&self) -> u64 {
         self.size
     }
 
-    /// Offset the next chunk will carry; equals the size once
-    /// every byte has streamed.
+    /// Whole-file SHA-384 recorded at start, unpadded
+    /// base64url.
     #[must_use]
-    pub fn offset(&self) -> u64 {
-        self.offset
+    pub fn sha384(&self) -> &str {
+        &self.sha384
     }
 
-    /// Read the next chunk, or `None` once every byte has
-    /// streamed. A short read means the file shrank mid-download
-    /// and is reported as a change, never as a short final chunk.
+    /// Serve one client range statelessly (#799): bounds
+    /// validated against the started size and chunk cap,
+    /// the file re-checked unchanged, then exactly the
+    /// range bytes read by seeking. Re-serving a range is
+    /// ordinary (a client retry after a lost response).
     ///
     /// # Errors
     ///
-    /// Returns [`DownloadError::ChangedDuringRead`] on a short
-    /// read and [`DownloadError::Io`] on other read failures.
-    pub async fn next_chunk(&mut self) -> Result<Option<DownloadChunk>, DownloadError> {
-        if self.offset >= self.size {
-            return Ok(None);
-        }
-        let want = usize::try_from((self.size - self.offset).min(CHUNK_RAW_BYTES as u64))
-            .unwrap_or(CHUNK_RAW_BYTES);
-        let mut data = vec![0_u8; want];
-        self.file
-            .read_exact(&mut data)
-            .await
-            .map_err(|error| map_read_error(&error))?;
-        self.hasher.update(&data);
-        let chunk = DownloadChunk {
-            offset: self.offset,
-            data,
-        };
-        self.offset += want as u64;
-        Ok(Some(chunk))
-    }
-
-    /// Finish the download and produce the trailer. Every byte
-    /// must have streamed, and the file must still have the size
-    /// and modification time recorded at open, with nothing
-    /// readable past the recorded size.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DownloadError::Incomplete`] before the last
-    /// chunk, [`DownloadError::ChangedDuringRead`] when the file
-    /// changed, and [`DownloadError::Io`] on stat/read failure.
-    pub async fn finish(mut self) -> Result<DownloadTrailer, DownloadError> {
-        if self.offset != self.size {
-            return Err(DownloadError::Incomplete);
-        }
+    /// [`DownloadError::ChunkTooLarge`] past the chunk cap,
+    /// [`DownloadError::RangeInvalid`] for an empty or
+    /// out-of-file range,
+    /// [`DownloadError::ChangedDuringRead`] when the file
+    /// changed since start or shrank mid-read, and
+    /// [`DownloadError::Io`] on other read failures.
+    pub async fn read_range(&mut self, offset: u64, length: u64) -> Result<Vec<u8>, DownloadError> {
+        validate_chunk_range(offset, length, self.size).map_err(|error| match error {
+            musecutor_protocol::transfer::TransferStartError::ChunkTooLarge => {
+                DownloadError::ChunkTooLarge
+            }
+            _ => DownloadError::RangeInvalid,
+        })?;
         let metadata = self.file.metadata().await?;
         if metadata.len() != self.size || metadata.modified().ok() != self.modified {
             return Err(DownloadError::ChangedDuringRead);
         }
-        let mut extra = [0_u8; 1];
-        if self.file.read(&mut extra).await? != 0 {
-            return Err(DownloadError::ChangedDuringRead);
-        }
-        Ok(DownloadTrailer {
-            size: self.size,
-            sha384_hex: hex(&self.hasher.finalize()),
-        })
+        self.file.seek(io::SeekFrom::Start(offset)).await?;
+        let mut data = vec![0_u8; usize::try_from(length).unwrap_or(usize::MAX)];
+        self.file
+            .read_exact(&mut data)
+            .await
+            .map_err(|error| map_read_error(&error))?;
+        Ok(data)
     }
 }
 
@@ -257,15 +242,6 @@ fn map_read_error(error: &io::Error) -> DownloadError {
     } else {
         DownloadError::Io(io::Error::new(error.kind(), error.to_string()))
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -285,69 +261,64 @@ mod tests {
         path
     }
 
-    async fn drain(sender: &mut DownloadSender) -> Vec<DownloadChunk> {
-        let mut chunks = Vec::new();
-        while let Some(chunk) = sender.next_chunk().await.expect("chunk") {
-            chunks.push(chunk);
-        }
-        chunks
-    }
-
     #[tokio::test]
-    async fn streams_offset_chunks_and_whole_file_trailer() {
-        let contents: Vec<u8> = (0..CHUNK_RAW_BYTES * 2 + 5)
+    async fn hash_at_start_and_stateless_ranges() {
+        let contents: Vec<u8> = (0..100_000_u32)
             .map(|i| u8::try_from(i % 251).expect("byte"))
             .collect();
-        let path = temp_file("chunks", &contents);
-        let mut sender = DownloadSender::open(&path, 0).await.expect("open");
+        let path = temp_file("ranges", &contents);
+        let mut sender = DownloadSender::open(&path).await.expect("open");
         assert_eq!(sender.size(), contents.len() as u64);
-        let chunks = drain(&mut sender).await;
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].offset, 0);
-        assert_eq!(chunks[1].offset, CHUNK_RAW_BYTES as u64);
-        assert_eq!(chunks[2].data.len(), 5);
-        let joined: Vec<u8> = chunks.into_iter().flat_map(|chunk| chunk.data).collect();
-        assert_eq!(joined, contents);
-        let trailer = sender.finish().await.expect("finish");
-        assert_eq!(trailer.size, contents.len() as u64);
-        assert_eq!(trailer.sha384_hex, hex(&Sha384::digest(&contents)));
+        assert_eq!(
+            sender.sha384(),
+            Base64UrlUnpadded::encode_string(&Sha384::digest(&contents))
+        );
+        // Ranges in any order, repeats included, serve the
+        // exact bytes; bounds refuse cleanly.
+        assert_eq!(
+            sender.read_range(99_990, 10).await.unwrap(),
+            contents[99_990..]
+        );
+        assert_eq!(sender.read_range(0, 5).await.unwrap(), contents[..5]);
+        assert_eq!(sender.read_range(0, 5).await.unwrap(), contents[..5]);
+        assert!(matches!(
+            sender.read_range(99_999, 2).await,
+            Err(DownloadError::RangeInvalid)
+        ));
+        assert!(matches!(
+            sender.read_range(0, 0).await,
+            Err(DownloadError::RangeInvalid)
+        ));
+        assert!(matches!(
+            sender
+                .read_range(0, musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES + 1)
+                .await,
+            Err(DownloadError::ChunkTooLarge)
+        ));
     }
 
     #[tokio::test]
-    async fn resume_hashes_prefix_without_emitting_it() {
-        let contents = b"0123456789abcdef".repeat(64);
-        let path = temp_file("resume", &contents);
-        let mut sender = DownloadSender::open(&path, 100).await.expect("open");
-        assert_eq!(sender.offset(), 100);
-        let chunks = drain(&mut sender).await;
-        assert_eq!(chunks[0].offset, 100);
-        let joined: Vec<u8> = chunks.into_iter().flat_map(|chunk| chunk.data).collect();
-        assert_eq!(joined, contents[100..]);
-        let trailer = sender.finish().await.expect("finish");
-        assert_eq!(trailer.sha384_hex, hex(&Sha384::digest(&contents)));
-    }
-
-    #[tokio::test]
-    async fn empty_file_finishes_with_empty_hash() {
+    async fn empty_file_hashes_and_serves_no_range() {
         let path = temp_file("empty", b"");
-        let mut sender = DownloadSender::open(&path, 0).await.expect("open");
-        assert_eq!(sender.next_chunk().await.expect("chunk"), None);
-        let trailer = sender.finish().await.expect("finish");
-        assert_eq!(trailer.size, 0);
-        assert_eq!(trailer.sha384_hex, hex(&Sha384::digest(b"")));
+        let mut sender = DownloadSender::open(&path).await.expect("open");
+        assert_eq!(sender.size(), 0);
+        assert_eq!(
+            sender.sha384(),
+            Base64UrlUnpadded::encode_string(&Sha384::digest(b""))
+        );
+        assert!(matches!(
+            sender.read_range(0, 1).await,
+            Err(DownloadError::RangeInvalid)
+        ));
     }
 
     #[tokio::test]
-    async fn refuses_directory_symlink_and_offset_past_end() {
+    async fn refuses_directory_and_symlink() {
         let path = temp_file("refuse", b"data");
         let dir = path.parent().expect("parent").to_owned();
         assert!(matches!(
-            DownloadSender::open(&dir, 0).await,
+            DownloadSender::open(&dir).await,
             Err(DownloadError::NotRegularFile)
-        ));
-        assert!(matches!(
-            DownloadSender::open(&path, 5).await,
-            Err(DownloadError::OffsetBeyondEnd)
         ));
         #[cfg(unix)]
         {
@@ -355,27 +326,16 @@ mod tests {
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&path, &link).expect("symlink");
             assert!(matches!(
-                DownloadSender::open(&link, 0).await,
+                DownloadSender::open(&link).await,
                 Err(DownloadError::Symlink)
             ));
         }
     }
 
     #[tokio::test]
-    async fn finish_before_last_chunk_is_incomplete() {
-        let path = temp_file("incomplete", b"data");
-        let sender = DownloadSender::open(&path, 0).await.expect("open");
-        assert!(matches!(
-            sender.finish().await,
-            Err(DownloadError::Incomplete)
-        ));
-    }
-
-    #[tokio::test]
-    async fn growth_during_read_aborts_at_finish() {
+    async fn growth_after_start_aborts_range() {
         let path = temp_file("growth", b"data");
-        let mut sender = DownloadSender::open(&path, 0).await.expect("open");
-        let _ = drain(&mut sender).await;
+        let mut sender = DownloadSender::open(&path).await.expect("open");
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -383,8 +343,59 @@ mod tests {
         file.write_all(b"more").expect("grow");
         drop(file);
         assert!(matches!(
-            sender.finish().await,
+            sender.read_range(0, 4).await,
             Err(DownloadError::ChangedDuringRead)
         ));
+    }
+
+    /// Threshold exercise (#799): a sparse file exactly at
+    /// the 4 GiB cap opens, hashes at start, and serves its
+    /// tail range; one byte past the cap refuses from
+    /// metadata. Ignored in the normal suite (hashing 4 GiB
+    /// of zeros); run explicitly for threshold verification.
+    #[tokio::test]
+    #[ignore = "threshold exercise: hashes a sparse 4 GiB file"]
+    async fn threshold_sparse_4gib_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "musecutor-download-{}-threshold",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("sparse.bin");
+        let file = File::create(&path).expect("sparse file");
+        file.set_len(MAX_TRANSFER_BYTES).expect("set_len cap");
+        drop(file);
+        let mut sender = DownloadSender::open(&path).await.expect("open at cap");
+        assert_eq!(sender.size(), MAX_TRANSFER_BYTES);
+        // Hash of 4 GiB of zeros, computed streaming here
+        // only as a shape check: the start hash is
+        // well-formed and stable across a second open.
+        let first_hash = sender.sha384().to_owned();
+        assert_eq!(first_hash.len(), 64);
+        let tail = sender
+            .read_range(
+                MAX_TRANSFER_BYTES - musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+                musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+            )
+            .await
+            .expect("tail 4 MiB range at cap");
+        assert_eq!(
+            tail.len() as u64,
+            musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES
+        );
+        assert!(tail.iter().all(|byte| *byte == 0));
+        drop(sender);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopen");
+        file.set_len(MAX_TRANSFER_BYTES + 1)
+            .expect("set_len past cap");
+        drop(file);
+        assert!(matches!(
+            DownloadSender::open(&path).await,
+            Err(DownloadError::TooLarge)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

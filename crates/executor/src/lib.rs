@@ -343,7 +343,7 @@ pub fn append_audit_completion(
 /// audit log after the transfer ends (#58). The start entry is
 /// written before any file opens and blocks the transfer on
 /// audit failure; this second line records whether the transfer
-/// completed (with the trailer size and whole-file SHA-384) or
+/// completed (with the started size and whole-file SHA-384) or
 /// aborted (with the reason and bytes moved before the abort).
 /// The identifying fields repeat the start entry so each line
 /// stands alone. File content is never recorded.
@@ -373,7 +373,7 @@ pub struct AuditTransferOutcome {
     pub direction: musecutor_protocol::transfer::TransferDirection,
     /// Absolute path of the single regular file.
     pub path: String,
-    /// Bytes moved: the trailer size on completion, the count
+    /// Bytes moved: the started size on completion, the count
     /// reached before an abort otherwise.
     pub bytes_transferred: u64,
     /// Whole-file SHA-384, unpadded base64url, on completion;
@@ -1024,8 +1024,9 @@ fn peer_uid_matches_user(peer: &std::os::unix::net::UnixStream, user: &str) -> b
 
 /// Internal admitted-state record for one verified transfer
 /// start, synthesized from the verified claims, start body,
-/// and proof purpose. Never signed or sent; it is what the
-/// executor stores and compares on resume (#549, #550).
+/// and proof purpose. Never signed or sent. For a download
+/// the size and hash are filled in from the file measured
+/// and hashed at start (#799).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmittedTransfer {
     /// Client-generated transfer identifier.
@@ -1034,10 +1035,12 @@ pub struct AdmittedTransfer {
     pub direction: musecutor_protocol::transfer::TransferDirection,
     /// Absolute path of the single regular file.
     pub path: String,
-    /// Total file size in bytes; upload only.
+    /// Total file size in bytes; the signed upload size, or
+    /// the download size measured at start once known.
     pub size: Option<u64>,
-    /// Unpadded base64url SHA-384 of the whole file; upload
-    /// only.
+    /// Unpadded base64url SHA-384 of the whole file; the
+    /// signed upload hash, or the download hash computed at
+    /// start once known.
     pub sha384: Option<String>,
     /// Permission bits for the landed file; upload only.
     pub mode: Option<u32>,
@@ -1105,30 +1108,35 @@ impl PreparedTransfer {
         }
     }
 
-    /// Completion record from the verified end-of-transfer
-    /// trailer. The trailer must name this transfer and carry a
-    /// well-formed whole-file SHA-384, so a completion line can
-    /// never be recorded for a different or unverified file.
+    /// Completion record at the last byte (#799): the
+    /// started size and whole-file SHA-384, recorded when a
+    /// download's highest served byte reaches the size or
+    /// an upload hash-verifies and lands. A malformed hash
+    /// records no completion.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutorError::Policy`] on a trailer for another
-    /// transfer or a malformed hash.
+    /// Returns [`ExecutorError::Policy`] on a malformed hash.
     pub fn completion_entry(
         &self,
         at: i64,
-        trailer: &musecutor_protocol::transfer::TransferTrailer,
+        size: u64,
+        sha384: &str,
     ) -> Result<AuditTransferOutcome, ExecutorError> {
-        if trailer.transfer_id != self.admitted.transfer_id || !trailer.sha384_well_formed() {
-            return Err(ExecutorError::Policy);
+        use base64ct::{Base64UrlUnpadded, Encoding as _};
+        if Base64UrlUnpadded::decode_vec(sha384)
+            .is_ok_and(|bytes| bytes.len() == musecutor_protocol::transfer::SHA384_LEN)
+        {
+            Ok(self.outcome(
+                "transfer_completion",
+                at,
+                size,
+                Some(sha384.to_owned()),
+                None,
+            ))
+        } else {
+            Err(ExecutorError::Policy)
         }
-        Ok(self.outcome(
-            "transfer_completion",
-            at,
-            trailer.size,
-            Some(trailer.sha384.clone()),
-            None,
-        ))
     }
 
     /// Abort record: the reason and the bytes moved before the
@@ -1304,7 +1312,10 @@ pub fn prepare_upload(
         TransferStartError::ModeInvalid => {
             ExecutorError::TransferRefused(TransferAbortReason::ModeInvalid)
         }
-        TransferStartError::Malformed => ExecutorError::Policy,
+        TransferStartError::SizeCapExceeded => {
+            ExecutorError::TransferRefused(TransferAbortReason::SizeCapExceeded)
+        }
+        _ => ExecutorError::Policy,
     })?;
     let canonical = body.canonical_bytes().map_err(|_| ExecutorError::Policy)?;
     let claims = verify_transfer_start(
@@ -1333,8 +1344,8 @@ pub fn prepare_upload(
 }
 
 /// Verify one forwarded download end to end at the executor
-/// (#549): [`verify_transfer_start`] over the
-/// `{transfer_id, path, offset}` body. The returned admitted
+/// (#549, #799): [`verify_transfer_start`] over the
+/// `{transfer_id, path}` body. The returned admitted
 /// record is synthesized from the verified body and proof
 /// purpose.
 ///
@@ -1487,7 +1498,7 @@ pub fn verify_command(
     }
     // The proof must be bound to this token and to the command
     // route: a proof minted for session create, poll, or an
-    // upload batch is refused here even if its body parses as a
+    // transfer chunk is refused here even if its body parses as a
     // command. The root helper inherits this through the same
     // verification.
     verify_pop(
@@ -1667,7 +1678,7 @@ mod tests {
     #[test]
     fn proof_minted_for_another_route_is_refused_as_command() {
         // Cross-context replay (#541): a validly signed proof for
-        // session create or an upload batch, over the exact
+        // session create or a transfer chunk, over the exact
         // command body and token jti, is not a command proof.
         // The signed path binding refuses it; body shape is not
         // the defence.
@@ -1923,30 +1934,20 @@ mod tests {
             "{}",
             prepared.entry.command
         );
-        receiver.write_chunk(0, b"transfer bytes\n").await.unwrap();
+        receiver.write_piece(0, b"transfer bytes\n").await.unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(
             std::fs::read(dir.join("report.txt")).unwrap(),
             b"transfer bytes\n"
         );
-        // A trailer for another transfer records no completion.
-        let wrong = musecutor_protocol::transfer::TransferTrailer {
-            transfer_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-            size: 15,
-            sha384: body.sha384.clone(),
-        };
+        // A malformed hash records no completion.
         assert_eq!(
-            prepared.completion_entry(NOW, &wrong).err(),
+            prepared.completion_entry(NOW, 15, "not-a-hash").err(),
             Some(ExecutorError::Policy)
         );
-        let trailer = musecutor_protocol::transfer::TransferTrailer {
-            transfer_id: body.transfer_id.clone(),
-            size: 15,
-            sha384: body.sha384.clone(),
-        };
         append_audit_transfer_outcome(
             &audit_path,
-            &prepared.completion_entry(NOW, &trailer).unwrap(),
+            &prepared.completion_entry(NOW, 15, &body.sha384).unwrap(),
         )
         .unwrap();
         let logged = std::fs::read_to_string(&audit_path).unwrap();
@@ -1956,18 +1957,18 @@ mod tests {
             logged.contains("\"event\":\"transfer_completion\""),
             "{logged}"
         );
-        assert!(logged.contains(&trailer.sha384), "{logged}");
+        assert!(logged.contains(&body.sha384), "{logged}");
         assert!(!logged.contains("abort_reason"), "{logged}");
 
         // Download of the landed file: command-shaped proof
-        // start (#549), audit start appended, sender streams
-        // and trailers; replaying the same start proof refuses.
+        // start (#549), audit start appended, sender hashes
+        // at start and serves ranges; replaying the same
+        // start proof refuses.
         let (token, keys, _body, instance) = transfer_fixture(&dir);
         let (ed, ml) = keys.split_once(' ').unwrap();
         let body = musecutor_protocol::transfer::DownloadStart {
             transfer_id: Base64UrlUnpadded::encode_string(&[8; 16]),
             path: dir.join("report.txt").to_str().unwrap().to_owned(),
-            offset: 0,
         };
         let proof = sign_pop(
             &session(),
@@ -2036,13 +2037,12 @@ mod tests {
             .err(),
             Some(ExecutorError::Unauthorized)
         );
-        let mut sender = transfer_sender::DownloadSender::open(std::path::Path::new(&body.path), 0)
+        let mut sender = transfer_sender::DownloadSender::open(std::path::Path::new(&body.path))
             .await
             .unwrap();
-        let chunk = sender.next_chunk().await.unwrap().unwrap();
-        assert_eq!(chunk.data, b"transfer bytes\n");
-        let trailer = sender.finish().await.unwrap();
-        assert_eq!(trailer.size, 15);
+        assert_eq!(sender.size(), 15);
+        let chunk = sender.read_range(0, 15).await.unwrap();
+        assert_eq!(chunk, b"transfer bytes\n");
         // An abort record carries the reason and bytes moved,
         // and no whole-file hash.
         append_audit_transfer_outcome(
@@ -2050,7 +2050,7 @@ mod tests {
             &prepared.abort_entry(
                 NOW,
                 musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-                chunk.data.len() as u64,
+                chunk.len() as u64,
             ),
         )
         .unwrap();
@@ -2090,9 +2090,7 @@ mod tests {
     #[test]
     fn transfer_outcome_entries_record_completion_and_abort() {
         use base64ct::{Base64UrlUnpadded, Encoding};
-        use musecutor_protocol::transfer::{
-            TransferAbortReason, TransferDirection, TransferTrailer,
-        };
+        use musecutor_protocol::transfer::{TransferAbortReason, TransferDirection};
         let prepared = PreparedTransfer {
             claims: Claims {
                 iss: "musecutor".to_owned(),
@@ -2130,22 +2128,14 @@ mod tests {
                 at: NOW,
             },
         };
-        let trailer = TransferTrailer {
-            transfer_id: prepared.admitted.transfer_id.clone(),
-            size: 15,
-            sha384: Base64UrlUnpadded::encode_string(&[9; 48]),
-        };
-        let done = prepared.completion_entry(NOW + 5, &trailer).unwrap();
+        let sha384 = Base64UrlUnpadded::encode_string(&[9; 48]);
+        let done = prepared.completion_entry(NOW + 5, 15, &sha384).unwrap();
         assert_eq!(done.event, "transfer_completion");
         assert_eq!(done.bytes_transferred, 15);
-        assert_eq!(done.sha384.as_deref(), Some(trailer.sha384.as_str()));
+        assert_eq!(done.sha384.as_deref(), Some(sha384.as_str()));
         assert!(done.abort_reason.is_none());
-        let malformed = TransferTrailer {
-            sha384: "not-a-hash".to_owned(),
-            ..trailer.clone()
-        };
         assert_eq!(
-            prepared.completion_entry(NOW, &malformed).err(),
+            prepared.completion_entry(NOW, 15, "not-a-hash").err(),
             Some(ExecutorError::Policy)
         );
         let aborted = prepared.abort_entry(NOW + 6, TransferAbortReason::HashMismatch, 15);

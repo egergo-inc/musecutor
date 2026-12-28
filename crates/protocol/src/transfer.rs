@@ -1,43 +1,50 @@
-//! File-transfer start authentication and frame payloads (#58, #549, #550).
+//! File-transfer start authentication and frame payloads
+//! (#58, #549, #550, #799).
 //!
 //! Both directions start command-shaped: the body is the whole
 //! signed agreement and a dual-signed proof of possession binds
 //! it to the session `jti`, `POST`, the transfer start route,
 //! and the one-sentence purpose, with the usual freshness
 //! window and single-use nonce. Download body is
-//! `{transfer_id, path, offset}`; upload body is
+//! `{transfer_id, path}`; upload body is
 //! `{transfer_id, path, size, sha384, mode, overwrite}`.
 //! Machine and user come from the token claims. A captured
-//! start therefore cannot be replayed in either direction.
-//! Continuation is a new start under a fresh proof (download
-//! at a larger offset, upload re-presenting the identical
-//! body, under a fresh session too); the transfer ID is
-//! correlation and dedup only, never authority by itself.
-//! Chunks then travel inside the Noise channel carrying only
-//! transfer ID and offset, and the whole-file hash is
-//! verified before an upload lands at its destination, so a
-//! tampering coordinator cannot land a wrong file. No signed
-//! manifest format remains: token and proof are the only
-//! signed objects.
+//! start therefore cannot be replayed in either direction, and
+//! the transfer ID is correlation only, never authority by
+//! itself: every client chunk request carries its own fresh
+//! dual-signed proof bound to the session, route, purpose, and
+//! chunk metadata.
 //!
-//! File transfer as root is refused in v1 (decided): a start
-//! whose claims name `root` is refused at both verifiers, even
-//! when validly signed. The root helper executes commands
-//! only and never receives file chunks.
+//! After the signed start the client drives sequential chunks
+//! of at most [`MAX_CLIENT_CHUNK_BYTES`]: a download chunk
+//! names an offset and length the executor serves statelessly
+//! by range, an upload chunk offers bytes at an offset the
+//! executor either accepts or pushes back with the offset it
+//! wants. The coordinator splits and reassembles the internal
+//! channel pieces; that framing is invisible to the client.
+//! There is no close message: 60 seconds without a chunk
+//! expires coordinator and executor state, and completion is
+//! the last byte (plus, for an upload, the verified hash and
+//! atomic landing). No retained-upload resume, resume
+//! identity, or acknowledgement dedup machinery remains.
+//!
+//! File transfer as root is refused: a start whose claims
+//! name `root` is refused at both verifiers, even when
+//! validly signed. The root helper executes commands only
+//! and never receives file chunks.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Serialize};
 
 use crate::pop::ProofOfPossession;
 /// Minimum transfer-ID length in bytes, before base64url encoding.
-/// The client generates the ID; resume is by transfer ID plus
-/// offset, so the ID must be unguessable enough that another
-/// session cannot claim the retained upload temp file.
+/// The client generates the ID; it must be unguessable enough
+/// that another session cannot guess a live transfer.
 pub const MIN_TRANSFER_ID_LEN: usize = 16;
 /// Maximum transfer-ID length in bytes, before base64url
 /// encoding (#704). The client generates 16 bytes; the cap
 /// leaves headroom while keeping every frame carrying the ID
-/// (start, chunk, ack, trailer) inside the channel frame cap.
+/// (start, started, range, offer, piece, ack) inside the channel frame cap.
 pub const MAX_TRANSFER_ID_LEN: usize = 32;
 /// Maximum transfer path length in bytes (#704): the usual
 /// `PATH_MAX`, and small enough that a start frame carrying
@@ -49,6 +56,32 @@ pub const SHA384_LEN: usize = 48;
 /// setgid, and sticky bits are refused; ownership is the executor
 /// user, so a transferred file never needs them.
 pub const MAX_TRANSFER_MODE: u32 = 0o777;
+/// Largest file either direction transfers: 4 GiB. A start
+/// naming more (upload) or a file larger than this
+/// (download, measured and hashed by the executor at start)
+/// is refused before any chunk moves (#799). An executor's
+/// configured local cap may be lower, never higher in
+/// effect.
+pub const MAX_TRANSFER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Largest client chunk, either direction: 4 MiB, chosen by
+/// the client at or below this cap per chunk (#799). The
+/// coordinator splits it into channel pieces internally.
+pub const MAX_CLIENT_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+/// Idle lifetime of a started transfer with no chunk
+/// activity, in seconds (#799). Expiry is the only closure:
+/// there is no close message, and an incomplete transfer
+/// that expires is audited aborted/expired with the bytes
+/// moved.
+pub const TRANSFER_IDLE_TIMEOUT_SECS: i64 = 60;
+/// Longest a transfer start may take before its answer is
+/// due, in seconds (#799): a download start hashes the
+/// whole file (up to 4 GiB) before answering, so the start
+/// phase has its own deadline, distinct from the idle
+/// timeout that governs chunk activity after the start
+/// answer. Coordinator and executor both enforce this
+/// bound, and neither side idle-expires a transfer whose
+/// start is still inside it.
+pub const TRANSFER_START_TIMEOUT_SECS: i64 = 180;
 
 /// Landed mode for a transfer naming no mode: `0o666` masked
 /// by the process umask, read from `/proc/self/status`
@@ -86,23 +119,21 @@ pub enum TransferDirection {
 /// command proof binds its route.
 pub const TRANSFER_START_PATH: &str = "/v1/transfers";
 
-/// Body of one download start (#549): the whole signed
-/// agreement, hashed into the proof of possession. Offset is
-/// the receiver's durably received byte count, so continuation
-/// after an interruption is a fresh start naming the larger
-/// offset under a fresh proof.
+/// Body of one download start (#549, #799): the whole signed
+/// agreement, hashed into the proof of possession. It names
+/// no offset, size, or hash: the executor measures and
+/// hashes the file at start and answers all three facts
+/// (size, SHA-384, next offset zero) in [`TransferStarted`],
+/// after which the client requests ranges.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadStart {
     /// Client-generated transfer identifier, unpadded base64url
     /// for [`MIN_TRANSFER_ID_LEN`]..=[`MAX_TRANSFER_ID_LEN`] random bytes.
-    /// Correlation and dedup only, never authority.
+    /// Correlation only, never authority.
     pub transfer_id: String,
     /// Absolute path of the single regular file on the executor.
     pub path: String,
-    /// Byte offset to stream from: `0` fresh, the retained
-    /// temp length on resume.
-    pub offset: u64,
 }
 
 impl DownloadStart {
@@ -198,22 +229,22 @@ pub struct DownloadRequest {
     pub session_ml_dsa_65_public_key: String,
 }
 
-/// Body of one upload start (#550): the whole signed
-/// agreement, hashed into the proof of possession. Resume
-/// re-presents the identical body under a fresh proof, under
-/// a fresh session too; a changed body under a retained
-/// transfer ID is refused, never merged into the retained
-/// temp file.
+/// Body of one upload start (#550, #799): the whole signed
+/// agreement, hashed into the proof of possession. There is
+/// no resume: a transfer ID already live is refused, and an
+/// expired transfer's temp file is deleted.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadStart {
     /// Client-generated transfer identifier, unpadded base64url
     /// for [`MIN_TRANSFER_ID_LEN`]..=[`MAX_TRANSFER_ID_LEN`] random bytes.
-    /// Correlation and dedup only, never authority.
+    /// Correlation only, never authority.
     pub transfer_id: String,
     /// Absolute path of the single regular file on the executor.
     pub path: String,
-    /// Total file size in bytes.
+    /// Total file size in bytes: at least 1 and at most
+    /// [`MAX_TRANSFER_BYTES`]. Empty uploads are refused;
+    /// an empty file needs no transfer to create.
     pub size: u64,
     /// Unpadded base64url SHA-384 of the whole file.
     pub sha384: String,
@@ -253,8 +284,11 @@ impl UploadStart {
 /// over [`MAX_TRANSFER_PATH_BYTES`] or non-absolute, root,
 /// trailing-slash, or NUL-carrying,
 /// [`TransferStartError::ModeInvalid`] for a mode past
-/// [`MAX_TRANSFER_MODE`], and
-/// [`TransferStartError::Malformed`] for a transfer ID
+/// [`MAX_TRANSFER_MODE`],
+/// [`TransferStartError::SizeCapExceeded`] for a size past
+/// [`MAX_TRANSFER_BYTES`], and
+/// [`TransferStartError::Malformed`] for a zero size
+/// (empty uploads are refused), a transfer ID
 /// outside [`validate_transfer_id`]'s shape or a SHA-384
 /// that is not exactly [`SHA384_LEN`] bytes. Bounds are
 /// checked before proof verification at every verifier, so
@@ -267,6 +301,12 @@ pub fn validate_upload_start(start: &UploadStart) -> Result<(), TransferStartErr
     }
     if start.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
         return Err(TransferStartError::ModeInvalid);
+    }
+    if start.size == 0 {
+        return Err(TransferStartError::Malformed);
+    }
+    if start.size > MAX_TRANSFER_BYTES {
+        return Err(TransferStartError::SizeCapExceeded);
     }
     Ok(())
 }
@@ -293,13 +333,16 @@ pub struct UploadRequest {
     pub session_ml_dsa_65_public_key: String,
 }
 
-/// One file-transfer chunk inside the Noise channel. Chunks carry
-/// only the transfer ID and byte offset: authentication is the
-/// verified start sent once at transfer start, and the whole-file
-/// SHA-384 is verified before the file lands, so a chunk needs no
-/// signature of its own. The offset is the dedup and resume key
-/// (#181): a duplicate carries an already-seen offset, a gap is
-/// answered with an acknowledgement naming the expected offset.
+/// One internal file-transfer piece inside the Noise channel
+/// (#799): the coordinator splits a client chunk (at most
+/// [`MAX_CLIENT_CHUNK_BYTES`]) into pieces of at most
+/// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes and
+/// reassembles download pieces the same way, so this framing
+/// is invisible to the client. Pieces carry only the
+/// transfer ID and byte offset; authentication is the
+/// verified start plus the client's per-chunk proof at the
+/// coordinator, and the whole-file SHA-384 is verified
+/// before an upload lands.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferChunk {
@@ -368,38 +411,52 @@ impl TransferChunk {
     }
 }
 
-/// Receiver acknowledgement for one transfer: every byte below
-/// `next_offset` is durably received, so after a channel drop the
-/// sender resumes from `next_offset` and the receiver dedups
-/// anything below it. A gap is answered with the expected offset,
-/// never past it.
+/// Executor acknowledgement / pushback for one transfer
+/// (#799). For an upload offer it names the offset the
+/// executor wants next: equal to the offered offset accepts
+/// the chunk, anything else is pushback and the client
+/// adjusts to it. After an accepted upload chunk it names
+/// the next wanted offset, with `landed` set only when the
+/// final byte arrived, the whole-file hash verified, and
+/// the file atomically landed. For a download range it
+/// names the offset one past the range served.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferAck {
     /// Transfer being acknowledged.
     pub transfer_id: String,
-    /// Offset one past the last acknowledged byte.
+    /// Offset the executor wants next (upload) or one past
+    /// the range just served (download).
     pub next_offset: u64,
+    /// Upload only: the file hash-verified and landed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub landed: bool,
 }
 
-/// End-of-transfer trailer: the actual size and whole-file
-/// SHA-384. For a download the executor reports both after
-/// streaming (the start cannot know them) and the client
-/// verifies before renaming; for an upload the executor confirms
-/// the landed file matches the start body it verified.
+/// Executor answer to a signed transfer start (#799): the
+/// whole-file facts both directions progress against. For a
+/// download the executor measured and hashed the file at
+/// start, so `size` and `sha384` are its facts and the
+/// client verifies the hash over the bytes it collects;
+/// for an upload they echo the signed start body. There is
+/// no trailer: completion is the last byte.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct TransferTrailer {
-    /// Transfer this trailer ends.
+pub struct TransferStarted {
+    /// Transfer this start answer belongs to.
     pub transfer_id: String,
-    /// Total file size in bytes.
+    /// Total file size in bytes, at most
+    /// [`MAX_TRANSFER_BYTES`].
     pub size: u64,
     /// Unpadded base64url SHA-384 of the whole file.
     pub sha384: String,
+    /// Offset the executor wants first: always zero, there
+    /// is no retained resume state.
+    pub next_offset: u64,
 }
 
-impl TransferTrailer {
-    /// Whether the trailer hash is well-formed: unpadded base64url
+impl TransferStarted {
+    /// Whether the hash is well-formed: unpadded base64url
     /// for exactly [`SHA384_LEN`] bytes.
     #[must_use]
     pub fn sha384_well_formed(&self) -> bool {
@@ -407,9 +464,103 @@ impl TransferTrailer {
     }
 }
 
-/// Why a transfer was aborted before completion. The receiver
-/// deletes its retained temp file on abort; resume is only for
-/// channel drops, never for an aborted transfer.
+/// One client download chunk request (#799): the range the
+/// client wants, at most [`MAX_CLIENT_CHUNK_BYTES`] long.
+/// The client's fresh proof of possession hashes this
+/// struct's canonical JSON, bound to the session `jti`,
+/// `POST`, the chunks route, and the start purpose.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadChunkRequest {
+    /// Transfer this chunk belongs to, from the signed start.
+    pub transfer_id: String,
+    /// Byte offset of the range within the file.
+    pub offset: u64,
+    /// Range length in bytes, 1..=[`MAX_CLIENT_CHUNK_BYTES`]
+    /// and within the started size.
+    pub length: u64,
+}
+
+impl DownloadChunkRequest {
+    /// Canonical bytes the proof of possession hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferStartError::Malformed`] if
+    /// serialization fails.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, TransferStartError> {
+        serde_json::to_vec(self).map_err(|_| TransferStartError::Malformed)
+    }
+
+    /// Validate the range against the started `size`:
+    /// non-empty, within the chunk cap, and wholly inside
+    /// the file. Checked identically by client, coordinator,
+    /// and executor, so an out-of-bounds range refuses
+    /// cleanly at whichever side sees it first.
+    ///
+    /// # Errors
+    ///
+    /// [`TransferStartError::ChunkTooLarge`] past the chunk
+    /// cap, [`TransferStartError::RangeInvalid`] for an
+    /// empty or out-of-file range.
+    pub fn validate(&self, size: u64) -> Result<(), TransferStartError> {
+        validate_chunk_range(self.offset, self.length, size)
+    }
+}
+
+/// Metadata of one client upload chunk (#799): what the
+/// client's fresh proof of possession hashes, so the proof
+/// binds the chunk bytes by their SHA-384 without the
+/// coordinator re-serializing megabytes to verify it. The
+/// coordinator recomputes the hash over the presented
+/// bytes and refuses a mismatch before dispatch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadChunkMeta {
+    /// Transfer this chunk belongs to, from the signed start.
+    pub transfer_id: String,
+    /// Byte offset the chunk is offered at.
+    pub offset: u64,
+    /// Chunk length in bytes, 1..=[`MAX_CLIENT_CHUNK_BYTES`].
+    pub length: u64,
+    /// Unpadded base64url SHA-384 of the chunk bytes.
+    pub sha384: String,
+}
+
+impl UploadChunkMeta {
+    /// Canonical bytes the proof of possession hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferStartError::Malformed`] if
+    /// serialization fails.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, TransferStartError> {
+        serde_json::to_vec(self).map_err(|_| TransferStartError::Malformed)
+    }
+}
+
+/// Validate one client chunk range against the started
+/// file `size` (#799), shared by both directions.
+///
+/// # Errors
+///
+/// [`TransferStartError::ChunkTooLarge`] when `length`
+/// exceeds [`MAX_CLIENT_CHUNK_BYTES`],
+/// [`TransferStartError::RangeInvalid`] when the range is
+/// empty, overflows, or ends past `size`.
+pub fn validate_chunk_range(offset: u64, length: u64, size: u64) -> Result<(), TransferStartError> {
+    if length > MAX_CLIENT_CHUNK_BYTES {
+        return Err(TransferStartError::ChunkTooLarge);
+    }
+    if length == 0 || offset.checked_add(length).is_none_or(|end| end > size) {
+        return Err(TransferStartError::RangeInvalid);
+    }
+    Ok(())
+}
+
+/// Why a transfer was aborted before completion. The
+/// executor deletes its upload temp file on abort and on
+/// idle expiry; there is no resume state to retain.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferAbortReason {
@@ -448,10 +599,16 @@ pub enum TransferAbortReason {
     ChangedWhileReading,
     /// An I/O error ended the transfer.
     Io,
-    /// A retained upload under this transfer ID was admitted
-    /// with a different start body (hash, size, path, mode,
-    /// or overwrite); the retained temp file is kept.
-    TransferIdConflict,
+    /// A chunk range is empty or outside the started file.
+    RangeInvalid,
+    /// A client chunk exceeds [`MAX_CLIENT_CHUNK_BYTES`].
+    ChunkTooLarge,
+    /// The transfer sat idle past
+    /// [`TRANSFER_IDLE_TIMEOUT_SECS`] and expired incomplete.
+    Expired,
+    /// The start answer (download hash) did not finish
+    /// inside [`TRANSFER_START_TIMEOUT_SECS`].
+    StartTimeout,
 }
 
 impl TransferAbortReason {
@@ -477,7 +634,10 @@ impl TransferAbortReason {
             Self::HashMismatch => "hash_mismatch",
             Self::ChangedWhileReading => "changed_while_reading",
             Self::Io => "io",
-            Self::TransferIdConflict => "transfer_id_conflict",
+            Self::RangeInvalid => "range_invalid",
+            Self::ChunkTooLarge => "chunk_too_large",
+            Self::Expired => "expired",
+            Self::StartTimeout => "start_timeout",
         }
     }
 
@@ -510,7 +670,7 @@ impl TransferAbortReason {
                 "destination_exists: destination exists; pass --overwrite to replace it"
             }
             Self::SizeCapExceeded => {
-                "size_cap_exceeded: file exceeds the executor transfer size cap; split it or raise the executor limit"
+                "size_cap_exceeded: file exceeds the 4 GiB transfer cap or the executor limit; split it"
             }
             Self::TransfersNotConfigured => {
                 "transfers_not_configured: executor has no transfer limits configured; configure transfer limits on the executor"
@@ -523,20 +683,29 @@ impl TransferAbortReason {
             }
             Self::Policy => "policy: refused by executor local policy",
             Self::HashMismatch => {
-                "hash_mismatch: received bytes do not match the start body SHA-384"
+                "hash_mismatch: received bytes do not match the whole-file SHA-384"
             }
             Self::ChangedWhileReading => {
-                "changed_while_reading: file changed while being read; retry"
+                "changed_while_reading: file changed since the download start hashed it; start a fresh transfer"
             }
             Self::Io => "io: filesystem I/O failed on the executor",
-            Self::TransferIdConflict => {
-                "transfer_id_conflict: a retained upload under this transfer ID was admitted with a different file; use a fresh transfer ID (the retained temp file is kept for the original upload)"
+            Self::RangeInvalid => {
+                "range_invalid: chunk range is empty or outside the file; request a range inside the started size"
+            }
+            Self::ChunkTooLarge => {
+                "chunk_too_large: client chunk exceeds the 4 MiB cap; send smaller chunks"
+            }
+            Self::Expired => {
+                "expired: transfer sat idle past the 60s timeout and expired; start a fresh transfer"
+            }
+            Self::StartTimeout => {
+                "start_timeout: download start hashing exceeded the start deadline; start a fresh transfer"
             }
         }
     }
 }
 
-/// Why transfer start body validation failed.
+/// Why transfer start or chunk validation failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransferStartError {
     /// Start body fields are malformed.
@@ -545,6 +714,12 @@ pub enum TransferStartError {
     PathInvalid,
     /// Permission mode exceeds [`MAX_TRANSFER_MODE`].
     ModeInvalid,
+    /// Declared size exceeds [`MAX_TRANSFER_BYTES`].
+    SizeCapExceeded,
+    /// Chunk range is empty or outside the started file.
+    RangeInvalid,
+    /// Client chunk exceeds [`MAX_CLIENT_CHUNK_BYTES`].
+    ChunkTooLarge,
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -601,8 +776,8 @@ mod tests {
             upload().canonical_bytes().unwrap(),
             serde_json::to_vec(&upload()).unwrap()
         );
-        // Mode absent (executor umask), explicit overwrite,
-        // and zero-byte uploads are ordinary.
+        // Mode absent (executor umask) and explicit
+        // overwrite are ordinary; zero-byte uploads refuse.
         let mut start = upload();
         start.mode = None;
         start.overwrite = true;
@@ -610,7 +785,10 @@ mod tests {
         let mut start = upload();
         start.size = 0;
         start.sha384 = b64(&Sha384::digest(b""));
-        assert_eq!(validate_upload_start(&start), Ok(()));
+        assert_eq!(
+            validate_upload_start(&start),
+            Err(TransferStartError::Malformed)
+        );
     }
 
     #[test]
@@ -726,7 +904,6 @@ mod tests {
         let download = DownloadStart {
             transfer_id: b64(&[7; 16]),
             path: at_cap,
-            offset: 0,
         };
         assert_eq!(validate_download_start(&download), Ok(()));
         let download = DownloadStart {
@@ -744,14 +921,13 @@ mod tests {
         let start = DownloadStart {
             transfer_id: b64(&[7; 16]),
             path: "/home/carol/report.txt".to_owned(),
-            offset: 41,
         };
         assert_eq!(validate_download_start(&start), Ok(()));
         // Canonical bytes are the exact JSON the proof hashes.
         assert_eq!(
             start.canonical_bytes().unwrap(),
             format!(
-                "{{\"transfer_id\":\"{}\",\"path\":\"/home/carol/report.txt\",\"offset\":41}}",
+                "{{\"transfer_id\":\"{}\",\"path\":\"/home/carol/report.txt\"}}",
                 start.transfer_id
             )
             .into_bytes()
@@ -772,12 +948,12 @@ mod tests {
                 Err(TransferStartError::PathInvalid)
             );
         }
-        // Unknown fields do not deserialize.
+        // Unknown fields do not deserialize; in particular
+        // the pre-#799 download body carrying a resume
+        // offset refuses cleanly instead of being honoured.
         assert!(
-            serde_json::from_str::<DownloadStart>(
-                r#"{"transfer_id":"x","path":"/a","offset":0,"size":1}"#
-            )
-            .is_err()
+            serde_json::from_str::<DownloadStart>(r#"{"transfer_id":"x","path":"/a","offset":0}"#)
+                .is_err()
         );
     }
 
@@ -799,23 +975,25 @@ mod tests {
         let ack = TransferAck {
             transfer_id: b64(&[7; 16]),
             next_offset: 10,
+            landed: true,
         };
         let back: TransferAck =
             serde_json::from_str(&serde_json::to_string(&ack).unwrap()).unwrap();
         assert_eq!(back, ack);
 
-        let trailer = TransferTrailer {
+        let started = TransferStarted {
             transfer_id: b64(&[7; 16]),
             size: 5,
             sha384: b64(&Sha384::digest(b"hello")),
+            next_offset: 0,
         };
-        assert!(trailer.sha384_well_formed());
-        let back: TransferTrailer =
-            serde_json::from_str(&serde_json::to_string(&trailer).unwrap()).unwrap();
-        assert_eq!(back, trailer);
-        let bad = TransferTrailer {
+        assert!(started.sha384_well_formed());
+        let back: TransferStarted =
+            serde_json::from_str(&serde_json::to_string(&started).unwrap()).unwrap();
+        assert_eq!(back, started);
+        let bad = TransferStarted {
             sha384: b64(&[0; 32]),
-            ..trailer
+            ..started
         };
         assert!(!bad.sha384_well_formed());
 
@@ -851,6 +1029,9 @@ mod tests {
                 "\"changed_while_reading\"",
             ),
             (TransferAbortReason::Io, "\"io\""),
+            (TransferAbortReason::RangeInvalid, "\"range_invalid\""),
+            (TransferAbortReason::ChunkTooLarge, "\"chunk_too_large\""),
+            (TransferAbortReason::Expired, "\"expired\""),
         ] {
             assert_eq!(serde_json::to_string(&reason).unwrap(), json);
             assert_eq!(reason.code(), json.trim_matches('"'));
@@ -908,6 +1089,55 @@ mod tests {
         };
         assert_eq!(undecodable.data_bytes(), Err(TransferStartError::Malformed));
         assert_eq!(undecodable.next_offset(), None);
+    }
+
+    #[test]
+    fn size_and_chunk_caps_are_exact() {
+        // 4 GiB exactly accepts, one byte past refuses,
+        // without allocating either file (#799 threshold).
+        let mut start = upload();
+        start.size = MAX_TRANSFER_BYTES;
+        assert_eq!(validate_upload_start(&start), Ok(()));
+        start.size = 0;
+        assert_eq!(
+            validate_upload_start(&start),
+            Err(TransferStartError::Malformed),
+            "empty uploads are refused"
+        );
+        start.size = MAX_TRANSFER_BYTES + 1;
+        assert_eq!(
+            validate_upload_start(&start),
+            Err(TransferStartError::SizeCapExceeded)
+        );
+        // 4 MiB chunk exactly accepts at the file tail; one
+        // byte past refuses as chunk_too_large even inside a
+        // larger file, and empty/out-of-file ranges refuse
+        // as range_invalid.
+        assert_eq!(
+            validate_chunk_range(
+                MAX_TRANSFER_BYTES - MAX_CLIENT_CHUNK_BYTES,
+                MAX_CLIENT_CHUNK_BYTES,
+                MAX_TRANSFER_BYTES
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_chunk_range(0, MAX_CLIENT_CHUNK_BYTES + 1, MAX_TRANSFER_BYTES),
+            Err(TransferStartError::ChunkTooLarge)
+        );
+        assert_eq!(
+            validate_chunk_range(0, 0, 10),
+            Err(TransferStartError::RangeInvalid)
+        );
+        assert_eq!(
+            validate_chunk_range(9, 2, 10),
+            Err(TransferStartError::RangeInvalid)
+        );
+        assert_eq!(
+            validate_chunk_range(u64::MAX, 1, MAX_TRANSFER_BYTES),
+            Err(TransferStartError::RangeInvalid)
+        );
+        assert_eq!(TRANSFER_IDLE_TIMEOUT_SECS, 60);
     }
 
     #[test]

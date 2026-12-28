@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::pop::ProofOfPossession;
 use crate::stream::{StreamAck, StreamChunk, StreamFinal};
 use crate::transfer::{
-    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferTrailer,
+    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferStarted,
     UploadRequest,
 };
 
@@ -21,7 +21,7 @@ use crate::transfer::{
 /// parse through the serde default and are then refused with
 /// the same named reason. Bump on any wire-incompatible frame
 /// change.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// One command forwarded from the server to an executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -162,47 +162,88 @@ pub enum ChannelFrame {
         /// Acknowledged stream and next offset.
         ack: StreamAck,
     },
-    /// Coordinator starts one upload (#550): capability
-    /// token, dual-signed proof of possession over the
-    /// `{transfer_id, path, size, sha384, mode, overwrite}`
-    /// body, and session public keys. The executor verifies
-    /// all three, including proof freshness and nonce
-    /// replay, before opening anything; the retained temp
-    /// file is the authoritative resume state.
+    /// Coordinator starts one upload (#550, #799):
+    /// capability token, dual-signed proof of possession
+    /// over the `{transfer_id, path, size, sha384, mode,
+    /// overwrite}` body, and session public keys. The
+    /// executor verifies all three, including proof
+    /// freshness and nonce replay, before opening anything.
     UploadStart {
         /// The forwarded upload request.
         request: Box<UploadRequest>,
     },
-    /// Coordinator starts one download (#549): capability
-    /// token, dual-signed proof of possession over the
-    /// `{transfer_id, path, offset}` body, and session public
-    /// keys. The executor verifies all three, including proof
-    /// freshness and nonce replay, before opening anything.
+    /// Coordinator starts one download (#549, #799):
+    /// capability token, dual-signed proof of possession
+    /// over the `{transfer_id, path}` body, and session
+    /// public keys. The executor verifies all three before
+    /// opening, measuring, or hashing anything.
     DownloadStart {
         /// The forwarded download request.
         request: Box<DownloadRequest>,
     },
-    /// One file-transfer chunk in either direction, tagged by
-    /// transfer ID and byte offset inside the chunk (#58).
+    /// Executor answers a transfer start with the whole-file
+    /// size and SHA-384 (measured and hashed at download
+    /// start, echoed from the signed upload body) and the
+    /// first wanted offset (#799).
+    TransferStarted {
+        /// The start answer.
+        started: TransferStarted,
+    },
+    /// Coordinator asks the executor to serve one download
+    /// range (#799): the executor answers with internal
+    /// pieces covering exactly the range, then a
+    /// [`ChannelFrame::TransferAck`] naming the offset one
+    /// past it. Bounds are validated against the started
+    /// size; an invalid range answers `TransferAbort` with
+    /// `range_invalid` or `chunk_too_large`.
+    TransferRange {
+        /// Transfer the range belongs to.
+        transfer_id: String,
+        /// Byte offset of the range within the file.
+        offset: u64,
+        /// Range length, at most the client chunk cap.
+        length: u64,
+    },
+    /// Coordinator offers one upload chunk (#799) before
+    /// any piece flows: the executor answers a
+    /// [`ChannelFrame::TransferAck`] naming the offset it
+    /// wants; only an answer equal to `offset` accepts, and
+    /// the coordinator then feeds the chunk as internal
+    /// pieces, which the executor acknowledges again with
+    /// the next wanted offset (and `landed` on the final,
+    /// hash-verified landing). Any other answer is pushback
+    /// and no pieces flow.
+    TransferOffer {
+        /// Transfer the chunk belongs to.
+        transfer_id: String,
+        /// Byte offset the chunk is offered at.
+        offset: u64,
+        /// Chunk length, at most the client chunk cap; zero
+        /// only for the empty-file chunk that lands it.
+        length: u64,
+    },
+    /// One internal file-transfer piece in either
+    /// direction, tagged by transfer ID and byte offset
+    /// (#799). Client chunks are split into pieces by the
+    /// coordinator and download pieces are reassembled by
+    /// it; the client never sees this framing.
     TransferChunk {
-        /// The file chunk.
+        /// The file piece.
         chunk: TransferChunk,
     },
-    /// Receiver acknowledges durably received transfer bytes;
-    /// after a channel drop the sender resumes from the
-    /// acknowledged offset (#58).
+    /// Executor acknowledgement or pushback (#799): the
+    /// offset it wants next for an upload, or one past the
+    /// download range just served. Ranked below pieces so
+    /// a range acknowledgement never overtakes the pieces
+    /// it terminates.
     TransferAck {
-        /// Acknowledged transfer and next offset.
+        /// Acknowledged transfer, next offset, landed flag.
         ack: TransferAck,
     },
-    /// Sender ends a transfer with the actual size and
-    /// whole-file SHA-384 trailer (#58).
-    TransferComplete {
-        /// The end-of-transfer trailer.
-        trailer: TransferTrailer,
-    },
     /// Either side aborts a transfer before completion; the
-    /// receiver deletes its retained temp file (#58).
+    /// executor deletes its upload temp file. Idle expiry
+    /// needs no frame: each side expires its own state
+    /// (#799).
     TransferAbort {
         /// Transfer being aborted.
         transfer_id: String,
@@ -245,6 +286,17 @@ mod frame_tests {
         let back: ChannelFrame = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, ChannelFrame::Hello { .. }));
         assert!(serde_json::from_str::<ChannelFrame>(r#"{"type":"nope"}"#).is_err());
+        // Pre-#799 transfer frames refuse cleanly: the
+        // trailer/complete frame no longer exists, and the
+        // protocol version bump refuses the peer by name
+        // before any frame is honoured.
+        assert!(
+            serde_json::from_str::<ChannelFrame>(
+                r#"{"type":"transfer_complete","trailer":{"transfer_id":"t","size":1,"sha384":"AA"}}"#
+            )
+            .is_err()
+        );
+        assert_eq!(super::PROTOCOL_VERSION, 2);
 
         // Streaming frames (#68) round-trip with their tags.
         let frames = [

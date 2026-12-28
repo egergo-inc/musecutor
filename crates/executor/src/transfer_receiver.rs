@@ -1,42 +1,32 @@
-//! Executor upload receiver (issue #58, dedup #181).
+//! Executor upload receiver (issue #58, redesign #799).
 //!
-//! Library-level slice: the transfer routes and channel wiring
-//! that feed chunks here are later slices. The caller verifies
-//! the JWT, registry record, session-key binding, and start
-//! proof before constructing a receiver; this module trusts
-//! the admitted fields it is handed and enforces the filesystem
-//! half of the decided semantics:
+//! The caller verifies the JWT, registry record, session-key
+//! binding, and start proof before constructing a receiver;
+//! this module enforces the filesystem half:
 //!
-//! - The destination parent must already exist; nothing creates
-//!   directories, and the destination must be absent (or a
-//!   regular file the start body explicitly overwrites).
-//! - Bytes land in a temporary file in the destination
+//! - The destination parent must already exist; nothing
+//!   creates directories, and the destination must be absent
+//!   (or a regular file the start body explicitly
+//!   overwrites).
+//! - Bytes land in a fresh temporary file in the destination
 //!   directory, named by transfer ID, so the final rename is
-//!   same-filesystem and atomic, and a retained temp file is
-//!   the resume state after a channel drop.
-//! - Chunks are sequential by byte offset: the next expected
-//!   chunk appends, an exact resend of already-received bytes
-//!   is a duplicate (verified against the stored bytes, never
-//!   trusted), a chunk past the expected offset is a gap
-//!   naming that offset, and partial overlaps are malformed.
-//! - The whole-file SHA-384 from the admitted start body is
-//!   verified before the rename; a mismatch deletes the temp
-//!   file so a poisoned resume cannot land later. An explicit
-//!   abort deletes it too; dropping the receiver without
-//!   finishing retains it for resume.
+//!   same-filesystem and atomic. There is no retained
+//!   resume state: a stale temp under the ID is removed at
+//!   open, and abort or idle expiry deletes the temp.
+//! - Internal pieces append only at the exact expected
+//!   offset (the coordinator offered the client chunk and
+//!   the executor accepted that offset first); anything
+//!   else is a protocol violation.
+//! - The whole-file SHA-384 from the signed start body is
+//!   verified before the rename; a mismatch deletes the
+//!   temp file so wrong bytes never land.
 //! - The start-body mode is applied exactly at finish. The
-//!   temp file is created `0o600` from the start (#555,
-//!   #686), so a retained partial is never world-readable
-//!   and no readable window exists; with no mode, the
-//!   landed file carries the creation mode the executor
-//!   umask would have produced, read from the process
-//!   umask without creating a readable file and persisted
-//!   in a `0600` sidecar beside the temp file (#698), so a
-//!   resumed upload lands with the first attempt's captured
-//!   mode instead of the tightened `0600`.
+//!   temp file is `0o600` from creation, so a partial is
+//!   never group/other-readable; with no mode, the landed
+//!   file carries the umask mode captured at creation.
 //!
-//! Transfer IO is tokio (`tokio::fs`), per the #223 event-loop
-//! decision; the root helper never receives file chunks.
+//! Transfer IO is tokio (`tokio::fs`); the root helper
+//! never receives file chunks.
 
 use std::path::{Path, PathBuf};
 
@@ -45,38 +35,26 @@ use musecutor_protocol::transfer::{MAX_TRANSFER_MODE, TransferDirection};
 
 use crate::AdmittedTransfer;
 use sha2::{Digest, Sha384};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
-/// Outcome of offering one upload chunk.
+/// Outcome of writing one internal upload piece: the next
+/// expected offset after appending it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UploadChunkOutcome {
-    /// Chunk appended; resume/acknowledge from `next_offset`.
+    /// Piece appended; the executor wants `next_offset`.
     Accepted {
         /// Next expected byte offset.
         next_offset: u64,
-    },
-    /// Chunk resends already-received bytes exactly; nothing
-    /// was written, acknowledge `next_offset`.
-    Duplicate {
-        /// Next expected byte offset.
-        next_offset: u64,
-    },
-    /// Chunk starts past the expected offset; nothing was
-    /// written, resume from `expected_offset`.
-    Gap {
-        /// Offset the receiver is waiting for.
-        expected_offset: u64,
     },
 }
 
 /// Why an upload was refused or failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UploadError {
-    /// Admitted record is not a well-formed upload, the destination
-    /// parent is missing or not a directory, the destination
-    /// is not a regular file, or a chunk is empty, partially
-    /// overlapping, inconsistent with stored bytes, or past
-    /// the admitted size.
+    /// Admitted record is not a well-formed upload, the
+    /// destination is not a regular file, or a piece is
+    /// empty, not at the expected offset, or past the
+    /// admitted size.
     Malformed,
     /// Destination exists and the start body does not explicitly
     /// overwrite it.
@@ -89,8 +67,7 @@ pub enum UploadError {
     /// Received bytes do not hash to the admitted SHA-384;
     /// the temp file was deleted.
     HashMismatch,
-    /// Finish was called before every admitted byte arrived;
-    /// the temp file is retained for resume.
+    /// Finish was called before every admitted byte arrived.
     Incomplete {
         /// Bytes received so far.
         received: u64,
@@ -110,10 +87,6 @@ fn io<T>(result: std::io::Result<T>) -> Result<T, UploadError> {
 pub struct UploadReceiver {
     destination: PathBuf,
     temp_path: PathBuf,
-    /// Sidecar persisting the captured umask mode across
-    /// resume (#698); only written when the start body
-    /// names no mode.
-    mode_path: PathBuf,
     file: tokio::fs::File,
     size: u64,
     sha384: Vec<u8>,
@@ -128,20 +101,18 @@ pub struct UploadReceiver {
 }
 
 impl UploadReceiver {
-    /// Open (or resume) the upload a verified admitted record names.
-    /// A retained temp file from an earlier attempt with the
-    /// same transfer ID is rehashed and resumed from its
-    /// length; a temp file longer than the admitted size is
-    /// malformed, never truncated into agreement.
+    /// Open the upload a verified admitted record names,
+    /// fresh at offset zero: any stale temp under the
+    /// transfer ID is removed first, never resumed.
     ///
     /// # Errors
     ///
     /// [`UploadError::Malformed`] for a non-upload or
-    /// inconsistent admitted record, a missing parent directory, or
-    /// a non-regular destination/temp file;
-    /// [`UploadError::Exists`] when the destination exists
-    /// without explicit overwrite; [`UploadError::Io`] on
-    /// filesystem failure.
+    /// inconsistent admitted record or a non-regular
+    /// destination, [`UploadError::ParentMissing`] for a
+    /// missing parent, [`UploadError::Exists`] when the
+    /// destination exists without explicit overwrite, and
+    /// [`UploadError::Io`] on filesystem failure.
     pub async fn open(admitted: &AdmittedTransfer) -> Result<Self, UploadError> {
         if admitted.mode.is_some_and(|mode| mode > MAX_TRANSFER_MODE) {
             return Err(UploadError::ModeInvalid);
@@ -177,82 +148,55 @@ impl UploadReceiver {
         }
         check_destination(&destination, admitted.overwrite).await?;
         let temp_path = parent.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
-        let mode_path = parent.join(format!(".musecutor-upload-{}.mode", admitted.transfer_id));
-
-        let (mut file, received, hasher, landed_mode) =
-            open_upload_temp(&temp_path, &mode_path, size, admitted.mode.is_none()).await?;
-        io(file.seek(std::io::SeekFrom::End(0)).await)?;
+        let (file, landed_mode) = create_upload_temp(&temp_path).await?;
         Ok(Self {
             destination,
             temp_path,
-            mode_path,
             file,
             size,
             sha384,
             mode: admitted.mode,
             landed_mode,
             overwrite: admitted.overwrite,
-            received,
-            hasher,
+            received: 0,
+            hasher: Sha384::new(),
             finished: false,
         })
     }
 
-    /// Next expected byte offset: bytes received so far, which
-    /// is also the resume offset after a channel drop.
+    /// Next expected byte offset: bytes received so far,
+    /// the offset pushback names.
     #[must_use]
     pub fn received(&self) -> u64 {
         self.received
     }
 
-    /// Offer one chunk at `offset`. Only the next expected
-    /// chunk appends; duplicates are verified byte-for-byte
-    /// against the temp file before being acknowledged.
+    /// Append one internal piece at `offset`, which must be
+    /// exactly the expected offset: the coordinator feeds
+    /// pieces only after the executor accepted the client
+    /// chunk's offset, so any other offset is a protocol
+    /// violation and writes nothing.
     ///
     /// # Errors
     ///
-    /// [`UploadError::Malformed`] for an empty, partially
-    /// overlapping, inconsistent, or over-size chunk;
-    /// [`UploadError::Io`] on filesystem failure. A malformed
-    /// chunk writes nothing.
-    pub async fn write_chunk(
+    /// [`UploadError::Malformed`] for an empty piece, a
+    /// piece not at the expected offset, or one past the
+    /// admitted size; [`UploadError::Io`] on filesystem
+    /// failure.
+    pub async fn write_piece(
         &mut self,
         offset: u64,
         data: &[u8],
     ) -> Result<UploadChunkOutcome, UploadError> {
-        if self.finished || data.is_empty() {
+        if self.finished || data.is_empty() || offset != self.received {
             return Err(UploadError::Malformed);
         }
         let len = u64::try_from(data.len()).map_err(|_| UploadError::Malformed)?;
         let end = offset.checked_add(len).ok_or(UploadError::Malformed)?;
-        if offset > self.received {
-            return Ok(UploadChunkOutcome::Gap {
-                expected_offset: self.received,
-            });
-        }
-        if offset < self.received {
-            if end > self.received {
-                return Err(UploadError::Malformed);
-            }
-            // Duplicate: prove the resend matches what is
-            // stored instead of trusting the offset alone.
-            io(self.file.seek(std::io::SeekFrom::Start(offset)).await)?;
-            let mut stored = vec![0_u8; data.len()];
-            io(self.file.read_exact(&mut stored).await)?;
-            io(self.file.seek(std::io::SeekFrom::End(0)).await)?;
-            if stored != data {
-                return Err(UploadError::Malformed);
-            }
-            return Ok(UploadChunkOutcome::Duplicate {
-                next_offset: self.received,
-            });
-        }
         if end > self.size {
             return Err(UploadError::Malformed);
         }
         io(self.file.write_all(data).await)?;
-        // tokio::fs buffers writes; flush before acknowledging
-        // so the retained temp file really is resume state.
         io(self.file.flush().await)?;
         self.hasher.update(data);
         self.received = end;
@@ -267,8 +211,8 @@ impl UploadReceiver {
     ///
     /// # Errors
     ///
-    /// [`UploadError::Incomplete`] before all bytes arrive
-    /// (temp retained), [`UploadError::HashMismatch`] on a
+    /// [`UploadError::Incomplete`] before all bytes arrive,
+    /// [`UploadError::HashMismatch`] on a
     /// wrong hash (temp deleted), [`UploadError::Exists`]
     /// when the destination appeared without overwrite,
     /// [`UploadError::Io`] on filesystem failure. A second
@@ -285,7 +229,6 @@ impl UploadReceiver {
         }
         if self.hasher.clone().finalize().as_slice() != self.sha384.as_slice() {
             let _ = tokio::fs::remove_file(&self.temp_path).await;
-            let _ = tokio::fs::remove_file(&self.mode_path).await;
             self.finished = true;
             return Err(UploadError::HashMismatch);
         }
@@ -314,12 +257,6 @@ impl UploadReceiver {
             }
         }
         self.finished = true;
-        // The captured mode has been applied; the sidecar
-        // must not outlive the landing and name a later
-        // upload reusing this transfer ID (#698). A stale
-        // sidecar left by a failed removal is overwritten
-        // by the next fresh attempt, never applied to it.
-        let _ = tokio::fs::remove_file(&self.mode_path).await;
         // Make the landing itself durable, not just the bytes.
         if let Some(parent) = self.destination.parent()
             && let Ok(dir) = tokio::fs::File::open(parent).await
@@ -329,8 +266,7 @@ impl UploadReceiver {
         Ok(self.destination.clone())
     }
 
-    /// Abandon the upload and delete the temp file, so no
-    /// resume state survives a cancel.
+    /// Abandon the upload and delete the temp file.
     ///
     /// # Errors
     ///
@@ -338,7 +274,6 @@ impl UploadReceiver {
     /// removed.
     pub async fn abort(mut self) -> Result<(), UploadError> {
         self.finished = true;
-        let _ = tokio::fs::remove_file(&self.mode_path).await;
         match tokio::fs::remove_file(&self.temp_path).await {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -347,173 +282,37 @@ impl UploadReceiver {
     }
 }
 
-/// Open the upload temp file, resuming a retained one or
-/// creating it fresh. Returns the file, bytes already
-/// received, the hasher over those bytes, and the landed
-/// mode to apply at finish when the start body names none.
-///
-/// A retained temp is opened `O_NOFOLLOW | O_NONBLOCK`
-/// with device/inode/owner/single-link identity checked on
-/// the handle (#555), so the file checked is the file
-/// opened and a symlink swapped in after the path check is
-/// refused. A fresh temp is created `0o600` from the start
-/// (#686): there is no window where it is group/other
-/// readable and an fd opened in that window stays usable;
-/// the landed mode is the umask mode read without creating
-/// a readable file. Either way the temp is `0600` before
-/// any new byte lands, so a retained partial is never
-/// readable by anyone else.
-async fn open_upload_temp(
-    temp_path: &Path,
-    mode_path: &Path,
-    size: u64,
-    persist_mode: bool,
-) -> Result<(tokio::fs::File, u64, Sha384, u32), UploadError> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    match tokio::fs::symlink_metadata(temp_path).await {
-        Ok(meta) => {
-            if !meta.file_type().is_file() || meta.len() > size {
-                return Err(UploadError::Malformed);
-            }
-            let mut file = io(tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                .open(temp_path)
-                .await)?;
-            let opened = io(file.metadata().await)?;
-            if !opened.is_file()
-                || opened.dev() != meta.dev()
-                || opened.ino() != meta.ino()
-                || opened.uid() != nix::unistd::geteuid().as_raw()
-                || opened.nlink() != 1
-            {
-                return Err(UploadError::Malformed);
-            }
-            // The retained temp is already tightened to
-            // 0600, so its mode is not the captured landed
-            // mode: read the sidecar the first attempt
-            // persisted (#698). A retained temp from before
-            // the sidecar existed has none; its current mode
-            // is the best record left, and persisting it now
-            // keeps later resumes stable.
-            let temp_mode = opened.permissions().mode() & 0o777;
-            let landed_mode = if persist_mode {
-                if let Some(mode) = read_mode_sidecar(mode_path).await? {
-                    mode
-                } else {
-                    write_mode_sidecar(mode_path, temp_mode).await?;
-                    temp_mode
-                }
-            } else {
-                temp_mode
-            };
-            io(file
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .await)?;
-            let mut hasher = Sha384::new();
-            let mut buffer = vec![0_u8; 64 * 1024];
-            loop {
-                let read = io(file.read(&mut buffer).await)?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
-            }
-            Ok((file, meta.len(), hasher, landed_mode))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let file = io(tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(temp_path)
-                .await)?;
-            let landed_mode = musecutor_protocol::transfer::umask_landed_mode();
-            if persist_mode {
-                // Persist the captured umask mode (#698) so a
-                // resume lands it instead of the tightened
-                // `0600`. A stale sidecar from an earlier
-                // upload reusing this ID is overwritten, never
-                // applied to this attempt.
-                write_mode_sidecar(mode_path, landed_mode).await?;
-            }
-            // Umask may only narrow 0o600 further; tighten
-            // back to exactly 0o600 on the handle.
-            io(file
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .await)?;
-            Ok((file, 0, Sha384::new(), landed_mode))
-        }
-        Err(_) => Err(UploadError::Io),
-    }
-}
-
-/// Read the captured landed mode a previous attempt
-/// persisted beside the temp file (#698): one octal mode,
-/// `0600`, opened `O_NOFOLLOW | O_NONBLOCK` with the same
-/// identity checks as the temp file, so a planted symlink
-/// or foreign file is refused instead of naming the landed
-/// permissions. `None` when no sidecar exists.
-async fn read_mode_sidecar(mode_path: &Path) -> Result<Option<u32>, UploadError> {
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = match tokio::fs::symlink_metadata(mode_path).await {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+/// Create the upload temp file fresh, `0o600` from the
+/// start (#686): no window where it is group/other
+/// readable. A stale temp under the transfer ID (an
+/// expired or crashed earlier attempt) is removed first —
+/// removing a symlink removes the link, never its target —
+/// and creation is `create_new`, so a temp appearing
+/// between removal and creation refuses instead of being
+/// adopted. Returns the file and the umask landed mode
+/// captured now, in memory only.
+async fn create_upload_temp(temp_path: &Path) -> Result<(tokio::fs::File, u32), UploadError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match tokio::fs::remove_file(temp_path).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(UploadError::Io),
-    };
-    if !meta.file_type().is_file() || meta.len() > 16 {
-        return Err(UploadError::Malformed);
     }
-    let mut file = io(tokio::fs::OpenOptions::new()
+    let file = io(tokio::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(mode_path)
-        .await)?;
-    let opened = io(file.metadata().await)?;
-    if !opened.is_file()
-        || opened.dev() != meta.dev()
-        || opened.ino() != meta.ino()
-        || opened.uid() != nix::unistd::geteuid().as_raw()
-        || opened.nlink() != 1
-    {
-        return Err(UploadError::Malformed);
-    }
-    let mut text = String::new();
-    io(file.read_to_string(&mut text).await)?;
-    let mode = u32::from_str_radix(text.trim(), 8).map_err(|_| UploadError::Malformed)?;
-    if mode > MAX_TRANSFER_MODE {
-        return Err(UploadError::Malformed);
-    }
-    Ok(Some(mode))
-}
-
-/// Persist the captured landed mode beside the temp file
-/// (#698), `0600` and fsynced before the temp is tightened,
-/// so a crash or drop between attempts cannot lose it. An
-/// existing sidecar is truncated in place through
-/// `O_NOFOLLOW` with identity checks, never followed.
-async fn write_mode_sidecar(mode_path: &Path, mode: u32) -> Result<(), UploadError> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let mut options = tokio::fs::OpenOptions::new();
-    options
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    let mut file = io(options.open(mode_path).await)?;
-    let opened = io(file.metadata().await)?;
-    if !opened.is_file() || opened.uid() != nix::unistd::geteuid().as_raw() || opened.nlink() != 1 {
-        return Err(UploadError::Malformed);
-    }
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(temp_path)
+        .await)?;
+    let landed_mode = musecutor_protocol::transfer::umask_landed_mode();
+    // Umask may only narrow 0o600 further; tighten back to
+    // exactly 0o600 on the handle.
     io(file
         .set_permissions(std::fs::Permissions::from_mode(0o600))
         .await)?;
-    io(file.write_all(format!("{mode:o}\n").as_bytes()).await)?;
-    io(file.sync_all().await)?;
-    Ok(())
+    Ok((file, landed_mode))
 }
 
 /// Refuse a destination that exists without explicit
@@ -571,26 +370,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(receiver.received(), 0);
+        // A piece not at the expected offset is a protocol
+        // violation and writes nothing.
         assert_eq!(
-            receiver.write_chunk(6, &contents[6..]).await.unwrap(),
-            UploadChunkOutcome::Gap { expected_offset: 0 }
-        );
-        assert_eq!(
-            receiver.write_chunk(0, &contents[..6]).await.unwrap(),
-            UploadChunkOutcome::Accepted { next_offset: 6 }
-        );
-        // Exact resend is a duplicate; a different resend and a
-        // partial overlap are malformed and write nothing.
-        assert_eq!(
-            receiver.write_chunk(0, &contents[..6]).await.unwrap(),
-            UploadChunkOutcome::Duplicate { next_offset: 6 }
-        );
-        assert_eq!(
-            receiver.write_chunk(0, b"HELLO ").await.unwrap_err(),
+            receiver.write_piece(6, &contents[6..]).await.unwrap_err(),
             UploadError::Malformed
         );
         assert_eq!(
-            receiver.write_chunk(3, &contents[3..9]).await.unwrap_err(),
+            receiver.write_piece(0, &contents[..6]).await.unwrap(),
+            UploadChunkOutcome::Accepted { next_offset: 6 }
+        );
+        // A resend below the expected offset is likewise
+        // refused: pushback happens at chunk offer, pieces
+        // only ever append.
+        assert_eq!(
+            receiver.write_piece(0, &contents[..6]).await.unwrap_err(),
+            UploadError::Malformed
+        );
+        assert_eq!(
+            receiver.write_piece(3, &contents[3..9]).await.unwrap_err(),
             UploadError::Malformed
         );
         assert_eq!(
@@ -600,7 +398,7 @@ mod tests {
                 size: 16
             }
         );
-        receiver.write_chunk(6, &contents[6..]).await.unwrap();
+        receiver.write_piece(6, &contents[6..]).await.unwrap();
         let landed = receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(&landed).unwrap(), contents);
         assert_eq!(
@@ -612,18 +410,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_temp_resumes_and_abort_deletes() {
-        let dir = temp_dir("resume");
+    async fn stale_temp_is_removed_never_resumed_and_abort_deletes() {
+        let dir = temp_dir("stale");
         let contents = b"0123456789";
         let admitted = upload_admitted(&dir, contents);
         {
             let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
-            receiver.write_chunk(0, &contents[..4]).await.unwrap();
-            // Drop without finish: temp file is resume state.
+            receiver.write_piece(0, &contents[..4]).await.unwrap();
+            // Drop without finish: the temp is stale state
+            // from a dead attempt, not resume state (#799).
         }
         let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
-        assert_eq!(receiver.received(), 4);
-        receiver.write_chunk(4, &contents[4..]).await.unwrap();
+        assert_eq!(receiver.received(), 0);
+        receiver.write_piece(0, contents).await.unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), contents);
 
@@ -632,7 +431,7 @@ mod tests {
         admitted.path = dir.join("other.txt").to_str().unwrap().to_owned();
         admitted.transfer_id = Base64UrlUnpadded::encode_string(&[8; 16]);
         let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
-        receiver.write_chunk(0, &contents[..4]).await.unwrap();
+        receiver.write_piece(0, &contents[..4]).await.unwrap();
         receiver.abort().await.unwrap();
         let receiver = UploadReceiver::open(&admitted).await.unwrap();
         assert_eq!(receiver.received(), 0);
@@ -646,14 +445,13 @@ mod tests {
         let mut admitted = upload_admitted(&dir, b"expected bytes");
         admitted.size = Some(5);
         let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
-        receiver.write_chunk(0, b"wrong").await.unwrap();
+        receiver.write_piece(0, b"wrong").await.unwrap();
         assert_eq!(
             receiver.finish().await.unwrap_err(),
             UploadError::HashMismatch
         );
         assert!(!dir.join("report.txt").exists());
-        // Temp deleted: reopening the same transfer starts at 0
-        // instead of resuming poisoned bytes.
+        // Temp deleted: reopening starts at 0.
         let receiver = UploadReceiver::open(&admitted).await.unwrap();
         assert_eq!(receiver.received(), 0);
         receiver.abort().await.unwrap();
@@ -674,7 +472,7 @@ mod tests {
         let mut admitted = upload_admitted(&dir, contents);
         admitted.overwrite = true;
         let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
-        receiver.write_chunk(0, contents).await.unwrap();
+        receiver.write_piece(0, contents).await.unwrap();
         receiver.finish().await.unwrap();
         assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), contents);
 
@@ -708,11 +506,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            receiver.write_chunk(0, b"").await.unwrap_err(),
+            receiver.write_piece(0, b"").await.unwrap_err(),
             UploadError::Malformed
         );
         assert_eq!(
-            receiver.write_chunk(0, b"data!").await.unwrap_err(),
+            receiver.write_piece(0, b"data!").await.unwrap_err(),
             UploadError::Malformed
         );
         receiver.abort().await.unwrap();
@@ -727,13 +525,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resumed_no_mode_upload_lands_captured_umask_mode() {
-        // #698: the first attempt captures the umask mode
-        // (0o640 under umask 0o027), tightens the temp to
-        // 0600, and drops; the resumed attempt, under a
-        // different umask, must land the captured mode, not
-        // the tightened 0600 and not a recaptured mode.
-        let dir = temp_dir("resume-mode");
+    async fn no_mode_upload_lands_captured_umask_mode() {
+        // The attempt captures the umask mode (0o640 under
+        // umask 0o027), keeps the temp 0600 while bytes
+        // land, and lands the captured mode.
+        let dir = temp_dir("umask-mode");
         let contents = b"0123456789";
         let mut admitted = upload_admitted(&dir, contents);
         admitted.mode = None;
@@ -741,29 +537,22 @@ mod tests {
         let opened = UploadReceiver::open(&admitted).await;
         nix::sys::stat::umask(previous);
         let mut receiver = opened.unwrap();
-        receiver.write_chunk(0, &contents[..4]).await.unwrap();
-        drop(receiver);
+        receiver.write_piece(0, contents).await.unwrap();
         let temp = dir.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
         assert_eq!(
             std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let mut receiver = UploadReceiver::open(&admitted).await.unwrap();
-        assert_eq!(receiver.received(), 4);
-        receiver.write_chunk(4, &contents[4..]).await.unwrap();
         let landed = receiver.finish().await.unwrap();
         assert_eq!(
             std::fs::metadata(&landed).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        // Sidecar does not outlive the landing.
-        let sidecar = dir.join(format!(".musecutor-upload-{}.mode", admitted.transfer_id));
-        assert!(!sidecar.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn no_mode_temp_is_0600_until_landing_and_symlink_temp_refused() {
+    async fn no_mode_temp_is_0600_until_landing_and_symlink_temp_removed() {
         // #555: without a signed mode the partial is still
         // owner-only while bytes land; the landed file
         // carries the captured umask mode.
@@ -777,7 +566,7 @@ mod tests {
             std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        receiver.write_chunk(0, contents).await.unwrap();
+        receiver.write_piece(0, contents).await.unwrap();
         assert_eq!(
             std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777,
             0o600
@@ -787,16 +576,23 @@ mod tests {
         assert_eq!(landed_mode & 0o600, 0o600);
         assert_eq!(std::fs::read(&landed).unwrap(), contents);
 
-        // A symlink planted at the retained temp path is
-        // refused, never followed.
+        // A symlink planted at the temp path is removed as
+        // a link, never followed: the fresh temp is a new
+        // regular file and the link target is untouched.
         let mut admitted = upload_admitted(&dir, contents);
         admitted.path = dir.join("other.txt").to_str().unwrap().to_owned();
         let temp = dir.join(format!(".musecutor-upload-{}.part", admitted.transfer_id));
         std::os::unix::fs::symlink(&landed, &temp).unwrap();
-        assert!(matches!(
-            UploadReceiver::open(&admitted).await,
-            Err(UploadError::Malformed)
-        ));
+        let receiver = UploadReceiver::open(&admitted).await.unwrap();
+        assert_eq!(receiver.received(), 0);
+        assert!(
+            !std::fs::symlink_metadata(&temp)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&landed).unwrap(), contents);
+        receiver.abort().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -707,10 +707,10 @@ pub async fn run(config: DialOutConfig) {
                 as Box<dyn musecutor_protocol::pop::NonceStore + Send>,
         ));
     let cancels: CancelRegistry = Arc::new(std::sync::Mutex::default());
-    // Active transfers live across connections: a repeated
-    // upload start after a drop resumes from the received
-    // offset, a download keeps streaming into the frame queue
-    // below (#58/#181).
+    // Active transfers live across connections until the
+    // 60-second idle timeout (#799): a client chunk retry
+    // after a reconnect reconciles by pushback or range
+    // re-service.
     let mut transfers = crate::transfer_dispatch::Transfers::default();
     let (stream_tx, mut stream_rx) =
         tokio::sync::mpsc::channel::<ChannelFrame>(STREAM_QUEUE_CAPACITY);
@@ -1438,12 +1438,12 @@ async fn channel_loop(
             _ = keepalive.tick() => {
                 pong.on_ping(tokio::time::Instant::now());
                 queue_outbound(outbound_tx, Outbound::WsPing).await?;
-                // Transfer deadline sweep (#548): abandoned or
-                // expired transfers abort and release their
-                // permit without waiting for another frame.
-                for frame in transfers.expire(&config.audit_log, now_unix()).await {
-                    queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
-                }
+                // Transfer idle-expiry sweep (#799): a
+                // transfer with no chunk activity for 60s
+                // expires silently (temp deleted, outcome
+                // audited, permit released); closure is
+                // purely timeout, no frame is sent.
+                transfers.expire(&config.audit_log, now_unix()).await;
             }
             () = tokio::time::sleep_until(pong_deadline), if pong.deadline().is_some() => {
                 return Err(
@@ -1592,7 +1592,6 @@ async fn channel_loop(
                                 config.transfer_policy.as_ref(),
                                 &request,
                                 nonces,
-                                stream_tx,
                                 now_unix(),
                             )
                             .await
@@ -1602,9 +1601,12 @@ async fn channel_loop(
                         }
                     }
                     ChannelFrame::DownloadStart { request } => {
-                        // Downloads answer no frame here; their
-                        // task streams chunks and trailer
-                        // through the stream queue.
+                        // The executor hashes the file at start
+                        // in a spawned task and answers size
+                        // and SHA-384 from the outcome arm
+                        // below (#799); ranges follow
+                        // client-driven. Hashing never blocks
+                        // this loop.
                         if let Some(frame) = transfers
                             .handle_download_start(
                                 &config.policy,
@@ -1613,7 +1615,27 @@ async fn channel_loop(
                                 config.transfer_policy.as_ref(),
                                 &request,
                                 nonces,
-                                stream_tx,
+                                now_unix(),
+                            )
+                        {
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                                .await?;
+                        }
+                    }
+                    ChannelFrame::TransferRange {
+                        transfer_id,
+                        offset,
+                        length,
+                    } => {
+                        // Pieces then the range ack, queued in
+                        // order; the ack's lower priority keeps
+                        // it behind the pieces it terminates.
+                        for frame in transfers
+                            .handle_range(
+                                &config.audit_log,
+                                &transfer_id,
+                                offset,
+                                length,
                                 now_unix(),
                             )
                             .await
@@ -1622,22 +1644,35 @@ async fn channel_loop(
                                 .await?;
                         }
                     }
-                    ChannelFrame::TransferAck { ack } => {
-                        transfers.handle_ack(&ack, now_unix());
+                    ChannelFrame::TransferOffer {
+                        transfer_id,
+                        offset,
+                        length,
+                    } => {
+                        if let Some(frame) = transfers
+                            .handle_offer(
+                                &config.audit_log,
+                                &transfer_id,
+                                offset,
+                                length,
+                                now_unix(),
+                            )
+                            .await
+                        {
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                                .await?;
+                        }
                     }
                     ChannelFrame::TransferChunk { chunk } => {
-                        let frame = transfers
-                            .handle_chunk(&config.audit_log, &chunk, now_unix())
-                            .await;
-                        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
-                            .await?;
-                    }
-                    ChannelFrame::TransferComplete { trailer } => {
-                        let frame = transfers
-                            .handle_complete(&config.audit_log, &trailer, now_unix())
-                            .await;
-                        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
-                            .await?;
+                        // Internal upload piece; only the piece
+                        // completing a client chunk answers.
+                        if let Some(frame) = transfers
+                            .handle_piece(&config.audit_log, &chunk, now_unix())
+                            .await
+                        {
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                                .await?;
+                        }
                     }
                     ChannelFrame::TransferAbort {
                         transfer_id,
@@ -1670,6 +1705,10 @@ async fn channel_loop(
             // At the retained-chunk cap this branch disables
             // itself: the stream queue fills and command pipes
             // backpressure until stream acks prune the buffer.
+            start_outcome = transfers.next_start_outcome(), if transfers.has_starting() => {
+                let frame = transfers.finish_download_start(start_outcome, now_unix());
+                queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+            }
             stream_frame = stream_rx.recv(), if buffer.chunk_len() < MAX_UNACKED_STREAM_CHUNKS => {
                 let Some(frame) = stream_frame else {
                     return Err("stream queue closed".to_owned());

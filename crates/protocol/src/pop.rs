@@ -125,7 +125,7 @@ pub struct ProofOfPossession {
 /// session `jti`, HTTP method, and request path of the operation
 /// being authorized. [`verify_pop`] requires it so no caller can
 /// forget to pin the signed fields, and a proof minted for one
-/// operation (session create, poll, upload batch) cannot be
+/// operation (session create, poll, transfer chunk) cannot be
 /// presented for another (command dispatch) even when the body
 /// shapes happen to parse alike.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
