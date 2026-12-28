@@ -733,8 +733,9 @@ function runningCard(ctx, r) {
       "div",
       { class: "row" },
       h("span", { class: "pill running" }, h("span", { class: "cdot" }), "running"),
-      sudoPill(r.sudo),
-      r.elevated ? h("span", { class: "pill sudo" }, "elevated") : null,
+      // Actual elevation only (#807): one pill, never a
+      // session-scope sudo pill beside it.
+      r.elevated ? h("span", { class: "pill sudo" }, "elevated") : sudoPill(false),
       h(
         "span",
         { class: "muted small" },
@@ -816,7 +817,8 @@ function transferCard(t) {
         h("span", { class: "cdot" }),
         t.direction === "upload" ? "uploading" : "downloading",
       ),
-      sudoPill(t.sudo),
+      // No sudo pill: transfers never elevate (#807).
+      sudoPill(false),
       h(
         "span",
         { class: "muted small" },

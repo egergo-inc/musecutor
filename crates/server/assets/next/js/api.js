@@ -68,7 +68,7 @@
  * @property {number} startedAt  unix seconds
  * @property {string} machine
  * @property {string} user
- * @property {boolean} sudo  session scope flag, as in audit
+ * @property {boolean} sudo  actual root execution, as in audit (#807)
  * @property {boolean} elevated  this command runs as root
  * @property {string} purpose
  * @property {string} command
@@ -83,7 +83,7 @@
  * @property {number} startedAt  unix seconds
  * @property {string} machine
  * @property {string} user
- * @property {boolean} sudo  session scope flag, as in audit
+ * @property {boolean} sudo  always false: transfers never elevate (#807)
  * @property {"upload" | "download"} direction
  * @property {string} purpose
  * @property {string} path  executor path; metadata only, never content
