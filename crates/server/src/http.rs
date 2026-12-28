@@ -859,8 +859,8 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     };
     // Display metadata for the next UI's running view
     // (#624), matching the audit entry this command
-    // transitions into: session sudo flag, purpose from
-    // the proof, argv joined with spaces (the raw command
+    // transitions into: purpose from the proof, argv
+    // joined with spaces (the raw command
     // JSON when argv is not a string array, as the
     // executor's rejection audit renders it).
     let running_info = crate::pending_streams::RunningCommandInfo {
@@ -881,7 +881,6 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
                 None => parsed.command.to_string(),
             }
         },
-        sudo: claims.scope.sudo,
         elevated: parsed.proof.payload.elevate,
         started_at: now,
     };
@@ -1204,7 +1203,6 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 direction,
                 purpose,
                 path,
-                sudo: claims.scope.sudo,
                 total_bytes,
                 started_at: now(),
             },
@@ -2785,7 +2783,10 @@ async fn next_running(
                     jti: running.jti,
                     machine: running.machine,
                     user: running.user,
-                    sudo: running.info.sudo,
+                    // Actual root execution, matching the
+                    // audit entry (#696, #807), never the
+                    // session scope flag.
+                    sudo: running.info.elevated,
                     elevated: running.info.elevated,
                     purpose: running.info.purpose,
                     command: running.info.command,
@@ -2811,7 +2812,8 @@ async fn next_running(
                     jti: transfer.jti,
                     machine: transfer.machine,
                     user: transfer.user,
-                    sudo: transfer.info.sudo,
+                    // Transfers never elevate (#696, #807).
+                    sudo: false,
                     direction: transfer.info.direction,
                     purpose: transfer.info.purpose,
                     path: transfer.info.path,
@@ -2878,7 +2880,8 @@ fn record_transfer_audit(
         &running.jti,
         &running.machine,
         &running.user,
-        running.info.sudo,
+        // Transfers never elevate (#696, #807).
+        false,
         &running.info.purpose,
         &command,
         now(),
@@ -3901,7 +3904,6 @@ pub(crate) mod tests {
             direction: musecutor_protocol::transfer::TransferDirection::Download,
             purpose: "Fetch the fictional report.".to_owned(),
             path: "/srv/report.txt".to_owned(),
-            sudo: false,
             total_bytes: None,
             started_at: 0,
         }
@@ -3911,7 +3913,6 @@ pub(crate) mod tests {
         crate::pending_streams::RunningCommandInfo {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
-            sudo: false,
             elevated: false,
             started_at: 0,
         }
@@ -5358,7 +5359,6 @@ pub(crate) mod tests {
                 crate::pending_streams::RunningCommandInfo {
                     purpose: "Watch the fictional log.".to_owned(),
                     command: "tail -f fictional.log".to_owned(),
-                    sudo: true,
                     elevated: true,
                     started_at: at - 5,
                 },
@@ -5398,7 +5398,6 @@ pub(crate) mod tests {
                 },
                 crate::pending_transfers::RunningTransferInfo {
                     id: "audit-transfer".to_owned(),
-                    sudo: true,
                     started_at: at - 9,
                     ..transfer_info()
                 },
@@ -5532,7 +5531,9 @@ pub(crate) mod tests {
         assert_eq!(transfer["transfer_id"], "transfer-running");
         assert_eq!(transfer["machine"], "host-b");
         assert_eq!(transfer["user"], "carol");
-        assert_eq!(transfer["sudo"], true);
+        // Transfers never elevate (#807): the seeded session
+        // is sudo-capable, the transfer still reports no sudo.
+        assert_eq!(transfer["sudo"], false);
         assert_eq!(transfer["direction"], "download");
         assert_eq!(transfer["purpose"], "Fetch the fictional report.");
         assert_eq!(transfer["path"], "/srv/report.txt");
