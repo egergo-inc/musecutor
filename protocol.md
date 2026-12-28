@@ -4,7 +4,7 @@ This document specifies the wire protocol between all musecutor
 components: the client, the coordinator (server), per-host
 executors, and the optional root helper, plus the OIDC approver
 flow. It describes the protocol as implemented at
-`PROTOCOL_VERSION = 2`; field names, reason strings, and numeric
+`PROTOCOL_VERSION = 3`; field names, reason strings, and numeric
 limits are taken from the source (`crates/protocol`,
 `crates/server`, `crates/executor`, `crates/client`). Internal
 design truth, including rationale and rejected alternatives,
@@ -133,7 +133,7 @@ Topology facts:
 - Coordinator, executors, helper, and client upgrade in
   **lockstep**. There is no mixed-version compatibility
   promise and no negotiation.
-- The wire version is `PROTOCOL_VERSION: u32 = 2`
+- The wire version is `PROTOCOL_VERSION: u32 = 3`
   (`crates/protocol/src/channel.rs`), separate from the
   package version. It is bumped on any wire-incompatible
   frame change. `0` is reserved for pre-field peers: a missing
@@ -371,6 +371,7 @@ Expected proof contexts:
 | Command | token `jti` | `POST` | `/v1/commands` | Canonical JSON of the `command` object | true only in a sudo session |
 | Transfer start | token `jti` | `POST` | `/v1/transfers` | Canonical JSON of the start body (section 10.1) | must be false |
 | Transfer chunk | token `jti` | `POST` | `/v1/transfers/{transfer_id}/chunks` | Canonical chunk metadata (section 10.2) | must be false |
+| Download complete | token `jti` | `POST` | `/v1/transfers/{transfer_id}/complete` | Canonical `{"transfer_id"}` (section 10.2) | must be false |
 
 "Canonical JSON" means the verifier re-serializes the parsed
 structure and hashes that; the client signs the same
@@ -648,12 +649,12 @@ frame being written):
 
 | Class | Frames |
 | --- | --- |
-| 0 | `hello`, `welcome`, `refused`, `ack`, `stream_ack`, `transfer_ack`, `transfer_abort`, `cancel`, `ping`, `pong` (and WebSocket ping/pong on the executor) |
+| 0 | `hello`, `welcome`, `refused`, `ack`, `stream_ack`, `transfer_abort`, `transfer_complete`, `cancel`, `ping`, `pong` (and WebSocket ping/pong on the executor) |
 | 1 | `stream` |
 | 2 | `stream_final` |
 | 3 | `dispatch`, `upload_start`, `download_start` |
 | 4 | `transfer_chunk` |
-| 5 | `transfer_complete` |
+| 5 | `transfer_ack` |
 
 ### 7.4 Frame catalogue
 
@@ -680,6 +681,7 @@ C = coordinator to executor.
 | `transfer_chunk` | both | `chunk: TransferChunk` (internal piece) |
 | `transfer_ack` | E | `ack: TransferAck` |
 | `transfer_abort` | both | `transfer_id: string`, `reason: TransferAbortReason` |
+| `transfer_complete` | C | `transfer_id: string` |
 | `ack` | C | `command_id: string` (acknowledges a `stream_final`) |
 | `ping` | both | `sequence: u64` |
 | `pong` | both | `sequence: u64` |
@@ -1291,6 +1293,24 @@ executor as internal pieces. Upload size must be
 greater than 0: a zero-size upload start refuses
 `malformed` before proof verification.
 
+Download completion: after the final byte and local
+hash verification the client posts
+`POST /v1/transfers/{transfer_id}/complete` with
+`{"proof": ProofOfPossession, "complete":
+{"transfer_id": …}}`, proof-bound like a chunk to the
+admitting session, this route, and the start purpose.
+Honoured only once the last byte already arrived, it
+forwards `transfer_complete` to the executor and drops
+coordinator state, releasing the concurrency slot on
+both sides at once, and answers
+`{"type": "completed", "transfer_id": …}`. A premature
+or upload signal is `409 not_complete`, a refused proof
+is 401 and releases nothing, and a repeated signal
+after release is `404 unknown_transfer`. Executor
+offline answers a retryable error and keeps the entry
+for the client's signal retry; with no signal the
+60-second idle timeout closes both sides.
+
 Executor offline, dispatch-queue-full, and answer
 timeout are retryable `{"type": "error", "error":
 "executor_offline"|"dispatch_queue_full"|
@@ -1344,7 +1364,9 @@ be lower than 4 GiB, never higher in effect. A start
 naming a live transfer ID refuses `policy` (coordinator:
 409 `duplicate`) without disturbing the live transfer.
 
-Closure is purely timeout: a start whose answer has
+A download closes on the client's completion signal
+(section 10.2) once the last byte arrived; the timeout
+below is the fallback. A start whose answer has
 not landed is governed by the 180-second start deadline
 on both sides (a slow download hash is never idle-swept
 mid-wait, and hashing past the deadline aborts
@@ -1357,9 +1379,11 @@ starts when the start answer inserts the transfer, so
 a slow hash never inserts stale state. Audit and UI
 complete at the last byte — download highest byte equals
 size, upload final byte hash-verified and landed; an
-empty download completes at start. Completed state
-lingers until expiry so a retried final chunk
-reconciles, then expires silently. An incomplete
+empty download completes at start. A completed
+download's state leaves on the completion signal; a
+completed upload's state lingers until expiry so a
+retried final chunk reconciles, then expires
+silently. An incomplete
 timeout audits aborted/expired with bytes moved.
 Session expiry or revocation aborts in-flight transfers
 (`cancelled` dispatched; the next chunk proof refuses

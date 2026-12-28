@@ -1127,8 +1127,11 @@ async fn dispatch_transfer_frame(
 /// download, echoed from the signed body for an upload),
 /// or an `abort` record naming the executor's refusal.
 /// The client then drives sequential chunks to
-/// `POST /v1/transfers/{transfer_id}/chunks`; there is no
-/// close message, 60 idle seconds expire both sides.
+/// `POST /v1/transfers/{transfer_id}/chunks` and, for a
+/// download, signals completion to
+/// `POST /v1/transfers/{transfer_id}/complete` after
+/// hash verification (#811); 60 idle seconds expire both
+/// sides when no signal arrives.
 #[allow(clippy::too_many_lines)]
 async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
     sweep_expired_transfers(&state);
@@ -1513,6 +1516,114 @@ async fn transfer_chunks(
     };
     state.pending_transfers.end_wait(&transfer_id);
     response
+}
+
+/// Client download completion signal (#811):
+/// `POST /v1/transfers/{transfer_id}/complete`.
+///
+/// The body is `{"proof": ProofOfPossession, "complete":
+/// {transfer_id}}`; the proof is dual-signed fresh over
+/// the completion body, bound to the admitting session
+/// `jti`, this route, and the start purpose, so only the
+/// session that started the download can signal it. The
+/// signal is honoured only once the last byte already
+/// arrived: the coordinator forwards `TransferComplete`
+/// to the executor (releasing its concurrency slot),
+/// drops its own entry, and records completion exactly
+/// once. An unknown transfer is a 404 — a repeated
+/// signal after release, which the client treats as
+/// done — a premature or upload signal is a 409, and a
+/// refused proof is a 401 dispatching nothing. Executor
+/// offline answers a retryable error and keeps the
+/// entry, so the client retries the signal; without
+/// any signal the 60-second idle timeout still closes
+/// both sides.
+async fn transfer_complete(
+    State(state): State<AppState>,
+    Path(transfer_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    use musecutor_protocol::transfer::TransferDirection;
+
+    sweep_expired_transfers(&state);
+    let Some(transfer) = state.pending_transfers.state(&transfer_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_transfer", "transfer_id": transfer_id})),
+        )
+            .into_response();
+    };
+    let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return error_response(ServerError::Malformed);
+    };
+    let (Some(proof_value), Some(complete_value)) = (
+        envelope.get("proof").cloned(),
+        envelope.get("complete").cloned(),
+    ) else {
+        return error_response(ServerError::Malformed);
+    };
+    if envelope.as_object().is_none_or(|object| object.len() != 2) {
+        return error_response(ServerError::Malformed);
+    }
+    let Ok(proof) = serde_json::from_value::<ProofOfPossession>(proof_value) else {
+        return error_response(ServerError::Malformed);
+    };
+    let Ok(complete) =
+        serde_json::from_value::<musecutor_protocol::transfer::DownloadComplete>(complete_value)
+    else {
+        return error_response(ServerError::Malformed);
+    };
+    if complete.transfer_id != transfer_id {
+        return error_response(ServerError::Malformed);
+    }
+    let Ok(proof_bytes) = complete.canonical_bytes() else {
+        return error_response(ServerError::Malformed);
+    };
+    let path = format!("/v1/transfers/{transfer_id}/complete");
+    if let Err(err) = crate::proxy::verify_transfer_chunk(
+        &state.store,
+        &transfer.session.jti,
+        &proof,
+        &path,
+        &proof_bytes,
+        &transfer.info.purpose,
+        now(),
+    ) {
+        return error_response(err);
+    }
+    if transfer.info.direction != TransferDirection::Download || !transfer.complete {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "not_complete", "transfer_id": transfer_id})),
+        )
+            .into_response();
+    }
+    if let Err(code) = dispatch_transfer_frame(
+        &state,
+        &transfer.session.machine,
+        &transfer.session.user,
+        ChannelFrame::TransferComplete {
+            transfer_id: transfer_id.clone(),
+        },
+    )
+    .await
+    {
+        return transfer_error_response(code, &transfer_id);
+    }
+    // Release after dispatch: a repeated signal finds no
+    // entry and answers 404, and the audit claim inside
+    // the release keeps completion recorded exactly once
+    // even against the last-byte audit.
+    if let Some((running, Some(size))) = state
+        .pending_transfers
+        .release_completed(&transfer_id, &transfer.session.jti)
+    {
+        record_transfer_audit(&state, &running, size, None);
+    }
+    transfer_json(serde_json::json!({
+        "type": "completed",
+        "transfer_id": transfer_id,
+    }))
 }
 
 /// Serve one download chunk: dispatch the range, collect
@@ -3684,6 +3795,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/transfers/{transfer_id}/chunks",
             post(transfer_chunks).layer(DefaultBodyLimit::max(TRANSFER_CHUNK_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/transfers/{transfer_id}/complete",
+            post(transfer_complete).layer(DefaultBodyLimit::max(SIGNED_ENVELOPE_BODY_LIMIT)),
         )
         .route("/v1/channel", get(channel))
         .route("/ui/requests/{request_id}", get(ui_request_page))
@@ -6270,6 +6385,27 @@ pub(crate) mod tests {
         serde_json::json!({"proof": proof, "chunk": request}).to_string()
     }
 
+    fn download_complete_body(jti: &str, transfer_id: &str, nonce: u8, purpose: &str) -> String {
+        use musecutor_protocol::pop::sign_pop;
+        use musecutor_protocol::transfer::DownloadComplete;
+
+        let complete = DownloadComplete {
+            transfer_id: transfer_id.to_owned(),
+        };
+        let proof = sign_pop(
+            &crate::tests::session(),
+            jti,
+            "POST",
+            &format!("/v1/transfers/{transfer_id}/complete"),
+            &complete.canonical_bytes().unwrap(),
+            now(),
+            &[nonce; 16],
+            purpose,
+        )
+        .unwrap();
+        serde_json::json!({"proof": proof, "complete": complete}).to_string()
+    }
+
     async fn next_dispatched_frame(
         receiver: &mut std::sync::mpsc::Receiver<ChannelFrame>,
     ) -> ChannelFrame {
@@ -6509,12 +6645,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn download_start_range_chunk_and_progress() {
         use musecutor_protocol::transfer::{TransferAck, TransferChunk, TransferStarted};
         use sha2::{Digest, Sha384};
 
         let (state, token, jti, mut frames) = approved_transfer_state(true);
         let pending = Arc::clone(&state.pending_transfers);
+        let store = Arc::clone(&state.store);
         let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
         let app = router(state);
         let start_body = download_start_body(&token, &jti, 61);
@@ -6575,8 +6713,28 @@ pub(crate) mod tests {
 
         // One range request reassembles internal pieces
         // into exactly the requested bytes.
+        // A premature completion signal is a 409 and
+        // dispatches nothing; the entry survives.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/complete"))
+                    .body(Body::from(download_complete_body(
+                        &jti,
+                        &transfer_id,
+                        47,
+                        "Transfer the report for review.",
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(frames.try_recv().is_err());
+        assert!(pending.state(&transfer_id).is_some());
+
         let chunk = spawn_post(
-            app,
+            app.clone(),
             format!("/v1/transfers/{transfer_id}/chunks"),
             download_chunk_body(&jti, &transfer_id, 0, 5, 46),
         );
@@ -6611,8 +6769,74 @@ pub(crate) mod tests {
             Base64UrlUnpadded::decode_vec(value["data"].as_str().unwrap()).unwrap(),
             b"hello"
         );
-        // Last byte completes: out of the running snapshot.
+        // Last byte completes: out of the running snapshot,
+        // audit recorded once, entry held until the signal.
         assert!(pending.running_snapshot().is_empty());
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+        assert!(pending.state(&transfer_id).is_some());
+
+        // A signal under another purpose (wrong-session
+        // shape) is refused and releases nothing.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/complete"))
+                    .body(Body::from(download_complete_body(
+                        &jti,
+                        &transfer_id,
+                        48,
+                        "Another purpose entirely.",
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(frames.try_recv().is_err());
+        assert!(pending.state(&transfer_id).is_some());
+
+        // The completion signal forwards to the executor
+        // and drops the coordinator entry at once, with no
+        // second audit entry.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/complete"))
+                    .body(Body::from(download_complete_body(
+                        &jti,
+                        &transfer_id,
+                        49,
+                        "Transfer the report for review.",
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["type"], "completed");
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferComplete { .. }
+        ));
+        assert!(pending.state(&transfer_id).is_none());
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+
+        // Repeating the signal is a harmless 404.
+        let response = app
+            .oneshot(
+                Request::post(format!("/v1/transfers/{transfer_id}/complete"))
+                    .body(Body::from(download_complete_body(
+                        &jti,
+                        &transfer_id,
+                        50,
+                        "Transfer the report for review.",
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(frames.try_recv().is_err());
     }
 
     #[tokio::test]

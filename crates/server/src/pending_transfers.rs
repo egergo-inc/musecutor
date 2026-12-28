@@ -13,14 +13,18 @@
 //!
 //! There is no relay queue, dedup, or acknowledgement
 //! monotonicity machinery: chunks are sequential
-//! request/response, the executor's pushback reconciles
-//! offsets, and closure is purely the 60-second idle
-//! timeout — [`PendingTransfers::expire_idle`] removes
-//! stale entries and hands incomplete ones to the caller
-//! for the aborted/expired audit record. A completed
-//! entry stays until expiry so a retried final chunk
-//! reconciles, but leaves the running snapshot at the
-//! last byte.
+//! request/response and the executor's pushback
+//! reconciles offsets. A download closes on the
+//! client's explicit completion signal after the final
+//! byte and hash verification (#811), releasing the
+//! entry immediately; the 60-second idle timeout is the
+//! fallback closure for a client that never signals —
+//! [`PendingTransfers::expire_idle`] removes stale
+//! entries and hands incomplete ones to the caller for
+//! the aborted/expired audit record. A completed entry
+//! leaves the running snapshot at the last byte; an
+//! upload's completed entry stays until expiry so a
+//! retried final chunk reconciles as landed.
 //!
 //! The registry is also the next UI's in-flight transfer
 //! list: progress mutations bump the `running`
@@ -515,6 +519,41 @@ impl PendingTransfers {
         Some(entry.running(transfer_id))
     }
 
+    /// Release one completed download on the client's
+    /// completion signal (#811): removes the entry only
+    /// when it is a download admitted under `jti` whose
+    /// last byte already arrived, and returns the
+    /// running row plus the audit size when this release
+    /// is the first terminal outcome (the caller records
+    /// completion exactly once; `None` size means the
+    /// last-byte audit already claimed it). `None`
+    /// overall when the transfer is unknown, another
+    /// session's, an upload, or not yet complete — the
+    /// entry is untouched in every refusal, so a
+    /// wrong-session or premature signal changes nothing
+    /// and a repeated signal after release is a harmless
+    /// unknown.
+    pub fn release_completed(
+        &self,
+        transfer_id: &str,
+        jti: &str,
+    ) -> Option<(RunningTransfer, Option<u64>)> {
+        let mut entries = crate::lock_unpoisoned(&self.entries);
+        let entry = entries.get(transfer_id)?;
+        if entry.session.jti != jti
+            || entry.info.direction != TransferDirection::Download
+            || !entry.complete
+        {
+            return None;
+        }
+        let entry = entries.remove(transfer_id)?;
+        let audit_size = (!entry.audit_done).then(|| entry.size.unwrap_or(entry.bytes));
+        let running = entry.running(transfer_id);
+        drop(entries);
+        self.notify_running();
+        Some((running, audit_size))
+    }
+
     /// Every in-flight (not yet complete) transfer, oldest
     /// first, for the running snapshot.
     #[must_use]
@@ -824,6 +863,56 @@ mod tests {
         pending.offer_started(&source(), started(0));
         assert!(!pending.state("t1").unwrap().complete);
         assert_eq!(pending.running_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn release_completed_only_for_own_complete_download() {
+        let pending = PendingTransfers::default();
+        pending
+            .register("t1", session(), info(TransferDirection::Download))
+            .unwrap();
+        pending.offer_started(&source(), started(10));
+        // Premature signal: not complete, entry untouched.
+        assert!(pending.release_completed("t1", "jti-1").is_none());
+        assert!(pending.state("t1").is_some());
+        pending.offer_ack(
+            &source(),
+            TransferAck {
+                transfer_id: "t1".to_owned(),
+                next_offset: 10,
+                landed: false,
+            },
+        );
+        // Wrong session: refused, entry untouched.
+        assert!(pending.release_completed("t1", "jti-2").is_none());
+        assert!(pending.state("t1").is_some());
+        // Own session: released, audit size claimed once.
+        let (running, audit_size) = pending.release_completed("t1", "jti-1").unwrap();
+        assert_eq!(running.bytes, 10);
+        assert_eq!(audit_size, Some(10));
+        assert!(pending.state("t1").is_none());
+        // Repeated signal is a harmless unknown; expiry
+        // afterwards finds nothing to audit again.
+        assert!(pending.release_completed("t1", "jti-1").is_none());
+        assert!(
+            pending
+                .expire_idle(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
+                .is_empty()
+        );
+        // Uploads never release on the download signal.
+        pending
+            .register("t2", session(), info(TransferDirection::Upload))
+            .unwrap();
+        pending.offer_ack(
+            &source(),
+            TransferAck {
+                transfer_id: "t2".to_owned(),
+                next_offset: 10,
+                landed: true,
+            },
+        );
+        assert!(pending.release_completed("t2", "jti-1").is_none());
+        assert!(pending.state("t2").is_some());
     }
 
     #[tokio::test]

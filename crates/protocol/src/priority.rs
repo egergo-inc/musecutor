@@ -26,6 +26,7 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::Ack { .. }
         | ChannelFrame::StreamAck { .. }
         | ChannelFrame::TransferAbort { .. }
+        | ChannelFrame::TransferComplete { .. }
         | ChannelFrame::Cancel { .. }
         | ChannelFrame::Ping { .. }
         | ChannelFrame::Pong { .. } => 0,

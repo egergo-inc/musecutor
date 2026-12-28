@@ -2,7 +2,7 @@
 //!
 //! The dial-out loop feeds `UploadStart`, `DownloadStart`,
 //! `TransferRange`, `TransferOffer`, `TransferChunk`, and
-//! `TransferAbort` frames here. Both directions start with
+//! `TransferAbort`, and `TransferComplete` frames here. Both directions start with
 //! the signed, verified start (audit entry appended before
 //! anything opens) and answer `TransferStarted` with the
 //! whole-file size and SHA-384 — measured and hashed at
@@ -12,7 +12,7 @@
 //! internal pieces, upload chunks are offered first and
 //! either accepted at the offered offset or pushed back
 //! with the wanted offset before any piece flows. There is
-//! no close message and no retained resume state: the
+//! no retained resume state: the
 //! download start hash runs in a spawned task under the
 //! start deadline, never inline in the channel loop, and
 //! 60 seconds without chunk activity expires the transfer
@@ -20,8 +20,12 @@
 //! aborted/expired with bytes moved), and completion is
 //! the last byte — for an upload, after the whole-file
 //! hash verifies and the file atomically lands. A
-//! completed transfer's state is kept until idle expiry so
-//! a retried final chunk reconciles instead of failing.
+//! download's state is dropped on the client's explicit
+//! completion signal (#811), releasing its concurrency
+//! slot at once; without a signal the idle timeout
+//! releases it. A completed upload's state is kept until
+//! idle expiry so a retried final chunk reconciles
+//! instead of failing.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -317,8 +321,8 @@ impl Transfers {
     /// session expiry (#799): upload temp deleted, permit
     /// released, and an incomplete transfer audited
     /// aborted/expired with the bytes moved. No frame is
-    /// sent — closure is purely timeout, each side expires
-    /// its own state. Called on the channel keepalive tick
+    /// sent — expiry is the fallback closure, each side
+    /// expires its own state. Called on the channel keepalive tick
     /// and before handling a frame for a stale transfer.
     pub async fn expire(&mut self, audit_log: &std::path::Path, now: i64) {
         let stale: Vec<(String, TransferAbortReason)> = self
@@ -788,6 +792,26 @@ impl Transfers {
         }
     }
 
+    /// Handle one inbound `TransferComplete` (#811): the
+    /// client received the final byte and verified the
+    /// whole-file hash, so drop the download state and
+    /// release its concurrency permit immediately.
+    /// Completion already audited at the last byte, so
+    /// nothing records here. Unknown, upload, and
+    /// not-yet-complete transfers are ignored — the idle
+    /// timeout remains their closure — which makes a
+    /// repeated signal harmless.
+    pub fn handle_complete(&mut self, transfer_id: &str) {
+        let complete = matches!(
+            self.active.get(transfer_id),
+            Some(ActiveTransfer::Download(download))
+                if download.highest >= download.sender.size()
+        );
+        if complete {
+            self.active.remove(transfer_id);
+        }
+    }
+
     /// Handle one inbound `TransferAbort` (session
     /// revocation): delete any upload temp and audit the
     /// abort with bytes moved, unless completion already
@@ -1170,6 +1194,122 @@ mod tests {
         // A retried range after completion still serves.
         let frames = transfers.handle_range(&audit, &id, 0, 6, NOW).await;
         assert_eq!(ack_of(frames.last().unwrap()), (6, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn download_complete_signal_releases_slot_beyond_cap() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        let dir = temp_dir("complete");
+        std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let one_slot = TransferPolicy::new(TransferLimits {
+            max_file_bytes: 1024 * 1024,
+            max_concurrent: 1,
+        })
+        .unwrap();
+        let (request, policy) = download_request(&dir, 21);
+        let id = request.body.transfer_id.clone();
+        let mut transfers = Transfers::default();
+        // Start through the spawned hash with the one-slot
+        // policy, then serve the whole file.
+        assert!(
+            transfers
+                .handle_download_start(
+                    &policy,
+                    &issuer().verifying_key(),
+                    &audit,
+                    Some(&one_slot),
+                    &request,
+                    &nonce_store(),
+                    NOW,
+                )
+                .is_none()
+        );
+        let outcome = transfers.next_start_outcome().await;
+        transfers.finish_download_start(outcome, NOW);
+        // Premature signal releases nothing.
+        transfers.handle_complete(&id);
+        assert_eq!(transfers.active_count(), 1);
+        let frames = transfers
+            .handle_range(&audit, &id, 0, CONTENTS.len() as u64, NOW)
+            .await;
+        assert_eq!(
+            ack_of(frames.last().unwrap()),
+            (CONTENTS.len() as u64, false)
+        );
+        // Completed but unsignalled: the slot is still
+        // held, so a second download hits the cap.
+        let (mut second, _) = download_request(&dir, 22);
+        second.body.transfer_id = Base64UrlUnpadded::encode_string(&[8; 16]);
+        second.proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            TRANSFER_START_PATH,
+            &second.body.canonical_bytes().unwrap(),
+            NOW,
+            &[22; 16],
+            "Move the report for review.",
+        )
+        .unwrap();
+        let frame = transfers
+            .handle_download_start(
+                &policy,
+                &issuer().verifying_key(),
+                &audit,
+                Some(&one_slot),
+                &second,
+                &nonce_store(),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(abort_reason(&frame), TransferAbortReason::ConcurrencyLimit);
+        // The completion signal frees the slot at once;
+        // repeating it is harmless, and the second
+        // download is now admitted.
+        transfers.handle_complete(&id);
+        assert_eq!(transfers.active_count(), 0);
+        transfers.handle_complete(&id);
+        assert_eq!(transfers.active_count(), 0);
+        let (mut second, _) = download_request(&dir, 23);
+        second.body.transfer_id = Base64UrlUnpadded::encode_string(&[8; 16]);
+        second.proof = sign_pop(
+            &session(),
+            "jti-1",
+            "POST",
+            TRANSFER_START_PATH,
+            &second.body.canonical_bytes().unwrap(),
+            NOW,
+            &[23; 16],
+            "Move the report for review.",
+        )
+        .unwrap();
+        assert!(
+            transfers
+                .handle_download_start(
+                    &policy,
+                    &issuer().verifying_key(),
+                    &audit,
+                    Some(&one_slot),
+                    &second,
+                    &nonce_store(),
+                    NOW,
+                )
+                .is_none()
+        );
+        let outcome = transfers.next_start_outcome().await;
+        transfers.finish_download_start(outcome, NOW);
+        assert_eq!(transfers.active_count(), 1);
+        // Completion audited exactly once across signal
+        // and expiry.
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(logged.matches("transfer_completion").count(), 1, "{logged}");
+        transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS + 1).await;
+        assert_eq!(transfers.active_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
