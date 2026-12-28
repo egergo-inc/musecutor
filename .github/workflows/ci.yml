@@ -101,7 +101,9 @@ jobs:
           # defaults to "v<version> pre-release".
           MUSECUTOR_VERSION_LABEL: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
-          MUSECUTOR_GIT_COMMIT_DATE="$(git log -1 --format=%cI)" cargo build --release --locked --workspace
+          # UTC with a Z suffix: the embedded date must not
+          # reveal the timezone the commit came from.
+          MUSECUTOR_GIT_COMMIT_DATE="$(TZ=UTC git log -1 --date='format-local:%Y-%m-%dT%H:%M:%SZ' --format=%cd)" cargo build --release --locked --workspace
       - name: Package release binaries
         run: |
           mkdir dist

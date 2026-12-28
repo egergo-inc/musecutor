@@ -9,7 +9,7 @@
   - Building from source uses the pinned Rust toolchain in `rust-toolchain.toml` and the committed `Cargo.lock`
   - The binaries require a Unix-like host: Unix users and groups, Unix sockets, file modes, and process groups
   - All deployed components come from the same release or commit; upgrades are lockstep-only and a protocol-version mismatch between coordinator and executor is refused by name in both logs, never silently retried (#539)
-  - Every executable reports its build identity with `--version`: version label, the git hash it was built from, and that commit's date, with `unknown` for hash/date when the build did not supply them (#462); untagged builds label themselves `v<version> pre-release` and only the real tagged release prints the bare tag (#602)
+  - Every executable reports its build identity with `--version`: version label, the git hash it was built from, and that commit's date in UTC with a `Z` suffix, never a local offset, with `unknown` for hash/date when the build did not supply them (#462, #805); untagged builds label themselves `v<version> pre-release` and only the real tagged release prints the bare tag (#602)
   - Configuration precedence is command-line flag over `MUSECUTOR_*` environment variable over default, for every binary that takes configuration
   - Secret configuration values are environment-only and are rejected as command-line arguments, because argv is world-readable
 - Topology

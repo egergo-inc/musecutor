@@ -136,7 +136,7 @@ cargo build --release --locked --workspace
 
 Published binaries target x86_64 Linux, glibc 2.35+. Every
 binary answers `--version` with its version label, build
-commit, and commit date. Untagged builds say
+commit, and commit date in UTC. Untagged builds say
 `v1.0.0 pre-release (<hash> <date>)`; only the real tagged
 release prints the bare `v1.0.0`.
 

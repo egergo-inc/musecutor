@@ -57,6 +57,10 @@ mod tests {
         );
         assert_ne!(GIT_HASH, "");
         assert_ne!(GIT_COMMIT_DATE, "");
+        assert!(
+            GIT_COMMIT_DATE == "unknown" || GIT_COMMIT_DATE.ends_with('Z'),
+            "commit date not UTC: {GIT_COMMIT_DATE:?}"
+        );
         assert_eq!(
             version_line("musecutor-client"),
             format!("musecutor-client {VERSION_STRING}")
