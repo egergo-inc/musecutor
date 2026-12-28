@@ -1329,7 +1329,21 @@ offset. The coordinator records the wanted offset as
 uploaded progress and feeds an accepted chunk to the
 executor as internal pieces. Upload size must be
 greater than 0: a zero-size upload start refuses
-`malformed` before proof verification.
+`malformed` before proof verification. The landed
+acknowledgement closes the upload immediately
+(#825): the executor drops its state and releases
+its concurrency slot as the final byte lands — no
+client signal is needed, landing is authoritative
+executor-side — and the coordinator drops its entry
+when it relays the acknowledgement, so successive
+uploads beyond the concurrency cap are admitted back
+to back without waiting out the idle timeout. A
+landed acknowledgement that arrived after its chunk
+request timed out leaves a completed coordinator
+entry that answers the retried final chunk as landed
+and drops then; a chunk for an upload whose landed
+acknowledgement was already relayed is
+`404 unknown_transfer`.
 
 Download completion: after the final byte and local
 hash verification the client posts
@@ -1419,9 +1433,10 @@ complete at the last byte — download highest byte equals
 size, upload final byte hash-verified and landed; an
 empty download completes at start. A completed
 download's state leaves on the completion signal; a
-completed upload's state lingers until expiry so a
-retried final chunk reconciles, then expires
-silently. An incomplete
+completed upload's state leaves on landing itself
+(#825), the executor slot and coordinator entry
+released with the landed acknowledgement instead of
+at expiry. An incomplete
 timeout audits aborted/expired with bytes moved.
 Session expiry or revocation aborts in-flight transfers
 (`cancelled` dispatched; the next chunk proof refuses

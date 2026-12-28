@@ -1081,6 +1081,17 @@ fn audit_transfer_complete(state: &AppState, transfer_id: &str, size: u64) {
     }
 }
 
+/// Close a landed upload (#825): drop the coordinator
+/// entry now that the executor's landed acknowledgement
+/// is being relayed (or a retried final chunk is being
+/// answered from the completed entry), recording
+/// completion exactly once through the release.
+fn release_landed_upload(state: &AppState, transfer_id: &str, size: u64) {
+    if let Some(running) = state.pending_transfers.release_landed_upload(transfer_id) {
+        record_transfer_audit(state, &running, size, None);
+    }
+}
+
 /// Dispatch one frame to an executor instance, retrying a
 /// full dispatch queue briefly (feeding 228 internal
 /// pieces of one client chunk can momentarily fill it
@@ -1532,6 +1543,25 @@ async fn transfer_chunks(
         )
             .into_response();
     }
+    if transfer.complete && transfer.info.direction == TransferDirection::Upload {
+        // The landed acknowledgement arrived after its
+        // chunk request timed out (#825): the executor
+        // already dropped the transfer and freed its
+        // slot, so answer the retried final chunk as
+        // landed from the completed entry and drop it
+        // here instead of dispatching to state that no
+        // longer exists. The proof above already bound
+        // this chunk to the admitting session.
+        release_landed_upload(&state, &transfer_id, size);
+        return transfer_json(serde_json::json!({
+            "type": "ack",
+            "ack": {
+                "transfer_id": transfer_id,
+                "next_offset": size,
+                "landed": true,
+            },
+        }));
+    }
     let Some(mut events) = state.pending_transfers.begin_wait(&transfer_id) else {
         return (
             StatusCode::CONFLICT,
@@ -1787,7 +1817,11 @@ async fn download_chunk(
 /// Serve one upload chunk: offer it first (pushback
 /// answers without any piece flowing), feed the accepted
 /// chunk as internal pieces, and answer the executor's
-/// next wanted offset, landed on the final byte.
+/// next wanted offset, landed on the final byte. The
+/// landed acknowledgement closes the transfer on both
+/// sides at once (#825): the executor dropped its state
+/// and slot as it landed, and relaying the
+/// acknowledgement drops the coordinator entry.
 #[allow(clippy::too_many_arguments)]
 async fn upload_chunk(
     state: &AppState,
@@ -1817,8 +1851,7 @@ async fn upload_chunk(
     }
     state.pending_transfers.touch(transfer_id);
     // Offer answer: pushback (wanted != offered), accept
-    // (wanted == offered), landed (a retried final
-    // chunk), or abort.
+    // (wanted == offered), landed, or abort.
     let offer_ack = loop {
         match recv_transfer_event(events, TRANSFER_CHUNK_DEADLINE).await {
             Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => break ack,
@@ -1831,7 +1864,7 @@ async fn upload_chunk(
         }
     };
     if offer_ack.landed {
-        audit_transfer_complete(state, transfer_id, size);
+        release_landed_upload(state, transfer_id, size);
         return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
     }
     if offer_ack.next_offset != offset {
@@ -1870,7 +1903,7 @@ async fn upload_chunk(
         match recv_transfer_event(events, TRANSFER_CHUNK_DEADLINE).await {
             Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => {
                 if ack.landed {
-                    audit_transfer_complete(state, transfer_id, size);
+                    release_landed_upload(state, transfer_id, size);
                 }
                 return transfer_json(serde_json::json!({"type": "ack", "ack": ack}));
             }
@@ -6776,24 +6809,61 @@ pub(crate) mod tests {
             entries[0].completion.as_ref().map(|c| c.stdout_bytes),
             Some(5)
         );
-        // Completed state lingers until idle expiry so a
-        // retried final chunk reconciles as landed, with
-        // no second audit entry.
-        let chunk = spawn_post_request(
-            app,
-            upload_chunk_request(
+        // Landing dropped the coordinator entry at once
+        // (#825): a further chunk for the transfer is
+        // unknown, dispatches nothing, and records no
+        // second audit entry.
+        assert!(pending.state(&transfer_id).is_none());
+        let response = app
+            .oneshot(upload_chunk_request(
                 &jti,
                 &transfer_id,
                 0,
                 b"hello",
                 44,
                 "Transfer the report for review.",
-            ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(frames.try_recv().is_err());
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn landed_ack_after_timeout_answers_retried_final_chunk() {
+        use musecutor_protocol::transfer::{TransferAck, TransferStarted};
+
+        // The landed acknowledgement arrives with no chunk
+        // request waiting (its request timed out, #825):
+        // the completed entry answers the retried final
+        // chunk as landed without dispatching to the
+        // executor, drops, and audits exactly once.
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let store = Arc::clone(&state.store);
+        let body = upload_body(b"hello");
+        let transfer_id = body.transfer_id.clone();
+        let app = router(state);
+        let start = spawn_post(
+            app.clone(),
+            "/v1/transfers".to_owned(),
+            upload_start_body(&token, &jti, b"hello", 75),
         );
         assert!(matches!(
             next_dispatched_frame(&mut frames).await,
-            ChannelFrame::TransferOffer { .. }
+            ChannelFrame::UploadStart { .. }
         ));
+        pending.offer_started(
+            &transfer_frame_source(),
+            TransferStarted {
+                transfer_id: transfer_id.clone(),
+                size: 5,
+                sha384: body.sha384.clone(),
+                next_offset: 0,
+            },
+        );
+        assert_eq!(start.await.unwrap().status(), StatusCode::OK);
         pending.offer_ack(
             &transfer_frame_source(),
             TransferAck {
@@ -6802,9 +6872,26 @@ pub(crate) mod tests {
                 landed: true,
             },
         );
-        let value = response_json(chunk.await.unwrap()).await;
+        let response = app
+            .oneshot(upload_chunk_request(
+                &jti,
+                &transfer_id,
+                0,
+                b"hello",
+                76,
+                "Transfer the report for review.",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["ack"]["next_offset"], 5);
         assert_eq!(value["ack"]["landed"], true);
-        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+        assert!(frames.try_recv().is_err(), "no dispatch to dropped state");
+        assert!(pending.state(&transfer_id).is_none());
+        let entries = store.lock().unwrap().recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].rejection_reason.is_none());
     }
 
     #[tokio::test]
