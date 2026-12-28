@@ -6,6 +6,7 @@
 <meta name="csrf-token" content="__CSRF_TOKEN__">
 <title>Pending · musecutor</title>
 <link rel="icon" href="/ui/next/favicon.svg" type="image/svg+xml">
+<script src="/ui/next/js/theme.js"></script>
 <link rel="stylesheet" href="/ui/next/app.css">
 </head>
 <body>
@@ -22,6 +23,7 @@
   </nav>
   <div class="top-actions">
     <span class="live" role="status" aria-live="polite"><span id="liveDot" class="dot"></span><span id="liveLabel">Connecting…</span></span>
+    <button id="themeBtn" class="btn btn-ghost" type="button" aria-pressed="false" aria-label="Dark theme">☾ Dark</button>
     <button id="notifyBtn" class="btn btn-ghost" type="button" aria-pressed="false">Notify me</button>
     <button id="logoutBtn" class="btn btn-ghost" type="button">Log out</button>
   </div>
