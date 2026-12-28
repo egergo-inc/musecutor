@@ -128,9 +128,11 @@ pub struct RelaySession {
 /// Display metadata for one in-flight transfer, recorded
 /// at registration so the UI can show it while it runs.
 /// `id` is the audit identity the completed transfer's
-/// coordinator audit entry carries, minted per start;
-/// `sudo` is the session scope flag, matching the audit
-/// entry. `total_bytes` is the declared upload size at
+/// coordinator audit entry carries, minted per start.
+/// Transfers never elevate, so no sudo flag is carried
+/// (#696, #807): a transfer inside a sudo-capable session
+/// never displays as sudo. `total_bytes` is the declared
+/// upload size at
 /// registration and the measured download size once the
 /// start answer lands — known in both directions before
 /// the first chunk, so the progress bar always has a
@@ -145,8 +147,6 @@ pub struct RunningTransferInfo {
     pub purpose: String,
     /// Absolute file path on the executor. Metadata only.
     pub path: String,
-    /// Whether the session scope carries sudo.
-    pub sudo: bool,
     /// Total file size when known.
     pub total_bytes: Option<u64>,
     /// Registration time, Unix seconds.
@@ -636,7 +636,6 @@ mod tests {
             direction,
             purpose: "Fetch the fictional report.".to_owned(),
             path: "/srv/report.txt".to_owned(),
-            sudo: false,
             total_bytes: None,
             started_at: 42,
         }

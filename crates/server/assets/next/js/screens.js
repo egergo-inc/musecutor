@@ -147,6 +147,24 @@ function sudoPill(sudo) {
 }
 
 /**
+ * Human-readable byte count for transfer progress (#807):
+ * binary units, one decimal past KiB, exact bytes below.
+ * @param {number} bytes
+ * @returns {string}
+ */
+function fmtBytes(bytes) {
+  if (bytes < 1024) return `${bytes.toLocaleString()} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let unit = units[0];
+  for (let i = 1; i < units.length && value >= 1024; i++) {
+    value /= 1024;
+    unit = units[i];
+  }
+  return `${value.toFixed(1)} ${unit}`;
+}
+
+/**
  * Countdown span; main.js ticks [data-countdown] once a second.
  * @param {number} expiresAt unix seconds
  * @returns {HTMLElement}
@@ -733,8 +751,9 @@ function runningCard(ctx, r) {
       "div",
       { class: "row" },
       h("span", { class: "pill running" }, h("span", { class: "cdot" }), "running"),
-      sudoPill(r.sudo),
-      r.elevated ? h("span", { class: "pill sudo" }, "elevated") : null,
+      // Actual elevation only (#807): one pill, never a
+      // session-scope sudo pill beside it.
+      r.elevated ? h("span", { class: "pill sudo" }, "elevated") : sudoPill(false),
       h(
         "span",
         { class: "muted small" },
@@ -802,8 +821,8 @@ function transferCard(t) {
       : null;
   const progress =
     t.totalBytes !== null
-      ? `${t.bytes.toLocaleString()} of ${t.totalBytes.toLocaleString()} bytes${pct !== null ? ` (${pct}%)` : ""}`
-      : `${t.bytes.toLocaleString()} bytes so far`;
+      ? `${fmtBytes(t.bytes)} of ${fmtBytes(t.totalBytes)}${pct !== null ? ` (${pct}%)` : ""} · ${t.bytes.toLocaleString()} of ${t.totalBytes.toLocaleString()} bytes`
+      : `${fmtBytes(t.bytes)} so far · ${t.bytes.toLocaleString()} bytes`;
   return h(
     "article",
     { class: "card card-pad running-card" },
@@ -816,7 +835,8 @@ function transferCard(t) {
         h("span", { class: "cdot" }),
         t.direction === "upload" ? "uploading" : "downloading",
       ),
-      sudoPill(t.sudo),
+      // No sudo pill: transfers never elevate (#807).
+      sudoPill(false),
       h(
         "span",
         { class: "muted small" },
@@ -1056,6 +1076,69 @@ export function screenAudit(ctx) {
 }
 
 /**
+ * One in-flight transfer on an executor card (#807): the same
+ * direction and byte progress the Audit screen's transfer card
+ * shows, listed here without the card chrome. Elapsed ticks in
+ * place through [data-elapsed], like the command row.
+ * @param {Ctx} ctx
+ * @param {TransferRow} t
+ * @returns {HTMLElement}
+ */
+function execTransferRow(ctx, t) {
+  const now = Date.now() / 1000 + ctx.skewSecs;
+  const pct =
+    t.totalBytes !== null && t.totalBytes > 0
+      ? Math.min(100, Math.floor((t.bytes / t.totalBytes) * 100))
+      : null;
+  const progress =
+    t.totalBytes !== null
+      ? `${fmtBytes(t.bytes)} of ${fmtBytes(t.totalBytes)}${pct !== null ? ` (${pct}%)` : ""}`
+      : `${fmtBytes(t.bytes)} so far`;
+  return h(
+    "li",
+    { class: "exec-running-row" },
+    h(
+      "div",
+      { class: "row" },
+      h(
+        "span",
+        { class: "pill running" },
+        h("span", { class: "cdot" }),
+        t.direction === "upload" ? "uploading" : "downloading",
+      ),
+      sudoPill(false),
+      h(
+        "span",
+        { class: "muted small" },
+        "elapsed ",
+        h(
+          "span",
+          { class: "elapsed", "data-elapsed": String(t.startedAt) },
+          fmtDur(now - t.startedAt),
+        ),
+      ),
+    ),
+    h("p", { class: "purpose" }, t.purpose),
+    h("p", { class: "mono exec-running-cmd" }, `${t.direction} ${t.path}`),
+    pct !== null && t.totalBytes !== null
+      ? h("progress", {
+          class: "transfer-progress",
+          value: String(t.bytes),
+          max: String(t.totalBytes),
+          "aria-label": `${t.direction} progress`,
+        })
+      : null,
+    h(
+      "div",
+      { class: "meta" },
+      h("span", {}, "Session user ", h("b", {}, t.user)),
+      h("span", {}, "transferred ", h("b", {}, progress)),
+      h("a", { href: "#/audit" }, "Watch in Audit"),
+    ),
+  );
+}
+
+/**
  * One actively running command on an executor card (#636): the
  * same in-flight row the Audit screen streams output for (#624),
  * listed here without output. Elapsed ticks in place through
@@ -1101,13 +1184,18 @@ function execRunningRow(ctx, r) {
 /** @param {Ctx} ctx @returns {Node[]} */
 export function screenExecutors(ctx) {
   const list = ctx.data.executors;
-  // In-flight commands from the running snapshot (#624), grouped
-  // by machine: this screen is the per-executor surface on the
-  // same data the Audit screen streams from (#636).
+  // In-flight commands and transfers from the running snapshot
+  // (#624, #807), grouped by machine: this screen is the
+  // per-executor surface on the same data the Audit screen
+  // streams from (#636).
   const running =
     /** @type {{ running?: RunningRow[] }} */ (ctx.data).running ?? [];
+  const transfers = ctx.data.transfers ?? [];
+  const runningTotal = running.length + transfers.length;
   const cards = list.map((e) => {
     const mine = running.filter((r) => r.machine === e.machine);
+    const myTransfers = transfers.filter((t) => t.machine === e.machine);
+    const mineCount = mine.length + myTransfers.length;
     return h(
       "article",
       { class: "card" },
@@ -1146,17 +1234,18 @@ export function screenExecutors(ctx) {
         h(
           "h3",
           { class: "exec-running-title" },
-          mine.length
-            ? `Running now (${mine.length})`
+          mineCount
+            ? `Running now (${mineCount})`
             : "Running now",
         ),
-        mine.length
+        mineCount
           ? h(
               "ul",
               { class: "exec-running-list" },
               mine.map((r) => execRunningRow(ctx, r)),
+              myTransfers.map((t) => execTransferRow(ctx, t)),
             )
-          : h("p", { class: "muted small" }, "No commands running."),
+          : h("p", { class: "muted small" }, "Nothing running."),
       ),
     );
   });
@@ -1168,8 +1257,8 @@ export function screenExecutors(ctx) {
       list.length
         ? [
             h("strong", {}, `${list.length} executor${list.length > 1 ? "s" : ""}`),
-            running.length
-              ? ` connected, ${running.length} command${running.length > 1 ? "s" : ""} running.`
+            runningTotal
+              ? ` connected, ${runningTotal} running now.`
               : " connected and accounted for.",
           ]
         : ["Nobody is connected. It is very quiet in here."],

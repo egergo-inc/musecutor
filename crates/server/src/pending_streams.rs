@@ -234,18 +234,19 @@ pub struct RelaySession {
 
 /// Display metadata for one in-flight command, recorded at
 /// registration so the next UI can show the command while
-/// it runs (#624). `sudo` is the session scope flag and
-/// `command` the argv joined with spaces, both matching
-/// the audit entry the command transitions into;
-/// `elevated` is this command's root-execution flag.
+/// it runs (#624). `command` is the argv joined with
+/// spaces and `elevated` is this command's
+/// root-execution flag, both matching the audit entry the
+/// command transitions into (#696, #807): the session
+/// scope flag is deliberately not carried, so a plain
+/// command in a sudo-capable session never displays as
+/// sudo.
 #[derive(Clone, Debug)]
 pub struct RunningCommandInfo {
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
     /// Command as presented, argv joined with spaces.
     pub command: String,
-    /// Whether the session scope carries sudo.
-    pub sudo: bool,
     /// Whether this command runs elevated as root.
     pub elevated: bool,
     /// Registration time, Unix seconds.
@@ -834,7 +835,6 @@ mod tests {
         RunningCommandInfo {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
-            sudo: false,
             elevated: false,
             started_at: 0,
         }
@@ -1263,7 +1263,6 @@ mod tests {
                 RunningCommandInfo {
                     purpose: "Watch the fictional log.".to_owned(),
                     command: "tail -f fictional.log".to_owned(),
-                    sudo: true,
                     elevated: false,
                     started_at: 42,
                 },
