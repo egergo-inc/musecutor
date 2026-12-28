@@ -22,11 +22,15 @@
 //! executor either accepts or pushes back with the offset it
 //! wants. The coordinator splits and reassembles the internal
 //! channel pieces; that framing is invisible to the client.
-//! There is no close message: 60 seconds without a chunk
-//! expires coordinator and executor state, and completion is
-//! the last byte (plus, for an upload, the verified hash and
-//! atomic landing). No retained-upload resume, resume
-//! identity, or acknowledgement dedup machinery remains.
+//! Completion is the last byte (plus, for an upload, the
+//! verified hash and atomic landing); a download then
+//! closes on the client's explicit completion signal
+//! after hash verification, releasing both sides' state
+//! and the concurrency slot at once (#811), and 60
+//! seconds without a chunk expires coordinator and
+//! executor state when no signal arrives. No
+//! retained-upload resume, resume identity, or
+//! acknowledgement dedup machinery remains.
 //!
 //! File transfer as root is refused: a start whose claims
 //! name `root` is refused at both verifiers, even when
@@ -68,9 +72,10 @@ pub const MAX_TRANSFER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// coordinator splits it into channel pieces internally.
 pub const MAX_CLIENT_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// Idle lifetime of a started transfer with no chunk
-/// activity, in seconds (#799). Expiry is the only closure:
-/// there is no close message, and an incomplete transfer
-/// that expires is audited aborted/expired with the bytes
+/// activity, in seconds (#799). Expiry is the fallback
+/// closure when a download completion signal (#811)
+/// never arrives, and an incomplete transfer that
+/// expires is audited aborted/expired with the bytes
 /// moved.
 pub const TRANSFER_IDLE_TIMEOUT_SECS: i64 = 60;
 /// Longest a transfer start may take before its answer is
@@ -505,6 +510,35 @@ impl DownloadChunkRequest {
     /// empty or out-of-file range.
     pub fn validate(&self, size: u64) -> Result<(), TransferStartError> {
         validate_chunk_range(self.offset, self.length, size)
+    }
+}
+
+/// Client download completion signal (#811): sent after
+/// the final byte arrived and the whole-file SHA-384
+/// verified locally, so coordinator and executor release
+/// the transfer state and concurrency slot immediately
+/// instead of holding them until the 60-second idle
+/// timeout. The timeout remains the fallback for a
+/// client that never signals. The fresh proof of
+/// possession hashes this struct's canonical JSON, bound
+/// to the admitting session `jti`, `POST`, the complete
+/// route, and the start purpose, exactly like a chunk.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadComplete {
+    /// Transfer being completed, from the signed start.
+    pub transfer_id: String,
+}
+
+impl DownloadComplete {
+    /// Canonical bytes the proof of possession hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransferStartError::Malformed`] if
+    /// serialization fails.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, TransferStartError> {
+        serde_json::to_vec(self).map_err(|_| TransferStartError::Malformed)
     }
 }
 

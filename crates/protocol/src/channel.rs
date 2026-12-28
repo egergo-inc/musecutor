@@ -21,7 +21,7 @@ use crate::transfer::{
 /// parse through the serde default and are then refused with
 /// the same named reason. Bump on any wire-incompatible frame
 /// change.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// One command forwarded from the server to an executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,6 +250,17 @@ pub enum ChannelFrame {
         /// Why the transfer ended early.
         reason: TransferAbortReason,
     },
+    /// Coordinator forwards the client's download
+    /// completion signal (#811): the final byte arrived
+    /// and the client verified the whole-file hash, so
+    /// the executor drops the transfer state and releases
+    /// its concurrency slot now instead of at idle
+    /// expiry. Unknown or incomplete transfers are
+    /// ignored; the idle timeout remains the fallback.
+    TransferComplete {
+        /// Transfer being completed.
+        transfer_id: String,
+    },
     /// Coordinator acknowledges a stream final; executor may
     /// drop its in-memory buffer for this command.
     Ack {
@@ -296,7 +307,7 @@ mod frame_tests {
             )
             .is_err()
         );
-        assert_eq!(super::PROTOCOL_VERSION, 2);
+        assert_eq!(super::PROTOCOL_VERSION, 3);
 
         // Streaming frames (#68) round-trip with their tags.
         let frames = [
@@ -306,6 +317,9 @@ mod frame_tests {
             },
             ChannelFrame::Cancel {
                 command_id: "c1".to_owned(),
+            },
+            ChannelFrame::TransferComplete {
+                transfer_id: "t1".to_owned(),
             },
             ChannelFrame::StreamAck {
                 command_id: "c1".to_owned(),

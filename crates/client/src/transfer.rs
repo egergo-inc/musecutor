@@ -17,9 +17,11 @@
 //! when it differs); a download range is answered with
 //! exactly those bytes. Executor-offline and timeout
 //! answers retry the same chunk with backoff until the
-//! 60-second idle timeout, when both sides' state expires;
-//! there is no close message and no resume identity — a
-//! failed transfer starts fresh.
+//! 60-second idle timeout, when both sides' state expires.
+//! After a download's hash verifies and the file lands,
+//! the client signals completion so both sides release
+//! the slot at once (#811); there is no resume identity —
+//! a failed transfer starts fresh.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -555,6 +557,7 @@ pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
 
 /// One coordinator answer record.
 enum Record {
+    Completed,
     Started(TransferStarted),
     Ack(TransferAck),
     Chunk { offset: u64, data: Vec<u8> },
@@ -565,6 +568,12 @@ enum Record {
 fn parse_record(value: &serde_json::Value, transfer_id: &str) -> Result<Record, ClientError> {
     let malformed = || ClientError::Transport("malformed transfer answer record".to_owned());
     match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("completed") => {
+            if value.get("transfer_id").and_then(serde_json::Value::as_str) != Some(transfer_id) {
+                return Err(malformed());
+            }
+            Ok(Record::Completed)
+        }
         Some("started") => {
             let started: TransferStarted =
                 serde_json::from_value(value.get("started").cloned().ok_or_else(malformed)?)
@@ -669,13 +678,34 @@ fn chunk_proof(
     proof_bytes: &[u8],
     now_secs: i64,
 ) -> Result<musecutor_protocol::pop::ProofOfPossession, ClientError> {
+    transfer_proof(
+        session,
+        jti,
+        &format!("/v1/transfers/{transfer_id}/chunks"),
+        purpose,
+        proof_bytes,
+        now_secs,
+    )
+}
+
+/// Fresh proof for one transfer route (chunk or
+/// completion signal), bound to the session, route, and
+/// start purpose.
+fn transfer_proof(
+    session: &Session,
+    jti: &str,
+    path: &str,
+    purpose: &str,
+    proof_bytes: &[u8],
+    now_secs: i64,
+) -> Result<musecutor_protocol::pop::ProofOfPossession, ClientError> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| ClientError::Random)?;
     sign_pop(
         &session.signing_key,
         jti,
         "POST",
-        &format!("/v1/transfers/{transfer_id}/chunks"),
+        path,
         proof_bytes,
         now_secs,
         &nonce,
@@ -915,7 +945,75 @@ pub fn drive_download(
     let landed = prepared
         .finish(&started)
         .map_err(|error| ClientError::Refused(error.to_string()))?;
+    // The file is hash-verified and landed locally; signal
+    // completion so both sides release the transfer slot
+    // now instead of at idle expiry (#811). Best-effort:
+    // retryable answers retry with backoff inside the
+    // idle window, an unknown transfer means an earlier
+    // signal already released it, and any other failure
+    // leaves the 60-second timeout as the closure — the
+    // download itself never fails on the signal.
+    signal_download_complete(session, jti, prepared, &now_secs, &mut post);
     Ok((landed, started))
+}
+
+/// Best-effort download completion signal (#811), as
+/// described at its call site in [`drive_download`].
+fn signal_download_complete(
+    session: &Session,
+    jti: &str,
+    prepared: &PreparedDownload,
+    now_secs: &impl Fn() -> i64,
+    post: &mut impl FnMut(&str, &[u8]) -> Result<serde_json::Value, ClientError>,
+) {
+    let transfer_id = prepared.transfer_id();
+    let complete = musecutor_protocol::transfer::DownloadComplete {
+        transfer_id: transfer_id.to_owned(),
+    };
+    let Ok(proof_bytes) = complete.canonical_bytes() else {
+        return;
+    };
+    let path = format!("/v1/transfers/{transfer_id}/complete");
+    let mut retry = Retry::new();
+    loop {
+        let Ok(proof) = transfer_proof(
+            session,
+            jti,
+            &path,
+            &prepared.purpose,
+            &proof_bytes,
+            now_secs(),
+        ) else {
+            return;
+        };
+        let envelope = serde_json::json!({"proof": proof, "complete": complete});
+        let Ok(body) = serde_json::to_vec(&envelope) else {
+            return;
+        };
+        match post(&path, &body) {
+            Ok(value) => {
+                // Completed, refused, or malformed all end
+                // the signal; only a retryable error record
+                // loops for another attempt.
+                let retryable_error = matches!(
+                    parse_record(&value, transfer_id),
+                    Ok(Record::Error(code)) if retryable(&code)
+                );
+                if !retryable_error || retry.backoff("download completion signal").is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.is_transient() => {
+                if retry.backoff("download completion signal").is_err() {
+                    return;
+                }
+            }
+            // Unknown transfer: an earlier signal already
+            // released it. Any other refusal leaves the
+            // idle timeout as the closure.
+            Err(_) => return,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -976,6 +1074,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(started.size, 11);
+        // Start, offline chunk, chunk, completion signal.
+        assert_eq!(calls, 4);
         assert_eq!(offsets, vec![0, 0, 5]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1008,6 +1108,8 @@ mod tests {
                     serde_json::json!({"type":"started","started":{
                         "transfer_id": transfer_id, "size": 11,
                         "sha384": sha384, "next_offset": 0}})
+                } else if path.ends_with("/complete") {
+                    serde_json::json!({"type":"completed","transfer_id":transfer_id})
                 } else if calls == 2 {
                     serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id})
                 } else {

@@ -1449,7 +1449,7 @@ async fn channel_loop(
                 // transfer with no chunk activity for 60s
                 // expires silently (temp deleted, outcome
                 // audited, permit released); closure is
-                // purely timeout, no frame is sent.
+                // fallback closure; no frame is sent.
                 transfers.expire(&config.audit_log, now_unix()).await;
             }
             () = tokio::time::sleep_until(pong_deadline), if pong.deadline().is_some() => {
@@ -1680,6 +1680,11 @@ async fn channel_loop(
                             queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
                                 .await?;
                         }
+                    }
+                    ChannelFrame::TransferComplete { transfer_id } => {
+                        // Client verified the download hash:
+                        // release state and slot now (#811).
+                        transfers.handle_complete(&transfer_id);
                     }
                     ChannelFrame::TransferAbort {
                         transfer_id,
