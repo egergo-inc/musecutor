@@ -140,8 +140,9 @@ Topology facts:
   `protocol_version` field parses as `0` and is refused by
   name.
 - Every binary reports `--version` as
-  `<name> <version label> (<git hash> <commit date>)`;
-  missing build metadata reports `unknown`. The label is
+  `<name> <version label> (<git hash> <commit date>)`, the
+  date in UTC with a `Z` suffix; missing build
+  metadata reports `unknown`. The label is
   `v<package version> pre-release` for untagged builds
   (for example `v1.0.0 pre-release`); only a tagged release
   build, which sets `MUSECUTOR_VERSION_LABEL` to the tag at
