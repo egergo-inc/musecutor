@@ -1273,9 +1273,15 @@ Download: the client requests `offset`+`length`; the
 executor serves exactly that range statelessly (bounds
 validated against the started size; re-serving a range
 is how a retry reconciles) and the coordinator records
-the highest byte seen for UI/audit. The answer is one
-`{"type": "chunk", "transfer_id": …, "offset": …,
-"data": "<base64url>"}` record. The coordinator splits
+the highest byte seen for UI/audit. A successful answer is
+the raw range bytes (#808): an `application/octet-stream`
+body of exactly `length` bytes — a 4 MiB chunk is a
+4 MiB body, with no base64 expansion — carrying
+`x-musecutor-transfer-id`, `x-musecutor-chunk-offset`,
+and an explicit `Content-Length` of exactly `length`
+headers. Abort and error answers stay JSON records, so
+the content type alone tells chunk bytes from structured
+answers. The coordinator splits
 and reassembles internal Noise-channel pieces (18 KiB
 raw `transfer_chunk` frames); that framing is invisible
 to the client.
@@ -1853,7 +1859,7 @@ sequenceDiagram
         C->>S: POST /v1/transfers/{id}/chunks {proof, chunk{offset, length}}
         S->>E: transfer_range {offset, length}
         E-->>S: transfer_chunk pieces + transfer_ack {range end}
-        S-->>C: {"type":"chunk", offset, data}
+        S-->>C: raw range bytes (application/octet-stream, offset header)
     end
     C->>C: verify size + SHA-384, fsync, mode, atomic land
 ```

@@ -2704,10 +2704,11 @@ const TRANSFER_CHUNK_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     per_read: std::time::Duration::from_secs(45),
 };
 
-/// Largest transfer answer the client buffers: one 4 MiB
-/// download chunk is 5,592,408 base64url chars plus the
-/// record envelope.
-const MAX_TRANSFER_RESPONSE_BYTES: usize = 6 * 1024 * 1024;
+/// Largest JSON transfer answer the client buffers: the
+/// started/ack/abort/error records are small; a download
+/// chunk answer is raw bytes capped separately at the
+/// 4 MiB chunk cap (#808).
+const MAX_TRANSFER_JSON_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Name the call and the timeout phase in a transport
 /// error (#547), so the operator can tell a connect stall
@@ -2998,15 +2999,24 @@ impl Transport {
         })
     }
 
-    /// POST one transfer start/chunk body and decode the
-    /// single JSON answer record (#799), bounded at
-    /// [`MAX_TRANSFER_RESPONSE_BYTES`].
-    fn post_transfer_json(
+    /// POST one transfer start/chunk body (#799, #808).
+    /// A successful download chunk answers raw bytes
+    /// (`application/octet-stream`, exactly the requested
+    /// range, transfer ID and offset in headers); every
+    /// other answer is one JSON record. The content type
+    /// tells them apart, so structured abort/error
+    /// answers are never mistaken for file bytes.
+    fn post_transfer_answer(
         &self,
         what: &str,
+        transfer_id: &str,
         path: &str,
         body: &[u8],
-    ) -> Result<serde_json::Value, ClientError> {
+    ) -> Result<transfer::Answer, ClientError> {
+        use musecutor_protocol::transfer::{
+            DOWNLOAD_CHUNK_CONTENT_TYPE, DOWNLOAD_CHUNK_OFFSET_HEADER,
+            DOWNLOAD_CHUNK_TRANSFER_ID_HEADER, MAX_CLIENT_CHUNK_BYTES,
+        };
         validate_base_url(&self.base_url)?;
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let timeouts = if path == "/v1/transfers" {
@@ -3027,8 +3037,59 @@ impl Transport {
                 body: text,
             });
         }
-        let bytes = read_capped(response.body_mut().as_reader(), MAX_TRANSFER_RESPONSE_BYTES)?;
-        serde_json::from_slice(&bytes).map_err(|e| ClientError::Transport(e.to_string()))
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        if content_type
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim() == DOWNLOAD_CHUNK_CONTENT_TYPE)
+        {
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            if header(DOWNLOAD_CHUNK_TRANSFER_ID_HEADER).as_deref() != Some(transfer_id) {
+                return Err(ClientError::Transport(
+                    "malformed download chunk answer: transfer ID header mismatch".into(),
+                ));
+            }
+            let offset = header(DOWNLOAD_CHUNK_OFFSET_HEADER)
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    ClientError::Transport(
+                        "malformed download chunk answer: missing offset header".into(),
+                    )
+                })?;
+            let content_length = header("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .ok_or_else(|| {
+                    ClientError::Transport(
+                        "malformed download chunk answer: missing content-length header".into(),
+                    )
+                })?;
+            let cap = usize::try_from(MAX_CLIENT_CHUNK_BYTES).unwrap_or(usize::MAX);
+            let data = read_capped(response.body_mut().as_reader(), cap)?;
+            if data.len() != content_length {
+                return Err(ClientError::Transport(
+                    "malformed download chunk answer: content-length mismatch".into(),
+                ));
+            }
+            return Ok(transfer::Answer::Chunk { offset, data });
+        }
+        let bytes = read_capped(
+            response.body_mut().as_reader(),
+            MAX_TRANSFER_JSON_RESPONSE_BYTES,
+        )?;
+        let value =
+            serde_json::from_slice(&bytes).map_err(|e| ClientError::Transport(e.to_string()))?;
+        Ok(transfer::Answer::Json(value))
     }
 
     /// Download one prepared file (#58, #799): the start
@@ -3054,7 +3115,12 @@ impl Transport {
     > {
         let transfer_id = prepared.transfer_id().to_owned();
         transfer::drive_download(session, jti, prepared, system_now_secs, |path, body| {
-            self.post_transfer_json(&format!("download transfer {transfer_id}"), path, body)
+            self.post_transfer_answer(
+                &format!("download transfer {transfer_id}"),
+                &transfer_id,
+                path,
+                body,
+            )
         })
     }
 
@@ -3072,8 +3138,9 @@ impl Transport {
         prepared: &transfer::PreparedUpload,
     ) -> Result<musecutor_protocol::transfer::TransferStarted, ClientError> {
         transfer::drive_upload(session, jti, prepared, system_now_secs, |path, body| {
-            self.post_transfer_json(
+            self.post_transfer_answer(
                 &format!("upload transfer {}", prepared.transfer_id()),
+                prepared.transfer_id(),
                 path,
                 body,
             )

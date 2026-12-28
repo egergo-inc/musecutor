@@ -555,14 +555,39 @@ pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
     serde_json::json!({"kind": "download", "request": request})
 }
 
-/// One coordinator answer record.
+/// One coordinator transfer answer (#808): a JSON record
+/// for start, ack, abort, and error answers, or the raw
+/// range bytes of a successful download chunk, told apart
+/// by the response content type at the transport layer.
+pub enum Answer {
+    /// One JSON answer record.
+    Json(serde_json::Value),
+    /// Raw download chunk bytes at `offset`, exactly the
+    /// requested range length; no base64 envelope.
+    Chunk {
+        /// File offset the bytes start at.
+        offset: u64,
+        /// The range bytes.
+        data: Vec<u8>,
+    },
+}
+
+/// One coordinator JSON answer record.
 enum Record {
     Completed,
     Started(TransferStarted),
     Ack(TransferAck),
-    Chunk { offset: u64, data: Vec<u8> },
     Abort(TransferAbortReason),
     Error(String),
+}
+
+fn parse_answer(answer: Answer, transfer_id: &str) -> Result<Record, ClientError> {
+    match answer {
+        Answer::Json(value) => parse_record(&value, transfer_id),
+        Answer::Chunk { .. } => Err(ClientError::Transport(
+            "malformed transfer answer record".to_owned(),
+        )),
+    }
 }
 
 fn parse_record(value: &serde_json::Value, transfer_id: &str) -> Result<Record, ClientError> {
@@ -591,27 +616,6 @@ fn parse_record(value: &serde_json::Value, transfer_id: &str) -> Result<Record, 
                 return Err(malformed());
             }
             Ok(Record::Ack(ack))
-        }
-        Some("chunk") => {
-            if value.get("transfer_id").and_then(serde_json::Value::as_str) != Some(transfer_id) {
-                return Err(malformed());
-            }
-            let offset = value
-                .get("offset")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(malformed)?;
-            let data = value
-                .get("data")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(malformed)?;
-            if data.len() > 5_592_408 {
-                return Err(malformed());
-            }
-            let data = Base64UrlUnpadded::decode_vec(data).map_err(|_| malformed())?;
-            if data.len() as u64 > MAX_CLIENT_CHUNK_BYTES {
-                return Err(malformed());
-            }
-            Ok(Record::Chunk { offset, data })
         }
         Some("abort") => {
             let reason: TransferAbortReason =
@@ -717,7 +721,8 @@ fn transfer_proof(
 /// Drive one upload: start, then sequential chunks
 /// following pushback, retrying offline/timeout answers
 /// with backoff until the idle timeout. `post` sends one
-/// JSON body to a path and returns the answer record.
+/// JSON body to a path and returns the answer: a JSON
+/// record, or raw chunk bytes for a download range (#808).
 ///
 /// # Errors
 /// Abort reasons and non-retryable errors are terminal;
@@ -729,12 +734,12 @@ pub fn drive_upload(
     jti: &str,
     prepared: &PreparedUpload,
     now_secs: impl Fn() -> i64,
-    mut post: impl FnMut(&str, &[u8]) -> Result<serde_json::Value, ClientError>,
+    mut post: impl FnMut(&str, &[u8]) -> Result<Answer, ClientError>,
 ) -> Result<TransferStarted, ClientError> {
     let transfer_id = prepared.transfer_id().to_owned();
     let body = serde_json::to_vec(&upload_start_body(prepared.request()))
         .map_err(|_| ClientError::Serialize)?;
-    let started = match parse_record(&post("/v1/transfers", &body)?, &transfer_id)? {
+    let started = match parse_answer(post("/v1/transfers", &body)?, &transfer_id)? {
         Record::Started(started) => started,
         Record::Abort(reason) => {
             return Err(ClientError::Refused(reason.message().to_owned()));
@@ -744,7 +749,7 @@ pub fn drive_upload(
                 "{code}: upload start was not answered; retry the transfer"
             )));
         }
-        _ => {
+        Record::Ack(_) | Record::Completed => {
             return Err(ClientError::Transport(
                 "malformed upload start answer".into(),
             ));
@@ -784,7 +789,7 @@ pub fn drive_upload(
         });
         let body = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
         let answer = match post(&chunks_path, &body) {
-            Ok(value) => parse_record(&value, &transfer_id)?,
+            Ok(value) => parse_answer(value, &transfer_id)?,
             Err(error) if error.is_transient() => {
                 retry.backoff("upload chunk")?;
                 continue;
@@ -830,7 +835,7 @@ pub fn drive_upload(
                     "{code}: upload chunk refused; start a fresh transfer"
                 )));
             }
-            _ => {
+            Record::Started(_) | Record::Completed => {
                 return Err(ClientError::Transport(
                     "malformed upload chunk answer".into(),
                 ));
@@ -850,12 +855,12 @@ pub fn drive_download(
     jti: &str,
     prepared: &mut PreparedDownload,
     now_secs: impl Fn() -> i64,
-    mut post: impl FnMut(&str, &[u8]) -> Result<serde_json::Value, ClientError>,
+    mut post: impl FnMut(&str, &[u8]) -> Result<Answer, ClientError>,
 ) -> Result<(PathBuf, TransferStarted), ClientError> {
     let transfer_id = prepared.transfer_id().to_owned();
     let body = serde_json::to_vec(&download_start_body(prepared.request()))
         .map_err(|_| ClientError::Serialize)?;
-    let started = match parse_record(&post("/v1/transfers", &body)?, &transfer_id)? {
+    let started = match parse_answer(post("/v1/transfers", &body)?, &transfer_id)? {
         Record::Started(started) => started,
         Record::Abort(reason) => {
             return Err(ClientError::Refused(reason.message().to_owned()));
@@ -865,7 +870,7 @@ pub fn drive_download(
                 "{code}: download start was not answered; retry the transfer"
             )));
         }
-        _ => {
+        Record::Ack(_) | Record::Completed => {
             return Err(ClientError::Transport(
                 "malformed download start answer".into(),
             ));
@@ -902,7 +907,7 @@ pub fn drive_download(
         let envelope = serde_json::json!({"proof": proof, "chunk": request});
         let body = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
         let answer = match post(&chunks_path, &body) {
-            Ok(value) => parse_record(&value, &transfer_id)?,
+            Ok(answer) => answer,
             Err(error) if error.is_transient() => {
                 retry.backoff("download chunk")?;
                 continue;
@@ -910,7 +915,7 @@ pub fn drive_download(
             Err(error) => return Err(error),
         };
         match answer {
-            Record::Chunk {
+            Answer::Chunk {
                 offset: chunk_offset,
                 data,
             } => {
@@ -924,22 +929,24 @@ pub fn drive_download(
                     .map_err(|error| ClientError::Refused(error.to_string()))?;
                 retry.succeeded();
             }
-            Record::Abort(reason) => {
-                return Err(ClientError::Refused(reason.message().to_owned()));
-            }
-            Record::Error(code) if retryable(&code) => {
-                retry.backoff("download chunk")?;
-            }
-            Record::Error(code) => {
-                return Err(ClientError::Transport(format!(
-                    "{code}: download chunk refused; start a fresh transfer"
-                )));
-            }
-            _ => {
-                return Err(ClientError::Transport(
-                    "malformed download chunk answer".into(),
-                ));
-            }
+            Answer::Json(value) => match parse_record(&value, &transfer_id)? {
+                Record::Abort(reason) => {
+                    return Err(ClientError::Refused(reason.message().to_owned()));
+                }
+                Record::Error(code) if retryable(&code) => {
+                    retry.backoff("download chunk")?;
+                }
+                Record::Error(code) => {
+                    return Err(ClientError::Transport(format!(
+                        "{code}: download chunk refused; start a fresh transfer"
+                    )));
+                }
+                Record::Started(_) | Record::Ack(_) | Record::Completed => {
+                    return Err(ClientError::Transport(
+                        "malformed download chunk answer".into(),
+                    ));
+                }
+            },
         }
     }
     let landed = prepared
@@ -964,7 +971,7 @@ fn signal_download_complete(
     jti: &str,
     prepared: &PreparedDownload,
     now_secs: &impl Fn() -> i64,
-    post: &mut impl FnMut(&str, &[u8]) -> Result<serde_json::Value, ClientError>,
+    post: &mut impl FnMut(&str, &[u8]) -> Result<Answer, ClientError>,
 ) {
     let transfer_id = prepared.transfer_id();
     let complete = musecutor_protocol::transfer::DownloadComplete {
@@ -991,12 +998,12 @@ fn signal_download_complete(
             return;
         };
         match post(&path, &body) {
-            Ok(value) => {
+            Ok(answer) => {
                 // Completed, refused, or malformed all end
                 // the signal; only a retryable error record
                 // loops for another attempt.
                 let retryable_error = matches!(
-                    parse_record(&value, transfer_id),
+                    parse_answer(answer, transfer_id),
                     Ok(Record::Error(code)) if retryable(&code)
                 );
                 if !retryable_error || retry.backoff("download completion signal").is_err() {
@@ -1057,20 +1064,20 @@ mod tests {
         let started = drive_upload(&session, "jti-1", &prepared, || 1_700_000_000, |path, body| {
             calls += 1;
             if path == "/v1/transfers" {
-                return Ok(serde_json::json!({"type":"started","started":{
+                return Ok(Answer::Json(serde_json::json!({"type":"started","started":{
                     "transfer_id": transfer_id, "size": 11,
-                    "sha384": prepared.request.body.sha384, "next_offset": 0}}));
+                    "sha384": prepared.request.body.sha384, "next_offset": 0}})));
             }
             let envelope: serde_json::Value = serde_json::from_slice(body).unwrap();
             let offset = envelope["chunk"]["offset"].as_u64().unwrap();
             offsets.push(offset);
-            Ok(match calls {
+            Ok(Answer::Json(match calls {
                 // Simulated offline, then pushback to 5
                 // (executor already holds 5 bytes), then land.
                 2 => serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id}),
                 3 => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":5}}),
                 _ => serde_json::json!({"type":"ack","ack":{"transfer_id":transfer_id,"next_offset":11,"landed":true}}),
-            })
+            }))
         })
         .unwrap();
         assert_eq!(started.size, 11);
@@ -1105,16 +1112,15 @@ mod tests {
             drive_download(&session, "jti-1", &mut prepared, || 1_700_000_000, |path, _| {
                 calls += 1;
                 Ok(if path == "/v1/transfers" {
-                    serde_json::json!({"type":"started","started":{
+                    Answer::Json(serde_json::json!({"type":"started","started":{
                         "transfer_id": transfer_id, "size": 11,
-                        "sha384": sha384, "next_offset": 0}})
+                        "sha384": sha384, "next_offset": 0}}))
                 } else if path.ends_with("/complete") {
-                    serde_json::json!({"type":"completed","transfer_id":transfer_id})
+                    Answer::Json(serde_json::json!({"type":"completed","transfer_id":transfer_id}))
                 } else if calls == 2 {
-                    serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id})
+                    Answer::Json(serde_json::json!({"type":"error","error":"executor_offline","transfer_id":transfer_id}))
                 } else {
-                    serde_json::json!({"type":"chunk","transfer_id":transfer_id,"offset":0,
-                        "data": Base64UrlUnpadded::encode_string(bytes)})
+                    Answer::Chunk { offset: 0, data: bytes.to_vec() }
                 })
             })
             .unwrap();
@@ -1167,9 +1173,11 @@ mod tests {
             &mut prepared,
             || 1_700_000_000,
             |_, _| {
-                Ok(serde_json::json!({"type":"started","started":{
+                Ok(Answer::Json(
+                    serde_json::json!({"type":"started","started":{
                     "transfer_id": transfer_id, "size": 0,
-                    "sha384": sha384, "next_offset": 0}}))
+                    "sha384": sha384, "next_offset": 0}}),
+                ))
             },
         )
         .unwrap();
