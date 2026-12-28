@@ -42,6 +42,7 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(title, {
       body: "Open to review the pending request.",
+      icon: "/ui/next/icon-192.png",
       tag: id ? `musecutor-request-${id}` : "musecutor-request",
       data: { requestId: id },
     }),
