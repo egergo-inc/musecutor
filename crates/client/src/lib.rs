@@ -2999,19 +2999,23 @@ impl Transport {
         })
     }
 
-    /// POST one transfer start/chunk body (#799, #808).
-    /// A successful download chunk answers raw bytes
+    /// POST one transfer start/chunk request (#799, #808,
+    /// #821). Upload chunks are raw bodies with metadata
+    /// and proof in headers; every other request is a JSON
+    /// body. A successful download chunk answers raw bytes
     /// (`application/octet-stream`, exactly the requested
     /// range, transfer ID and offset in headers); every
     /// other answer is one JSON record. The content type
     /// tells them apart, so structured abort/error
-    /// answers are never mistaken for file bytes.
+    /// answers are never mistaken for file bytes. The
+    /// request carries an explicit content length of
+    /// exactly the body length.
     fn post_transfer_answer(
         &self,
         what: &str,
         transfer_id: &str,
         path: &str,
-        body: &[u8],
+        request: &transfer::Post<'_>,
     ) -> Result<transfer::Answer, ClientError> {
         use musecutor_protocol::transfer::{
             DOWNLOAD_CHUNK_CONTENT_TYPE, DOWNLOAD_CHUNK_OFFSET_HEADER,
@@ -3024,10 +3028,15 @@ impl Transport {
         } else {
             TRANSFER_CHUNK_TIMEOUTS
         };
-        let mut response = Self::agent(timeouts)?
+        let mut builder = Self::agent(timeouts)?
             .post(&url)
-            .header("Content-Type", "application/json")
-            .send(body)
+            .header("Content-Type", request.content_type)
+            .header("Content-Length", request.body.len().to_string());
+        for (name, value) in &request.headers {
+            builder = builder.header(*name, value);
+        }
+        let mut response = builder
+            .send(request.body)
             .map_err(|e| transport_error(what, &e))?;
         let status = response.status();
         if !status.is_success() {
@@ -3114,12 +3123,12 @@ impl Transport {
         ClientError,
     > {
         let transfer_id = prepared.transfer_id().to_owned();
-        transfer::drive_download(session, jti, prepared, system_now_secs, |path, body| {
+        transfer::drive_download(session, jti, prepared, system_now_secs, |path, request| {
             self.post_transfer_answer(
                 &format!("download transfer {transfer_id}"),
                 &transfer_id,
                 path,
-                body,
+                request,
             )
         })
     }
@@ -3137,12 +3146,12 @@ impl Transport {
         jti: &str,
         prepared: &transfer::PreparedUpload,
     ) -> Result<musecutor_protocol::transfer::TransferStarted, ClientError> {
-        transfer::drive_upload(session, jti, prepared, system_now_secs, |path, body| {
+        transfer::drive_upload(session, jti, prepared, system_now_secs, |path, request| {
             self.post_transfer_answer(
                 &format!("upload transfer {}", prepared.transfer_id()),
                 prepared.transfer_id(),
                 path,
-                body,
+                request,
             )
         })
     }

@@ -100,6 +100,28 @@ pub const DOWNLOAD_CHUNK_TRANSFER_ID_HEADER: &str = "x-musecutor-transfer-id";
 /// Header naming the file offset a raw download chunk
 /// starts at (#808); the body length is the range length.
 pub const DOWNLOAD_CHUNK_OFFSET_HEADER: &str = "x-musecutor-chunk-offset";
+/// Content type of one raw upload chunk request (#821):
+/// the body is one length-prefixed envelope JSON segment
+/// then the raw chunk bytes; no metadata rides in headers.
+pub const UPLOAD_CHUNK_CONTENT_TYPE: &str = "application/octet-stream";
+/// Bytes of big-endian length prefix before the envelope
+/// JSON framing a raw upload chunk body (#821): the body
+/// is `[envelope length][envelope JSON][raw chunk bytes]`
+/// where the envelope is `{"proof": ProofOfPossession,
+/// "chunk": UploadChunkMeta}`, the same envelope shape as
+/// every other signed request, minus the token the chunk
+/// route never carried. The proof carries an ML-DSA-65
+/// signature (3,309 bytes), so it travels in the body,
+/// never a multi-KB header that proxy header buffers
+/// could refuse. The proof signs the canonical chunk
+/// metadata bytes (transfer ID, offset, length, chunk
+/// SHA-384) exactly as before; the raw bytes are bound
+/// through that signed SHA-384, not signed directly.
+pub const UPLOAD_CHUNK_PREFIX_LEN_BYTES: usize = 4;
+/// Largest accepted upload chunk envelope JSON (#821):
+/// proof plus metadata is a few KiB; 17 KiB bounds the
+/// framed segment without refusing a legitimate envelope.
+pub const MAX_UPLOAD_CHUNK_ENVELOPE_BYTES: usize = 17 * 1024;
 
 /// Landed mode for a transfer naming no mode: `0o666` masked
 /// by the process umask, read from `/proc/self/status`
