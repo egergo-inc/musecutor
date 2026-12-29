@@ -31,6 +31,7 @@ const JS_DOM: &str = include_str!("../assets/next/js/dom.js");
 const JS_NOTIFY: &str = include_str!("../assets/next/js/notify.js");
 const JS_MASCOT: &str = include_str!("../assets/next/js/mascot.js");
 const JS_SCREENS: &str = include_str!("../assets/next/js/screens.js");
+const JS_SCROLL: &str = include_str!("../assets/next/js/scroll.js");
 const JS_THEME: &str = include_str!("../assets/next/js/theme.js");
 const SERVICE_WORKER: &str = include_str!("../assets/next/sw.js");
 
@@ -120,6 +121,7 @@ pub async fn next_ui_js(Path(name): Path<String>) -> Response {
         "mascot.js" => JS_MASCOT,
         "notify.js" => JS_NOTIFY,
         "screens.js" => JS_SCREENS,
+        "scroll.js" => JS_SCROLL,
         "theme.js" => JS_THEME,
         _ => return (StatusCode::NOT_FOUND, "no such asset").into_response(),
     };
@@ -174,6 +176,7 @@ mod tests {
             ("mascot.js", JS_MASCOT),
             ("notify.js", JS_NOTIFY),
             ("screens.js", JS_SCREENS),
+            ("scroll.js", JS_SCROLL),
             ("theme.js", JS_THEME),
             ("sw.js", SERVICE_WORKER),
         ] {
@@ -277,6 +280,26 @@ mod tests {
         // in-flight rows link to the audit path directly.
         assert_eq!(JS_SCREENS.matches(r#"href: "/ui/next/audit""#).count(), 2);
         assert!(!JS_SCREENS.contains("#/audit"));
+    }
+
+    #[test]
+    fn rerenders_anchor_the_viewport() {
+        // Live updates must not move the reader (#845): render()
+        // captures scroll state before rebuilding #app and
+        // restores it after, audit cards and output blocks carry
+        // the stable keys the anchoring matches on, and
+        // restoration is instant despite the smooth global
+        // scroll-behavior.
+        assert!(JS_MAIN.contains("captureScrollState(app)"));
+        assert!(JS_MAIN.contains("restoreScrollState(app, scrollState)"));
+        assert!(JS_MAIN.contains(r#"from "./scroll.js""#));
+        assert!(JS_SCROLL.contains("data-scroll-anchor"));
+        assert!(JS_SCROLL.contains("data-output-key"));
+        assert!(JS_SCROLL.contains(r#"behavior: "instant""#));
+        assert!(JS_SCREENS.contains(r#""data-scroll-anchor": `cmd:${r.id}`"#));
+        assert!(JS_SCREENS.contains(r#""data-scroll-anchor": `cmd:${e.id}`"#));
+        assert!(JS_SCREENS.contains(r#""data-scroll-anchor": `transfer:${t.id}`"#));
+        assert!(JS_SCREENS.contains(r#""data-output-key": `${ownerKey}:${name}`"#));
     }
 
     #[test]
