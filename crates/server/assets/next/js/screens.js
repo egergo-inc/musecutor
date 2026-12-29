@@ -2,6 +2,7 @@
 // node through h(); nothing here builds HTML strings.
 
 import { h, svg } from "./dom.js";
+import { formatCommand } from "./format.js";
 import { mascot } from "./mascot.js";
 import { shellQuoteCommand } from "./shell.js";
 
@@ -18,6 +19,7 @@ import { shellQuoteCommand } from "./shell.js";
  * @property {string} auditSearch
  * @property {string} auditFilter
  * @property {boolean} auditLoadingMore
+ * @property {"formatted" | "raw"} commandFormat
  * @property {Set<string>} expanded
  * @property {Set<string>} collapsedRunning  running cards start open
  * @property {string} sessionsFilter
@@ -227,13 +229,13 @@ async function copyText(ctx, text, what) {
  * part of the copied text. Transfer rows pass argv=false
  * and get no copy control; their text was never a command.
  * @param {Ctx} ctx
- * @param {string} command rendered command text (display only)
+ * @param {HTMLElement} block command block element (display only)
  * @param {string[] | null | false} argv exact argv (#849),
  *   null when absent, false for transfer rows
  * @param {{open: boolean, onToggle: () => void} | null} toggle
  * @returns {HTMLElement}
  */
-function commandRow(ctx, command, argv, toggle) {
+function commandRow(ctx, block, argv, toggle) {
   const copyIcon = svg(
     "svg",
     {
@@ -305,7 +307,7 @@ function commandRow(ctx, command, argv, toggle) {
     h(
       "div",
       { class: "cmd-wrap grow" },
-      h("code", { class: "cmd" }, command),
+      block,
       copyButton,
     ),
     toggle
@@ -322,6 +324,39 @@ function commandRow(ctx, command, argv, toggle) {
           chevron,
         )
       : null,
+  );
+}
+
+/**
+ * Command display (#844): formatted layout of the exact argv
+ * by default, the raw shell-quoted line (the same text copy
+ * produces, #850) when the global toggle says raw. Rows
+ * without exact argv render the plain joined string in both
+ * positions, as before. Display only — copy derives from
+ * argv in commandRow, never from this rendering.
+ * @param {Ctx} ctx
+ * @param {string[] | null} argv exact argv (#849), null when absent
+ * @param {string} command lossy joined rendering (historical rows)
+ * @returns {HTMLElement}
+ */
+function commandBlock(ctx, argv, command) {
+  if (!argv || argv.length === 0) {
+    return h("code", { class: "cmd grow" }, command);
+  }
+  if (ctx.ui.commandFormat === "raw") {
+    return h("code", { class: "cmd grow" }, shellQuoteCommand(argv));
+  }
+  const formatted = formatCommand(argv);
+  if (!formatted) {
+    return h("code", { class: "cmd grow" }, shellQuoteCommand(argv));
+  }
+  return h(
+    "code",
+    { class: "cmd grow cmd-formatted" },
+    formatted.preamble
+      ? h("span", { class: "cmd-preamble" }, formatted.preamble, "\n")
+      : null,
+    formatted.body,
   );
 }
 
@@ -881,7 +916,7 @@ function runningCard(ctx, r) {
       ),
     ),
     h("p", { class: "purpose purpose-sm" }, r.purpose),
-    commandRow(ctx, r.command, r.argv, {
+    commandRow(ctx, commandBlock(ctx, r.argv, r.command), r.argv, {
       open,
       onToggle: () => {
         if (open) ctx.ui.collapsedRunning.add(r.id);
@@ -1011,7 +1046,9 @@ export function screenAudit(ctx) {
       h("p", { class: "purpose purpose-sm" }, e.purpose),
       commandRow(
         ctx,
-        e.command,
+        e.transfer
+          ? h("code", { class: "cmd" }, e.command)
+          : commandBlock(ctx, e.argv, e.command),
         // Transfer text was never a command: no copy control
         // at all (#850). Command rows copy exact argv only.
         e.transfer ? false : e.argv,
@@ -1115,6 +1152,28 @@ export function screenAudit(ctx) {
       { class: "toolbar" },
       search,
       filter,
+      h(
+        "div",
+        { class: "seg", role: "group", "aria-label": "Command display" },
+        ...["formatted", "raw"].map((value) =>
+          h(
+            "button",
+            {
+              class: ctx.ui.commandFormat === value ? "sel" : "",
+              "aria-pressed": String(ctx.ui.commandFormat === value),
+              title:
+                value === "formatted"
+                  ? "Lay commands out for reading: wrapper deemphasised, statements broken up"
+                  : "Show the exact shell-quoted command line, as copy produces it",
+              onclick: () => {
+                ctx.ui.commandFormat = value === "raw" ? "raw" : "formatted";
+                ctx.rerender();
+              },
+            },
+            value === "formatted" ? "Formatted" : "Raw",
+          ),
+        ),
+      ),
       h(
         "span",
         { class: "muted small" },
