@@ -105,7 +105,7 @@
   - SQLite store local to the coordinator server
   - Pending session requests are stored
   - Pending request lifetime is 5 minutes
-  - Create rate limit is one attempt per 10 seconds
+  - Create rate limit is one attempt per 10 seconds by default, operator-configurable at startup via `MUSECUTOR_CREATE_RATE_LIMIT_SECS` (0 disables; local config only, never request-controlled) (#864)
   - Multiple pending requests may exist
   - Resolved client IP is stored as requestor IP with each session request
   - Immediate peer IP is stored with each session request, kept where it differs from the resolved client IP

@@ -1744,6 +1744,39 @@ mod tests {
     }
 
     #[test]
+    fn poll_delay_backs_off_to_the_interval_cap() {
+        // #864: a fast approval is picked up promptly — the
+        // delay starts at 250 ms and doubles to the cap
+        // instead of sleeping a full interval first.
+        let mut sleeps = Vec::new();
+        let failure = poll_with_retry(
+            || {
+                Ok(PollOutcome {
+                    request: serde_json::json!({ "status": "pending" }),
+                    token: None,
+                })
+            },
+            6,
+            std::time::Duration::from_secs(5),
+            |delay| sleeps.push(delay),
+            |_| {},
+        )
+        .err();
+        assert!(matches!(failure, Some(PollFailure::TimedOut(None))));
+        assert_eq!(
+            sleeps,
+            [
+                std::time::Duration::from_millis(250),
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(4),
+                std::time::Duration::from_secs(5),
+            ]
+        );
+    }
+
+    #[test]
     fn terminal_poll_outcomes_do_not_retry() {
         // Terminal HTTP refusal: one attempt, no retry.
         let mut calls = 0_u32;
@@ -2071,9 +2104,14 @@ pub enum PollFailure {
 /// retried: approval may land seconds later, and abandoning
 /// the poll would burn the human's approval because the minted
 /// token is only recoverable through this poll. `sleep` runs
-/// before every attempt, including the first, matching the
-/// coordinator's pending-request lifetime budget of
-/// `max_attempts * interval`.
+/// before every attempt, including the first, but the delay
+/// backs off from 250 ms doubling to the `interval` cap
+/// (#864): a fast approval is picked up in well under a
+/// second instead of waiting out a full interval, while a
+/// human-paced approval still settles to one poll per
+/// `interval`. Total sleep stays within roughly
+/// `max_attempts * interval`, the coordinator's
+/// pending-request lifetime budget.
 ///
 /// # Errors
 ///
@@ -2091,8 +2129,10 @@ where
     R: FnMut(&ClientError),
 {
     let mut last_transient = None;
+    let mut delay = std::time::Duration::from_millis(250).min(interval);
     for _ in 0..max_attempts {
-        sleep(interval);
+        sleep(delay);
+        delay = (delay * 2).min(interval);
         match poll() {
             Ok(outcome) => {
                 if outcome.token.is_some() {

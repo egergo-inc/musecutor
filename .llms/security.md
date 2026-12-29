@@ -194,7 +194,7 @@
   - RFC 7239 `Forwarded` is not supported; only `X-Forwarded-For` is parsed
   - Client-IP tests cover no trust configured, trusted single hop, multi-hop mixed trust, spoofed headers from an untrusted peer, and malformed headers
   - Per-IP rate limiting of the unauthenticated routes at the fronting layer is a required deployment duty stated in `runtime.md`, bounding flood volume before it reaches the coordinator; it is not a failed-authentication guessing limit and the coordinator still has no in-process one (#553)
-  - Approval spam stays bounded by the post-authentication create rate limit (one create attempt per 10 seconds against a 5-minute pending expiry, so roughly 30 live pending requests at most; there is no one-pending-request limit) (#691)
+  - Approval spam stays bounded by the post-authentication create rate limit (one create attempt per 10 seconds by default against a 5-minute pending expiry, so roughly 30 live pending requests at most; there is no one-pending-request limit) (#691). The limit is operator config at startup (`MUSECUTOR_CREATE_RATE_LIMIT_SECS`, #864): only whoever can set the coordinator's environment/flags can weaken it, which is already full operator control; no request field influences it
 - Channel handshake deadline (#365)
   - The pre-registration channel phase completes within a shared 15-second deadline at both ends or the connection is dropped (coordinator) or the attempt fails into backoff (executor)
   - An unauthenticated peer therefore cannot hold upgraded channel sockets open indefinitely before the allowlist check

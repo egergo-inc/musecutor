@@ -701,6 +701,13 @@ def main():
                 # the loader accepts the generated scalar.
                 "MUSECUTOR_VAPID_PRIVATE_KEY_FILE": vapid_path,
                 "MUSECUTOR_VAPID_SUBJECT": "mailto:ops@example.test",
+                # #864: no create rate limit and a scaled-down
+                # disconnect grace, so scenarios do not sleep
+                # out production timers. Both are operator
+                # config with production defaults; nothing in
+                # a request can set them.
+                "MUSECUTOR_CREATE_RATE_LIMIT_SECS": "0",
+                "MUSECUTOR_EXECUTOR_DISCONNECT_GRACE_SECS": "3",
             }))
 
             browser = Browser()
@@ -852,7 +859,6 @@ def main():
 
             # --- approve a session, run commands ---
             session_file = os.path.join(work, "session.json")
-            create_started = time.time()
             client = start_session(session_file, "E2E approved session.")
             _, ping = stub.wait_message("session request")
             match = re.search(r"/ui/next/requests/([A-Za-z0-9_-]+)", ping)
@@ -949,6 +955,20 @@ def main():
                     client_bin, command, env=client_env, timeout=60
                 )
 
+            def run_command_eventually(purpose, argv):
+                # Poll instead of sleeping a fixed reconnect
+                # interval (#864): a respawned executor may
+                # refuse commands until its channel hello
+                # lands, so retry briefly and return the
+                # first success (or the last failure).
+                result = run_command(purpose, argv)
+                for _ in range(20):
+                    if result.returncode == 0:
+                        break
+                    time.sleep(0.25)
+                    result = run_command(purpose, argv)
+                return result
+
             result = run_command("E2E echo check.", ["echo", "e2e-hello"])
             check(
                 result.returncode == 0 and "e2e-hello" in result.stdout,
@@ -977,7 +997,6 @@ def main():
                 "executor channel arrived over TLS "
                 f"({tls_proxy.versions})",
             )
-            time.sleep(1.1)  # command_id is jti + whole seconds
             result = run_command("E2E whoami check.", ["whoami"])
             check(
                 result.returncode == 0 and user in result.stdout,
@@ -1008,7 +1027,6 @@ def main():
             )
 
             # --- command duration in audit (#622) ---
-            time.sleep(1.1)  # command_id is jti + whole seconds
             result = run_command(
                 "E2E duration check.", ["sh", "-c", "sleep 1.2"]
             )
@@ -1034,7 +1052,6 @@ def main():
             # and stderr: the whole output must survive the
             # executor stream, the coordinator NDJSON relay,
             # and client assembly byte-exact (#68, #328).
-            time.sleep(1.1)  # command_id is jti + whole seconds
             stdout_len = 200_000
             stderr_len = 50_000
             result = run_command(
@@ -1156,7 +1173,6 @@ def main():
             print("ok: file upload and download byte-exact")
 
             # --- command timeout kills the process group ---
-            time.sleep(1.1)  # command_id is jti + whole seconds
             pid_file = os.path.join(work, "timeout-child.pid")
             started = time.time()
             result = run_command(
@@ -1195,7 +1211,6 @@ def main():
             print("ok: command timeout kills process group")
 
             # --- executor death mid-command fails fast (#599) ---
-            time.sleep(1.1)  # command_id is jti + whole seconds
             child_pid_file = os.path.join(work, "orphan-child.pid")
             long_client = subprocess.Popen(
                 [
@@ -1244,8 +1259,7 @@ def main():
                 pass
             print("ok: executor death fails fast")
             executor_proc = spawn_executor()
-            time.sleep(2)  # channel reconnect + hello
-            result = run_command(
+            result = run_command_eventually(
                 "E2E after executor restart.", ["echo", "back"]
             )
             check(
@@ -1256,7 +1270,6 @@ def main():
             # --- double fault: recovered drop, then death
             # inside the first grace keeps the full second
             # grace (#607) ---
-            time.sleep(1.1)  # command_id is jti + whole seconds
             child_pid_file = os.path.join(work, "double-fault.pid")
             long_client = subprocess.Popen(
                 [
@@ -1280,17 +1293,18 @@ def main():
             with open(child_pid_file) as handle:
                 orphan_pid = int(handle.read().strip())
             # Brief drop that recovers: kill and respawn at
-            # once, so the instance reconnects well inside the
-            # 15-second grace and the relay stays pending.
+            # once, so the instance reconnects well inside
+            # the grace (scaled to 3 seconds in this harness,
+            # #864) and the relay stays pending.
             dropped_at = time.time()
             executor_proc.kill()
             executor_proc.wait(timeout=10)
             executor_proc = spawn_executor()
             time.sleep(2)  # channel reconnect + hello
-            # Die again 13 seconds after the first drop: the
-            # stale first timer would fire 2 seconds later,
+            # Die again 2 seconds after the first drop: the
+            # stale first timer would fire 1 second later,
             # but the client must get the full second grace.
-            while time.time() - dropped_at < 13:
+            while time.time() - dropped_at < 2:
                 time.sleep(0.1)
             killed_at = time.time()
             executor_proc.kill()
@@ -1298,10 +1312,10 @@ def main():
             stdout, stderr = long_client.communicate(timeout=60)
             elapsed = time.time() - killed_at
             check(
-                12 <= elapsed < 30,
+                2 <= elapsed < 15,
                 "second absence gets its full grace "
                 f"({elapsed:.1f}s after the kill, not the "
-                "stale timer's ~2s)",
+                "stale timer's ~1s)",
             )
             check(
                 long_client.returncode != 0
@@ -1315,8 +1329,7 @@ def main():
                 pass
             print("ok: double fault keeps full second grace")
             executor_proc = spawn_executor()
-            time.sleep(2)  # channel reconnect + hello
-            result = run_command(
+            result = run_command_eventually(
                 "E2E after double fault.", ["echo", "back"]
             )
             check(
@@ -1325,7 +1338,6 @@ def main():
             )
 
             # --- revoke mid-command cancels it ---
-            time.sleep(1.1)  # command_id is jti + whole seconds
             long_client = subprocess.Popen(
                 [
                     client_bin, "run-command", session_file,
@@ -1397,19 +1409,14 @@ def main():
                 )
                 time.sleep(0.1)
             print("ok: revoke mid-command cancels")
-            time.sleep(1.1)
             result = run_command("E2E after revoke.", ["echo", "nope"])
             check(
                 result.returncode != 0 or "nope" not in result.stdout,
                 "command after revoke refused",
             )
 
-            # --- deny a second request (create rate limit 10s) ---
-            wait = create_started + 11 - time.time()
-            if wait > 0:
-                time.sleep(wait)
+            # --- deny a second request ---
             denied_file = os.path.join(work, "denied.json")
-            denied_started = time.time()
             client = start_session(denied_file, "E2E denied session.")
             _, ping = stub.wait_message("E2E denied session.")
             request_id = re.search(
@@ -1440,9 +1447,6 @@ def main():
             )
 
             # --- elevated command through the root helper ---
-            wait = denied_started + 11 - time.time()
-            if wait > 0:
-                time.sleep(wait)
             sudo_file = os.path.join(work, "sudo-session.json")
             client = start_session(
                 sudo_file, "E2E sudo session.", sudo=True
@@ -1603,9 +1607,7 @@ def main():
             # from the notification link with a stale second
             # factor goes through fresh re-authentication, then
             # approves narrowed (TTL cut) as JSON.
-            time.sleep(11)  # session-request create rate limit
             next_file = os.path.join(work, "next-session.json")
-            next_started = time.time()
             client = start_session(
                 next_file, "E2E next-UI session.", sudo=True
             )
@@ -1779,7 +1781,6 @@ def main():
                 and json.loads(body).get("status") == "revoked",
                 f"next-UI revoke succeeds ({status} {body})",
             )
-            time.sleep(1.1)
             result = run_command(
                 "E2E next-UI after revoke.",
                 ["echo", "nope"],
@@ -1791,9 +1792,6 @@ def main():
             )
 
             # Deny through JSON; the waiting client fails.
-            wait = next_started + 11 - time.time()
-            if wait > 0:
-                time.sleep(wait)
             deny_file = os.path.join(work, "next-denied.json")
             client = start_session(deny_file, "E2E next-UI denied.")
             _, ping = stub.wait_message("E2E next-UI denied.")
