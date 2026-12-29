@@ -1125,7 +1125,10 @@ async fn dispatch_transfer_message(
 }
 
 /// Split one accepted upload chunk into binary transfer
-/// pieces (#830): each full piece fills one maximum Noise
+/// pieces (#830), retained for the exact-fill tests: the
+/// streaming upload path (#833) cuts the same pieces from
+/// the request body as it arrives instead of from a
+/// collected chunk. each full piece fills one maximum Noise
 /// plaintext exactly — 65,519 bytes of header, envelope,
 /// and raw tail, the tail being
 /// `65,519 - 3 - envelope_len` bytes for that piece's
@@ -1136,6 +1139,7 @@ async fn dispatch_transfer_message(
 /// empty). Pieces are built as the iterator advances, so
 /// feeding a chunk never holds a second whole copy of it
 /// beside the chunk itself.
+#[cfg(test)]
 fn binary_upload_pieces<'a>(
     transfer_id: &'a str,
     offset: u64,
@@ -1355,14 +1359,101 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
     }
 }
 
-/// One decoded client chunk.
-enum ClientChunk {
-    Download(musecutor_protocol::transfer::DownloadChunkRequest),
-    Upload { offset: u64, data: Vec<u8> },
+/// One client chunk request body as a stream (#833): the
+/// upload path reads the length-prefixed proof envelope
+/// first, runs the offer/pushback exchange, and only then
+/// consumes piece bytes, so the body is never collected
+/// whole. `leftover` holds the surplus of a segment that
+/// overran an exact read (envelope bytes arriving in the
+/// same segment as the first chunk bytes).
+struct ChunkBody {
+    stream: axum::body::BodyDataStream,
+    leftover: Vec<u8>,
 }
 
-/// One client chunk (#799):
-/// `POST /v1/transfers/{transfer_id}/chunks`.
+impl ChunkBody {
+    fn new(body: axum::body::Body) -> Self {
+        Self {
+            stream: body.into_data_stream(),
+            leftover: Vec::new(),
+        }
+    }
+
+    /// Next body segment: a retained surplus first, then
+    /// the stream. `None` is a clean end of body.
+    async fn next_segment(&mut self) -> Option<Result<axum::body::Bytes, axum::Error>> {
+        use futures_util::StreamExt as _;
+
+        if !self.leftover.is_empty() {
+            return Some(Ok(axum::body::Bytes::from(std::mem::take(
+                &mut self.leftover,
+            ))));
+        }
+        self.stream.next().await
+    }
+
+    /// Read exactly `count` bytes (the envelope prefix and
+    /// segment), retaining any surplus as the first chunk
+    /// bytes. `None` on a truncated or failed body.
+    async fn read_exact(&mut self, count: usize) -> Option<Vec<u8>> {
+        let mut collected = Vec::with_capacity(count);
+        while collected.len() < count {
+            match self.next_segment().await {
+                Some(Ok(segment)) => {
+                    let want = count - collected.len();
+                    if segment.len() <= want {
+                        collected.extend_from_slice(&segment);
+                    } else {
+                        collected.extend_from_slice(&segment[..want]);
+                        self.leftover.extend_from_slice(&segment[want..]);
+                    }
+                }
+                Some(Err(_)) | None => return None,
+            }
+        }
+        Some(collected)
+    }
+
+    /// Collect the whole body up to `cap` bytes: the
+    /// download chunk envelope, which is small JSON.
+    /// `None` on an over-cap, truncated, or failed body.
+    async fn read_all(&mut self, cap: usize) -> Option<Vec<u8>> {
+        let mut collected = Vec::new();
+        while let Some(segment) = self.next_segment().await {
+            let segment = segment.ok()?;
+            if collected.len() + segment.len() > cap {
+                return None;
+            }
+            collected.extend_from_slice(&segment);
+        }
+        Some(collected)
+    }
+
+    /// Discard the rest of the body in the background
+    /// (#833): an answer that precedes the piece bytes —
+    /// pushback, a refused proof, a landed shortcut —
+    /// goes out while the client is still sending, and
+    /// draining the remainder (bounded by the route body
+    /// limit and a deadline) lets the client's send
+    /// complete and the answer arrive instead of the
+    /// connection closing over unread bytes and the
+    /// answer being lost. Drained bytes are never fed to
+    /// the executor.
+    fn drain(self) {
+        let mut stream = self.stream;
+        tokio::spawn(async move {
+            use futures_util::StreamExt as _;
+
+            let _ = tokio::time::timeout(Duration::from_secs(60), async {
+                while stream.next().await.is_some() {}
+            })
+            .await;
+        });
+    }
+}
+
+/// One client chunk (#799): `POST
+/// /v1/transfers/{transfer_id}/chunks`.
 ///
 /// The proof is dual-signed fresh per chunk over the chunk
 /// metadata, bound to the admitting session `jti`, this
@@ -1372,37 +1463,51 @@ enum ClientChunk {
 /// "chunk": {transfer_id, offset, length}}` and a
 /// successful answer is the raw range bytes as an
 /// `application/octet-stream` body (#808) with transfer ID
-/// and offset headers; abort and error answers stay JSON
-/// records, distinguishable by content type.
-/// Upload: the body is one length-prefixed envelope JSON
-/// segment (`{"proof", "chunk"}` metadata) then the raw
-/// chunk bytes as `application/octet-stream` (#821) with
-/// an explicit content length and no metadata headers
-/// (the ML-DSA-65-bearing proof never rides a header);
-/// the proof binds the same canonical metadata (transfer
-/// ID, offset, length, chunk SHA-384) as the JSON envelope
-/// form did, and the coordinator recomputes the hash over
-/// the presented bytes, refusing a mismatch before proof
-/// verification. The answer is one `ack` record — the
-/// executor's wanted offset, which is pushback when it
-/// differs from the offered offset, and `landed` when the
-/// final byte hash-verified and landed. Executor
-/// offline/timeout answers are retryable `error` records;
-/// the client retries the same chunk with backoff until
-/// the idle timeout. An unknown transfer ID is a 404; a
-/// refused proof is a 401 and dispatches nothing.
+/// and offset headers, streamed as pieces arrive (#832);
+/// abort and error answers stay JSON records,
+/// distinguishable by content type. Upload: the body is
+/// one length-prefixed envelope JSON segment (`{"proof",
+/// "chunk"}` metadata) then the raw chunk bytes as
+/// `application/octet-stream` (#821) with an explicit
+/// content length and no metadata headers (the
+/// ML-DSA-65-bearing proof never rides a header); the
+/// coordinator reads and verifies the envelope first and
+/// runs the offer/pushback exchange before consuming
+/// piece bytes, streaming an accepted chunk into
+/// exact-fill binary pieces as it arrives (#833). The
+/// answer is one `ack` record — the executor's wanted
+/// offset, which is pushback when it differs from the
+/// offered offset, and `landed` when the final byte
+/// hash-verified and landed. Executor offline/timeout
+/// answers are retryable `error` records; the client
+/// retries the same chunk with backoff until the idle
+/// timeout. An unknown transfer ID is a 404; a refused
+/// proof is a 401 and dispatches nothing.
 #[allow(clippy::too_many_lines)]
 async fn transfer_chunks(
     State(state): State<AppState>,
     Path(transfer_id): Path<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     use musecutor_protocol::transfer::{TransferDirection, validate_chunk_range};
-    use sha2::Digest as _;
 
     sweep_expired_transfers(&state);
+    let mut body = ChunkBody::new(body);
+    // A declared body past the chunk cap refuses before
+    // anything is read; the route body limit bounds the
+    // stream itself as it is consumed (#833).
+    if headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > TRANSFER_CHUNK_BODY_LIMIT)
+    {
+        body.drain();
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
     let Some(transfer) = state.pending_transfers.state(&transfer_id) else {
+        body.drain();
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "unknown_transfer", "transfer_id": transfer_id})),
@@ -1412,15 +1517,20 @@ async fn transfer_chunks(
     let Some(size) = transfer.size else {
         // Start not yet answered; the client cannot know a
         // valid range yet.
+        body.drain();
         return transfer_error_response("not_started", &transfer_id);
     };
-    // Decode the chunk and build the metadata the proof
-    // hashes. Structural caps (chunk size, header shape,
-    // chunk hash) refuse before proof verification records
-    // the nonce, so a refused chunk never burns it.
-    let (chunk, proof, proof_bytes) = match transfer.info.direction {
+    match transfer.info.direction {
+        TransferDirection::Upload => {
+            upload_chunk(&state, &transfer_id, &transfer, size, &headers, body).await
+        }
         TransferDirection::Download => {
-            let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            // The download envelope is small JSON; collect
+            // it under the signed-envelope cap.
+            let Some(bytes) = body.read_all(SIGNED_ENVELOPE_BODY_LIMIT).await else {
+                return error_response(ServerError::Malformed);
+            };
+            let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 return error_response(ServerError::Malformed);
             };
             let (Some(proof_value), Some(chunk_value)) = (
@@ -1454,106 +1564,229 @@ async fn transfer_chunks(
                 )
                     .into_response();
             }
-            let Ok(bytes) = request.canonical_bytes() else {
+            let Ok(proof_bytes) = request.canonical_bytes() else {
                 return error_response(ServerError::Malformed);
             };
-            (ClientChunk::Download(request), proof, bytes)
-        }
-        TransferDirection::Upload => {
-            use musecutor_protocol::transfer::{
-                MAX_UPLOAD_CHUNK_ENVELOPE_BYTES, UPLOAD_CHUNK_CONTENT_TYPE,
-                UPLOAD_CHUNK_PREFIX_LEN_BYTES,
-            };
-            let header = |name: &str| {
-                headers
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            let content_type = header(header::CONTENT_TYPE.as_str()).unwrap_or_default();
-            if content_type
-                .split(';')
-                .next()
-                .is_none_or(|kind| kind.trim() != UPLOAD_CHUNK_CONTENT_TYPE)
-            {
-                return error_response(ServerError::Malformed);
+            let path = format!("/v1/transfers/{transfer_id}/chunks");
+            if let Err(err) = crate::proxy::verify_transfer_chunk(
+                &state.store,
+                &transfer.session.jti,
+                &proof,
+                &path,
+                &proof_bytes,
+                &transfer.info.purpose,
+                now(),
+            ) {
+                return error_response(err);
             }
-            // Explicit content length naming exactly the
-            // presented framed body (#821).
-            let content_length = header(header::CONTENT_LENGTH.as_str())
-                .and_then(|value| value.parse::<usize>().ok());
-            if content_length != Some(body.len()) {
-                return error_response(ServerError::Malformed);
-            }
-            // One length-prefixed envelope segment (#821):
-            // [u32 BE envelope length]
-            // [{"proof": ProofOfPossession, "chunk": meta}]
-            // [raw chunk bytes]. Truncation, oversize
-            // envelope, and shape mismatch refuse malformed
-            // before proof verification records the nonce.
-            let Some(envelope_len) = body
-                .get(..UPLOAD_CHUNK_PREFIX_LEN_BYTES)
-                .and_then(|prefix| prefix.try_into().ok())
-                .map(|prefix: [u8; 4]| u32::from_be_bytes(prefix) as usize)
-            else {
-                return error_response(ServerError::Malformed);
-            };
-            if envelope_len == 0 || envelope_len > MAX_UPLOAD_CHUNK_ENVELOPE_BYTES {
-                return error_response(ServerError::Malformed);
-            }
-            let Some(envelope_json) = body
-                .get(UPLOAD_CHUNK_PREFIX_LEN_BYTES..UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len)
-            else {
-                return error_response(ServerError::Malformed);
-            };
-            let Ok(envelope) = serde_json::from_slice::<UploadChunkEnvelope>(envelope_json) else {
-                return error_response(ServerError::Malformed);
-            };
-            let proof = envelope.proof;
-            let meta = envelope.chunk;
-            if meta.transfer_id != transfer_id {
-                return error_response(ServerError::Malformed);
-            }
-            let chunk_bytes = &body[UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len..];
-            if meta.length != chunk_bytes.len() as u64 {
-                return error_response(ServerError::Malformed);
-            }
-            if chunk_bytes.len() as u64 > musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES {
+            // Bounds against the started size, after the
+            // proof: an out-of-file range is a clean
+            // refusal, never dispatched. Every chunk is
+            // non-empty.
+            if validate_chunk_range(request.offset, request.length, size).is_err() {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
-                        "error": "chunk_too_large",
-                        "max_chunk_bytes": musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+                        "error": "range_invalid",
                         "transfer_id": transfer_id,
+                        "size": size,
                     })),
                 )
                     .into_response();
             }
-            // The signed metadata hash must cover the
-            // presented chunk bytes exactly; a mismatch
-            // refuses here, before proof verification
-            // records the nonce. The proof itself signs the
-            // canonical metadata bytes, identical
-            // construction to every other signed request.
-            if Base64UrlUnpadded::encode_string(&sha2::Sha384::digest(chunk_bytes)) != meta.sha384 {
-                return error_response(ServerError::Malformed);
-            }
-            let offset = meta.offset;
-            let sha384 = meta.sha384.clone();
-            let Ok(bytes) = meta.canonical_bytes() else {
-                return error_response(ServerError::Malformed);
+            let Some(events) = state.pending_transfers.begin_wait(&transfer_id) else {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "transfer_busy", "transfer_id": transfer_id})),
+                )
+                    .into_response();
             };
-            let _ = sha384;
-            (
-                ClientChunk::Upload {
-                    offset,
-                    data: chunk_bytes.to_vec(),
-                },
-                proof,
-                bytes,
+            // A download chunk streams its body after this
+            // handler returns (#832), so it owns the waiter
+            // and ends the wait itself.
+            download_chunk(
+                &state,
+                &transfer_id,
+                &transfer.session.machine,
+                &transfer.session.user,
+                &request,
+                size,
+                events,
             )
+            .await
         }
+    }
+}
+
+/// Abort one upload on a streamed chunk's final
+/// length/hash mismatch (#833): pieces already flowed
+/// before the hash completed, so the chunk cannot simply
+/// refuse as retryable — the transfer aborts, the
+/// executor deletes its temp and releases its slot on
+/// the abort frame (control priority, ahead of any queued
+/// pieces), nothing lands, the coordinator entry drops
+/// with its abort audit exactly once, and the client
+/// answers the abort record naming the fresh-start
+/// remedy. The chunk-completing piece is withheld until
+/// the hash verifies, so a mismatch never lands even on
+/// the final chunk.
+async fn abort_upload_hash_mismatch(
+    state: &AppState,
+    transfer_id: &str,
+    machine: &str,
+    user: &str,
+) -> Response {
+    use musecutor_protocol::transfer::TransferAbortReason;
+
+    if let Some(running) = state.pending_transfers.abort_local(transfer_id) {
+        record_transfer_audit(
+            state,
+            &running,
+            running.bytes,
+            Some(TransferAbortReason::HashMismatch.code()),
+        );
+    }
+    // Best effort: an offline executor expires its state
+    // and temp on the idle timeout instead.
+    let _ = dispatch_transfer_message(
+        state,
+        machine,
+        user,
+        ChannelFrame::TransferAbort {
+            transfer_id: transfer_id.to_owned(),
+            reason: TransferAbortReason::HashMismatch,
+        },
+    )
+    .await;
+    transfer_abort_response(transfer_id, TransferAbortReason::HashMismatch)
+}
+
+/// Serve one upload chunk (#821, #833): read the
+/// length-prefixed proof envelope first, verify the chunk
+/// proof, and run the offer/pushback exchange before
+/// consuming piece bytes. On pushback (or a landed
+/// shortcut, or any refusal after the envelope) the
+/// answer goes out while the client may still be sending
+/// and the remaining body is drained and discarded — no
+/// pieces flow. On accept, request-body bytes are
+/// forwarded as exact-fill binary pieces (#830) as they
+/// arrive while the chunk SHA-384 is computed
+/// incrementally, so the client-to-coordinator and
+/// coordinator-to-executor hops overlap; the
+/// chunk-completing piece is withheld until the final
+/// length and hash verify, and a mismatch aborts the
+/// transfer (temp deleted, nothing lands) rather than
+/// refusing a retryable chunk. A body that ends short of
+/// the signed length is a retryable truncation: pieces
+/// already fed reconcile by pushback on the client's
+/// retry. The landed acknowledgement closes the transfer
+/// on both sides at once (#825).
+#[allow(clippy::too_many_lines)]
+async fn upload_chunk(
+    state: &AppState,
+    transfer_id: &str,
+    transfer: &crate::pending_transfers::TransferState,
+    size: u64,
+    headers: &HeaderMap,
+    mut body: ChunkBody,
+) -> Response {
+    use musecutor_protocol::binary_transfer::{BinaryTransferPiece, exact_fill_tail_len};
+    use musecutor_protocol::transfer::{
+        MAX_UPLOAD_CHUNK_ENVELOPE_BYTES, UPLOAD_CHUNK_CONTENT_TYPE, UPLOAD_CHUNK_PREFIX_LEN_BYTES,
+        validate_chunk_range,
     };
+    use sha2::Digest as _;
+
+    use crate::pending_transfers::TransferEvent;
+
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let content_type = header(header::CONTENT_TYPE.as_str()).unwrap_or_default();
+    if content_type
+        .split(';')
+        .next()
+        .is_none_or(|kind| kind.trim() != UPLOAD_CHUNK_CONTENT_TYPE)
+    {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    }
+    // Explicit content length naming exactly the framed
+    // body (#821), checked against the envelope and the
+    // signed chunk length once the envelope is read.
+    let Some(content_length) = header(header::CONTENT_LENGTH.as_str())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|length| *length <= TRANSFER_CHUNK_BODY_LIMIT)
+    else {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    };
+    // One length-prefixed envelope segment (#821):
+    // [u32 BE envelope length]
+    // [{"proof": ProofOfPossession, "chunk": meta}]
+    // [raw chunk bytes]. Only the envelope is read before
+    // the offer; truncation, oversize envelope, and shape
+    // mismatch refuse malformed before proof verification
+    // records the nonce.
+    let read_envelope = async {
+        let prefix = body.read_exact(UPLOAD_CHUNK_PREFIX_LEN_BYTES).await?;
+        let envelope_len = u32::from_be_bytes(prefix.try_into().ok()?) as usize;
+        if envelope_len == 0 || envelope_len > MAX_UPLOAD_CHUNK_ENVELOPE_BYTES {
+            return None;
+        }
+        let envelope_json = body.read_exact(envelope_len).await?;
+        Some((envelope_len, envelope_json))
+    };
+    let Some(Some((envelope_len, envelope_json))) =
+        tokio::time::timeout(TRANSFER_CHUNK_DEADLINE, read_envelope)
+            .await
+            .ok()
+    else {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    };
+    let Ok(envelope) = serde_json::from_slice::<UploadChunkEnvelope>(&envelope_json) else {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    };
+    let proof = envelope.proof;
+    let meta = envelope.chunk;
+    if meta.transfer_id != transfer_id {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    }
+    if meta.length > musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES {
+        body.drain();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "chunk_too_large",
+                "max_chunk_bytes": musecutor_protocol::transfer::MAX_CLIENT_CHUNK_BYTES,
+                "transfer_id": transfer_id,
+            })),
+        )
+            .into_response();
+    }
+    if content_length
+        != UPLOAD_CHUNK_PREFIX_LEN_BYTES
+            + envelope_len
+            + usize::try_from(meta.length).unwrap_or(usize::MAX)
+    {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    }
+    let Ok(proof_bytes) = meta.canonical_bytes() else {
+        body.drain();
+        return error_response(ServerError::Malformed);
+    };
+    // The proof verifies before any piece byte is
+    // consumed; the signed chunk hash is checked
+    // incrementally as the accepted body streams, so a
+    // hash mismatch now aborts the transfer (#833) and
+    // the nonce is burned either way.
     let path = format!("/v1/transfers/{transfer_id}/chunks");
     if let Err(err) = crate::proxy::verify_transfer_chunk(
         &state.store,
@@ -1564,17 +1797,15 @@ async fn transfer_chunks(
         &transfer.info.purpose,
         now(),
     ) {
+        body.drain();
         return error_response(err);
     }
-    // Bounds against the started size, after the proof: an
-    // out-of-file range is a clean refusal, never
+    // Bounds against the started size, after the proof:
+    // an out-of-file range is a clean refusal, never
     // dispatched. Every chunk is non-empty; uploads are
     // never zero-size.
-    let (offset, length) = match &chunk {
-        ClientChunk::Download(request) => (request.offset, request.length),
-        ClientChunk::Upload { offset, data } => (*offset, data.len() as u64),
-    };
-    if validate_chunk_range(offset, length, size).is_err() {
+    if validate_chunk_range(meta.offset, meta.length, size).is_err() {
+        body.drain();
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -1585,16 +1816,17 @@ async fn transfer_chunks(
         )
             .into_response();
     }
-    if transfer.complete && transfer.info.direction == TransferDirection::Upload {
+    if transfer.complete {
         // The landed acknowledgement arrived after its
-        // chunk request timed out (#825): the executor
-        // already dropped the transfer and freed its
-        // slot, so answer the retried final chunk as
-        // landed from the completed entry and drop it
-        // here instead of dispatching to state that no
-        // longer exists. The proof above already bound
-        // this chunk to the admitting session.
-        release_landed_upload(&state, &transfer_id, size);
+        // chunk request timed out (#825): answer the
+        // retried final chunk as landed from the
+        // completed entry and drop it here instead of
+        // dispatching to state that no longer exists. The
+        // proof above already bound this chunk to the
+        // admitting session, and no piece bytes are
+        // consumed.
+        release_landed_upload(state, transfer_id, size);
+        body.drain();
         return transfer_json(serde_json::json!({
             "type": "ack",
             "ack": {
@@ -1604,47 +1836,196 @@ async fn transfer_chunks(
             },
         }));
     }
-    let Some(mut events) = state.pending_transfers.begin_wait(&transfer_id) else {
+    let Some(mut events) = state.pending_transfers.begin_wait(transfer_id) else {
+        body.drain();
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": "transfer_busy", "transfer_id": transfer_id})),
         )
             .into_response();
     };
-    let machine = transfer.session.machine.clone();
-    let user = transfer.session.user.clone();
-    // A download chunk streams its body after this
-    // handler returns (#832), so it owns the waiter and
-    // ends the wait itself — on a pre-header JSON answer
-    // here, or in its body task once the stream ends. An
-    // upload chunk answers inline, so its wait ends here.
-    match chunk {
-        ClientChunk::Download(request) => {
-            download_chunk(
-                &state,
-                &transfer_id,
-                &machine,
-                &user,
-                &request,
-                size,
-                events,
-            )
-            .await
+    let machine = &transfer.session.machine;
+    let user = &transfer.session.user;
+    if let Err(code) = dispatch_transfer_message(
+        state,
+        machine,
+        user,
+        ChannelFrame::TransferOffer {
+            transfer_id: transfer_id.to_owned(),
+            offset: meta.offset,
+            length: meta.length,
+        },
+    )
+    .await
+    {
+        state.pending_transfers.end_wait(transfer_id);
+        body.drain();
+        return transfer_error_response(code, transfer_id);
+    }
+    state.pending_transfers.touch(transfer_id);
+    // Offer answer: pushback (wanted != offered), accept
+    // (wanted == offered), landed, or abort — all before
+    // any piece byte is consumed.
+    let offer_ack = loop {
+        match recv_transfer_event(&mut events, TRANSFER_CHUNK_DEADLINE).await {
+            Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => break ack,
+            Some(Some(TransferEvent::Abort { reason, .. })) => {
+                body.drain();
+                return transfer_abort_response(transfer_id, reason);
+            }
+            Some(Some(_)) => {}
+            Some(None) => {
+                body.drain();
+                return transfer_error_response("transfer_closed", transfer_id);
+            }
+            None => {
+                state.pending_transfers.end_wait(transfer_id);
+                body.drain();
+                return transfer_error_response("executor_timeout", transfer_id);
+            }
         }
-        ClientChunk::Upload { offset, data } => {
-            let response = upload_chunk(
-                &state,
-                &transfer_id,
-                &machine,
-                &user,
-                offset,
-                &data,
-                size,
-                &mut events,
-            )
-            .await;
-            state.pending_transfers.end_wait(&transfer_id);
-            response
+    };
+    if offer_ack.landed {
+        release_landed_upload(state, transfer_id, size);
+        body.drain();
+        return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
+    }
+    if offer_ack.next_offset != meta.offset {
+        // Pushback: the answer goes out before the piece
+        // bytes are consumed, no pieces flow, and the
+        // remaining body is drained and discarded while
+        // the client adjusts to the wanted offset.
+        state.pending_transfers.end_wait(transfer_id);
+        body.drain();
+        return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
+    }
+    // Accepted: stream the body into exact-fill binary
+    // pieces as it arrives, hashing incrementally. A
+    // piece is cut the moment its tail fills, except the
+    // chunk-completing piece, which is withheld until
+    // the body ends and the length and hash verify.
+    let mut hasher = sha2::Sha384::new();
+    let mut received: u64 = 0;
+    let mut sent: u64 = 0;
+    let mut buffer: Vec<u8> = Vec::new();
+    let piece_tail = |sent: u64| {
+        let remaining = usize::try_from(meta.length - sent).unwrap_or(usize::MAX);
+        exact_fill_tail_len(transfer_id, meta.offset + sent, remaining).unwrap_or(remaining)
+    };
+    let mut tail = piece_tail(0);
+    loop {
+        // An executor abort mid-stream (a write failure,
+        // revocation) ends the chunk without feeding
+        // further pieces; the entry is already removed
+        // and audited by the frame handler.
+        match events.try_recv() {
+            Ok(TransferEvent::Abort { reason, .. }) => {
+                body.drain();
+                return transfer_abort_response(transfer_id, reason);
+            }
+            Ok(_) | Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                body.drain();
+                return transfer_error_response("transfer_closed", transfer_id);
+            }
+        }
+        let Ok(Some(Ok(segment))) = tokio::time::timeout(
+            crate::pending_transfers::TRANSFER_IDLE_TIMEOUT,
+            body.next_segment(),
+        )
+        .await
+        else {
+            break;
+        };
+        received += segment.len() as u64;
+        hasher.update(&segment);
+        if received > meta.length {
+            // More bytes than the signed length: a final
+            // length mismatch after pieces may have
+            // flowed, so the transfer aborts (#833).
+            body.drain();
+            return abort_upload_hash_mismatch(state, transfer_id, machine, user).await;
+        }
+        let mut slice: &[u8] = &segment;
+        while !slice.is_empty() {
+            if sent + tail as u64 == meta.length {
+                // The chunk-completing piece: accumulate
+                // it whole (at most one exact-fill tail)
+                // and withhold it until the hash verifies.
+                buffer.extend_from_slice(slice);
+                break;
+            }
+            let want = tail - buffer.len();
+            let take = want.min(slice.len());
+            buffer.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if buffer.len() == tail {
+                let piece = BinaryTransferPiece {
+                    transfer_id: transfer_id.to_owned(),
+                    offset: meta.offset + sent,
+                    data: std::mem::take(&mut buffer),
+                };
+                sent += tail as u64;
+                if let Err(code) =
+                    dispatch_transfer_message(state, machine, user, ChannelMessage::Binary(piece))
+                        .await
+                {
+                    // Retryable: the retry's offer pushback
+                    // names wherever the executor got to.
+                    state.pending_transfers.end_wait(transfer_id);
+                    body.drain();
+                    return transfer_error_response(code, transfer_id);
+                }
+                tail = piece_tail(sent);
+            }
+        }
+        state.pending_transfers.touch(transfer_id);
+    }
+    if received != meta.length {
+        // The body ended short of the signed length (a
+        // disconnect or a stall past the idle timeout):
+        // retryable, and pieces already fed reconcile by
+        // pushback on the client's retry.
+        state.pending_transfers.end_wait(transfer_id);
+        return transfer_error_response("chunk_truncated", transfer_id);
+    }
+    if Base64UrlUnpadded::encode_string(&hasher.finalize()) != meta.sha384 {
+        return abort_upload_hash_mismatch(state, transfer_id, machine, user).await;
+    }
+    // Length and hash verified: release the withheld
+    // chunk-completing piece, then answer the executor's
+    // next wanted offset, landed on the final byte.
+    debug_assert_eq!(sent + buffer.len() as u64, meta.length);
+    let piece = BinaryTransferPiece {
+        transfer_id: transfer_id.to_owned(),
+        offset: meta.offset + sent,
+        data: buffer,
+    };
+    if let Err(code) =
+        dispatch_transfer_message(state, machine, user, ChannelMessage::Binary(piece)).await
+    {
+        state.pending_transfers.end_wait(transfer_id);
+        return transfer_error_response(code, transfer_id);
+    }
+    loop {
+        match recv_transfer_event(&mut events, TRANSFER_CHUNK_DEADLINE).await {
+            Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => {
+                if ack.landed {
+                    release_landed_upload(state, transfer_id, size);
+                } else {
+                    state.pending_transfers.end_wait(transfer_id);
+                }
+                return transfer_json(serde_json::json!({"type": "ack", "ack": ack}));
+            }
+            Some(Some(TransferEvent::Abort { reason, .. })) => {
+                return transfer_abort_response(transfer_id, reason);
+            }
+            Some(Some(_)) => {}
+            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
+            None => {
+                state.pending_transfers.end_wait(transfer_id);
+                return transfer_error_response("executor_timeout", transfer_id);
+            }
         }
     }
 }
@@ -2042,92 +2423,6 @@ async fn stream_download_body(
                 return;
             }
             Some(TransferEvent::Abort { .. }) | None => fail_short!(),
-        }
-    }
-}
-
-/// Serve one upload chunk: offer it first (pushback
-/// answers without any piece flowing), feed the accepted
-/// chunk as binary internal pieces (#830), and answer the
-/// executor's next wanted offset, landed on the final
-/// byte. The
-/// landed acknowledgement closes the transfer on both
-/// sides at once (#825): the executor dropped its state
-/// and slot as it landed, and relaying the
-/// acknowledgement drops the coordinator entry.
-#[allow(clippy::too_many_arguments)]
-async fn upload_chunk(
-    state: &AppState,
-    transfer_id: &str,
-    machine: &str,
-    user: &str,
-    offset: u64,
-    data: &[u8],
-    size: u64,
-    events: &mut tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
-) -> Response {
-    use crate::pending_transfers::TransferEvent;
-
-    if let Err(code) = dispatch_transfer_message(
-        state,
-        machine,
-        user,
-        ChannelFrame::TransferOffer {
-            transfer_id: transfer_id.to_owned(),
-            offset,
-            length: data.len() as u64,
-        },
-    )
-    .await
-    {
-        return transfer_error_response(code, transfer_id);
-    }
-    state.pending_transfers.touch(transfer_id);
-    // Offer answer: pushback (wanted != offered), accept
-    // (wanted == offered), landed, or abort.
-    let offer_ack = loop {
-        match recv_transfer_event(events, TRANSFER_CHUNK_DEADLINE).await {
-            Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => break ack,
-            Some(Some(TransferEvent::Abort { reason, .. })) => {
-                return transfer_abort_response(transfer_id, reason);
-            }
-            Some(Some(_)) => {}
-            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
-            None => return transfer_error_response("executor_timeout", transfer_id),
-        }
-    };
-    if offer_ack.landed {
-        release_landed_upload(state, transfer_id, size);
-        return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
-    }
-    if offer_ack.next_offset != offset {
-        // Pushback: the client adjusts to the wanted
-        // offset; no pieces flowed.
-        return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
-    }
-    // Accepted: feed the chunk as exact-fill binary pieces
-    // (#830). A dispatch failure mid-chunk is retryable;
-    // the retry's offer pushback names wherever the
-    // executor got to.
-    for piece in binary_upload_pieces(transfer_id, offset, data) {
-        if let Err(code) = dispatch_transfer_message(state, machine, user, piece).await {
-            return transfer_error_response(code, transfer_id);
-        }
-    }
-    loop {
-        match recv_transfer_event(events, TRANSFER_CHUNK_DEADLINE).await {
-            Some(Some(TransferEvent::Ack(ack))) if ack.transfer_id == transfer_id => {
-                if ack.landed {
-                    release_landed_upload(state, transfer_id, size);
-                }
-                return transfer_json(serde_json::json!({"type": "ack", "ack": ack}));
-            }
-            Some(Some(TransferEvent::Abort { reason, .. })) => {
-                return transfer_abort_response(transfer_id, reason);
-            }
-            Some(Some(_)) => {}
-            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
-            None => return transfer_error_response("executor_timeout", transfer_id),
         }
     }
 }
@@ -6418,7 +6713,6 @@ pub(crate) mod tests {
         for (path, limit) in [
             ("/v1/commands", SIGNED_ENVELOPE_BODY_LIMIT),
             ("/v1/transfers", SIGNED_ENVELOPE_BODY_LIMIT),
-            ("/v1/transfers/transfer-1/chunks", TRANSFER_CHUNK_BODY_LIMIT),
         ] {
             let response = app
                 .clone()
@@ -6432,6 +6726,25 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
         }
+        // A chunk body declaring past the chunk cap
+        // refuses 413 before anything is read (#833: the
+        // body streams, so the route limit bounds it as
+        // consumed rather than at extraction).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/transfers/transfer-1/chunks")
+                    .header("content-type", "application/octet-stream")
+                    .header(
+                        header::CONTENT_LENGTH,
+                        (TRANSFER_CHUNK_BODY_LIMIT + 1).to_string(),
+                    )
+                    .body(Body::from("x"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         // A legitimate-size command body still reaches the
         // handler (malformed signed material, not a size
         // refusal).
@@ -6968,14 +7281,14 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    fn upload_chunk_request(
+    fn upload_chunk_wire(
         jti: &str,
         transfer_id: &str,
         offset: u64,
         data: &[u8],
         nonce: u8,
         purpose: &str,
-    ) -> Request<Body> {
+    ) -> Vec<u8> {
         use musecutor_protocol::pop::sign_pop;
         use musecutor_protocol::transfer::UploadChunkMeta;
         use sha2::{Digest, Sha384};
@@ -7003,7 +7316,86 @@ pub(crate) mod tests {
         wire_body.extend_from_slice(&u32::try_from(envelope_json.len()).unwrap().to_be_bytes());
         wire_body.extend_from_slice(&envelope_json);
         wire_body.extend_from_slice(data);
-        upload_chunk_wire_body_request(transfer_id, wire_body)
+        wire_body
+    }
+
+    fn upload_chunk_request(
+        jti: &str,
+        transfer_id: &str,
+        offset: u64,
+        data: &[u8],
+        nonce: u8,
+        purpose: &str,
+    ) -> Request<Body> {
+        upload_chunk_wire_body_request(
+            transfer_id,
+            upload_chunk_wire(jti, transfer_id, offset, data, nonce, purpose),
+        )
+    }
+
+    /// One upload chunk request whose body streams from a
+    /// channel (#833), so a test can hold the body open
+    /// while pieces flow or a pushback answer arrives.
+    fn streaming_upload_request(
+        transfer_id: &str,
+        wire_len: usize,
+        receiver: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+    ) -> Request<Body> {
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        Request::post(format!("/v1/transfers/{transfer_id}/chunks"))
+            .header(
+                header::CONTENT_TYPE,
+                musecutor_protocol::transfer::UPLOAD_CHUNK_CONTENT_TYPE,
+            )
+            .header(header::CONTENT_LENGTH, wire_len.to_string())
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+
+    /// Start one upload of `contents` against the fake
+    /// executor and return everything a chunk test needs.
+    async fn started_upload(
+        contents: &[u8],
+        nonce: u8,
+    ) -> (
+        axum::Router,
+        Arc<crate::pending_transfers::PendingTransfers>,
+        Arc<Mutex<Store>>,
+        String,
+        String,
+        std::sync::mpsc::Receiver<ChannelMessage>,
+    ) {
+        use musecutor_protocol::transfer::TransferStarted;
+
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let store = Arc::clone(&state.store);
+        let body = upload_body(contents);
+        let transfer_id = body.transfer_id.clone();
+        let app = router(state);
+        let start = spawn_post(
+            app.clone(),
+            "/v1/transfers".to_owned(),
+            upload_start_body(&token, &jti, contents, nonce),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::UploadStart { .. }
+        ));
+        pending.offer_started(
+            &transfer_frame_source(),
+            TransferStarted {
+                transfer_id: transfer_id.clone(),
+                size: contents.len() as u64,
+                sha384: body.sha384.clone(),
+                next_offset: 0,
+            },
+        );
+        let value = response_json(start.await.unwrap()).await;
+        assert_eq!(value["type"], "started");
+        (app, pending, store, jti, transfer_id, frames)
     }
 
     fn download_chunk_body(
@@ -7195,31 +7587,6 @@ pub(crate) mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(frames.try_recv().is_err());
         }
-        // Valid framing, chunk bytes tampered after signing:
-        // metadata hash mismatch.
-        let request = upload_chunk_request(
-            &jti,
-            &transfer_id,
-            0,
-            b"hello",
-            40,
-            "Transfer the report for review.",
-        );
-        let (parts, body) = request.into_parts();
-        let mut wire_body = axum::body::to_bytes(body, usize::MAX)
-            .await
-            .unwrap()
-            .to_vec();
-        *wire_body.last_mut().unwrap() ^= 1;
-        let response = app
-            .clone()
-            .oneshot(upload_chunk_wire_body_request(&transfer_id, wire_body))
-            .await
-            .unwrap();
-        let _ = parts;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(frames.try_recv().is_err());
-
         // Tampered envelope metadata (offset moved after
         // signing): the proof no longer covers the metadata,
         // refused 401 dispatching nothing.
@@ -7545,6 +7912,236 @@ pub(crate) mod tests {
         let value = response_json(chunk.await.unwrap()).await;
         assert_eq!(value["ack"]["next_offset"], chunk_cap);
         assert_eq!(value["ack"]["landed"], true);
+    }
+
+    #[tokio::test]
+    async fn upload_chunk_streams_pieces_before_body_finishes_and_lands() {
+        use musecutor_protocol::transfer::TransferAck;
+
+        // #833: the envelope is verified and the offer
+        // accepted before piece bytes are consumed, then
+        // exact-fill pieces flow while the client body is
+        // still open, so the two hops overlap. Landing
+        // releases the coordinator entry at once (#825).
+        let contents: Vec<u8> = (0..200_000_u32)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let (app, pending, store, jti, transfer_id, mut frames) =
+            started_upload(&contents, 91).await;
+        let wire = upload_chunk_wire(
+            &jti,
+            &transfer_id,
+            0,
+            &contents,
+            92,
+            "Transfer the report for review.",
+        );
+        let envelope_len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let split = 4 + envelope_len + 100_000;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let chunk = spawn_post_request(
+            app,
+            streaming_upload_request(&transfer_id, wire.len(), receiver),
+        );
+        sender
+            .send(Ok(axum::body::Bytes::copy_from_slice(&wire[..split])))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferOffer {
+                offset: 0,
+                length: 200_000,
+                ..
+            }
+        ));
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+                landed: false,
+            },
+        );
+        // The first exact-fill piece reaches the executor
+        // before the rest of the body is sent.
+        let first = next_dispatched_piece(&mut frames).await;
+        assert_eq!(first.offset, 0);
+        assert_eq!(
+            first.encode_plaintext().unwrap().len(),
+            musecutor_protocol::binary_transfer::MAX_BINARY_TRANSFER_PLAINTEXT_BYTES
+        );
+        assert!(!chunk.is_finished(), "body still open, chunk not answered");
+        let mut reassembled = first.data;
+        sender
+            .send(Ok(axum::body::Bytes::copy_from_slice(&wire[split..])))
+            .await
+            .unwrap();
+        drop(sender);
+        while reassembled.len() < contents.len() {
+            let piece = next_dispatched_piece(&mut frames).await;
+            assert_eq!(piece.offset, reassembled.len() as u64);
+            reassembled.extend_from_slice(&piece.data);
+        }
+        assert_eq!(reassembled, contents);
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: contents.len() as u64,
+                landed: true,
+            },
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["ack"]["landed"], true);
+        assert!(
+            pending.state(&transfer_id).is_none(),
+            "landed slot released"
+        );
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_pushback_answers_before_body_finishes_no_pieces() {
+        use musecutor_protocol::transfer::TransferAck;
+
+        // #833: pushback answers after the envelope alone,
+        // before any piece byte is consumed; the remaining
+        // body is drained and discarded, feeding no pieces,
+        // and the transfer stays live for the adjusted
+        // chunk.
+        let (app, pending, _store, jti, transfer_id, mut frames) =
+            started_upload(b"hello", 93).await;
+        let wire = upload_chunk_wire(
+            &jti,
+            &transfer_id,
+            3,
+            b"lo",
+            94,
+            "Transfer the report for review.",
+        );
+        let envelope_len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        let split = 4 + envelope_len;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let chunk = spawn_post_request(
+            app,
+            streaming_upload_request(&transfer_id, wire.len(), receiver),
+        );
+        sender
+            .send(Ok(axum::body::Bytes::copy_from_slice(&wire[..split])))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferOffer {
+                offset: 3,
+                length: 2,
+                ..
+            }
+        ));
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+                landed: false,
+            },
+        );
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), chunk)
+            .await
+            .expect("pushback answers before the body finishes")
+            .unwrap();
+        let value = response_json(response).await;
+        assert_eq!(value["type"], "ack");
+        assert_eq!(value["ack"]["next_offset"], 0);
+        assert!(frames.try_recv().is_err(), "pushback feeds no pieces");
+        // The rest of the body drains without dispatching.
+        sender
+            .send(Ok(axum::body::Bytes::copy_from_slice(&wire[split..])))
+            .await
+            .unwrap();
+        drop(sender);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(frames.try_recv().is_err(), "drained body feeds no pieces");
+        assert!(pending.state(&transfer_id).is_some(), "transfer stays live");
+    }
+
+    #[tokio::test]
+    async fn upload_hash_mismatch_aborts_and_lands_nothing() {
+        use musecutor_protocol::transfer::{TransferAbortReason, TransferAck};
+
+        // #833: pieces flow before the chunk hash
+        // completes, so a final hash mismatch aborts the
+        // transfer instead of refusing a retryable chunk.
+        // The chunk-completing piece is withheld, the
+        // abort frame deletes the executor temp and
+        // releases its slot, nothing lands, and the
+        // coordinator entry drops with one abort audit.
+        let contents: Vec<u8> = (0..200_000_u32)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let (app, pending, store, jti, transfer_id, mut frames) =
+            started_upload(&contents, 95).await;
+        let mut wire = upload_chunk_wire(
+            &jti,
+            &transfer_id,
+            0,
+            &contents,
+            96,
+            "Transfer the report for review.",
+        );
+        *wire.last_mut().unwrap() ^= 1;
+        let chunk = spawn_post_request(app, upload_chunk_wire_body_request(&transfer_id, wire));
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferOffer { .. }
+        ));
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 0,
+                landed: false,
+            },
+        );
+        let mut piece_bytes = 0_usize;
+        loop {
+            match next_dispatched_message(&mut frames).await {
+                ChannelMessage::Binary(piece) => {
+                    assert_eq!(piece.offset, piece_bytes as u64);
+                    piece_bytes += piece.data.len();
+                }
+                ChannelMessage::Json(frame) => {
+                    assert!(
+                        matches!(
+                            *frame,
+                            ChannelFrame::TransferAbort {
+                                reason: TransferAbortReason::HashMismatch,
+                                ..
+                            }
+                        ),
+                        "abort frame expected, got {frame:?}"
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(piece_bytes > 0, "pieces flowed before the hash completed");
+        assert!(
+            piece_bytes < contents.len(),
+            "chunk-completing piece withheld: {piece_bytes} of {}",
+            contents.len()
+        );
+        let value = response_json(chunk.await.unwrap()).await;
+        assert_eq!(value["type"], "abort");
+        assert_eq!(value["reason"], "hash_mismatch");
+        assert!(pending.state(&transfer_id).is_none(), "entry dropped");
+        let entries = store.lock().unwrap().recent_audit(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].rejection_reason.as_deref(),
+            Some("hash_mismatch")
+        );
     }
 
     #[tokio::test]

@@ -771,7 +771,7 @@ mod tests {
         let request = transfer::Post {
             content_type: "application/json",
             headers: Vec::new(),
-            body: b"{}",
+            segments: vec![b"{}"],
         };
         let error = transport
             .post_transfer_answer(
@@ -797,6 +797,100 @@ mod tests {
                 assert_eq!(data, b"helloworld");
             }
             transfer::Answer::Json(value) => panic!("chunk bytes expected, got {value}"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn upload_chunk_early_pushback_answer_is_returned() {
+        // #833: the coordinator answers pushback after the
+        // envelope, before consuming piece bytes, while
+        // the client is still sending the streamed chunk
+        // body; it drains the remainder so the send
+        // completes. The client must return that early ack
+        // (not a transport failure), with the body sent
+        // length-delimited, never chunked, byte-exact.
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let prefix: Vec<u8> = vec![0, 0, 0, 2, b'{', b'}'];
+        let data: Vec<u8> = (0..1024 * 1024_u32)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let expected_body = [prefix.clone(), data.clone()].concat();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 16384];
+            let mut answered = false;
+            loop {
+                let read = stream.read(&mut buf).unwrap();
+                assert!(read > 0, "request closes early");
+                request.extend_from_slice(&buf[..read]);
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+                assert!(
+                    !headers.contains("transfer-encoding: chunked"),
+                    "length-delimited, not chunked: {headers}"
+                );
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap();
+                let body_received = request.len() - (header_end + 4);
+                if !answered && body_received >= 6 + 1024 {
+                    // Envelope plus a little data is in; the
+                    // rest is still sending. Answer pushback
+                    // now, then drain the remainder.
+                    let answer = serde_json::json!({
+                        "type": "ack",
+                        "ack": {"transfer_id": "t-test", "next_offset": 0, "landed": false},
+                    })
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        answer.len()
+                    );
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(answer.as_bytes()).unwrap();
+                    answered = true;
+                }
+                if body_received >= content_length {
+                    assert_eq!(&request[header_end + 4..], &expected_body[..]);
+                    break;
+                }
+            }
+            assert!(answered, "answer went out before the body finished");
+        });
+        let transport = Transport {
+            base_url: format!("http://{addr}"),
+            bearer_token: "token".to_owned(),
+        };
+        let request = transfer::Post {
+            content_type: musecutor_protocol::transfer::UPLOAD_CHUNK_CONTENT_TYPE,
+            headers: Vec::new(),
+            segments: vec![&prefix, &data],
+        };
+        let answer = transport
+            .post_transfer_answer(
+                "upload transfer t-test",
+                "t-test",
+                "/v1/transfers/t-test/chunks",
+                &request,
+            )
+            .unwrap();
+        match answer {
+            transfer::Answer::Json(value) => {
+                assert_eq!(value["type"], "ack");
+                assert_eq!(value["ack"]["next_offset"], 0);
+            }
+            transfer::Answer::Chunk { .. } => panic!("ack record expected"),
         }
         server.join().unwrap();
     }
@@ -3093,9 +3187,9 @@ impl Transport {
     }
 
     /// POST one transfer start/chunk request (#799, #808,
-    /// #821). Upload chunks are raw bodies with metadata
-    /// and proof in headers; every other request is a JSON
-    /// body. A successful download chunk answers raw bytes
+    /// #821). Upload chunks are raw bodies streamed as
+    /// envelope and data segments (#833); every other
+    /// request is a JSON body. A successful download chunk answers raw bytes
     /// (`application/octet-stream`, exactly the requested
     /// range, transfer ID and offset in headers); every
     /// other answer is one JSON record. The content type
@@ -3131,12 +3225,20 @@ impl Transport {
         let mut builder = Self::agent(timeouts)?
             .post(&url)
             .header("Content-Type", request.content_type)
-            .header("Content-Length", request.body.len().to_string());
+            .header("Content-Length", request.body_len().to_string());
         for (name, value) in &request.headers {
             builder = builder.header(*name, value);
         }
+        // The body streams from its segments (#833): an
+        // upload chunk's envelope goes first and the
+        // coordinator may answer pushback before the
+        // piece bytes are consumed, draining the rest of
+        // the send so the early answer is what this call
+        // returns. The explicit content length keeps the
+        // reader length-delimited, never chunked.
+        let mut reader = request.reader();
         let mut response = builder
-            .send(request.body)
+            .send(ureq::SendBody::from_reader(&mut reader))
             .map_err(|e| transport_error(what, &e))?;
         let status = response.status();
         if !status.is_success() {

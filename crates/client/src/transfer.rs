@@ -556,19 +556,24 @@ pub fn download_start_body(request: &DownloadRequest) -> serde_json::Value {
     serde_json::json!({"kind": "download", "request": request})
 }
 
-/// One coordinator transfer request (#821): a JSON body
-/// for start, download chunk, and completion signal, or
-/// the raw chunk bytes of an upload with metadata and
-/// proof in headers. The transport sends `content_type`,
-/// every header, and an explicit content length of
-/// exactly the body length.
+/// One coordinator transfer request (#821, #833): a JSON
+/// body for start, download chunk, and completion
+/// signal, or an upload chunk as two streamed segments —
+/// the length-prefixed proof envelope, then the raw
+/// chunk bytes — so the transport sends the body as a
+/// stream instead of one buffered copy and the
+/// coordinator can answer pushback before the piece
+/// bytes are consumed. The transport sends
+/// `content_type`, every header, and an explicit content
+/// length of exactly the segment total.
 pub struct Post<'a> {
     /// Request content type.
     pub content_type: &'a str,
     /// Extra request headers, name and value.
     pub headers: Vec<(&'static str, String)>,
-    /// Request body bytes, exactly as sent.
-    pub body: &'a [u8],
+    /// Request body segments, sent in order as one
+    /// stream.
+    pub segments: Vec<&'a [u8]>,
 }
 
 impl<'a> Post<'a> {
@@ -576,8 +581,61 @@ impl<'a> Post<'a> {
         Self {
             content_type: "application/json",
             headers: Vec::new(),
-            body,
+            segments: vec![body],
         }
+    }
+
+    /// Total body length across segments: the explicit
+    /// content length the transport declares.
+    #[must_use]
+    pub fn body_len(&self) -> usize {
+        self.segments.iter().map(|segment| segment.len()).sum()
+    }
+
+    /// The segments collected into one buffer. Tests and
+    /// diagnostics only; the transport streams.
+    #[must_use]
+    pub fn body_bytes(&self) -> Vec<u8> {
+        self.segments.concat()
+    }
+
+    /// A reader yielding the segments in order, so the
+    /// transport streams the body without a second
+    /// whole-body copy (#833). The declared content
+    /// length keeps the stream length-delimited, never
+    /// chunked.
+    #[must_use]
+    pub fn reader(&self) -> SegmentReader<'a> {
+        SegmentReader {
+            segments: self.segments.clone(),
+            index: 0,
+            pos: 0,
+        }
+    }
+}
+
+/// [`std::io::Read`] over a [`Post`]'s segments in
+/// order.
+pub struct SegmentReader<'a> {
+    segments: Vec<&'a [u8]>,
+    index: usize,
+    pos: usize,
+}
+
+impl std::io::Read for SegmentReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.index < self.segments.len() {
+            let segment = self.segments[self.index];
+            if self.pos < segment.len() {
+                let take = (segment.len() - self.pos).min(buf.len());
+                buf[..take].copy_from_slice(&segment[self.pos..self.pos + take]);
+                self.pos += take;
+                return Ok(take);
+            }
+            self.index += 1;
+            self.pos = 0;
+        }
+        Ok(0)
     }
 }
 
@@ -663,7 +721,14 @@ fn parse_record(value: &serde_json::Value, transfer_id: &str) -> Result<Record, 
 fn retryable(code: &str) -> bool {
     matches!(
         code,
-        "executor_offline" | "executor_timeout" | "dispatch_queue_full" | "transfer_busy"
+        "executor_offline"
+            | "executor_timeout"
+            | "dispatch_queue_full"
+            | "transfer_busy"
+            // The streamed chunk body ended short of its
+            // signed length (#833); pieces already fed
+            // reconcile by pushback on the retry.
+            | "chunk_truncated"
     )
 }
 
@@ -749,8 +814,9 @@ fn transfer_proof(
 /// with backoff until the idle timeout. `post` sends one
 /// request to a path and returns the answer: a JSON
 /// record, or raw chunk bytes for a download range (#808).
-/// Upload chunks are raw bodies with header metadata
-/// (#821); every other request is a JSON body.
+/// Upload chunks are raw bodies streamed as envelope
+/// and data segments (#821, #833); every other request
+/// is a JSON body.
 ///
 /// # Errors
 /// Abort reasons and non-retryable errors are terminal;
@@ -807,23 +873,27 @@ pub fn drive_upload(
             &meta.canonical_bytes().map_err(|_| ClientError::Invalid)?,
             now_secs(),
         )?;
-        // Raw chunk body (#821): length-prefixed envelope
-        // JSON (proof + chunk metadata, the same envelope
-        // shape as other requests), then exactly the chunk
-        // bytes. No metadata headers.
+        // Raw chunk body (#821, #833): length-prefixed
+        // envelope JSON (proof + chunk metadata, the same
+        // envelope shape as other requests), then exactly
+        // the chunk bytes, as two streamed segments with
+        // no framed copy and no metadata headers. The
+        // coordinator verifies the envelope and answers
+        // pushback before consuming piece bytes, so an
+        // answer can arrive while the chunk is still
+        // sending; the transport drains that early answer
+        // once the send completes.
         let envelope = serde_json::json!({"proof": proof, "chunk": meta});
         let envelope_json = serde_json::to_vec(&envelope).map_err(|_| ClientError::Serialize)?;
         let envelope_len =
             u32::try_from(envelope_json.len()).map_err(|_| ClientError::Serialize)?;
-        let mut framed =
-            Vec::with_capacity(UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_json.len() + data.len());
-        framed.extend_from_slice(&envelope_len.to_be_bytes());
-        framed.extend_from_slice(&envelope_json);
-        framed.extend_from_slice(&data);
+        let mut prefix = Vec::with_capacity(UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_json.len());
+        prefix.extend_from_slice(&envelope_len.to_be_bytes());
+        prefix.extend_from_slice(&envelope_json);
         let request = Post {
             content_type: UPLOAD_CHUNK_CONTENT_TYPE,
             headers: Vec::new(),
-            body: &framed,
+            segments: vec![&prefix, &data],
         };
         let answer = match post(&chunks_path, &request) {
             Ok(value) => parse_answer(value, &transfer_id)?,
@@ -1110,14 +1180,15 @@ mod tests {
                 // JSON, then exactly the chunk bytes.
                 assert_eq!(request.content_type, UPLOAD_CHUNK_CONTENT_TYPE);
                 assert_eq!(request.headers.len(), 0);
+                let wire_body = request.body_bytes();
                 let envelope_len = u32::from_be_bytes(
-                    request.body[..UPLOAD_CHUNK_PREFIX_LEN_BYTES]
+                    wire_body[..UPLOAD_CHUNK_PREFIX_LEN_BYTES]
                         .try_into()
                         .unwrap(),
                 ) as usize;
                 assert!(envelope_len > 3_309, "envelope carries the ML-DSA-65 signature");
                 let envelope: serde_json::Value = serde_json::from_slice(
-                    &request.body[UPLOAD_CHUNK_PREFIX_LEN_BYTES
+                    &wire_body[UPLOAD_CHUNK_PREFIX_LEN_BYTES
                         ..UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len],
                 )
                 .unwrap();
@@ -1126,7 +1197,7 @@ mod tests {
                     serde_json::from_value(envelope["chunk"].clone()).unwrap();
                 assert_eq!(meta.transfer_id, transfer_id);
                 let offset = meta.offset;
-                let chunk = &request.body[UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len..];
+                let chunk = &wire_body[UPLOAD_CHUNK_PREFIX_LEN_BYTES + envelope_len..];
                 assert_eq!(meta.length, chunk.len() as u64);
                 assert_eq!(
                     meta.sha384,

@@ -552,6 +552,25 @@ impl PendingTransfers {
         (outcome, running)
     }
 
+    /// Remove one entry on a coordinator-initiated abort
+    /// (#833, a streamed upload chunk whose final hash
+    /// mismatched after pieces already flowed): returns
+    /// the running row when this abort is the first
+    /// terminal outcome, so the caller records the abort
+    /// audit exactly once. The waiter, if any, is dropped
+    /// with the entry; the caller answers its own request
+    /// with the abort record and dispatches the abort
+    /// frame to the executor, which deletes any upload
+    /// temp and releases its slot.
+    pub fn abort_local(&self, transfer_id: &str) -> Option<RunningTransfer> {
+        let mut entries = crate::lock_unpoisoned(&self.entries);
+        let entry = entries.remove(transfer_id)?;
+        let running = (!entry.audit_done).then(|| entry.running(transfer_id));
+        drop(entries);
+        self.notify_running();
+        running
+    }
+
     /// Claim the one coordinator audit record for a
     /// transfer that completed: returns the running row
     /// the first time only, so completion, abort, and
