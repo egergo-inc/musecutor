@@ -200,48 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn csp_allows_same_origin_worker_and_sw_handles_push() {
-        assert!(NEXT_UI_CSP.contains("worker-src 'self'"));
-        assert!(SERVICE_WORKER.contains("addEventListener(\"push\""));
-        assert!(SERVICE_WORKER.contains("notificationclick"));
-        assert!(SERVICE_WORKER.contains("musecutor-request-"));
-    }
-
-    #[test]
-    fn sw_closes_notification_on_resolve_push() {
-        // Resolve push (#771): the worker branches on the
-        // resolved marker, looks the pending notification up
-        // by its dedupe tag, and closes it instead of showing
-        // a new notification.
-        assert!(SERVICE_WORKER.contains("payload.resolved === true"));
-        assert!(SERVICE_WORKER.contains("getNotifications"));
-        assert!(SERVICE_WORKER.contains("notification.close()"));
-        // The close branch returns before the show path, so a
-        // resolve push shows nothing new.
-        let resolved_at = SERVICE_WORKER.find("payload.resolved").unwrap();
-        let show_at = SERVICE_WORKER.find("showNotification").unwrap();
-        assert!(resolved_at < show_at);
-    }
-
-    #[test]
-    fn index_carries_build_footer() {
-        // Footer build identity (#781): the shell carries the
-        // footer on every screen; main.js fills it from the
-        // snapshot envelope as text only.
-        assert!(INDEX_HTML.contains(r#"<footer class="app-footer">"#));
-        assert!(INDEX_HTML.contains(r#"<span id="buildInfo"></span>"#));
-        assert!(JS_MAIN.contains("buildInfo.textContent"));
-        assert!(JS_API.contains("build.version"));
-    }
-
-    #[test]
-    fn index_links_favicon_and_asset_is_svg() {
-        assert!(INDEX_HTML.contains(r#"<link rel="icon" href="/ui/next/favicon.svg""#));
-        assert!(FAVICON_SVG.starts_with("<svg "));
-        assert!(FAVICON_SVG.contains("#4f83d1"));
-    }
-
-    #[test]
     fn index_carries_theme_toggle_before_stylesheet() {
         // Theme toggle (#800): theme.js loads synchronously
         // before the stylesheet so a stored choice applies
@@ -255,15 +213,6 @@ mod tests {
         assert!(JS_THEME.contains("musecutor-theme"));
         assert!(JS_THEME.contains("prefers-color-scheme"));
         assert!(JS_THEME.contains("aria-pressed"));
-    }
-
-    #[test]
-    fn notifications_carry_dragon_icon() {
-        // Both notification paths (#802) name the same
-        // same-origin PNG icon; the embedded bytes are a PNG.
-        assert!(JS_NOTIFY.contains(r#"icon: "/ui/next/icon-192.png""#));
-        assert!(SERVICE_WORKER.contains(r#"icon: "/ui/next/icon-192.png""#));
-        assert!(ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]

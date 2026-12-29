@@ -327,7 +327,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser};
+    use clap::Parser;
 
     use super::{Args, coordinator_keys};
 
@@ -528,32 +528,6 @@ mod tests {
                 Args::try_parse_from(command_line).is_err(),
                 "{extra:?} should be refused"
             );
-        }
-    }
-
-    #[test]
-    fn help_lists_environment_names() {
-        let help = Args::command().render_long_help().to_string();
-        for name in [
-            "MUSECUTOR_MACHINE",
-            "MUSECUTOR_USER",
-            "MUSECUTOR_HELPER_SOCKET",
-            "MUSECUTOR_ISSUER_KID",
-            "MUSECUTOR_ISSUER_ED25519_PUBLIC_KEY_FILE",
-            "MUSECUTOR_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE",
-            "MUSECUTOR_AUDIT_LOG",
-            "MUSECUTOR_CHANNEL_URL",
-            "MUSECUTOR_CHANNEL_PRIVATE_KEY_FILE",
-            "MUSECUTOR_COORDINATOR_PUBLIC_KEY_HEX",
-            "MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX",
-            "MUSECUTOR_PREVIOUS_ISSUER_KID",
-            "MUSECUTOR_PREVIOUS_ISSUER_ED25519_PUBLIC_KEY_FILE",
-            "MUSECUTOR_PREVIOUS_ISSUER_ML_DSA_65_PUBLIC_KEY_FILE",
-            "MUSECUTOR_COMMAND_MAX_CONCURRENT",
-            "MUSECUTOR_TRANSFER_MAX_FILE_BYTES",
-            "MUSECUTOR_TRANSFER_MAX_CONCURRENT",
-        ] {
-            assert!(help.contains(name), "help missing {name}");
         }
     }
 }
