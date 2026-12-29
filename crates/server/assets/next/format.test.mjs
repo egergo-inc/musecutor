@@ -118,6 +118,66 @@ test("comments and redirections are not separators", () => {
   assert.equal(formatScript("sleep 1 & wait"), "sleep 1 &\nwait");
 });
 
+test("nested wrappers render recursively, one unescape per layer (#869)", () => {
+  const script = String.raw`ls /home/alice/dev/ | grep -i "855\|shot" ; docker exec dev sh -c "cd /src/wt && nohup sh -c \"export A=1; make check && make test; echo EXIT=\\\$?\" > /src/verify.log 2>&1 & echo restarted"`;
+  const formatted = formatCommand(["sh", "-c", script]);
+  assert.deepEqual(
+    formatted?.lines?.map((l) => [l.preamble, l.text]),
+    [
+      [true, "sh -c"],
+      [false, "  ls /home/alice/dev/ |"],
+      [false, '    grep -i "855\\|shot";'],
+      [true, "  docker exec dev sh -c"],
+      [false, "    cd /src/wt &&"],
+      [true, "    nohup sh -c"],
+      [false, "      export A=1;"],
+      [false, "      make check &&"],
+      [false, "        make test;"],
+      [false, "      echo EXIT=$?"],
+      [false, "    > /src/verify.log 2>&1 &"],
+      [false, "    echo restarted"],
+    ],
+  );
+});
+
+test("nested wrapper shapes that are not exact stay plain (#869)", () => {
+  // Unknown docker option inside a script: statement renders
+  // as ordinary text, no layer is deemphasised.
+  const unknown = formatCommand([
+    "sh", "-c", 'docker exec --bogus web sh -c "id; id"',
+  ]);
+  assert.equal(unknown?.lines, undefined);
+  // Trailing words after the inner script are $0/$1…: no guess.
+  const trailing = formatCommand([
+    "sh", "-c", 'bash -lc "id; id" name; echo done',
+  ]);
+  assert.equal(trailing?.lines, undefined);
+  // Plain inner docker command is not expanded.
+  const plain = formatCommand(["sh", "-c", "docker exec web id; echo done"]);
+  assert.equal(plain?.lines, undefined);
+  // Heredoc inside a nested script: that layer verbatim,
+  // outer layers still recognised.
+  const heredoc = formatCommand([
+    "sh", "-c", "docker exec web sh -c 'cat <<EOF\nhi;there\nEOF'",
+  ]);
+  assert.deepEqual(
+    heredoc?.lines?.map((l) => l.text),
+    ["sh -c", "  docker exec web sh -c", "    cat <<EOF", "    hi;there", "    EOF"],
+  );
+});
+
+test("nohup shell wrapper at argv level (#869)", () => {
+  assert.deepEqual(formatCommand(["nohup", "sh", "-c", "id; id"]), {
+    preamble: "nohup sh -c",
+    body: "id;\nid",
+  });
+  assert.equal(formatCommand(["nohup", "sh", "-c", "id", "extra"]), null);
+  assert.deepEqual(formatCommand(["nohup", "sleep", "5"]), {
+    preamble: null,
+    body: "nohup sleep 5",
+  });
+});
+
 test("formatting loses no characters beyond break whitespace", () => {
   const script = "cd /srv;  echo \"a;b\" && ls -la | head -5; echo done";
   const formatted = formatScript(script);

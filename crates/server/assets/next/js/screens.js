@@ -350,6 +350,19 @@ function commandBlock(ctx, argv, command) {
   if (!formatted) {
     return h("code", { class: "cmd grow" }, shellQuoteCommand(argv));
   }
+  if (formatted.lines) {
+    // Nested wrappers (#869): every layer's preamble is a
+    // deemphasised line, bodies indented by depth.
+    return h(
+      "code",
+      { class: "cmd grow cmd-formatted" },
+      formatted.lines.map((line) =>
+        line.preamble
+          ? h("span", { class: "cmd-preamble" }, line.text, "\n")
+          : `${line.text}\n`,
+      ),
+    );
+  }
   return h(
     "code",
     { class: "cmd grow cmd-formatted" },
