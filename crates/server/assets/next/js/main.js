@@ -100,6 +100,7 @@ const ui = {
   auditSearch: "",
   auditFilter: "",
   auditLoadingMore: false,
+  commandFormat: "formatted",
   expanded: new Set(),
   collapsedRunning: new Set(),
   sessionsFilter: "all",

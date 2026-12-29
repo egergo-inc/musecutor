@@ -33,6 +33,7 @@ const JS_MASCOT: &str = include_str!("../assets/next/js/mascot.js");
 const JS_SCREENS: &str = include_str!("../assets/next/js/screens.js");
 const JS_SCROLL: &str = include_str!("../assets/next/js/scroll.js");
 const JS_SHELL: &str = include_str!("../assets/next/js/shell.js");
+const JS_FORMAT: &str = include_str!("../assets/next/js/format.js");
 const JS_THEME: &str = include_str!("../assets/next/js/theme.js");
 const SERVICE_WORKER: &str = include_str!("../assets/next/sw.js");
 
@@ -124,6 +125,7 @@ pub async fn next_ui_js(Path(name): Path<String>) -> Response {
         "screens.js" => JS_SCREENS,
         "scroll.js" => JS_SCROLL,
         "shell.js" => JS_SHELL,
+        "format.js" => JS_FORMAT,
         "theme.js" => JS_THEME,
         _ => return (StatusCode::NOT_FOUND, "no such asset").into_response(),
     };
@@ -180,6 +182,7 @@ mod tests {
             ("screens.js", JS_SCREENS),
             ("scroll.js", JS_SCROLL),
             ("shell.js", JS_SHELL),
+            ("format.js", JS_FORMAT),
             ("theme.js", JS_THEME),
             ("sw.js", SERVICE_WORKER),
         ] {
