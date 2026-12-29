@@ -23,9 +23,17 @@
   </nav>
   <div class="top-actions">
     <span class="live" role="status" aria-live="polite"><span id="liveDot" class="dot"></span><span id="liveLabel">Connecting…</span></span>
-    <button id="themeBtn" class="btn btn-ghost" type="button" aria-pressed="false" aria-label="Dark theme">☾ Dark</button>
-    <button id="notifyBtn" class="btn btn-ghost" type="button" aria-pressed="false">Notify me</button>
-    <button id="logoutBtn" class="btn btn-ghost" type="button">Log out</button>
+    <div class="menu-wrap">
+      <button id="menuBtn" class="btn btn-ghost btn-menu" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="headerMenu" aria-label="Menu">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div id="headerMenu" class="header-menu" hidden>
+        <div class="menu-status" role="status" aria-live="polite"><span id="menuDot" class="dot"></span><span id="menuLabel">Connecting…</span></div>
+        <button id="themeBtn" class="btn btn-ghost menu-item" type="button" aria-pressed="false" aria-label="Dark theme">☾ Dark</button>
+        <button id="notifyBtn" class="btn btn-ghost menu-item" type="button" aria-pressed="false">Notify me</button>
+        <button id="logoutBtn" class="btn btn-ghost menu-item" type="button">Log out</button>
+      </div>
+    </div>
   </div>
 </header>
 <div id="authBanner" class="auth-banner" role="alert" hidden>
