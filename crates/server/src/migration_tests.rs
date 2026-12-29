@@ -7,7 +7,7 @@ fn migrations_apply_and_are_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     // v7 indexes seen_nonces by seen_at for the prune scan (#397).
     let nonce_index: i64 = conn
         .query_row(
@@ -41,6 +41,16 @@ fn migrations_apply_and_are_idempotent() {
         )
         .unwrap();
     assert_eq!(output_columns, 4);
+    // v14 adds the nullable exact-argv column (#849).
+    let argv_column: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('audit_entries')
+             WHERE name = 'argv_json'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(argv_column, 1);
     // v13 adds the web-push subscription table (#673).
     let push_columns: i64 = conn
         .query_row(
@@ -138,14 +148,15 @@ fn populated_old_database_upgrades_without_losing_rows() {
         .query_row("SELECT count(*) FROM seen_nonces", [], |row| row.get(0))
         .unwrap();
     assert_eq!(nonces, 1);
-    let audit: (String, Option<i64>) = conn
+    let audit: (String, Option<i64>, Option<String>) = conn
         .query_row(
-            "SELECT command, exit_code FROM audit_entries WHERE jti = 'jti-1'",
+            "SELECT command, exit_code, argv_json FROM audit_entries WHERE jti = 'jti-1'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(audit, ("/bin/true".to_owned(), None));
+    // Pre-argv rows keep null argv (#849).
+    assert_eq!(audit, ("/bin/true".to_owned(), None, None));
 }
 
 #[test]

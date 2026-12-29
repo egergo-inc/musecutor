@@ -46,6 +46,21 @@ pub struct CommandRequest {
     pub session_ml_dsa_65_public_key: String,
 }
 
+/// Exact argv from a presented command specification
+/// (#849): `Some` only when `argv` is an array whose every
+/// element is a string, so a malformed presented command
+/// yields `None` rather than a partial argv with the
+/// non-string elements silently dropped.
+#[must_use]
+pub fn presented_argv(command: &serde_json::Value) -> Option<Vec<String>> {
+    command
+        .get("argv")?
+        .as_array()?
+        .iter()
+        .map(|element| element.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Audit entry reported by an executor after execution. The
 /// executor-local JSONL remains the ground truth; this report feeds
 /// the server-side audit table and UI.
@@ -66,8 +81,19 @@ pub struct AuditReport {
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
-    /// Command as presented.
+    /// Command as presented: the lossy space-joined argv
+    /// rendering, kept for display and search and for rows
+    /// that predate `argv` (#849).
     pub command: String,
+    /// Exact argv as presented (#849); `None` for transfers,
+    /// which run no command, for rejections whose presented
+    /// command had no well-formed string-array argv, and for
+    /// reports predating this field. Stored whole or not at
+    /// all: a truncated argv is a wrong argv, so a report
+    /// that cannot fit the channel frame cap drops this
+    /// field whole instead of carrying a partial argv.
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
     /// Time, Unix seconds.
     pub at: i64,
     /// Why the executor rejected the command without running
@@ -156,8 +182,9 @@ pub enum ChannelFrame {
         command_id: String,
         /// How the command ended and how much it produced.
         stream_final: StreamFinal,
-        /// Audit report for the server-side table.
-        audit: AuditReport,
+        /// Audit report for the server-side table, boxed so
+        /// the frame enum stays small.
+        audit: Box<AuditReport>,
     },
     /// Coordinator cancels a running command (client disconnect
     /// or explicit cancel): the executor kills the process group
@@ -461,16 +488,17 @@ mod frame_tests {
                 stdout_sha384_hex: "ab".to_owned(),
                 stderr_sha384_hex: "cd".to_owned(),
             },
-            audit: super::AuditReport {
+            audit: Box::new(super::AuditReport {
                 jti: "j".to_owned(),
                 machine: "host-a".to_owned(),
                 user: "alice".to_owned(),
                 sudo: false,
                 purpose: "Test.".to_owned(),
                 command: "true".to_owned(),
+                argv: Some(vec!["true".to_owned()]),
                 at: 0,
                 rejection_reason: None,
-            },
+            }),
         })
         .unwrap();
         assert!(
@@ -478,6 +506,51 @@ mod frame_tests {
             "{final_json}"
         );
         assert!(serde_json::from_str::<ChannelFrame>(&final_json).is_ok());
+    }
+
+    #[test]
+    fn audit_report_argv_round_trips_exactly_and_defaults_absent() {
+        // #849: spaces, quotes, semicolons, $, empty strings
+        // and newlines survive exactly; the lossy rendering
+        // alone could not distinguish these argv.
+        let argv = vec![
+            "a b".to_owned(),
+            "c\"d".to_owned(),
+            "e;f".to_owned(),
+            "$HOME".to_owned(),
+            String::new(),
+            "g\nh".to_owned(),
+        ];
+        let report = super::AuditReport {
+            jti: "j".to_owned(),
+            machine: "host-a".to_owned(),
+            user: "alice".to_owned(),
+            sudo: false,
+            purpose: "Test.".to_owned(),
+            command: argv.join(" "),
+            argv: Some(argv.clone()),
+            at: 0,
+            rejection_reason: None,
+        };
+        let back: super::AuditReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(back.argv, Some(argv));
+        // A report predating argv still parses, absent.
+        let legacy: super::AuditReport = serde_json::from_str(
+            r#"{"jti":"j","machine":"host-a","user":"alice","sudo":false,"purpose":"Test.","command":"true","at":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.argv, None);
+        // Presented argv is whole or absent, never partial.
+        assert_eq!(
+            super::presented_argv(&serde_json::json!({"argv": ["a b", ""]})),
+            Some(vec!["a b".to_owned(), String::new()])
+        );
+        assert_eq!(
+            super::presented_argv(&serde_json::json!({"argv": ["a", 1]})),
+            None
+        );
+        assert_eq!(super::presented_argv(&serde_json::json!({})), None);
     }
 
     #[test]

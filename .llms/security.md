@@ -136,7 +136,7 @@
     - A command's runtime is clamped at the executor/helper to the session's remaining lifetime, so a command verified just before expiry cannot run past the approved window up to the 120-second protocol timeout cap (#545); a requested timeout above the cap is refused, not clamped into acceptance (#424)
   - Revocation stops new commands and chunks and cancels in-flight command relays and transfers admitted under the session; expiry stops transfers at the next chunk proof; starts register and dispatch under the store lock revocation flips under (#428)
     - Executor-local audit start and completion records carry the exact `argv` array, `cwd`, and unredacted `env` pairs as presented (#429), so the local record shows exactly what executed even when argv elements contain spaces; env values can carry secrets and persist like recorded output content, mitigated by owner-only log permissions
-    - The coordinator audit report and UI deliberately keep only the lossy space-joined command rendering, without `argv`, `cwd`, or `env` (#429): the exact form stays executor-local, so env values never reach coordinator storage
+    - The coordinator audit report and UI carry the exact `argv` beside the lossy space-joined command rendering (#849), but never `cwd` or `env` (#429): env values never reach coordinator storage, while argv elements are already visible in the rendering and now exact
     - Accepted: no per-session command count or rate limit inside the TTL; concurrent relays are capped (#396), and sequential volume inside the approved scope is bounded by TTL, purpose, and audit rather than a count
 - Rejected alternatives
   - Coordinator SSH jump host
