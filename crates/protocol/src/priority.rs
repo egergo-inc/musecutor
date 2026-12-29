@@ -3,9 +3,9 @@
 //! Control frames (hello, welcome, ack, stream ack,
 //! transfer abort, cancel, ping, pong) go first, then stream
 //! chunks, then stream finals, then dispatch and transfer
-//! starts/ranges/offers, then transfer pieces (binary
-//! pieces in both directions, #830, #831),
-//! then transfer acknowledgements. Cancellation is highest
+//! starts/ranges/offers, then binary transfer pieces
+//! (both directions, #830, #831), then transfer
+//! acknowledgements. Cancellation is highest
 //! priority (#68); a stream final and a transfer
 //! acknowledgement rank below the chunks/pieces they
 //! terminate so queued data is written before them
@@ -39,7 +39,8 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         | ChannelFrame::TransferStarted { .. }
         | ChannelFrame::TransferRange { .. }
         | ChannelFrame::TransferOffer { .. } => 3,
-        ChannelFrame::TransferChunk { .. } => 4,
+        // Class 4 is binary transfer pieces, ranked by
+        // `message_priority`; no JSON frame carries it.
         // Below the pieces it terminates: a range
         // acknowledgement queued behind download pieces
         // must never overtake them (#353, #799).
@@ -49,8 +50,7 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
 
 /// Scheduling priority of one channel message, lower is
 /// sooner (#830, #831): a binary transfer piece ranks
-/// with the JSON transfer pieces it replaces — below
-/// every control frame, so a queued
+/// below every control frame, so a queued
 /// cancel or ping overtakes queued pieces, and above
 /// `transfer_ack`, so an acknowledgement never overtakes
 /// the pieces it terminates.
@@ -146,11 +146,15 @@ mod tests {
         });
         assert!(cancel < chunk);
         // A transfer acknowledgement ranks below the
-        // transfer pieces it terminates, so queued download
-        // pieces drain before it (#353, #799).
-        let transfer_chunk = frame_priority(&ChannelFrame::TransferChunk {
-            chunk: crate::transfer::TransferChunk::new("t".to_owned(), 0, b"x"),
-        });
+        // binary transfer pieces it terminates, so queued
+        // download pieces drain before it (#353, #799).
+        let transfer_piece = message_priority(&crate::channel::ChannelMessage::Binary(
+            crate::binary_transfer::BinaryTransferPiece {
+                transfer_id: "t".to_owned(),
+                offset: 0,
+                data: b"x".to_vec(),
+            },
+        ));
         let ack = frame_priority(&ChannelFrame::TransferAck {
             ack: crate::transfer::TransferAck {
                 transfer_id: "t".to_owned(),
@@ -158,7 +162,7 @@ mod tests {
                 landed: false,
             },
         });
-        assert!(transfer_chunk < ack);
+        assert!(transfer_piece < ack);
     }
 
     #[test]

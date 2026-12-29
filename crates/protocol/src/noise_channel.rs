@@ -198,9 +198,8 @@ pub const MAX_WIRE_FRAME_BYTES: usize = crate::binary_transfer::MAX_NOISE_MESSAG
 /// refused) travel this way; the registered pumps carry
 /// [`crate::channel::ChannelMessage`]s, whose JSON form
 /// is the same single Noise message. Handshake messages
-/// stay bare Noise handshake messages. There is
-/// no multi-message container: one WebSocket binary
-/// message carries exactly one Noise message.
+/// stay bare Noise handshake messages: one WebSocket
+/// binary message carries exactly one Noise message.
 ///
 /// # Errors
 ///
@@ -261,8 +260,7 @@ pub fn decrypt_json_frame(
 /// a JSON frame under the 32 KiB JSON cap, or a binary
 /// transfer piece filling at most the 65,519-byte maximum
 /// Noise plaintext, encrypting to at most 65,535 wire
-/// bytes. There is no multi-message container. The
-/// plaintext is encoded (and refused, when oversize or
+/// bytes. The plaintext is encoded (and refused, when oversize or
 /// malformed) before any nonce is consumed.
 ///
 /// # Errors
@@ -410,7 +408,7 @@ mod tests {
 
         // A full piece fills the 65,519-byte maximum Noise
         // plaintext exactly and is one 65,535-byte wire
-        // message, with no container prefix or subdivision.
+        // message.
         let tail_len = exact_fill_tail_len("transfer-1", 0, usize::MAX).unwrap();
         let piece = ChannelMessage::Binary(BinaryTransferPiece {
             transfer_id: "transfer-1".to_owned(),
@@ -474,8 +472,8 @@ mod tests {
 
     #[test]
     fn json_frame_is_one_noise_message_and_oversize_refuses_at_encode() {
-        // One Noise message per WebSocket binary message, no
-        // container: the maximum wire frame is one maximum
+        // One Noise message per WebSocket binary message:
+        // the maximum wire frame is one maximum
         // Noise message, 65,535 bytes (65,519 plaintext +
         // 16-byte tag), and the WebSocket caps equal it.
         assert_eq!(MAX_WIRE_FRAME_BYTES, 65_535);

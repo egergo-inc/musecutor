@@ -2,8 +2,7 @@
 //!
 //! The dial-out loop feeds `UploadStart`, `DownloadStart`,
 //! `TransferRange`, `TransferOffer`, binary upload pieces
-//! (#830) and JSON `TransferChunk` pieces (accepted until
-//! #834, sent by neither end), `TransferAbort`, and
+//! (#830), `TransferAbort`, and
 //! `TransferComplete` here. Download ranges answer with
 //! exact-fill binary pieces (#831) followed by the range
 //! acknowledgement. Both directions start with
@@ -43,8 +42,8 @@ use musecutor_protocol::jws::IssuerVerifyingKey;
 use musecutor_protocol::pop::NonceStore;
 use musecutor_protocol::transfer::{
     DownloadRequest, MAX_CLIENT_CHUNK_BYTES, TRANSFER_IDLE_TIMEOUT_SECS,
-    TRANSFER_START_TIMEOUT_SECS, TransferAbortReason, TransferAck, TransferChunk, TransferStarted,
-    UploadRequest, validate_chunk_range,
+    TRANSFER_START_TIMEOUT_SECS, TransferAbortReason, TransferAck, TransferStarted, UploadRequest,
+    validate_chunk_range,
 };
 
 use crate::transfer_policy::{TransferPermit, TransferPolicy};
@@ -707,32 +706,9 @@ impl Transfers {
         Some(ack(transfer_id, offset, false))
     }
 
-    /// Handle one JSON internal upload piece (#799),
-    /// accepted until #834 removes the JSON piece path:
-    /// decode the base64 tail and feed the same receiver
-    /// as a binary piece.
-    pub async fn handle_piece(
-        &mut self,
-        audit_log: &std::path::Path,
-        chunk: &TransferChunk,
-        now: i64,
-    ) -> Option<ChannelFrame> {
-        let transfer_id = chunk.transfer_id.clone();
-        if let Some(frame) = self.expire_if_stale(audit_log, &transfer_id, now).await {
-            return Some(frame);
-        }
-        let Ok(data) = chunk.data_bytes() else {
-            self.end(audit_log, &transfer_id, TransferAbortReason::Policy, now)
-                .await;
-            return Some(abort(&transfer_id, TransferAbortReason::Policy));
-        };
-        self.handle_piece_bytes(audit_log, &transfer_id, chunk.offset, &data, now)
-            .await
-    }
-
     /// Handle one binary internal upload piece (#830):
-    /// its raw tail feeds the same exact-offset receiver
-    /// as a JSON piece, with no base64 decode. Malformed
+    /// its raw tail feeds the exact-offset receiver.
+    /// Malformed
     /// binary framing never reaches here — the channel
     /// message decode refuses it and drops the connection
     /// before anything is dispatched or written.
@@ -1120,6 +1096,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn upload_offer_pushback_pieces_land_and_audit() {
         if nix::unistd::getuid().is_root() {
             return;
@@ -1168,18 +1145,26 @@ mod tests {
         assert_eq!(ack_of(&frame), (0, false));
         assert!(
             transfers
-                .handle_piece(
+                .handle_binary_piece(
                     &audit,
-                    &TransferChunk::new(id.clone(), 0, &CONTENTS[..3]),
+                    &BinaryTransferPiece {
+                        transfer_id: id.clone(),
+                        offset: 0,
+                        data: CONTENTS[..3].to_vec(),
+                    },
                     NOW,
                 )
                 .await
                 .is_none()
         );
         let frame = transfers
-            .handle_piece(
+            .handle_binary_piece(
                 &audit,
-                &TransferChunk::new(id.clone(), 3, &CONTENTS[3..6]),
+                &BinaryTransferPiece {
+                    transfer_id: id.clone(),
+                    offset: 3,
+                    data: CONTENTS[3..6].to_vec(),
+                },
                 NOW,
             )
             .await
@@ -1193,9 +1178,13 @@ mod tests {
             .unwrap();
         assert_eq!(ack_of(&frame), (6, false));
         let frame = transfers
-            .handle_piece(
+            .handle_binary_piece(
                 &audit,
-                &TransferChunk::new(id.clone(), 6, &CONTENTS[6..]),
+                &BinaryTransferPiece {
+                    transfer_id: id.clone(),
+                    offset: 6,
+                    data: CONTENTS[6..].to_vec(),
+                },
                 NOW,
             )
             .await
@@ -1577,7 +1566,15 @@ mod tests {
                 .unwrap();
             assert_eq!(ack_of(&frame), (0, false));
             let frame = transfers
-                .handle_piece(&audit, &TransferChunk::new(id.clone(), 0, CONTENTS), NOW)
+                .handle_binary_piece(
+                    &audit,
+                    &BinaryTransferPiece {
+                        transfer_id: id.clone(),
+                        offset: 0,
+                        data: CONTENTS.to_vec(),
+                    },
+                    NOW,
+                )
                 .await
                 .unwrap();
             assert_eq!(ack_of(&frame), (CONTENTS.len() as u64, true));
@@ -1713,9 +1710,13 @@ mod tests {
             .await
             .unwrap();
         transfers
-            .handle_piece(
+            .handle_binary_piece(
                 &audit,
-                &TransferChunk::new(id.clone(), 0, &CONTENTS[..6]),
+                &BinaryTransferPiece {
+                    transfer_id: id.clone(),
+                    offset: 0,
+                    data: CONTENTS[..6].to_vec(),
+                },
                 NOW,
             )
             .await

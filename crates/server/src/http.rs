@@ -3825,9 +3825,8 @@ fn handle_binary_piece(
 /// instance is dropped and logged, so a forged
 /// acknowledgement cannot confirm a landing that never
 /// happened. No frame is ever answered here — the next
-/// client chunk is the only continuation. JSON pieces
-/// stay accepted here until #834; download pieces
-/// normally arrive binary (#831) through
+/// client chunk is the only continuation. Download
+/// pieces arrive binary (#831) through
 /// [`handle_binary_piece`].
 fn handle_transfer_frame(state: &AppState, source: &FrameSource, frame: ChannelFrame) {
     use crate::pending_transfers::OfferOutcome;
@@ -3836,11 +3835,6 @@ fn handle_transfer_frame(state: &AppState, source: &FrameSource, frame: ChannelF
         ChannelFrame::TransferStarted { started } => {
             let transfer_id = started.transfer_id.clone();
             let outcome = state.pending_transfers.offer_started(source, started);
-            (transfer_id, outcome)
-        }
-        ChannelFrame::TransferChunk { chunk } => {
-            let transfer_id = chunk.transfer_id.clone();
-            let outcome = state.pending_transfers.offer_json_chunk(source, chunk);
             (transfer_id, outcome)
         }
         ChannelFrame::TransferAck { ack } => {
@@ -4223,7 +4217,6 @@ async fn handle_channel_socket(
                         }
                     }
                     frame @ (ChannelFrame::TransferStarted { .. }
-                    | ChannelFrame::TransferChunk { .. }
                     | ChannelFrame::TransferAck { .. }
                     | ChannelFrame::TransferAbort { .. }) => {
                         if !state
@@ -4937,9 +4930,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn transfer_frames_deliver_to_waiter_and_abort_audits() {
-        use musecutor_protocol::transfer::{
-            TransferAbortReason, TransferAck, TransferChunk, TransferStarted,
-        };
+        use musecutor_protocol::transfer::{TransferAbortReason, TransferAck, TransferStarted};
 
         let state = test_state(tower_sessions::MemoryStore::default());
         state
@@ -4977,9 +4968,7 @@ pub(crate) mod tests {
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].info.total_bytes, Some(5));
         // Binary pieces (#831) and acks deliver; progress
-        // is the highest byte seen. A JSON piece stays
-        // accepted until #834 and converts to the same
-        // event.
+        // is the highest byte seen.
         handle_binary_piece(
             &state,
             &frame_source(),
@@ -4989,11 +4978,13 @@ pub(crate) mod tests {
                 data: b"hel".to_vec(),
             },
         );
-        handle_transfer_frame(
+        handle_binary_piece(
             &state,
             &frame_source(),
-            ChannelFrame::TransferChunk {
-                chunk: TransferChunk::new("t1".to_owned(), 3, b"lo"),
+            musecutor_protocol::binary_transfer::BinaryTransferPiece {
+                transfer_id: "t1".to_owned(),
+                offset: 3,
+                data: b"lo".to_vec(),
             },
         );
         handle_transfer_frame(
@@ -5018,7 +5009,7 @@ pub(crate) mod tests {
                 assert_eq!(piece.offset, 3);
                 assert_eq!(piece.data, b"lo");
             }
-            other => panic!("expected converted piece event, got {other:?}"),
+            other => panic!("expected binary piece event, got {other:?}"),
         }
         assert!(matches!(
             events.recv().await,
@@ -5351,7 +5342,7 @@ pub(crate) mod tests {
     fn encode_channel_frame_is_one_noise_message_and_refuses_oversize() {
         // Coordinator outbound frames, welcome and refused
         // included, are one Noise message in one WebSocket
-        // binary message with no container prefix (#829); an
+        // binary message (#829); an
         // oversize JSON frame refuses at encode naming the
         // JSON cap, consuming no nonce.
         use musecutor_protocol::noise_channel as noise;
@@ -8150,7 +8141,7 @@ pub(crate) mod tests {
         use musecutor_protocol::binary_transfer::{
             BinaryTransferPiece, MAX_BINARY_TRANSFER_PLAINTEXT_BYTES, exact_fill_tail_len,
         };
-        use musecutor_protocol::transfer::{TransferAck, TransferChunk, TransferStarted};
+        use musecutor_protocol::transfer::{TransferAck, TransferStarted};
         use sha2::{Digest, Sha384};
 
         let (state, token, jti, mut frames) = approved_transfer_state(true);
@@ -8339,16 +8330,23 @@ pub(crate) mod tests {
                 ..
             } if offset == chunk_cap
         ));
-        // The JSON piece path stays accepted until #834:
-        // the final range's pieces arrive as JSON and
-        // convert to the same raw-tail events.
-        pending.offer_json_chunk(
+        // The final range's pieces arrive as binary
+        // pieces carrying raw tails.
+        pending.offer_chunk(
             &transfer_frame_source(),
-            TransferChunk::new(transfer_id.clone(), chunk_cap, b"hel"),
+            BinaryTransferPiece {
+                transfer_id: transfer_id.clone(),
+                offset: chunk_cap,
+                data: b"hel".to_vec(),
+            },
         );
-        pending.offer_json_chunk(
+        pending.offer_chunk(
             &transfer_frame_source(),
-            TransferChunk::new(transfer_id.clone(), chunk_cap + 3, b"lo"),
+            BinaryTransferPiece {
+                transfer_id: transfer_id.clone(),
+                offset: chunk_cap + 3,
+                data: b"lo".to_vec(),
+            },
         );
         pending.offer_ack(
             &transfer_frame_source(),

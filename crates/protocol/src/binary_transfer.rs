@@ -25,7 +25,7 @@
 //!
 //! One piece plaintext is exactly one Noise transport
 //! message plaintext, carried as one WebSocket binary
-//! message: there is no multi-message container. The
+//! message. The
 //! maximum Noise wire message is 65,535 bytes including
 //! the 16-byte `ChaChaPoly` tag, so the maximum piece
 //! plaintext is 65,535 - 16 = 65,519 bytes. The raw tail
@@ -37,17 +37,16 @@
 //!
 //! Both directions send this framing: the coordinator
 //! for upload pieces (#830) and the executor for
-//! download pieces (#831). The JSON `transfer_chunk`
-//! piece path stays accepted on both ends until #834
-//! removes it, but neither end sends it.
+//! download pieces (#831). It is the only transfer
+//! piece framing; an old JSON `transfer_chunk` frame
+//! refuses as malformed (#834).
 
 use serde::{Deserialize, Serialize};
 
 /// Maximum Noise transport wire message: 65,535 bytes,
 /// including the 16-byte `ChaChaPoly` tag. One binary
 /// transfer piece is one Noise message in one WebSocket
-/// binary message; there is no multi-message container
-/// (#824).
+/// binary message (#824).
 pub const MAX_NOISE_MESSAGE_BYTES: usize = 65_535;
 
 /// `ChaChaPoly` authentication tag appended to every Noise

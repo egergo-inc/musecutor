@@ -142,7 +142,12 @@ Topology facts:
   transfer pieces, where version 3 capped the wire at
   32784 bytes. The greeting framing is unchanged, so a
   version-3 peer is refused by name from its announced
-  version. `0` is reserved for pre-field peers: a missing
+  version. Version 4 is unchanged by the removal of the
+  JSON transfer piece frame (#834): transfer pieces are
+  binary only, and an old JSON `transfer_chunk` frame is
+  an unknown frame type, refused as malformed like any
+  unknown frame. `0` is reserved for pre-field peers: a
+  missing
   `protocol_version` field parses as `0` and is refused by
   name.
 - Every binary reports `--version` as
@@ -515,9 +520,9 @@ never pruned by code (section 11).
 
 The executor connects to `GET /v1/channel` on the coordinator
 and upgrades to WebSocket. Each WebSocket binary message
-carries exactly one Noise message, with no multi-message
-container: during the handshake, one handshake message;
-afterwards, one encrypted channel message. A JSON channel
+carries exactly one Noise message: during the handshake,
+one handshake message; afterwards, one encrypted channel
+message. A JSON channel
 frame (section 7.4) — `hello`, `welcome`, and `refused`
 included — is one Noise message whose plaintext is at
 most 32768 bytes; that JSON cap is enforced at encode,
@@ -526,11 +531,9 @@ plaintext arriving in a Noise message refuses on receipt.
 The maximum Noise wire message is 65535 bytes including
 the 16-byte ChaChaPoly tag, so the maximum channel
 plaintext is 65519 bytes (a full binary transfer piece,
-defined in section 7.4, fills it exactly; transfer
-pieces travel that way in both directions (#830,
-#831), and the JSON `transfer_chunk` piece path stays
-accepted on both ends until #834 but neither end
-sends it).
+defined in section 7.4, fills it exactly, and transfer
+pieces travel that way in both directions, #830, #831;
+there is no JSON transfer piece frame, #834).
 WebSocket message and frame
 size caps at both ends equal 65535 bytes. A decrypt or
 parse failure drops the connection. Encode/encrypt
@@ -681,8 +684,8 @@ frame being written):
 | 0 | `hello`, `welcome`, `refused`, `ack`, `stream_ack`, `transfer_abort`, `transfer_complete`, `cancel`, `ping`, `pong` (and WebSocket ping/pong on the executor) |
 | 1 | `stream` |
 | 2 | `stream_final` |
-| 3 | `dispatch`, `upload_start`, `download_start` |
-| 4 | binary transfer pieces (and JSON `transfer_chunk` pieces accepted until #834) |
+| 3 | `dispatch`, `upload_start`, `download_start`, `transfer_started`, `transfer_range`, `transfer_offer` |
+| 4 | binary transfer pieces |
 | 5 | `transfer_ack` |
 
 ### 7.4 Frame catalogue
@@ -693,39 +696,55 @@ plaintext, at most 32768 bytes of JSON in one Noise
 message. Direction: E = executor to coordinator,
 C = coordinator to executor.
 
-Carried for transfer pieces in both directions (#824, #827, #830, #831): a binary
-transfer piece plaintext starts with a prefix byte
-`0x00`, then a u16 big-endian envelope length, a
-`{"type":"binary-transfer","transfer_id","offset","length"}`
-envelope JSON of at most 1 KiB, and a raw tail whose
-byte count equals `length`. One piece is one Noise
-transport message in one WebSocket binary message, with
-no multi-message container: the maximum Noise wire
-message is 65,535 bytes including the 16-byte
-ChaChaPoly tag, so the maximum piece plaintext is
-65,519 bytes, and a full piece's tail fills the
-remaining `65,519 - 3 - envelope_len` bytes (the tail
-alone is never 65,519 bytes) and encrypts to exactly
-65,535 wire bytes. The `0x00` prefix byte
-alone discriminates a piece from a JSON control frame
-(which starts with `{`); discrimination never depends on
-the envelope cap or the length prefix value, and a wrong
-prefix byte refuses as malformed. The coordinator streams
-an accepted upload chunk body into exact-fill pieces as
-it arrives (#833; about 65 per 4 MiB chunk, the final
-piece of a ragged chunk carrying the remainder) and the
-executor feeds them to its exact-offset upload
-receiver. The executor serves
-a download range as exact-fill pieces (about 65 per
-4 MiB range, ragged final piece) followed by the
-range `transfer_ack`, through its outbound priority
-queue where pieces rank below control and above the
-acknowledgement, so the acknowledgement never
-overtakes its pieces; the coordinator appends the
-raw tails with no base64 decode, preserving
-exact-continuation and stray-piece handling. The
-JSON `transfer_chunk` piece path below stays accepted
-on both ends until #834, but neither end sends it.
+Transfer pieces are binary in both directions (#824,
+#827, #830, #831, #834), byte-exactly: one piece is one
+Noise transport message in one WebSocket binary message,
+and its plaintext is
+`[0x00][envelope_len][envelope JSON][raw tail]`, where
+`0x00` is a single prefix byte, `envelope_len` is a u16
+big-endian count of the envelope JSON bytes that follow
+it, the envelope is exactly
+`{"type":"binary-transfer","transfer_id":string,"offset":u64,"length":u64}`
+(no other fields) and at most 1024 bytes, and the raw
+tail is at least 1 byte whose byte count equals
+`length` exactly. The whole plaintext (prefix byte,
+length prefix, envelope, and tail together) is at most
+65519 bytes: the maximum Noise wire message is 65535
+bytes including the 16-byte ChaChaPoly tag, so the
+maximum plaintext is 65535 - 16 = 65519 bytes, and a
+full piece fills it exactly, with a raw tail of
+`65519 - 3 - envelope_len` bytes (the tail alone is
+never 65519 bytes), encrypting to exactly 65535 wire
+bytes. The leading plaintext byte classifies the
+message: `0x00` selects the binary piece decoder and
+`{` selects the JSON frame decoder; classification
+never depends on the envelope cap or the length-prefix
+value. Every other leading byte, an empty plaintext, a
+truncated header, envelope, or tail, an envelope over
+1024 bytes, an envelope with a wrong `type`, a missing
+or unknown field, or an empty `transfer_id`, and a
+`length` that does not equal the tail byte count refuse
+as malformed: nothing is dispatched from the message
+and the connection drops, as for a decrypt or JSON
+parse failure. An old JSON `transfer_chunk` frame is an
+unknown frame type and refuses the same way; protocol
+version stays 4. Pieces carry no per-piece proof:
+channel membership is the authentication inside, the
+transfer start is verified by the executor itself, and
+the whole-file SHA-384 is verified before an upload
+lands. The coordinator streams an accepted upload chunk
+body into exact-fill pieces as it arrives (#833; 65
+pieces per 4 MiB chunk, the final piece of a ragged
+chunk carrying the remainder) and the executor feeds
+them to its exact-offset upload receiver. The executor
+serves a download range as exact-fill pieces (65 per
+4 MiB range, ragged final piece) followed by the range
+`transfer_ack`, through its outbound priority queue
+where pieces rank class 4, below control and above the
+class-5 acknowledgement, so the acknowledgement never
+overtakes its pieces; the coordinator streams the raw
+tails into the chunk body, preserving
+exact-continuation and stray-piece handling.
 
 | `type` | Dir | Fields |
 | --- | --- | --- |
@@ -742,7 +761,6 @@ on both ends until #834, but neither end sends it.
 | `transfer_started` | E | `started: TransferStarted` |
 | `transfer_range` | C | `transfer_id: string`, `offset: u64`, `length: u64` |
 | `transfer_offer` | C | `transfer_id: string`, `offset: u64`, `length: u64` |
-| `transfer_chunk` | both | `chunk: TransferChunk` (internal piece, accepted until #834, sent by neither end) |
 | `transfer_ack` | E | `ack: TransferAck` |
 | `transfer_abort` | both | `transfer_id: string`, `reason: TransferAbortReason` |
 | `transfer_complete` | C | `transfer_id: string` |
@@ -773,11 +791,8 @@ StreamAck       = {"stream": "stdout"|"stderr", "next_offset": u64}
 AuditReport     = {"jti": string, "machine": string, "user": string,
                    "sudo": bool, "purpose": string, "command": string,
                    "at": i64, "rejection_reason": string|null}
-TransferChunk   = {"transfer_id": string, "offset": u64,
-                   "data": "<base64url, at most 18432 raw bytes>"}
-TransferAck     = {"transfer_id": string, "next_offset": u64}
-TransferTrailer = {"transfer_id": string, "size": u64,
-                   "sha384": "<base64url, 48 bytes>"}
+TransferAck     = {"transfer_id": string, "next_offset": u64,
+                   "landed": bool (default false, omitted when false)}
 ```
 
 In `AuditReport`, `sudo` says whether the command ran as
@@ -1017,7 +1032,7 @@ The coordinator audit store also records file-transfer outcomes: completion at t
 | 400 | `ttl` | Requested TTL outside bounds |
 | 400 | `path_invalid`, `mode_invalid` | Transfer start body validation |
 | 400 | `command_too_large`, `timeout_out_of_range` | Command intake caps (richer body, section 8.4) |
-| 400 | `chunk_too_large` | Upload chunk over 18432 raw bytes |
+| 400 | `chunk_too_large` | Client chunk over 4194304 bytes (4 MiB) |
 | 401 | `unauthorized` | Master token, token, registry, key binding, or proof failure |
 | 403 | `policy` | Machine/user not allowlisted; sudo approval policy |
 | 403 | `root_refused` | File transfer for user `root` |
@@ -1367,14 +1382,16 @@ that acknowledgement ends the body short; completion
 audits at that acknowledgement for the final range,
 before the body closes, exactly once. Internal
 Noise-channel pieces are exact-fill binary pieces in
-both directions (#830, #831), invisible to the
-client; the JSON piece path stays accepted until
-#834.
+both directions (#830, #831, #834), invisible to the
+client: one piece per Noise message per WebSocket
+binary message, plaintext at most 65519 bytes, wire at
+most 65535 bytes, full-piece raw tail exactly
+`65519 - 3 - envelope_len` bytes (section 7.4).
 
 Upload: the client offers a chunk at an offset as an
 `application/octet-stream` body (#821) framed byte-exactly
-as `[u16 big-endian envelope length][envelope JSON][raw
-chunk bytes]` — a 4 MiB chunk is 4 MiB of chunk bytes
+as `[u32 big-endian envelope length][envelope JSON][raw
+chunk bytes]` (a 4-byte length prefix) — a 4 MiB chunk is 4 MiB of chunk bytes
 with no base64 expansion. The envelope is exactly
 `{"proof": ProofOfPossession, "chunk": {"transfer_id",
 "offset", "length", "sha384"}}`, the same envelope shape
@@ -1873,8 +1890,9 @@ backoff until the 60 s idle timeout.
 | Transfer file size | at most 4 GiB; configured `max_file_bytes` may be lower, no default |
 | Transfer ID / path | ID 16..=32 bytes decoded; path at most 4096 bytes |
 | Transfer idle deadline | 60 s; at most 64 coordinator transfers |
-| Internal piece raw bytes | 18432 (24 KiB base64url) |
-| Client chunk | at most 4 MiB, sequential |
+| Binary transfer piece | plaintext at most 65519 bytes (`[0x00][u16 big-endian envelope length][envelope JSON][raw tail]`); envelope at most 1024 bytes; raw tail at least 1 byte, byte count equal to envelope `length`; full-piece tail exactly `65519 - 3 - envelope_len` bytes; wire at most 65535 bytes |
+| Stream chunk raw bytes | 18432 (24 KiB base64url in a `stream` frame) |
+| Client chunk | at most 4194304 bytes (4 MiB), sequential |
 | JSON channel frame plaintext | at most 32768 bytes in one Noise message |
 | Noise channel message | plaintext at most 65519 bytes; wire at most 65535 bytes; WebSocket message/frame caps equal 65535 bytes |
 | Handshake deadline | 15 s; 32 concurrent, 64 queued, 20 s queue wait |

@@ -11,8 +11,7 @@ use crate::binary_transfer::{BINARY_TRANSFER_PREFIX_BYTE, BinaryTransferPiece};
 use crate::pop::ProofOfPossession;
 use crate::stream::{StreamAck, StreamChunk, StreamFinal};
 use crate::transfer::{
-    DownloadRequest, TransferAbortReason, TransferAck, TransferChunk, TransferStarted,
-    UploadRequest,
+    DownloadRequest, TransferAbortReason, TransferAck, TransferStarted, UploadRequest,
 };
 
 /// Wire protocol version of the executor channel, separate
@@ -84,9 +83,10 @@ pub struct AuditReport {
 /// 32 KiB to limit head-of-line blocking; large payloads
 /// chunk. Transfer pieces travel as binary channel
 /// messages instead (#830, #831, see
-/// [`ChannelMessage`]); the JSON `transfer_chunk`
-/// piece path stays accepted on both ends until #834
-/// removes it, but neither end sends it.
+/// [`ChannelMessage`]); there is no JSON transfer
+/// piece frame, and an old `transfer_chunk` frame is
+/// an unknown frame type, refused as malformed (#834).
+/// Protocol version stays 4.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChannelFrame {
@@ -236,17 +236,6 @@ pub enum ChannelFrame {
         /// only for the empty-file chunk that lands it.
         length: u64,
     },
-    /// One internal file-transfer piece as JSON, tagged
-    /// by transfer ID and byte offset (#799). Pieces
-    /// travel as binary channel messages in both
-    /// directions (#830, #831); this JSON form stays
-    /// accepted on both ends until #834 removes it, but
-    /// neither end sends it. The client never sees
-    /// either framing.
-    TransferChunk {
-        /// The file piece.
-        chunk: TransferChunk,
-    },
     /// Executor acknowledgement or pushback (#799): the
     /// offset it wants next for an upload, or one past the
     /// download range just served. Ranked below pieces so
@@ -319,8 +308,8 @@ impl std::error::Error for ChannelMessageError {}
 /// One post-handshake channel message (#830): either a
 /// JSON control frame or a binary transfer piece, carried
 /// as the plaintext of one Noise transport message in one
-/// WebSocket binary message, with no multi-message
-/// container. The leading plaintext byte classifies it:
+/// WebSocket binary message. The leading plaintext byte
+/// classifies it:
 /// `{` selects the JSON decoder and the binary prefix
 /// byte ([`BINARY_TRANSFER_PREFIX_BYTE`]) selects the
 /// piece decoder; any other leading byte, including an
@@ -520,16 +509,22 @@ mod frame_tests {
         assert_eq!(back.offset, 4096);
         assert_eq!(back.data, b"hello");
 
-        // The JSON piece path stays accepted in this step:
-        // a JSON transfer_chunk frame classifies as Json.
-        let json_piece = ChannelMessage::from(ChannelFrame::TransferChunk {
-            chunk: crate::transfer::TransferChunk::new("t".to_owned(), 0, b"x"),
-        });
-        assert!(matches!(
-            ChannelMessage::decode_plaintext(&json_piece.encode_plaintext().unwrap()).unwrap(),
-            ChannelMessage::Json(frame)
-                if matches!(*frame, ChannelFrame::TransferChunk { .. })
-        ));
+        // The old JSON piece frame (#834) is an unknown
+        // frame type now: it refuses as malformed, like
+        // any unknown frame, dispatching nothing.
+        assert_eq!(
+            ChannelMessage::decode_plaintext(
+                br#"{"type":"transfer_chunk","chunk":{"transfer_id":"t","offset":0,"data":"eA"}}"#
+            )
+            .unwrap_err(),
+            ChannelMessageError::Malformed
+        );
+        assert!(
+            serde_json::from_str::<ChannelFrame>(
+                r#"{"type":"transfer_chunk","chunk":{"transfer_id":"t","offset":0,"data":"eA"}}"#
+            )
+            .is_err()
+        );
 
         // Empty plaintext, any other leading byte, broken
         // JSON, and malformed binary framing all refuse.
