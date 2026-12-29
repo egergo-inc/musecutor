@@ -47,13 +47,14 @@
   - One live connection per `(machine, user)` instance; reconnect supersedes only that instance, is audit-logged, and actively terminates the superseded connection (#542)
   - Inbound stream and transfer frames are bound to the authenticated `(machine, user)` instance and current connection generation: a relay admitted for another instance refuses the frame unacknowledged, and a superseded generation injects nothing (#542)
   - Hello advertises machine, user, elevation availability (root helper configured), package version, and wire protocol version for the instance; Welcome advertises the coordinator package and protocol versions (#539)
-  - Upgrades are lockstep-only (#539): `PROTOCOL_VERSION` in the protocol crate is separate from the package version, and a peer announcing a different protocol version is refused by name — coordinator logs expected vs actual and answers a `refused` frame, executor logs the mismatch on every reconnect attempt instead of retrying silently
+  - Upgrades are lockstep-only (#539): `PROTOCOL_VERSION` in the protocol crate (now 4, #829) is separate from the package version, and a peer announcing a different protocol version is refused by name — coordinator logs expected vs actual and answers a `refused` frame, executor logs the mismatch on every reconnect attempt instead of retrying silently
+  - Every post-handshake channel message is one Noise transport message in one WebSocket binary message, with no multi-message container (#829): handshake messages stay bare, JSON frames (hello, welcome, refused included) are capped at 32 KiB of JSON plaintext, WebSocket caps at both ends equal one maximum Noise message (65,535 wire bytes, 65,519 plaintext bytes), protocol version is 4, and transfer pieces still travel as JSON `transfer_chunk` until the binary-piece steps land
   - A peer predating protocol versioning announces no version field, parses as protocol 0, and gets the same named refusal; allowlist refusal stays silent
   - The UI executors page shows each connected instance's protocol and package version
   - Command dispatch routes by `(claims.machine, claims.user)` and fails fast when no matching instance is connected; the per-instance dispatch queue is bounded at 256 frames plus a 256-frame pump outbound backlog, past which dispatch refuses `dispatch_queue_full` instead of accumulating behind a stalled executor (#707)
   - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability
   - No early data and no stale queued commands on wake
-  - Priority writer scheduling and ~32 KiB frames limit TCP head-of-line blocking
+  - Priority writer scheduling and ~32 KiB JSON frames limit TCP head-of-line blocking
   - Implemented: both outbound writers schedule their backlogs by frame priority, control first and FIFO within a class; the coordinator pump drains dispatch, stream, transfer, and pong frames into the same priority backlog
   - Stream finals and unacknowledged stream chunks are buffered in executor memory only until coordinator ack, lost on executor restart
   - Buffered stream finals and retained chunks resend on reconnect until acked, chunks in emission order ahead of finals; the coordinator dedups by `command_id` application key and per-stream byte offset, no envelope sequence numbers

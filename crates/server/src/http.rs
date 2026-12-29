@@ -3082,10 +3082,10 @@ fn encode_channel_frame(
     let json = serde_json::to_vec(frame)
         .map_err(|err| format!("channel frame serialization failed: {err}"))?;
     let len = json.len();
-    musecutor_protocol::noise_channel::encrypt_frame(transport, &json).map_err(|_| {
+    musecutor_protocol::noise_channel::encrypt_json_frame(transport, &json).map_err(|_| {
         format!(
-            "channel frame encode failed: {len} bytes over the {}-byte frame cap",
-            musecutor_protocol::noise_channel::MAX_FRAME_BYTES
+            "channel frame encode failed: {len} bytes over the {}-byte JSON frame cap",
+            musecutor_protocol::noise_channel::MAX_JSON_FRAME_BYTES
         )
     })
 }
@@ -3318,10 +3318,16 @@ async fn channel(ws: WebSocketUpgrade, State(state): State<AppState>) -> Respons
         )
             .into_response();
     };
-    // Cap the WebSocket layer at the largest legitimate Noise
-    // wire frame, not the 64 MiB/16 MiB library defaults, so an
-    // unauthenticated peer cannot make the coordinator buffer a
-    // multi-megabyte message before the handshake (#344).
+    // Cap the WebSocket layer at one maximum Noise message
+    // (65,535 wire bytes), not the 64 MiB/16 MiB library
+    // defaults, so an unauthenticated peer cannot make the
+    // coordinator buffer a multi-megabyte message before the
+    // handshake (#344). The raised cap (#829) bounds
+    // pre-registration buffering to one 65,535-byte message
+    // per socket; the admission permit above is held through
+    // registration, so at most the gated number of
+    // pre-registration sockets can each buffer one, inside
+    // the handshake deadline.
     ws.max_message_size(musecutor_protocol::noise_channel::MAX_WIRE_FRAME_BYTES)
         .max_frame_size(musecutor_protocol::noise_channel::MAX_WIRE_FRAME_BYTES)
         .on_upgrade(move |socket| handle_channel_socket(socket, state, permit))
@@ -3395,7 +3401,7 @@ async fn channel_handshake(
     let Some(Ok(Message::Binary(data))) = socket.recv().await else {
         return None;
     };
-    let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
+    let Ok(plain) = noise::decrypt_json_frame(&mut transport, &data) else {
         return None;
     };
     let Ok(ChannelFrame::Hello {
@@ -3414,15 +3420,14 @@ async fn channel_handshake(
     // Lockstep upgrades (#539): a protocol mismatch is refused
     // by name, logged here and reported to the executor in a
     // Refused frame, instead of registering a peer whose frames
-    // may not parse. A pre-#539 executor announces no protocol
-    // version, which parses as 0.
+    // may not parse. An executor announcing no protocol
+    // version parses as 0, and a protocol-3 hello is refused
+    // by name (#829).
     if let Some(refused) = protocol_refusal(protocol_version) {
         eprintln!(
             "channel refused for ({machine}, {user}): protocol_version_mismatch, executor protocol {protocol_version} (package {version}), coordinator requires protocol {PROTOCOL_VERSION}; upgrade both in lockstep"
         );
-        if let Ok(json) = serde_json::to_vec(&refused)
-            && let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json)
-        {
+        if let Ok(ciphertext) = encode_channel_frame(&mut transport, &refused) {
             let _ = socket.send(Message::Binary(ciphertext.into())).await;
         }
         return None;
@@ -3432,10 +3437,7 @@ async fn channel_handshake(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         protocol_version: PROTOCOL_VERSION,
     };
-    let Ok(json) = serde_json::to_vec(&welcome) else {
-        return None;
-    };
-    let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+    let Ok(ciphertext) = encode_channel_frame(&mut transport, &welcome) else {
         return None;
     };
     if socket
@@ -3601,7 +3603,7 @@ async fn handle_channel_socket(
         match message {
             Some(Ok(Message::Binary(data))) => {
                 lock_unpoisoned(&state.channel_registry).touch(&machine, &user, generation, now());
-                let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
+                let Ok(plain) = noise::decrypt_json_frame(&mut transport, &data) else {
                     break;
                 };
                 let Ok(frame) = serde_json::from_slice::<ChannelFrame>(&plain) else {
@@ -4585,7 +4587,10 @@ pub(crate) mod tests {
     #[test]
     fn protocol_mismatch_refused_by_name_match_admitted() {
         assert!(protocol_refusal(PROTOCOL_VERSION).is_none());
-        for actual in [0, PROTOCOL_VERSION + 1] {
+        // 3 is the previous protocol version (#829): a peer
+        // announcing it is refused by name, as are
+        // pre-versioning (0) and future peers.
+        for actual in [0, 3, PROTOCOL_VERSION + 1] {
             assert!(matches!(
                 protocol_refusal(actual),
                 Some(ChannelFrame::Refused {
@@ -4595,6 +4600,74 @@ pub(crate) mod tests {
                 }) if actual_protocol_version == actual
             ));
         }
+    }
+
+    #[test]
+    fn encode_channel_frame_is_one_noise_message_and_refuses_oversize() {
+        // Coordinator outbound frames, welcome and refused
+        // included, are one Noise message in one WebSocket
+        // binary message with no container prefix (#829); an
+        // oversize JSON frame refuses at encode naming the
+        // JSON cap, consuming no nonce.
+        use musecutor_protocol::noise_channel as noise;
+        let (exec_priv, _) = noise::generate_static_keypair().unwrap();
+        let (coord_priv, coord_pub) = noise::generate_static_keypair().unwrap();
+        let mut initiator = noise::executor_handshake(&exec_priv, &coord_pub).unwrap();
+        let mut responder = noise::coordinator_handshake(&coord_priv).unwrap();
+        let mut buf = vec![0_u8; 4096];
+        for step in 0..3 {
+            if step % 2 == 0 {
+                let n = initiator.write_message(&[], &mut buf).unwrap();
+                responder.read_message(&buf[..n], &mut []).unwrap();
+            } else {
+                let n = responder.write_message(&[], &mut buf).unwrap();
+                initiator.read_message(&buf[..n], &mut []).unwrap();
+            }
+        }
+        let mut executor_side = noise::into_transport(initiator).unwrap();
+        let mut coordinator_side = noise::into_transport(responder).unwrap();
+        for frame in [
+            ChannelFrame::Welcome {
+                now: 42,
+                version: "1.0.0".to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+            },
+            ChannelFrame::Refused {
+                reason: "protocol_version_mismatch".to_owned(),
+                expected_protocol_version: PROTOCOL_VERSION,
+                actual_protocol_version: 3,
+            },
+            ChannelFrame::Ping { sequence: 7 },
+        ] {
+            let payload = encode_channel_frame(&mut coordinator_side, &frame).unwrap();
+            // One Noise message: JSON plaintext plus the
+            // 16-byte tag, no length prefix.
+            assert_eq!(
+                payload.len(),
+                serde_json::to_vec(&frame).unwrap().len() + 16
+            );
+            let plain = noise::decrypt_json_frame(&mut executor_side, &payload).unwrap();
+            let back: ChannelFrame = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back).unwrap(),
+                serde_json::to_string(&frame).unwrap()
+            );
+        }
+        let oversize = ChannelFrame::Cancel {
+            command_id: "x".repeat(noise::MAX_JSON_FRAME_BYTES),
+        };
+        let err = encode_channel_frame(&mut coordinator_side, &oversize).unwrap_err();
+        assert!(err.contains("JSON frame cap"), "{err}");
+        // The refusal consumed no nonce: the next frame the
+        // executor receives still decrypts.
+        let payload =
+            encode_channel_frame(&mut coordinator_side, &ChannelFrame::Ping { sequence: 8 })
+                .unwrap();
+        let plain = noise::decrypt_json_frame(&mut executor_side, &payload).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ChannelFrame>(&plain).unwrap(),
+            ChannelFrame::Ping { sequence: 8 }
+        ));
     }
 
     #[test]
@@ -5484,7 +5557,7 @@ pub(crate) mod tests {
             "host-b",
             "carol",
             true,
-            3,
+            PROTOCOL_VERSION,
             "1.0.0",
             at,
             sender,
@@ -5655,7 +5728,7 @@ pub(crate) mod tests {
         let executor = &bodies["/ui/next/api/executors"]["executors"][0];
         assert_eq!(executor["machine"], "host-b");
         assert_eq!(executor["elevation_available"], true);
-        assert_eq!(executor["protocol_version"], 3);
+        assert_eq!(executor["protocol_version"], 4);
         assert_eq!(executor["package_version"], "1.0.0");
     }
 
