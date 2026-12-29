@@ -2,12 +2,15 @@
 //!
 //! Connects wss, runs Noise XK as initiator pinning the
 //! coordinator static key, sends Hello, expects Welcome, then
-//! pumps frames. Reconnects with backoff forever.
+//! pumps channel messages: JSON control frames in both
+//! directions, binary upload pieces inbound (#830), and
+//! JSON download pieces outbound until #831. Reconnects
+//! with backoff forever.
 
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use musecutor_protocol::channel::{AuditReport, ChannelFrame, PROTOCOL_VERSION};
+use musecutor_protocol::channel::{AuditReport, ChannelFrame, ChannelMessage, PROTOCOL_VERSION};
 use musecutor_protocol::noise_channel as noise;
 use musecutor_protocol::priority::{PriorityQueue, frame_priority};
 use tokio_tungstenite::tungstenite::Message;
@@ -508,6 +511,9 @@ const OUTCOME_QUEUE_CAPACITY: usize = 16;
 
 /// Bounded inbound queue between the socket reader task and the
 /// channel loop; a full queue backpressures the socket read.
+/// A queued binary upload piece holds at most a
+/// 65,519-byte plaintext, so the queue buffers at most
+/// about 1 MiB of pieces (#830).
 const INBOUND_QUEUE_CAPACITY: usize = 16;
 
 /// Bounded outbound queue between the channel loop and the
@@ -595,9 +601,12 @@ type CancelRegistry =
 
 /// What the channel loop hands the priority writer task: the
 /// writer is the only task that writes to the socket sink once
-/// the connection is established.
+/// the connection is established. Outbound messages are
+/// still JSON frames in this step — download pieces go
+/// binary in #831 — so the queue carries frames and the
+/// writer encrypts them as single Noise messages.
 enum Outbound {
-    /// One channel frame to encrypt and write.
+    /// One JSON channel frame to encrypt and write.
     Frame(Box<ChannelFrame>),
     /// WebSocket pong payload answering a peer ping; control
     /// class, like a channel pong frame.
@@ -618,8 +627,9 @@ impl Outbound {
 
 /// What the socket reader task forwards to the channel loop.
 enum Inbound {
-    /// One decrypted channel frame.
-    Frame(Box<ChannelFrame>),
+    /// One decrypted channel message: a JSON control
+    /// frame or a binary upload piece (#830).
+    Message(Box<ChannelMessage>),
     /// WebSocket ping payload; the loop queues a pong for the
     /// priority writer, the only task writing to the sink.
     WsPing(Vec<u8>),
@@ -1294,9 +1304,14 @@ async fn connect_once(
     result
 }
 
-/// Socket reader task: decrypt frames and forward them, plus
-/// WebSocket pings, to the channel loop. Ends on close, error,
-/// or a dropped receiver, which the loop reads as disconnect.
+/// Socket reader task: decrypt channel messages and forward
+/// them, plus WebSocket pings, to the channel loop. Ends on
+/// close, error, or a dropped receiver, which the loop reads
+/// as disconnect. A decrypt failure or malformed
+/// channel message — malformed binary piece framing
+/// included — dispatches nothing and ends the reader,
+/// dropping the connection like other malformed channel
+/// input (#830).
 async fn reader_task(
     mut stream: futures_util::stream::SplitStream<Socket>,
     transport: Arc<tokio::sync::Mutex<noise::TransportState>>,
@@ -1305,15 +1320,12 @@ async fn reader_task(
     while let Some(message) = stream.next().await {
         let inbound = match message {
             Ok(Message::Binary(data)) => {
-                let plain = {
+                let message = {
                     let mut transport = transport.lock().await;
-                    noise::decrypt_json_frame(&mut transport, &data)
+                    noise::decrypt_channel_message(&mut transport, &data)
                 };
-                let Ok(plain) = plain else { return };
-                let Ok(frame) = serde_json::from_slice(&plain) else {
-                    return;
-                };
-                Inbound::Frame(Box::new(frame))
+                let Ok(message) = message else { return };
+                Inbound::Message(Box::new(message))
             }
             Ok(Message::Ping(payload)) => Inbound::WsPing(payload.to_vec()),
             Ok(Message::Pong(_)) => Inbound::WsPong,
@@ -1471,9 +1483,22 @@ async fn channel_loop(
                         pong.on_activity();
                         queue_outbound(outbound_tx, Outbound::WsPong(payload)).await?;
                     }
-                    Some(Inbound::Frame(frame)) => {
+                    Some(Inbound::Message(message)) => {
                         pong.on_activity();
-                        match *frame {
+                        match *message {
+                    ChannelMessage::Binary(piece) => {
+                        // Binary upload piece (#830): only
+                        // the piece completing a client
+                        // chunk answers.
+                        if let Some(frame) = transfers
+                            .handle_binary_piece(&config.audit_log, &piece, now_unix())
+                            .await
+                        {
+                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                                .await?;
+                        }
+                    }
+                    ChannelMessage::Json(frame) => match *frame {
                     ChannelFrame::Ping { sequence } => {
                         queue_outbound(
                             outbound_tx,
@@ -1676,7 +1701,8 @@ async fn channel_loop(
                         }
                     }
                     ChannelFrame::TransferChunk { chunk } => {
-                        // Internal upload piece; only the piece
+                        // JSON internal upload piece, accepted
+                        // until #834; only the piece
                         // completing a client chunk answers.
                         if let Some(frame) = transfers
                             .handle_piece(&config.audit_log, &chunk, now_unix())
@@ -1714,6 +1740,7 @@ async fn channel_loop(
                         buffer.ack_stream(&command_id, ack);
                     }
                     _ => {}
+                    },
                         }
                     }
                     None => return Err("connection closed".to_owned()),

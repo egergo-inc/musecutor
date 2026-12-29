@@ -344,8 +344,9 @@ impl PendingTransfers {
     /// waiting — chunks are sequential, so a second
     /// concurrent chunk request is refused by the caller.
     pub fn begin_wait(&self, transfer_id: &str) -> Option<mpsc::Receiver<TransferEvent>> {
-        // Pieces of one 4 MiB chunk: 228 at 18 KiB, plus
-        // the terminating ack. The channel is bounded well
+        // Download pieces of one 4 MiB chunk: 228 at
+        // 18 KiB JSON pieces in this step, plus the
+        // terminating ack. The channel is bounded well
         // past that so offering never suspends the channel
         // pump; the waiting request drains it.
         let (sender, receiver) = mpsc::channel(512);

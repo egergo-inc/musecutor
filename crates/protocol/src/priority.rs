@@ -3,8 +3,9 @@
 //! Control frames (hello, welcome, ack, stream ack,
 //! transfer abort, cancel, ping, pong) go first, then stream
 //! chunks, then stream finals, then dispatch and transfer
-//! starts/ranges/offers, then transfer pieces, then
-//! transfer acknowledgements. Cancellation is highest
+//! starts/ranges/offers, then transfer pieces (binary
+//! upload pieces and JSON download pieces alike, #830),
+//! then transfer acknowledgements. Cancellation is highest
 //! priority (#68); a stream final and a transfer
 //! acknowledgement rank below the chunks/pieces they
 //! terminate so queued data is written before them
@@ -14,7 +15,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::channel::ChannelFrame;
+use crate::channel::{ChannelFrame, ChannelMessage};
 
 /// Scheduling priority, lower is sooner.
 #[must_use]
@@ -43,6 +44,21 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
         // acknowledgement queued behind download pieces
         // must never overtake them (#353, #799).
         ChannelFrame::TransferAck { .. } => 5,
+    }
+}
+
+/// Scheduling priority of one channel message, lower is
+/// sooner (#830): a binary transfer piece ranks with the
+/// JSON transfer pieces it replaces in the upload
+/// direction — below every control frame, so a queued
+/// cancel or ping overtakes queued pieces, and above
+/// `transfer_ack`, so an acknowledgement never overtakes
+/// the pieces it terminates.
+#[must_use]
+pub fn message_priority(message: &ChannelMessage) -> u8 {
+    match message {
+        ChannelMessage::Json(frame) => frame_priority(frame),
+        ChannelMessage::Binary(_) => 4,
     }
 }
 
@@ -109,7 +125,7 @@ impl<T> PriorityQueue<T> {
 mod tests {
     use crate::channel::ChannelFrame;
 
-    use super::{PriorityQueue, frame_priority};
+    use super::{PriorityQueue, frame_priority, message_priority};
 
     #[test]
     fn control_before_final_before_dispatch() {
@@ -143,6 +159,40 @@ mod tests {
             },
         });
         assert!(transfer_chunk < ack);
+    }
+
+    #[test]
+    fn binary_piece_ranks_below_control_and_above_transfer_ack() {
+        use crate::binary_transfer::BinaryTransferPiece;
+        use crate::channel::ChannelMessage;
+
+        let piece = ChannelMessage::Binary(BinaryTransferPiece {
+            transfer_id: "t".to_owned(),
+            offset: 0,
+            data: b"x".to_vec(),
+        });
+        let cancel = ChannelMessage::from(ChannelFrame::Cancel {
+            command_id: "c".to_owned(),
+        });
+        let ack = ChannelMessage::from(ChannelFrame::TransferAck {
+            ack: crate::transfer::TransferAck {
+                transfer_id: "t".to_owned(),
+                next_offset: 1,
+                landed: false,
+            },
+        });
+        assert!(message_priority(&cancel) < message_priority(&piece));
+        assert!(message_priority(&piece) < message_priority(&ack));
+        // A control frame queued behind binary pieces is
+        // written before them; the acknowledgement queued
+        // behind its pieces stays behind them.
+        let mut queue = PriorityQueue::default();
+        queue.push(message_priority(&piece), "piece-1");
+        queue.push(message_priority(&piece), "piece-2");
+        queue.push(message_priority(&ack), "ack");
+        queue.push(message_priority(&cancel), "cancel");
+        let order: Vec<&str> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(order, ["cancel", "piece-1", "piece-2", "ack"]);
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::binary_transfer::{BINARY_TRANSFER_PREFIX_BYTE, BinaryTransferPiece};
+
 use crate::pop::ProofOfPossession;
 use crate::stream::{StreamAck, StreamChunk, StreamFinal};
 use crate::transfer::{
@@ -76,12 +78,15 @@ pub struct AuditReport {
     pub rejection_reason: Option<String>,
 }
 
-/// One frame on the Noise channel: JSON plaintext in one
-/// Noise transport message in one WebSocket binary
-/// message. JSON plaintext is capped at 32 KiB to limit
-/// head-of-line blocking; large payloads chunk. Internal
-/// transfer pieces still travel as JSON `transfer_chunk`
-/// frames in this step.
+/// One JSON frame on the Noise channel, carried as the
+/// plaintext of one Noise transport message in one
+/// WebSocket binary message. JSON plaintext is capped at
+/// 32 KiB to limit head-of-line blocking; large payloads
+/// chunk. Upload transfer pieces travel as binary
+/// channel messages instead (#830, see
+/// [`ChannelMessage`]); download pieces still travel as
+/// JSON `transfer_chunk` frames in this step, and that
+/// JSON piece path stays accepted until #834 removes it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChannelFrame {
@@ -231,11 +236,13 @@ pub enum ChannelFrame {
         /// only for the empty-file chunk that lands it.
         length: u64,
     },
-    /// One internal file-transfer piece in either
-    /// direction, tagged by transfer ID and byte offset
-    /// (#799). Client chunks are split into pieces by the
-    /// coordinator and download pieces are reassembled by
-    /// it; the client never sees this framing.
+    /// One internal file-transfer piece as JSON, tagged
+    /// by transfer ID and byte offset (#799). Download
+    /// pieces travel this way and are reassembled by the
+    /// coordinator; upload pieces travel as binary channel
+    /// messages (#830), while this JSON form stays
+    /// accepted on the executor until #834 removes it.
+    /// The client never sees either framing.
     TransferChunk {
         /// The file piece.
         chunk: TransferChunk,
@@ -286,6 +293,113 @@ pub enum ChannelFrame {
         /// Sequence number from the ping.
         sequence: u64,
     },
+}
+
+/// Why a channel-message plaintext was refused. Every
+/// refusal is malformed channel input: nothing is
+/// dispatched from it and the caller drops the connection,
+/// as for a decrypt or JSON parse failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelMessageError {
+    /// Unknown leading byte, oversize or unparseable JSON,
+    /// or malformed binary piece framing.
+    Malformed,
+}
+
+impl std::fmt::Display for ChannelMessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("malformed channel message"),
+        }
+    }
+}
+
+impl std::error::Error for ChannelMessageError {}
+
+/// One post-handshake channel message (#830): either a
+/// JSON control frame or a binary transfer piece, carried
+/// as the plaintext of one Noise transport message in one
+/// WebSocket binary message, with no multi-message
+/// container. The leading plaintext byte classifies it:
+/// `{` selects the JSON decoder and the binary prefix
+/// byte ([`BINARY_TRANSFER_PREFIX_BYTE`]) selects the
+/// piece decoder; any other leading byte, including an
+/// empty plaintext, is malformed. Control frames stay
+/// JSON; only transfer pieces go binary.
+#[derive(Clone, Debug)]
+pub enum ChannelMessage {
+    /// One JSON channel frame, at most
+    /// [`crate::noise_channel::MAX_JSON_FRAME_BYTES`] of
+    /// plaintext. Boxed so a channel message stays the
+    /// size of its binary-piece variant in queues.
+    Json(Box<ChannelFrame>),
+    /// One binary transfer piece: header, envelope, and
+    /// raw tail together at most 65,519 plaintext bytes,
+    /// a full piece filling it exactly (see
+    /// [`BinaryTransferPiece`]).
+    Binary(BinaryTransferPiece),
+}
+
+impl From<ChannelFrame> for ChannelMessage {
+    fn from(frame: ChannelFrame) -> Self {
+        Self::Json(Box::new(frame))
+    }
+}
+
+impl ChannelMessage {
+    /// Encode this message as one channel-message
+    /// plaintext for one Noise transport message. The
+    /// JSON cap is enforced here, before any Noise nonce
+    /// is consumed, so a refused oversize frame never
+    /// desynchronises the transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelMessageError::Malformed`] when a
+    /// JSON frame serializes past the JSON plaintext cap
+    /// or a binary piece does not encode.
+    pub fn encode_plaintext(&self) -> Result<Vec<u8>, ChannelMessageError> {
+        match self {
+            Self::Json(frame) => {
+                let json = serde_json::to_vec(frame).map_err(|_| ChannelMessageError::Malformed)?;
+                if json.len() > crate::noise_channel::MAX_JSON_FRAME_BYTES {
+                    return Err(ChannelMessageError::Malformed);
+                }
+                Ok(json)
+            }
+            Self::Binary(piece) => piece
+                .encode_plaintext()
+                .map_err(|_| ChannelMessageError::Malformed),
+        }
+    }
+
+    /// Decode one channel-message plaintext, classifying
+    /// on its leading byte: `{` is a JSON control frame
+    /// (still bounded by the JSON plaintext cap) and the
+    /// binary prefix byte is a binary transfer piece.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelMessageError::Malformed`] on an
+    /// empty plaintext, any other leading byte, oversize
+    /// or unparseable JSON, or malformed binary framing;
+    /// nothing is dispatched from a refused message.
+    pub fn decode_plaintext(plaintext: &[u8]) -> Result<Self, ChannelMessageError> {
+        match plaintext.first() {
+            Some(b'{') => {
+                if plaintext.len() > crate::noise_channel::MAX_JSON_FRAME_BYTES {
+                    return Err(ChannelMessageError::Malformed);
+                }
+                serde_json::from_slice(plaintext)
+                    .map(|frame| Self::Json(Box::new(frame)))
+                    .map_err(|_| ChannelMessageError::Malformed)
+            }
+            Some(&BINARY_TRANSFER_PREFIX_BYTE) => BinaryTransferPiece::decode_plaintext(plaintext)
+                .map(Self::Binary)
+                .map_err(|_| ChannelMessageError::Malformed),
+            _ => Err(ChannelMessageError::Malformed),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,6 +489,79 @@ mod frame_tests {
             "{final_json}"
         );
         assert!(serde_json::from_str::<ChannelFrame>(&final_json).is_ok());
+    }
+
+    #[test]
+    fn channel_message_classifies_json_and_binary_plaintext() {
+        use super::{ChannelMessage, ChannelMessageError};
+        use crate::binary_transfer::BinaryTransferPiece;
+
+        let ping = ChannelMessage::from(ChannelFrame::Ping { sequence: 7 });
+        let plaintext = ping.encode_plaintext().unwrap();
+        assert_eq!(plaintext.first(), Some(&b'{'));
+        assert!(matches!(
+            ChannelMessage::decode_plaintext(&plaintext).unwrap(),
+            ChannelMessage::Json(frame)
+                if matches!(*frame, ChannelFrame::Ping { sequence: 7 })
+        ));
+
+        let piece = ChannelMessage::Binary(BinaryTransferPiece {
+            transfer_id: "transfer-1".to_owned(),
+            offset: 4096,
+            data: b"hello".to_vec(),
+        });
+        let plaintext = piece.encode_plaintext().unwrap();
+        assert_eq!(plaintext.first(), Some(&0x00));
+        let ChannelMessage::Binary(back) = ChannelMessage::decode_plaintext(&plaintext).unwrap()
+        else {
+            panic!("binary piece expected");
+        };
+        assert_eq!(back.transfer_id, "transfer-1");
+        assert_eq!(back.offset, 4096);
+        assert_eq!(back.data, b"hello");
+
+        // The JSON piece path stays accepted in this step:
+        // a JSON transfer_chunk frame classifies as Json.
+        let json_piece = ChannelMessage::from(ChannelFrame::TransferChunk {
+            chunk: crate::transfer::TransferChunk::new("t".to_owned(), 0, b"x"),
+        });
+        assert!(matches!(
+            ChannelMessage::decode_plaintext(&json_piece.encode_plaintext().unwrap()).unwrap(),
+            ChannelMessage::Json(frame)
+                if matches!(*frame, ChannelFrame::TransferChunk { .. })
+        ));
+
+        // Empty plaintext, any other leading byte, broken
+        // JSON, and malformed binary framing all refuse.
+        for plaintext in [
+            &b""[..],
+            &b"\x01{}"[..],
+            &b" {\"type\":\"ping\",\"sequence\":1}"[..],
+            &b"{\"type\":\"nope\"}"[..],
+            &b"\x00\x00"[..],
+            &b"\x00\x00\x02{}x"[..],
+        ] {
+            assert_eq!(
+                ChannelMessage::decode_plaintext(plaintext).unwrap_err(),
+                ChannelMessageError::Malformed,
+                "{plaintext:?}"
+            );
+        }
+        // Oversize JSON refuses on decode even though one
+        // Noise message could carry it, and at encode.
+        let mut oversize = vec![b'{'];
+        oversize.resize(crate::noise_channel::MAX_JSON_FRAME_BYTES + 1, b' ');
+        assert_eq!(
+            ChannelMessage::decode_plaintext(&oversize).unwrap_err(),
+            ChannelMessageError::Malformed
+        );
+        let oversize_frame = ChannelMessage::from(ChannelFrame::Cancel {
+            command_id: "c".repeat(crate::noise_channel::MAX_JSON_FRAME_BYTES),
+        });
+        assert_eq!(
+            oversize_frame.encode_plaintext(),
+            Err(ChannelMessageError::Malformed)
+        );
     }
 
     #[test]

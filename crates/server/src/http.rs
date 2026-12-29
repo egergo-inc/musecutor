@@ -9,9 +9,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_csrf::CsrfToken;
 use base64ct::{Base64UrlUnpadded, Encoding};
-use musecutor_protocol::channel::{ChannelFrame, PROTOCOL_VERSION};
+use musecutor_protocol::channel::{ChannelFrame, ChannelMessage, PROTOCOL_VERSION};
 use musecutor_protocol::pop::ProofOfPossession;
-use musecutor_protocol::priority::{PriorityQueue, frame_priority};
+use musecutor_protocol::priority::{PriorityQueue, message_priority};
 use musecutor_protocol::version::{GIT_COMMIT_DATE, GIT_HASH, VERSION_LABEL};
 use serde::{Deserialize, Serialize};
 
@@ -1092,22 +1092,22 @@ fn release_landed_upload(state: &AppState, transfer_id: &str, size: u64) {
     }
 }
 
-/// Dispatch one frame to an executor instance, retrying a
-/// full dispatch queue briefly (feeding 228 internal
-/// pieces of one client chunk can momentarily fill it
-/// while the pump drains). `Err(code)` is the retryable
-/// error code for the client: `executor_offline` or
-/// `dispatch_queue_full`.
-async fn dispatch_transfer_frame(
+/// Dispatch one transfer message to an executor instance,
+/// retrying a full dispatch queue briefly (feeding the
+/// internal pieces of one client chunk can momentarily
+/// fill it while the pump drains). `Err(code)` is the
+/// retryable error code for the client: `executor_offline`
+/// or `dispatch_queue_full`.
+async fn dispatch_transfer_message(
     state: &AppState,
     machine: &str,
     user: &str,
-    frame: ChannelFrame,
+    message: impl Into<ChannelMessage>,
 ) -> Result<(), &'static str> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut frame = frame;
+    let mut message = message.into();
     loop {
-        let dispatched = lock_unpoisoned(&state.channel_registry).dispatch(machine, user, frame);
+        let dispatched = lock_unpoisoned(&state.channel_registry).dispatch(machine, user, message);
         match dispatched {
             Ok(()) => return Ok(()),
             Err(crate::channel_registry::DispatchError::Offline(_)) => {
@@ -1117,11 +1117,53 @@ async fn dispatch_transfer_frame(
                 if Instant::now() >= deadline {
                     return Err("dispatch_queue_full");
                 }
-                frame = *returned;
+                message = *returned;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
     }
+}
+
+/// Split one accepted upload chunk into binary transfer
+/// pieces (#830): each full piece fills one maximum Noise
+/// plaintext exactly — 65,519 bytes of header, envelope,
+/// and raw tail, the tail being
+/// `65,519 - 3 - envelope_len` bytes for that piece's
+/// envelope — so a full 4 MiB client chunk is about 65
+/// pieces and the final piece of a ragged chunk carries
+/// the remainder. Offsets continue the chunk exactly; an
+/// empty chunk yields no pieces (upload chunks are never
+/// empty). Pieces are built as the iterator advances, so
+/// feeding a chunk never holds a second whole copy of it
+/// beside the chunk itself.
+fn binary_upload_pieces<'a>(
+    transfer_id: &'a str,
+    offset: u64,
+    data: &'a [u8],
+) -> impl Iterator<Item = ChannelMessage> + 'a {
+    use musecutor_protocol::binary_transfer::{BinaryTransferPiece, exact_fill_tail_len};
+
+    let mut pos = 0_usize;
+    std::iter::from_fn(move || {
+        let remaining = data.len().checked_sub(pos)?;
+        if remaining == 0 {
+            return None;
+        }
+        let piece_offset = offset + u64::try_from(pos).unwrap_or(u64::MAX);
+        // The transfer ID came from a verified start and
+        // fits the envelope cap; if it ever did not, the
+        // remainder rides as one piece and encode refuses
+        // it, cancelling the relay instead of truncating.
+        let tail_len =
+            exact_fill_tail_len(transfer_id, piece_offset, remaining).unwrap_or(remaining);
+        let piece = BinaryTransferPiece {
+            transfer_id: transfer_id.to_owned(),
+            offset: piece_offset,
+            data: data[pos..pos + tail_len].to_vec(),
+        };
+        pos += tail_len;
+        Some(ChannelMessage::Binary(piece))
+    })
 }
 
 /// Coordinator file-transfer start (#58, #799):
@@ -1682,7 +1724,7 @@ async fn transfer_complete(
         )
             .into_response();
     }
-    if let Err(code) = dispatch_transfer_frame(
+    if let Err(code) = dispatch_transfer_message(
         &state,
         &transfer.session.machine,
         &transfer.session.user,
@@ -1729,7 +1771,7 @@ async fn download_chunk(
 ) -> Response {
     use crate::pending_transfers::TransferEvent;
 
-    if let Err(code) = dispatch_transfer_frame(
+    if let Err(code) = dispatch_transfer_message(
         state,
         machine,
         user,
@@ -1816,8 +1858,9 @@ async fn download_chunk(
 
 /// Serve one upload chunk: offer it first (pushback
 /// answers without any piece flowing), feed the accepted
-/// chunk as internal pieces, and answer the executor's
-/// next wanted offset, landed on the final byte. The
+/// chunk as binary internal pieces (#830), and answer the
+/// executor's next wanted offset, landed on the final
+/// byte. The
 /// landed acknowledgement closes the transfer on both
 /// sides at once (#825): the executor dropped its state
 /// and slot as it landed, and relaying the
@@ -1835,7 +1878,7 @@ async fn upload_chunk(
 ) -> Response {
     use crate::pending_transfers::TransferEvent;
 
-    if let Err(code) = dispatch_transfer_frame(
+    if let Err(code) = dispatch_transfer_message(
         state,
         machine,
         user,
@@ -1872,30 +1915,12 @@ async fn upload_chunk(
         // offset; no pieces flowed.
         return transfer_json(serde_json::json!({"type": "ack", "ack": offer_ack}));
     }
-    // Accepted: feed internal pieces. A dispatch failure
-    // mid-chunk is retryable; the retry's offer pushback
-    // names wherever the executor got to.
-    for (index, piece) in data
-        .chunks(musecutor_protocol::chunking::CHUNK_RAW_BYTES)
-        .enumerate()
-    {
-        let piece_offset = offset
-            + u64::try_from(index * musecutor_protocol::chunking::CHUNK_RAW_BYTES)
-                .unwrap_or(u64::MAX);
-        if let Err(code) = dispatch_transfer_frame(
-            state,
-            machine,
-            user,
-            ChannelFrame::TransferChunk {
-                chunk: musecutor_protocol::transfer::TransferChunk::new(
-                    transfer_id.to_owned(),
-                    piece_offset,
-                    piece,
-                ),
-            },
-        )
-        .await
-        {
+    // Accepted: feed the chunk as exact-fill binary pieces
+    // (#830). A dispatch failure mid-chunk is retryable;
+    // the retry's offer pushback names wherever the
+    // executor got to.
+    for piece in binary_upload_pieces(transfer_id, offset, data) {
+        if let Err(code) = dispatch_transfer_message(state, machine, user, piece).await {
             return transfer_error_response(code, transfer_id);
         }
     }
@@ -3045,18 +3070,18 @@ async fn next_executors(
 /// ack, pong) that arrived while a bulk frame was being
 /// written is chosen before bulk frames queued earlier (#223).
 fn drain_dispatch(
-    queue: &mut PriorityQueue<ChannelFrame>,
-    receiver: &std::sync::mpsc::Receiver<ChannelFrame>,
+    queue: &mut PriorityQueue<ChannelMessage>,
+    receiver: &std::sync::mpsc::Receiver<ChannelMessage>,
 ) {
-    // Bounded backlog (#707): frames past the cap stay in the
-    // bounded dispatch channel, where dispatch refuses
+    // Bounded backlog (#707): messages past the cap stay in
+    // the bounded dispatch channel, where dispatch refuses
     // `dispatch_queue_full`, instead of accumulating here
     // behind a stalled socket.
     while queue.len() < crate::channel_registry::DISPATCH_QUEUE_CAP {
-        let Ok(frame) = receiver.try_recv() else {
+        let Ok(message) = receiver.try_recv() else {
             break;
         };
-        queue.push(frame_priority(&frame), frame);
+        queue.push(message_priority(&message), message);
     }
 }
 
@@ -3065,16 +3090,19 @@ fn drain_dispatch(
 /// reply is dropped: a pong is superseded by the next
 /// keepalive, and an ack's frame is resent by the executor
 /// after reconnect, so neither loss wedges the transfer.
-fn push_outbound(queue: &mut PriorityQueue<ChannelFrame>, frame: ChannelFrame) {
+fn push_outbound(queue: &mut PriorityQueue<ChannelMessage>, frame: ChannelFrame) {
     if queue.len() < crate::channel_registry::DISPATCH_QUEUE_CAP {
-        queue.push(frame_priority(&frame), frame);
+        let message = ChannelMessage::from(frame);
+        queue.push(message_priority(&message), message);
     }
 }
 
-/// Encode one outbound channel frame, naming the real cause
-/// on failure (#709): serialization failure and the frame
-/// cap are different causes and the log must not assert one
-/// for the other.
+/// Encode one outbound JSON channel frame, naming the real
+/// cause on failure (#709): serialization failure and the
+/// frame cap are different causes and the log must not
+/// assert one for the other. Used for the pre-registration
+/// greeting frames; the registered pump encodes channel
+/// messages.
 fn encode_channel_frame(
     transport: &mut musecutor_protocol::noise_channel::TransportState,
     frame: &ChannelFrame,
@@ -3090,18 +3118,45 @@ fn encode_channel_frame(
     })
 }
 
-/// Whether a frame is a control frame whose silent drop
+/// Encode one outbound channel message (#830) as one
+/// Noise message: a JSON frame under the JSON cap, or a
+/// binary upload piece filling at most the 65,519-byte
+/// maximum Noise plaintext.
+/// The failure log names the message class and, for JSON,
+/// the cap (#709); a binary piece that does not encode is
+/// malformed by construction and never reaches the wire.
+fn encode_channel_message(
+    transport: &mut musecutor_protocol::noise_channel::TransportState,
+    message: &ChannelMessage,
+) -> Result<Vec<u8>, String> {
+    musecutor_protocol::noise_channel::encrypt_channel_message(transport, message).map_err(|_| {
+        match message {
+            ChannelMessage::Json(_) => format!(
+                "channel frame encode failed: over the {}-byte JSON frame cap",
+                musecutor_protocol::noise_channel::MAX_JSON_FRAME_BYTES
+            ),
+            ChannelMessage::Binary(_) => {
+                "channel binary piece encode failed: malformed piece".to_owned()
+            }
+        }
+    })
+}
+
+/// Whether a message is a control frame whose silent drop
 /// would lose a cancellation, abort, or acknowledgement
-/// (#709).
-fn is_control_frame(frame: &ChannelFrame) -> bool {
-    matches!(
-        frame,
-        ChannelFrame::Cancel { .. }
-            | ChannelFrame::TransferAbort { .. }
-            | ChannelFrame::Ack { .. }
-            | ChannelFrame::StreamAck { .. }
-            | ChannelFrame::TransferAck { .. }
-    )
+/// (#709). A binary piece is never control.
+fn is_control_message(message: &ChannelMessage) -> bool {
+    match message {
+        ChannelMessage::Json(frame) => matches!(
+            **frame,
+            ChannelFrame::Cancel { .. }
+                | ChannelFrame::TransferAbort { .. }
+                | ChannelFrame::Ack { .. }
+                | ChannelFrame::StreamAck { .. }
+                | ChannelFrame::TransferAck { .. }
+        ),
+        ChannelMessage::Binary(_) => false,
+    }
 }
 
 /// Run one pump send bounded by `deadline` and the supersede
@@ -3475,8 +3530,9 @@ async fn handle_channel_socket(
     else {
         return;
     };
-    let (sender, receiver) =
-        std::sync::mpsc::sync_channel::<ChannelFrame>(crate::channel_registry::DISPATCH_QUEUE_CAP);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<ChannelMessage>(
+        crate::channel_registry::DISPATCH_QUEUE_CAP,
+    );
     let notify = Arc::new(tokio::sync::Notify::new());
     let (generation, close, superseded) = lock_unpoisoned(&state.channel_registry).register(
         &machine,
@@ -3538,25 +3594,25 @@ async fn handle_channel_socket(
     // when the `Notify` wins is safe: it is a stream
     // `poll_next`, and the previous 100 ms timeout cancelled
     // it on every idle iteration.
-    // Outbound frames wait in a priority backlog, mirroring
+    // Outbound messages wait in a priority backlog, mirroring
     // the executor writer: control first, then stream chunks,
-    // stream finals, dispatch, file chunks, FIFO
+    // stream finals, dispatch, transfer pieces, FIFO
     // within a class. The backlog re-drains after every send,
-    // so control arriving mid-write jumps queued bulk; a frame
-    // already being written is never preempted.
+    // so control arriving mid-write jumps queued pieces; a
+    // message already being written is never preempted.
     let mut outbound = PriorityQueue::default();
     'pump: loop {
         drain_dispatch(&mut outbound, &receiver);
-        while let Some(frame) = outbound.pop() {
-            let encoded = encode_channel_frame(&mut transport, &frame);
+        while let Some(message) = outbound.pop() {
+            let encoded = encode_channel_message(&mut transport, &message);
             let ciphertext = match encoded {
                 Ok(ciphertext) => ciphertext,
                 Err(cause) => {
-                    // Dropped frames are never silent (#709):
+                    // Dropped messages are never silent (#709):
                     // the log names the real cause, and a
                     // dropped control frame says so.
-                    if is_control_frame(&frame) {
-                        eprintln!("{cause}; dropped control frame {frame:?}");
+                    if is_control_message(&message) {
+                        eprintln!("{cause}; dropped control frame {message:?}");
                     } else {
                         eprintln!("{cause}; failing its relay");
                     }
@@ -3564,21 +3620,24 @@ async fn handle_channel_socket(
                     // waiting on (#545): cancel the relay so the
                     // client fails fast instead of waiting out a
                     // deadline.
-                    match &frame {
-                        ChannelFrame::Dispatch { command_id, .. } => {
-                            state.pending_streams.cancel(command_id);
+                    if let ChannelMessage::Json(frame) = &message {
+                        match &**frame {
+                            ChannelFrame::Dispatch { command_id, .. } => {
+                                state.pending_streams.cancel(command_id);
+                            }
+                            // Transfer pieces are not
+                            // cancelled here: the waiting
+                            // chunk request times out
+                            // retryably and the client retry
+                            // reconciles (#799).
+                            ChannelFrame::UploadStart { request } => {
+                                state.pending_transfers.cancel(&request.body.transfer_id);
+                            }
+                            ChannelFrame::DownloadStart { request } => {
+                                state.pending_transfers.cancel(&request.body.transfer_id);
+                            }
+                            _ => {}
                         }
-                        // Transfer chunk frames are not
-                        // cancelled here: the waiting chunk
-                        // request times out retryably and the
-                        // client retry reconciles (#799).
-                        ChannelFrame::UploadStart { request } => {
-                            state.pending_transfers.cancel(&request.body.transfer_id);
-                        }
-                        ChannelFrame::DownloadStart { request } => {
-                            state.pending_transfers.cancel(&request.body.transfer_id);
-                        }
-                        _ => {}
                     }
                     drain_dispatch(&mut outbound, &receiver);
                     continue;
@@ -3603,13 +3662,22 @@ async fn handle_channel_socket(
         match message {
             Some(Ok(Message::Binary(data))) => {
                 lock_unpoisoned(&state.channel_registry).touch(&machine, &user, generation, now());
-                let Ok(plain) = noise::decrypt_json_frame(&mut transport, &data) else {
+                // Decrypt and classify one channel message
+                // (#830): malformed binary framing or JSON
+                // dispatches nothing and drops the
+                // connection, like any decrypt failure.
+                let Ok(message) = noise::decrypt_channel_message(&mut transport, &data) else {
                     break;
                 };
-                let Ok(frame) = serde_json::from_slice::<ChannelFrame>(&plain) else {
+                let ChannelMessage::Json(frame) = message else {
+                    // Download pieces still travel as JSON
+                    // in this step (#831 sends them binary):
+                    // a binary piece from the executor is
+                    // unexpected channel input and drops
+                    // the connection.
                     break;
                 };
-                match frame {
+                match *frame {
                     ChannelFrame::Ping { sequence } => {
                         let pong = ChannelFrame::Pong { sequence };
                         push_outbound(&mut outbound, pong);
@@ -4098,31 +4166,139 @@ pub(crate) mod tests {
     fn dispatch_drain_orders_control_before_bulk() {
         // Queued bulk-first, as a backlog behind a blocked send
         // would accumulate: the drain must hand the pump
-        // control first, then stream, FIFO within a class.
+        // control first, then stream, then binary pieces,
+        // then the transfer ack behind its pieces, FIFO
+        // within a class (#830).
         let (sender, receiver) =
             std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
+        let piece = |offset: u64| {
+            ChannelMessage::Binary(musecutor_protocol::binary_transfer::BinaryTransferPiece {
+                transfer_id: "t1".to_owned(),
+                offset,
+                data: b"x".to_vec(),
+            })
+        };
+        sender.send(piece(0)).unwrap();
         sender
-            .send(ChannelFrame::Stream {
+            .send(ChannelMessage::from(ChannelFrame::TransferAck {
+                ack: musecutor_protocol::transfer::TransferAck {
+                    transfer_id: "t1".to_owned(),
+                    next_offset: 1,
+                    landed: false,
+                },
+            }))
+            .unwrap();
+        sender.send(piece(1)).unwrap();
+        sender
+            .send(ChannelMessage::from(ChannelFrame::Stream {
                 command_id: "c1".to_owned(),
                 chunk: musecutor_protocol::stream::StreamChunk::new(
                     musecutor_protocol::stream::OutputStream::Stdout,
                     0,
                     b"x",
                 ),
-            })
+            }))
             .unwrap();
         sender
-            .send(ChannelFrame::Cancel {
+            .send(ChannelMessage::from(ChannelFrame::Cancel {
                 command_id: "c1".to_owned(),
-            })
+            }))
             .unwrap();
-        sender.send(ChannelFrame::Ping { sequence: 7 }).unwrap();
+        sender
+            .send(ChannelMessage::from(ChannelFrame::Ping { sequence: 7 }))
+            .unwrap();
         let mut queue = PriorityQueue::default();
         drain_dispatch(&mut queue, &receiver);
-        assert!(matches!(queue.pop(), Some(ChannelFrame::Cancel { .. })));
-        assert!(matches!(queue.pop(), Some(ChannelFrame::Ping { .. })));
-        assert!(matches!(queue.pop(), Some(ChannelFrame::Stream { .. })));
+        assert!(matches!(
+            queue.pop(),
+            Some(ChannelMessage::Json(frame))
+                if matches!(*frame, ChannelFrame::Cancel { .. })
+        ));
+        assert!(matches!(
+            queue.pop(),
+            Some(ChannelMessage::Json(frame))
+                if matches!(*frame, ChannelFrame::Ping { .. })
+        ));
+        assert!(matches!(
+            queue.pop(),
+            Some(ChannelMessage::Json(frame))
+                if matches!(*frame, ChannelFrame::Stream { .. })
+        ));
+        // Control overtook the queued pieces; pieces keep
+        // FIFO order and the ack stays behind them.
+        for offset in [0, 1] {
+            let Some(ChannelMessage::Binary(piece)) = queue.pop() else {
+                panic!("binary piece expected");
+            };
+            assert_eq!(piece.offset, offset);
+        }
+        assert!(matches!(
+            queue.pop(),
+            Some(ChannelMessage::Json(frame))
+                if matches!(*frame, ChannelFrame::TransferAck { .. })
+        ));
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn binary_upload_pieces_fill_maximum_noise_plaintext() {
+        use musecutor_protocol::binary_transfer::{
+            MAX_BINARY_TRANSFER_PLAINTEXT_BYTES, exact_fill_tail_len,
+        };
+
+        // A full 4 MiB client chunk is 65 exact-fill binary
+        // pieces for this transfer ID: every piece but the
+        // last fills the 65,519-byte maximum Noise
+        // plaintext exactly, offsets continue exactly, and
+        // reassembly is byte-exact.
+        let chunk = vec![0x5a_u8; 4 * 1024 * 1024];
+        let pieces: Vec<ChannelMessage> = binary_upload_pieces("t1", 0, &chunk).collect();
+        assert_eq!(pieces.len(), 65);
+        let mut received = Vec::new();
+        for (index, message) in pieces.iter().enumerate() {
+            let ChannelMessage::Binary(piece) = message else {
+                panic!("binary piece expected");
+            };
+            assert_eq!(piece.transfer_id, "t1");
+            assert_eq!(piece.offset, received.len() as u64);
+            if index + 1 < pieces.len() {
+                assert_eq!(
+                    piece.encode_plaintext().unwrap().len(),
+                    MAX_BINARY_TRANSFER_PLAINTEXT_BYTES,
+                    "piece {index} fills the maximum plaintext"
+                );
+                assert_eq!(
+                    piece.data.len(),
+                    exact_fill_tail_len("t1", piece.offset, usize::MAX).unwrap()
+                );
+            }
+            received.extend_from_slice(&piece.data);
+        }
+        assert_eq!(received, chunk);
+
+        // Ragged final piece carries the remainder, at the
+        // chunk's starting offset.
+        let first_tail = exact_fill_tail_len("t1", 4096, usize::MAX).unwrap();
+        let ragged = vec![0xa5_u8; first_tail + 123];
+        let pieces: Vec<ChannelMessage> = binary_upload_pieces("t1", 4096, &ragged).collect();
+        assert_eq!(pieces.len(), 2);
+        let ChannelMessage::Binary(first) = &pieces[0] else {
+            panic!("binary piece expected");
+        };
+        assert_eq!(first.offset, 4096);
+        assert_eq!(first.data.len(), first_tail);
+        assert_eq!(
+            first.encode_plaintext().unwrap().len(),
+            MAX_BINARY_TRANSFER_PLAINTEXT_BYTES
+        );
+        let ChannelMessage::Binary(last) = &pieces[1] else {
+            panic!("binary piece expected");
+        };
+        assert_eq!(last.offset, 4096 + first_tail as u64);
+        assert_eq!(last.data, vec![0xa5_u8; 123]);
+        let mut received = first.data.clone();
+        received.extend_from_slice(&last.data);
+        assert_eq!(received, ragged);
     }
 
     #[tokio::test]
@@ -4170,19 +4346,30 @@ pub(crate) mod tests {
 
     #[test]
     fn control_frames_are_classified_for_loud_drops() {
-        assert!(super::is_control_frame(&ChannelFrame::Cancel {
-            command_id: "c1".to_owned(),
-        }));
-        assert!(super::is_control_frame(&ChannelFrame::TransferAck {
-            ack: musecutor_protocol::transfer::TransferAck {
+        assert!(super::is_control_message(&ChannelMessage::from(
+            ChannelFrame::Cancel {
+                command_id: "c1".to_owned(),
+            }
+        )));
+        assert!(super::is_control_message(&ChannelMessage::from(
+            ChannelFrame::TransferAck {
+                ack: musecutor_protocol::transfer::TransferAck {
+                    transfer_id: "t".to_owned(),
+                    next_offset: 0,
+                    landed: false,
+                },
+            }
+        )));
+        assert!(!super::is_control_message(&ChannelMessage::from(
+            ChannelFrame::Ping { sequence: 1 }
+        )));
+        assert!(!super::is_control_message(&ChannelMessage::Binary(
+            musecutor_protocol::binary_transfer::BinaryTransferPiece {
                 transfer_id: "t".to_owned(),
-                next_offset: 0,
-                landed: false,
-            },
-        }));
-        assert!(!super::is_control_frame(&ChannelFrame::Ping {
-            sequence: 1,
-        }));
+                offset: 0,
+                data: b"x".to_vec(),
+            }
+        )));
     }
 
     #[tokio::test]
@@ -4439,14 +4626,23 @@ pub(crate) mod tests {
         // download, nothing for the other session.
         assert!(matches!(
             receiver.try_recv(),
-            Ok(ChannelFrame::Cancel { command_id }) if command_id == "c1"
+            Ok(ChannelMessage::Json(frame))
+                if matches!(
+                    &*frame,
+                    ChannelFrame::Cancel { command_id } if command_id == "c1"
+                )
         ));
         assert!(matches!(
             receiver.try_recv(),
-            Ok(ChannelFrame::TransferAbort {
-                transfer_id,
-                reason: musecutor_protocol::transfer::TransferAbortReason::Cancelled,
-            }) if transfer_id == "t1"
+            Ok(ChannelMessage::Json(frame))
+                if matches!(
+                    &*frame,
+                    ChannelFrame::TransferAbort {
+                        transfer_id,
+                        reason:
+                            musecutor_protocol::transfer::TransferAbortReason::Cancelled,
+                    } if transfer_id == "t1"
+                )
         ));
         assert!(receiver.try_recv().is_err());
         // The download relay queue closes; the other
@@ -4526,7 +4722,11 @@ pub(crate) mod tests {
         }
         assert!(matches!(
             cancel,
-            Some(ChannelFrame::Cancel { command_id }) if command_id == "c1"
+            Some(ChannelMessage::Json(frame))
+                if matches!(
+                    &*frame,
+                    ChannelFrame::Cancel { command_id } if command_id == "c1"
+                )
         ));
         assert!(!state.pending_streams.cancel("c1"), "relay unregistered");
     }
@@ -6339,7 +6539,7 @@ pub(crate) mod tests {
         AppState,
         String,
         String,
-        std::sync::mpsc::Receiver<ChannelFrame>,
+        std::sync::mpsc::Receiver<ChannelMessage>,
     ) {
         use musecutor_protocol::pop::sign_pop;
 
@@ -6602,12 +6802,12 @@ pub(crate) mod tests {
         serde_json::json!({"proof": proof, "complete": complete}).to_string()
     }
 
-    async fn next_dispatched_frame(
-        receiver: &mut std::sync::mpsc::Receiver<ChannelFrame>,
-    ) -> ChannelFrame {
+    async fn next_dispatched_message(
+        receiver: &mut std::sync::mpsc::Receiver<ChannelMessage>,
+    ) -> ChannelMessage {
         for _ in 0..500 {
             match receiver.try_recv() {
-                Ok(frame) => return frame,
+                Ok(message) => return message,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
@@ -6616,7 +6816,29 @@ pub(crate) mod tests {
                 }
             }
         }
-        panic!("no executor frame dispatched");
+        panic!("no executor message dispatched");
+    }
+
+    async fn next_dispatched_frame(
+        receiver: &mut std::sync::mpsc::Receiver<ChannelMessage>,
+    ) -> ChannelFrame {
+        match next_dispatched_message(receiver).await {
+            ChannelMessage::Json(frame) => *frame,
+            ChannelMessage::Binary(piece) => {
+                panic!("JSON frame expected, got binary piece {piece:?}")
+            }
+        }
+    }
+
+    async fn next_dispatched_piece(
+        receiver: &mut std::sync::mpsc::Receiver<ChannelMessage>,
+    ) -> musecutor_protocol::binary_transfer::BinaryTransferPiece {
+        match next_dispatched_message(receiver).await {
+            ChannelMessage::Binary(piece) => piece,
+            ChannelMessage::Json(frame) => {
+                panic!("binary piece expected, got JSON frame {frame:?}")
+            }
+        }
     }
 
     async fn response_json(response: Response) -> serde_json::Value {
@@ -6858,12 +7080,10 @@ pub(crate) mod tests {
                 landed: false,
             },
         );
-        let frame = next_dispatched_frame(&mut frames).await;
-        let ChannelFrame::TransferChunk { chunk: piece } = frame else {
-            panic!("internal piece expected, got {frame:?}");
-        };
+        let piece = next_dispatched_piece(&mut frames).await;
+        assert_eq!(piece.transfer_id, transfer_id);
         assert_eq!(piece.offset, 0);
-        assert_eq!(piece.data_bytes().unwrap(), b"hello");
+        assert_eq!(piece.data, b"hello");
         pending.offer_ack(
             &transfer_frame_source(),
             TransferAck {
@@ -7041,16 +7261,24 @@ pub(crate) mod tests {
                 landed: false,
             },
         );
-        // Internal pieces reassemble to exactly the payload.
+        // Exact-fill binary pieces (#830, about 65 for a
+        // 4 MiB chunk) reassemble to exactly the payload.
         let mut received = Vec::new();
+        let mut piece_count = 0;
         while (received.len() as u64) < chunk_cap {
-            let frame = next_dispatched_frame(&mut frames).await;
-            let ChannelFrame::TransferChunk { chunk: piece } = frame else {
-                panic!("internal piece expected, got {frame:?}");
-            };
+            let piece = next_dispatched_piece(&mut frames).await;
+            assert_eq!(piece.transfer_id, transfer_id);
             assert_eq!(piece.offset, received.len() as u64);
-            received.extend_from_slice(&piece.data_bytes().unwrap());
+            if received.len() + piece.data.len() < payload.len() {
+                assert_eq!(
+                    piece.encode_plaintext().unwrap().len(),
+                    musecutor_protocol::binary_transfer::MAX_BINARY_TRANSFER_PLAINTEXT_BYTES
+                );
+            }
+            received.extend_from_slice(&piece.data);
+            piece_count += 1;
         }
+        assert_eq!(piece_count, 65);
         assert_eq!(received, payload);
         pending.offer_ack(
             &transfer_frame_source(),

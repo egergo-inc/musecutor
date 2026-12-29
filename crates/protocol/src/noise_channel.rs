@@ -194,9 +194,11 @@ pub const MAX_WIRE_FRAME_BYTES: usize = crate::binary_transfer::MAX_NOISE_MESSAG
 
 /// Encrypt one JSON channel frame as one Noise transport
 /// message for a single WebSocket binary payload (#829).
-/// Every post-handshake JSON message travels this way,
-/// hello, welcome, and refused included; handshake
-/// messages stay bare Noise handshake messages. There is
+/// The pre-registration greeting frames (hello, welcome,
+/// refused) travel this way; the registered pumps carry
+/// [`crate::channel::ChannelMessage`]s, whose JSON form
+/// is the same single Noise message. Handshake messages
+/// stay bare Noise handshake messages. There is
 /// no multi-message container: one WebSocket binary
 /// message carries exactly one Noise message.
 ///
@@ -224,8 +226,10 @@ pub fn encrypt_json_frame(
 /// Decrypt one JSON channel frame from one Noise transport
 /// message. A plaintext over [`MAX_JSON_FRAME_BYTES`]
 /// refuses even though one Noise message could carry up
-/// to 65,519 bytes: in this step every channel plaintext
-/// is JSON, so the JSON cap bounds both directions.
+/// to 65,519 bytes. Used for the pre-registration
+/// greeting frames, which are always JSON; the
+/// registered pumps decrypt channel messages instead
+/// (#830).
 ///
 /// # Errors
 ///
@@ -252,13 +256,73 @@ pub fn decrypt_json_frame(
     Ok(out)
 }
 
+/// Encrypt one channel message as one Noise transport
+/// message for a single WebSocket binary payload (#830):
+/// a JSON frame under the 32 KiB JSON cap, or a binary
+/// transfer piece filling at most the 65,519-byte maximum
+/// Noise plaintext, encrypting to at most 65,535 wire
+/// bytes. There is no multi-message container. The
+/// plaintext is encoded (and refused, when oversize or
+/// malformed) before any nonce is consumed.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Transport`] when the message
+/// does not encode or encryption fails.
+pub fn encrypt_channel_message(
+    transport: &mut TransportState,
+    message: &crate::channel::ChannelMessage,
+) -> Result<Vec<u8>, ChannelError> {
+    let plaintext = message
+        .encode_plaintext()
+        .map_err(|_| ChannelError::Transport)?;
+    if plaintext.len() > MAX_NOISE_PLAINTEXT_BYTES {
+        return Err(ChannelError::Transport);
+    }
+    let mut out = vec![0_u8; plaintext.len() + AEAD_TAG_BYTES];
+    let written = transport
+        .write_message(&plaintext, &mut out)
+        .map_err(|_| ChannelError::Transport)?;
+    out.truncate(written);
+    Ok(out)
+}
+
+/// Decrypt one channel message from one Noise transport
+/// message, classifying the plaintext as a JSON control
+/// frame or a binary transfer piece (#830). Malformed
+/// binary framing, oversize or unparseable JSON, and any
+/// other leading byte refuse the whole message,
+/// dispatching nothing; no partial plaintext is released
+/// and the caller drops the connection, as for any
+/// decrypt failure.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Transport`] on decryption or
+/// channel-message decode failure.
+pub fn decrypt_channel_message(
+    transport: &mut TransportState,
+    ciphertext: &[u8],
+) -> Result<crate::channel::ChannelMessage, ChannelError> {
+    if ciphertext.len() > MAX_WIRE_FRAME_BYTES {
+        return Err(ChannelError::Transport);
+    }
+    let mut out = vec![0_u8; ciphertext.len()];
+    let written = transport
+        .read_message(ciphertext, &mut out)
+        .map_err(|_| ChannelError::Transport)?;
+    out.truncate(written);
+    crate::channel::ChannelMessage::decode_plaintext(&out).map_err(|_| ChannelError::Transport)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ChannelError, HANDSHAKE_DEADLINE, MAX_JSON_FRAME_BYTES, MAX_NOISE_PLAINTEXT_BYTES,
-        MAX_WIRE_FRAME_BYTES, TransportState, coordinator_handshake, decrypt_json_frame,
-        encrypt_json_frame, executor_handshake, generate_static_keypair, into_transport,
-        is_low_order_x25519, remote_static, validate_channel_private_key,
+        MAX_WIRE_FRAME_BYTES, TransportState, coordinator_handshake, decrypt_channel_message,
+        decrypt_json_frame, encrypt_channel_message, encrypt_json_frame, executor_handshake,
+        generate_static_keypair, into_transport, is_low_order_x25519, remote_static,
+        validate_channel_private_key,
     };
 
     #[test]
@@ -328,6 +392,63 @@ mod tests {
         let mut plain = vec![0_u8; 4096];
         let m = responder.read_message(&buf[..n], &mut plain).unwrap();
         assert_eq!(&plain[..m], b"hello");
+    }
+
+    #[test]
+    fn channel_message_round_trips_json_and_binary_as_one_noise_message() {
+        use crate::binary_transfer::{BinaryTransferPiece, exact_fill_tail_len};
+        use crate::channel::{ChannelFrame, ChannelMessage};
+
+        let (mut sender, mut receiver) = transport_pair();
+        let ping = ChannelMessage::from(ChannelFrame::Ping { sequence: 3 });
+        let payload = encrypt_channel_message(&mut sender, &ping).unwrap();
+        assert!(matches!(
+            decrypt_channel_message(&mut receiver, &payload).unwrap(),
+            ChannelMessage::Json(frame)
+                if matches!(*frame, ChannelFrame::Ping { sequence: 3 })
+        ));
+
+        // A full piece fills the 65,519-byte maximum Noise
+        // plaintext exactly and is one 65,535-byte wire
+        // message, with no container prefix or subdivision.
+        let tail_len = exact_fill_tail_len("transfer-1", 0, usize::MAX).unwrap();
+        let piece = ChannelMessage::Binary(BinaryTransferPiece {
+            transfer_id: "transfer-1".to_owned(),
+            offset: 0,
+            data: vec![0x5a; tail_len],
+        });
+        let payload = encrypt_channel_message(&mut sender, &piece).unwrap();
+        assert_eq!(payload.len(), MAX_WIRE_FRAME_BYTES);
+        assert_eq!(payload.len(), 65_535);
+        let ChannelMessage::Binary(back) =
+            decrypt_channel_message(&mut receiver, &payload).unwrap()
+        else {
+            panic!("binary piece expected");
+        };
+        assert_eq!(back.data, vec![0x5a; tail_len]);
+
+        // Malformed binary framing in a well-formed Noise
+        // message refuses, dispatching nothing.
+        let (mut sender, mut receiver) = transport_pair();
+        let malformed = [0x00, 0x00, 0x02, b'{', b'}', b'x'];
+        let mut payload = vec![0_u8; malformed.len() + 16];
+        let written = sender.write_message(&malformed, &mut payload).unwrap();
+        payload.truncate(written);
+        assert!(decrypt_channel_message(&mut receiver, &payload).is_err());
+
+        // An oversize JSON frame refuses at encode before
+        // a nonce is consumed: the next message decrypts.
+        let (mut sender, mut receiver) = transport_pair();
+        let oversize = ChannelMessage::from(ChannelFrame::Cancel {
+            command_id: "c".repeat(MAX_JSON_FRAME_BYTES),
+        });
+        assert!(encrypt_channel_message(&mut sender, &oversize).is_err());
+        let payload = encrypt_channel_message(&mut sender, &ping).unwrap();
+        assert!(matches!(
+            decrypt_channel_message(&mut receiver, &payload).unwrap(),
+            ChannelMessage::Json(frame)
+                if matches!(*frame, ChannelFrame::Ping { sequence: 3 })
+        ));
     }
 
     fn transport_pair() -> (TransportState, TransportState) {

@@ -373,12 +373,14 @@ pub struct UploadRequest {
     pub session_ml_dsa_65_public_key: String,
 }
 
-/// One internal file-transfer piece inside the Noise channel
-/// (#799): the coordinator splits a client chunk (at most
-/// [`MAX_CLIENT_CHUNK_BYTES`]) into pieces of at most
-/// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes and
-/// reassembles download pieces the same way, so this framing
-/// is invisible to the client. Pieces carry only the
+/// One internal file-transfer piece as JSON inside the
+/// Noise channel (#799): download pieces travel this way
+/// in this step, at most
+/// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes, and
+/// the coordinator reassembles them invisibly to the
+/// client. Upload pieces travel as binary channel
+/// messages (#830); this JSON form stays accepted on the
+/// executor until #834 removes it. Pieces carry only the
 /// transfer ID and byte offset; authentication is the
 /// verified start plus the client's per-chunk proof at the
 /// coordinator, and the whole-file SHA-384 is verified
