@@ -664,6 +664,19 @@ unknown fields rejected, carried as Noise transport
 plaintext. Direction: E = executor to coordinator,
 C = coordinator to executor.
 
+Defined but not yet carried (#824, #827): a binary
+transfer piece plaintext starts with a prefix byte
+`0x00`, then a u16 big-endian envelope length, a
+`{"type":"binary-transfer","transfer_id","offset","length"}`
+envelope JSON of at most 1 KiB, and a raw tail of 1 to
+256 KiB whose byte count equals `length`. The `0x00` prefix byte
+alone discriminates a piece from a JSON control frame
+(which starts with `{`); discrimination never depends on
+the envelope cap or the length prefix value, and a wrong
+prefix byte refuses as malformed. Until the pump steps
+land, live internal pieces remain the JSON
+`transfer_chunk` frames below.
+
 | `type` | Dir | Fields |
 | --- | --- | --- |
 | `hello` | E | `machine: string`, `user: string`, `elevation_available: bool`, `version: string`, `protocol_version: u32` (default 0) |
@@ -1292,7 +1305,7 @@ to the client.
 
 Upload: the client offers a chunk at an offset as an
 `application/octet-stream` body (#821) framed byte-exactly
-as `[u32 big-endian envelope length][envelope JSON][raw
+as `[u16 big-endian envelope length][envelope JSON][raw
 chunk bytes]` — a 4 MiB chunk is 4 MiB of chunk bytes
 with no base64 expansion. The envelope is exactly
 `{"proof": ProofOfPossession, "chunk": {"transfer_id",

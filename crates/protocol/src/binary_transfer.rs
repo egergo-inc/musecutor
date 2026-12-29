@@ -1,0 +1,409 @@
+//! Binary transfer piece framing for the executor channel
+//! (#824, #827).
+//!
+//! Only the transfer piece goes binary; every control frame
+//! stays JSON. One piece plaintext is a length-prefixed JSON
+//! envelope followed by raw bytes, the same framing pattern
+//! as raw upload chunk bodies:
+//!
+//! ```text
+//! [0x00 prefix byte]
+//! [u16 big-endian envelope_len]
+//! [{"type":"binary-transfer","transfer_id":"...","offset":...,"length":...}]
+//! [raw tail]
+//! ```
+//!
+//! The leading `0x00` prefix byte is the discrimination
+//! rule: a piece plaintext starts with
+//! [`BINARY_TRANSFER_PREFIX_BYTE`] followed by the two
+//! envelope-length bytes, while a JSON control frame starts
+//! with `{`. Discrimination never depends on the envelope
+//! cap or the length value. Pieces carry no per-piece proof: channel membership
+//! is the authentication inside, the transfer start is
+//! verified by the executor itself, and the whole-file
+//! SHA-384 is verified before an upload lands.
+//!
+//! This codec is defined ahead of the pumps carrying it
+//! (#829-#831); nothing sends or accepts this framing on the
+//! channel yet, and the live piece framing remains the JSON
+//! `transfer_chunk` frame until those steps land.
+
+use serde::{Deserialize, Serialize};
+
+/// Raw tail bytes in one binary transfer piece: 256 KiB, so
+/// a 4 MiB client chunk is 16 internal pieces. Fixed size,
+/// no adaptive sizing (#824); the piece size is the
+/// head-of-line blocking knob, separate from the client
+/// chunk size.
+pub const BINARY_TRANSFER_PIECE_BYTES: usize = 256 * 1024;
+
+/// Leading prefix byte of a binary transfer piece
+/// plaintext, followed by the two envelope-length bytes.
+/// JSON control frames start with `{` (0x7b), so this byte
+/// alone selects the decoder.
+pub const BINARY_TRANSFER_PREFIX_BYTE: u8 = 0x00;
+
+/// Bytes of big-endian (u16) length prefix before the
+/// envelope JSON. The 1 KiB envelope cap fits comfortably;
+/// the prefix width is fixed by the framing, not derived
+/// from the cap.
+pub const BINARY_TRANSFER_PREFIX_LEN_BYTES: usize = 2;
+
+/// Header bytes before the envelope JSON: the prefix byte
+/// plus the length prefix.
+pub const BINARY_TRANSFER_HEADER_LEN_BYTES: usize = 1 + BINARY_TRANSFER_PREFIX_LEN_BYTES;
+
+/// Largest accepted piece envelope JSON. The envelope is
+/// four small fields (about 120 bytes with a maximum-length
+/// transfer ID); 1 KiB bounds the framed segment and its
+/// parse cost with headroom. The cap is a bound only:
+/// discrimination is the leading prefix byte, never the
+/// prefix value.
+pub const MAX_BINARY_TRANSFER_ENVELOPE_BYTES: usize = 1024;
+
+/// Largest piece plaintext: prefix, a maximum envelope, and
+/// a full raw tail. The Noise container sizing (#828) is
+/// derived from this bound.
+pub const MAX_BINARY_TRANSFER_PLAINTEXT_BYTES: usize = BINARY_TRANSFER_HEADER_LEN_BYTES
+    + MAX_BINARY_TRANSFER_ENVELOPE_BYTES
+    + BINARY_TRANSFER_PIECE_BYTES;
+
+/// Envelope `type` value naming a binary transfer piece.
+const BINARY_TRANSFER_TYPE: &str = "binary-transfer";
+
+/// Why a binary transfer piece plaintext was refused.
+/// Every refusal is malformed framing: nothing is
+/// dispatched from a piece that does not decode exactly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinaryTransferError {
+    /// Truncated or oversize envelope, wrong envelope shape,
+    /// or a `length` that does not match the raw tail.
+    Malformed,
+}
+
+impl std::fmt::Display for BinaryTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("malformed binary transfer piece"),
+        }
+    }
+}
+
+impl std::error::Error for BinaryTransferError {}
+
+/// The JSON envelope prefixing one binary transfer piece.
+/// Field set is exact; unknown fields refuse.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BinaryTransferEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    transfer_id: String,
+    offset: u64,
+    length: u64,
+}
+
+/// One internal file-transfer piece in either direction,
+/// tagged by transfer ID and byte offset. The coordinator
+/// splits a client chunk into pieces and reassembles
+/// download pieces; the client never sees this framing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryTransferPiece {
+    /// Transfer this piece belongs to, from the verified
+    /// start.
+    pub transfer_id: String,
+    /// Byte offset of this piece within the file.
+    pub offset: u64,
+    /// Raw piece bytes, 1..=[`BINARY_TRANSFER_PIECE_BYTES`]
+    /// of them. An empty file moves no pieces, so an empty
+    /// tail is malformed, never a terminator.
+    pub data: Vec<u8>,
+}
+
+impl BinaryTransferPiece {
+    /// Encode this piece as one channel-message plaintext:
+    /// prefix byte, length prefix, envelope JSON, raw tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BinaryTransferError::Malformed`] when the
+    /// transfer ID is empty, the tail is empty or over
+    /// [`BINARY_TRANSFER_PIECE_BYTES`], or the envelope
+    /// would exceed [`MAX_BINARY_TRANSFER_ENVELOPE_BYTES`].
+    pub fn encode_plaintext(&self) -> Result<Vec<u8>, BinaryTransferError> {
+        if self.transfer_id.is_empty()
+            || self.data.is_empty()
+            || self.data.len() > BINARY_TRANSFER_PIECE_BYTES
+        {
+            return Err(BinaryTransferError::Malformed);
+        }
+        let envelope = BinaryTransferEnvelope {
+            kind: BINARY_TRANSFER_TYPE.to_owned(),
+            transfer_id: self.transfer_id.clone(),
+            offset: self.offset,
+            length: u64::try_from(self.data.len()).map_err(|_| BinaryTransferError::Malformed)?,
+        };
+        let envelope_json =
+            serde_json::to_vec(&envelope).map_err(|_| BinaryTransferError::Malformed)?;
+        if envelope_json.len() > MAX_BINARY_TRANSFER_ENVELOPE_BYTES {
+            return Err(BinaryTransferError::Malformed);
+        }
+        let envelope_len =
+            u16::try_from(envelope_json.len()).map_err(|_| BinaryTransferError::Malformed)?;
+        let mut plaintext = Vec::with_capacity(
+            BINARY_TRANSFER_HEADER_LEN_BYTES + envelope_json.len() + self.data.len(),
+        );
+        plaintext.push(BINARY_TRANSFER_PREFIX_BYTE);
+        plaintext.extend_from_slice(&envelope_len.to_be_bytes());
+        plaintext.extend_from_slice(&envelope_json);
+        plaintext.extend_from_slice(&self.data);
+        Ok(plaintext)
+    }
+
+    /// Decode one channel-message plaintext as a binary
+    /// transfer piece. The envelope `length` must match the
+    /// raw tail byte count exactly; the tail is sliced, not
+    /// parsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BinaryTransferError::Malformed`] on a
+    /// missing or wrong prefix byte, a truncated prefix,
+    /// envelope, or tail, an envelope
+    /// length of zero or over the cap, a wrong `type`,
+    /// unknown or missing envelope fields, an empty
+    /// transfer ID, an empty or over-cap tail, or a
+    /// `length` that does not match the tail.
+    pub fn decode_plaintext(plaintext: &[u8]) -> Result<Self, BinaryTransferError> {
+        if plaintext.first() != Some(&BINARY_TRANSFER_PREFIX_BYTE) {
+            return Err(BinaryTransferError::Malformed);
+        }
+        let prefix: [u8; BINARY_TRANSFER_PREFIX_LEN_BYTES] = plaintext
+            .get(1..BINARY_TRANSFER_HEADER_LEN_BYTES)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(BinaryTransferError::Malformed)?;
+        let envelope_len = usize::from(u16::from_be_bytes(prefix));
+        if envelope_len == 0 || envelope_len > MAX_BINARY_TRANSFER_ENVELOPE_BYTES {
+            return Err(BinaryTransferError::Malformed);
+        }
+        let envelope_end = BINARY_TRANSFER_HEADER_LEN_BYTES + envelope_len;
+        let envelope_json = plaintext
+            .get(BINARY_TRANSFER_HEADER_LEN_BYTES..envelope_end)
+            .ok_or(BinaryTransferError::Malformed)?;
+        let envelope: BinaryTransferEnvelope =
+            serde_json::from_slice(envelope_json).map_err(|_| BinaryTransferError::Malformed)?;
+        if envelope.kind != BINARY_TRANSFER_TYPE || envelope.transfer_id.is_empty() {
+            return Err(BinaryTransferError::Malformed);
+        }
+        let tail = plaintext
+            .get(envelope_end..)
+            .ok_or(BinaryTransferError::Malformed)?;
+        if tail.is_empty() || tail.len() > BINARY_TRANSFER_PIECE_BYTES {
+            return Err(BinaryTransferError::Malformed);
+        }
+        if envelope.length != u64::try_from(tail.len()).unwrap_or(u64::MAX) {
+            return Err(BinaryTransferError::Malformed);
+        }
+        Ok(Self {
+            transfer_id: envelope.transfer_id,
+            offset: envelope.offset,
+            data: tail.to_vec(),
+        })
+    }
+
+    /// Offset one past this piece's last byte, or `None`
+    /// when the offset arithmetic overflows.
+    #[must_use]
+    pub fn next_offset(&self) -> Option<u64> {
+        self.offset
+            .checked_add(u64::try_from(self.data.len()).ok()?)
+    }
+}
+
+/// Whether a channel-message plaintext is framed as a
+/// binary transfer piece rather than a JSON control frame.
+/// The leading `0x00` prefix byte
+/// ([`BINARY_TRANSFER_PREFIX_BYTE`]) selects the decoder;
+/// JSON frames start with `{`. A `true` result only
+/// selects the decoder: malformed binary framing still
+/// refuses in [`BinaryTransferPiece::decode_plaintext`].
+#[must_use]
+pub fn plaintext_is_binary_transfer(plaintext: &[u8]) -> bool {
+    plaintext.first() == Some(&BINARY_TRANSFER_PREFIX_BYTE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BINARY_TRANSFER_HEADER_LEN_BYTES, BINARY_TRANSFER_PIECE_BYTES, BINARY_TRANSFER_PREFIX_BYTE,
+        BinaryTransferError, BinaryTransferPiece, MAX_BINARY_TRANSFER_ENVELOPE_BYTES,
+        MAX_BINARY_TRANSFER_PLAINTEXT_BYTES, plaintext_is_binary_transfer,
+    };
+
+    fn piece(data: Vec<u8>) -> BinaryTransferPiece {
+        BinaryTransferPiece {
+            transfer_id: "transfer-1".to_owned(),
+            offset: 4096,
+            data,
+        }
+    }
+
+    fn framed(envelope: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut plaintext = vec![BINARY_TRANSFER_PREFIX_BYTE];
+        plaintext.extend_from_slice(&u16::try_from(envelope.len()).unwrap().to_be_bytes());
+        plaintext.extend_from_slice(envelope);
+        plaintext.extend_from_slice(tail);
+        plaintext
+    }
+
+    #[test]
+    fn piece_round_trips_and_is_distinguishable_from_json() {
+        let piece = piece(b"hello".to_vec());
+        let plaintext = piece.encode_plaintext().unwrap();
+        assert!(plaintext_is_binary_transfer(&plaintext));
+        assert!(!plaintext_is_binary_transfer(
+            br#"{"type":"ping","sequence":1}"#
+        ));
+        assert!(!plaintext_is_binary_transfer(b""));
+        // Only the 0x00 prefix byte selects the binary
+        // decoder: every other first byte, including a
+        // JSON frame's opening brace, is not binary
+        // transfer framing.
+        for first in [0x01, 0x02, b'{'] {
+            assert!(!plaintext_is_binary_transfer(&[first]));
+        }
+        // Byte-exact layout: 0x00 prefix byte, u16 big-endian
+        // envelope length, envelope JSON, raw tail.
+        assert_eq!(plaintext[0], BINARY_TRANSFER_PREFIX_BYTE);
+        let envelope_len = usize::from(u16::from_be_bytes(
+            plaintext[1..BINARY_TRANSFER_HEADER_LEN_BYTES]
+                .try_into()
+                .unwrap(),
+        ));
+        let envelope = &plaintext
+            [BINARY_TRANSFER_HEADER_LEN_BYTES..BINARY_TRANSFER_HEADER_LEN_BYTES + envelope_len];
+        assert_eq!(
+            envelope,
+            br#"{"type":"binary-transfer","transfer_id":"transfer-1","offset":4096,"length":5}"#
+        );
+        assert_eq!(
+            &plaintext[BINARY_TRANSFER_HEADER_LEN_BYTES + envelope_len..],
+            b"hello"
+        );
+        assert_eq!(
+            BinaryTransferPiece::decode_plaintext(&plaintext).unwrap(),
+            piece
+        );
+        assert_eq!(piece.next_offset(), Some(4101));
+    }
+
+    #[test]
+    fn exactly_full_and_ragged_pieces_round_trip() {
+        let full = piece(vec![0x5a; BINARY_TRANSFER_PIECE_BYTES]);
+        let plaintext = full.encode_plaintext().unwrap();
+        assert!(plaintext.len() <= MAX_BINARY_TRANSFER_PLAINTEXT_BYTES);
+        assert_eq!(
+            BinaryTransferPiece::decode_plaintext(&plaintext).unwrap(),
+            full
+        );
+        // Ragged final piece of a client chunk: any tail
+        // size below the cap is a whole piece.
+        let ragged = piece(vec![0xa5; 12345]);
+        assert_eq!(
+            BinaryTransferPiece::decode_plaintext(&ragged.encode_plaintext().unwrap()).unwrap(),
+            ragged
+        );
+        // Over-cap and empty tails never encode.
+        assert_eq!(
+            piece(vec![0; BINARY_TRANSFER_PIECE_BYTES + 1]).encode_plaintext(),
+            Err(BinaryTransferError::Malformed)
+        );
+        assert_eq!(
+            piece(Vec::new()).encode_plaintext(),
+            Err(BinaryTransferError::Malformed)
+        );
+    }
+
+    #[test]
+    fn envelope_at_cap_decodes_and_over_cap_refuses() {
+        // Pad the envelope JSON with trailing whitespace to
+        // exactly the cap; serde accepts it, the cap is on
+        // framed bytes, not on field content.
+        let mut envelope =
+            br#"{"type":"binary-transfer","transfer_id":"t","offset":0,"length":1}"#.to_vec();
+        envelope.resize(MAX_BINARY_TRANSFER_ENVELOPE_BYTES, b' ');
+        let decoded = BinaryTransferPiece::decode_plaintext(&framed(&envelope, b"x")).unwrap();
+        assert_eq!(decoded.data, b"x");
+        envelope.push(b' ');
+        assert_eq!(
+            BinaryTransferPiece::decode_plaintext(&framed(&envelope, b"x")),
+            Err(BinaryTransferError::Malformed)
+        );
+        // Zero envelope length refuses before any parsing.
+        assert_eq!(
+            BinaryTransferPiece::decode_plaintext(&framed(b"", b"x")),
+            Err(BinaryTransferError::Malformed)
+        );
+    }
+
+    #[test]
+    fn malformed_pieces_refuse() {
+        let good = piece(b"hello".to_vec()).encode_plaintext().unwrap();
+        // Wrong prefix byte refuses, including 0x01 and a
+        // JSON frame's opening brace.
+        for first in [0x01, 0x02, b'{'] {
+            let mut wrong = good.clone();
+            wrong[0] = first;
+            assert_eq!(
+                BinaryTransferPiece::decode_plaintext(&wrong),
+                Err(BinaryTransferError::Malformed),
+                "first byte {first:#04x}"
+            );
+        }
+        // Truncated header, envelope, and tail (the tail
+        // truncation is also a length mismatch).
+        for cut in [0, 1, 2, 3, 10, good.len() - 1] {
+            assert_eq!(
+                BinaryTransferPiece::decode_plaintext(&good[..cut]),
+                Err(BinaryTransferError::Malformed),
+                "cut {cut}"
+            );
+        }
+        // Length mismatch in both directions.
+        for envelope in [
+            &br#"{"type":"binary-transfer","transfer_id":"t","offset":0,"length":4}"#[..],
+            &br#"{"type":"binary-transfer","transfer_id":"t","offset":0,"length":6}"#[..],
+            // Wrong type, unknown field, missing field,
+            // empty transfer ID, empty tail.
+            &br#"{"type":"transfer_chunk","transfer_id":"t","offset":0,"length":5}"#[..],
+            &br#"{"type":"binary-transfer","transfer_id":"t","offset":0,"length":5,"data":"AA"}"#[..],
+            &br#"{"type":"binary-transfer","transfer_id":"t","offset":0}"#[..],
+            &br#"{"type":"binary-transfer","transfer_id":"","offset":0,"length":5}"#[..],
+            &br#"{"type":"binary-transfer","transfer_id":"t","offset":0,"length":0}"#[..],
+        ] {
+            let tail: &[u8] = if envelope.ends_with(b"\"length\":0}") {
+                b""
+            } else {
+                b"hello"
+            };
+            assert_eq!(
+                BinaryTransferPiece::decode_plaintext(&framed(envelope, tail)),
+                Err(BinaryTransferError::Malformed),
+                "{}",
+                String::from_utf8_lossy(envelope)
+            );
+        }
+        // Over-cap tail refuses even with a matching length.
+        let envelope = format!(
+            r#"{{"type":"binary-transfer","transfer_id":"t","offset":0,"length":{}}}"#,
+            BINARY_TRANSFER_PIECE_BYTES + 1
+        );
+        assert_eq!(
+            BinaryTransferPiece::decode_plaintext(&framed(
+                envelope.as_bytes(),
+                &vec![0; BINARY_TRANSFER_PIECE_BYTES + 1]
+            )),
+            Err(BinaryTransferError::Malformed)
+        );
+    }
+}
