@@ -1,7 +1,7 @@
 // Screen builders. Every server-supplied string is inserted as a text
 // node through h(); nothing here builds HTML strings.
 
-import { h } from "./dom.js";
+import { h, svg } from "./dom.js";
 import { mascot } from "./mascot.js";
 
 /**
@@ -206,6 +206,94 @@ async function copyText(ctx, text, what) {
   } catch {
     ctx.toast(`Could not copy ${what.toLowerCase()} in this browser.`, "warn");
   }
+}
+
+/**
+ * Compact command row shared by the running and finished
+ * audit cards (#843): the command block carries a small
+ * copy icon button overlaid in its top-right corner
+ * (space reserved in the block's padding, so the button
+ * never covers command text), and output show/hide is a
+ * chevron button beside the block instead of full text
+ * buttons squeezing the command.
+ * @param {Ctx} ctx
+ * @param {string} command
+ * @param {{open: boolean, onToggle: () => void} | null} toggle
+ * @returns {HTMLElement}
+ */
+function commandRow(ctx, command, toggle) {
+  const copyIcon = svg(
+    "svg",
+    {
+      viewBox: "0 0 24 24",
+      width: "17",
+      height: "17",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "2",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+      focusable: "false",
+    },
+    svg("rect", { x: "9", y: "9", width: "12", height: "12", rx: "2" }),
+    svg("path", {
+      d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
+    }),
+  );
+  const chevron = toggle
+    ? svg(
+        "svg",
+        {
+          class: "chev",
+          viewBox: "0 0 24 24",
+          width: "19",
+          height: "19",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": "2.4",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "aria-hidden": "true",
+          focusable: "false",
+        },
+        svg("path", { d: "m6 9 6 6 6-6" }),
+      )
+    : null;
+  return h(
+    "div",
+    { class: "row cmd-row" },
+    h(
+      "div",
+      { class: "cmd-wrap grow" },
+      h("code", { class: "cmd" }, command),
+      h(
+        "button",
+        {
+          class: "btn btn-icon cmd-copy",
+          type: "button",
+          title: "Copy command",
+          "aria-label": "Copy command",
+          onclick: () => copyText(ctx, command, "Command"),
+        },
+        copyIcon,
+      ),
+    ),
+    toggle
+      ? h(
+          "button",
+          {
+            class: "btn btn-icon cmd-toggle",
+            type: "button",
+            title: toggle.open ? "Hide output" : "Show output",
+            "aria-label": toggle.open ? "Hide output" : "Show output",
+            "aria-expanded": String(toggle.open),
+            onclick: toggle.onToggle,
+          },
+          chevron,
+        )
+      : null,
+  );
 }
 
 /** @param {Ctx} ctx @returns {Node[]} */
@@ -751,32 +839,14 @@ function runningCard(ctx, r) {
       ),
     ),
     h("p", { class: "purpose purpose-sm" }, r.purpose),
-    h(
-      "div",
-      { class: "row" },
-      h("code", { class: "cmd grow" }, r.command),
-      h(
-        "button",
-        {
-          class: "btn btn-small",
-          onclick: () => copyText(ctx, r.command, "Command"),
-        },
-        "Copy command",
-      ),
-      h(
-        "button",
-        {
-          class: "btn btn-small",
-          "aria-expanded": String(open),
-          onclick: () => {
-            if (open) ctx.ui.collapsedRunning.add(r.id);
-            else ctx.ui.collapsedRunning.delete(r.id);
-            ctx.rerender();
-          },
-        },
-        open ? "Hide output" : "Show output",
-      ),
-    ),
+    commandRow(ctx, r.command, {
+      open,
+      onToggle: () => {
+        if (open) ctx.ui.collapsedRunning.add(r.id);
+        else ctx.ui.collapsedRunning.delete(r.id);
+        ctx.rerender();
+      },
+    }),
     open
       ? [
           ...streamBlock("stdout", r.stdout, "(nothing yet)"),
@@ -894,32 +964,18 @@ export function screenAudit(ctx) {
         ),
       ),
       h("p", { class: "purpose purpose-sm" }, e.purpose),
-      h(
-        "div",
-        { class: "row" },
-        h("code", { class: "cmd grow" }, e.command),
-        h(
-          "button",
-          {
-            class: "btn btn-small",
-            onclick: () => copyText(ctx, e.command, "Command"),
-          },
-          "Copy command",
-        ),
+      commandRow(
+        ctx,
+        e.command,
         hasOut
-          ? h(
-              "button",
-              {
-                class: "btn btn-small",
-                "aria-expanded": String(open),
-                onclick: () => {
-                  if (open) ctx.ui.expanded.delete(e.id);
-                  else ctx.ui.expanded.add(e.id);
-                  ctx.rerender();
-                },
+          ? {
+              open,
+              onToggle: () => {
+                if (open) ctx.ui.expanded.delete(e.id);
+                else ctx.ui.expanded.add(e.id);
+                ctx.rerender();
               },
-              open ? "Hide output" : "Show output",
-            )
+            }
           : null,
       ),
       h(
