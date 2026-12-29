@@ -35,11 +35,11 @@
 //! `tail = 65,519 - 3 - envelope_len` raw bytes and
 //! encrypts to exactly 65,535 wire bytes.
 //!
-//! The coordinator sends this framing for upload pieces
-//! and the executor accepts it (#830); download pieces
-//! still travel as JSON `transfer_chunk` frames until
-//! #831, and the JSON piece path stays accepted until
-//! #834 removes it.
+//! Both directions send this framing: the coordinator
+//! for upload pieces (#830) and the executor for
+//! download pieces (#831). The JSON `transfer_chunk`
+//! piece path stays accepted on both ends until #834
+//! removes it, but neither end sends it.
 
 use serde::{Deserialize, Serialize};
 

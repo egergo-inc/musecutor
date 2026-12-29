@@ -82,11 +82,11 @@ pub struct AuditReport {
 /// plaintext of one Noise transport message in one
 /// WebSocket binary message. JSON plaintext is capped at
 /// 32 KiB to limit head-of-line blocking; large payloads
-/// chunk. Upload transfer pieces travel as binary
-/// channel messages instead (#830, see
-/// [`ChannelMessage`]); download pieces still travel as
-/// JSON `transfer_chunk` frames in this step, and that
-/// JSON piece path stays accepted until #834 removes it.
+/// chunk. Transfer pieces travel as binary channel
+/// messages instead (#830, #831, see
+/// [`ChannelMessage`]); the JSON `transfer_chunk`
+/// piece path stays accepted on both ends until #834
+/// removes it, but neither end sends it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChannelFrame {
@@ -237,12 +237,12 @@ pub enum ChannelFrame {
         length: u64,
     },
     /// One internal file-transfer piece as JSON, tagged
-    /// by transfer ID and byte offset (#799). Download
-    /// pieces travel this way and are reassembled by the
-    /// coordinator; upload pieces travel as binary channel
-    /// messages (#830), while this JSON form stays
-    /// accepted on the executor until #834 removes it.
-    /// The client never sees either framing.
+    /// by transfer ID and byte offset (#799). Pieces
+    /// travel as binary channel messages in both
+    /// directions (#830, #831); this JSON form stays
+    /// accepted on both ends until #834 removes it, but
+    /// neither end sends it. The client never sees
+    /// either framing.
     TransferChunk {
         /// The file piece.
         chunk: TransferChunk,

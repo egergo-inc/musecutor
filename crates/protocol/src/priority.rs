@@ -4,7 +4,7 @@
 //! transfer abort, cancel, ping, pong) go first, then stream
 //! chunks, then stream finals, then dispatch and transfer
 //! starts/ranges/offers, then transfer pieces (binary
-//! upload pieces and JSON download pieces alike, #830),
+//! pieces in both directions, #830, #831),
 //! then transfer acknowledgements. Cancellation is highest
 //! priority (#68); a stream final and a transfer
 //! acknowledgement rank below the chunks/pieces they
@@ -48,9 +48,9 @@ pub fn frame_priority(frame: &ChannelFrame) -> u8 {
 }
 
 /// Scheduling priority of one channel message, lower is
-/// sooner (#830): a binary transfer piece ranks with the
-/// JSON transfer pieces it replaces in the upload
-/// direction — below every control frame, so a queued
+/// sooner (#830, #831): a binary transfer piece ranks
+/// with the JSON transfer pieces it replaces — below
+/// every control frame, so a queued
 /// cancel or ping overtakes queued pieces, and above
 /// `transfer_ack`, so an acknowledgement never overtakes
 /// the pieces it terminates.

@@ -374,13 +374,13 @@ pub struct UploadRequest {
 }
 
 /// One internal file-transfer piece as JSON inside the
-/// Noise channel (#799): download pieces travel this way
-/// in this step, at most
-/// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes, and
-/// the coordinator reassembles them invisibly to the
-/// client. Upload pieces travel as binary channel
-/// messages (#830); this JSON form stays accepted on the
-/// executor until #834 removes it. Pieces carry only the
+/// Noise channel (#799), at most
+/// [`crate::chunking::CHUNK_RAW_BYTES`] raw bytes.
+/// Pieces travel as binary channel messages in both
+/// directions (#830, #831) and are reassembled
+/// invisibly to the client; this JSON form stays
+/// accepted on both ends until #834 removes it, but
+/// neither end sends it. Pieces carry only the
 /// transfer ID and byte offset; authentication is the
 /// verified start plus the client's per-chunk proof at the
 /// coordinator, and the whole-file SHA-384 is verified

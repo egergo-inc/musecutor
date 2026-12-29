@@ -1792,20 +1792,22 @@ async fn download_chunk(
         let remaining = deadline.saturating_duration_since(Instant::now());
         match recv_transfer_event(events, remaining).await {
             Some(Some(TransferEvent::Chunk(piece))) => {
-                // Pieces must continue the range exactly; a
-                // stray piece from an earlier timed-out
-                // attempt at another offset is dropped, one
-                // at the expected offset is the same bytes.
+                // Binary pieces (#831) must continue the
+                // range exactly; a stray piece from an
+                // earlier timed-out attempt at another
+                // offset is dropped, one at the expected
+                // offset is the same bytes. The raw tail
+                // appends with no base64 decode; a piece
+                // overrunning the requested range is
+                // malformed.
                 let expected = request.offset + data.len() as u64;
                 if piece.transfer_id == transfer_id && piece.offset == expected {
-                    match piece.data_bytes() {
-                        Ok(bytes)
-                            if data.len() + bytes.len()
-                                <= usize::try_from(request.length).unwrap_or(usize::MAX) =>
-                        {
-                            data.extend_from_slice(&bytes);
-                        }
-                        _ => return transfer_error_response("malformed", transfer_id),
+                    if data.len() + piece.data.len()
+                        <= usize::try_from(request.length).unwrap_or(usize::MAX)
+                    {
+                        data.extend_from_slice(&piece.data);
+                    } else {
+                        return transfer_error_response("malformed", transfer_id);
                     }
                 }
             }
@@ -3121,7 +3123,9 @@ fn encode_channel_frame(
 /// Encode one outbound channel message (#830) as one
 /// Noise message: a JSON frame under the JSON cap, or a
 /// binary upload piece filling at most the 65,519-byte
-/// maximum Noise plaintext.
+/// maximum Noise plaintext. Download pieces arrive as
+/// the same binary message type (#831) and are decoded
+/// by the pump, never encoded here.
 /// The failure log names the message class and, for JSON,
 /// the cap (#709); a binary piece that does not encode is
 /// malformed by construction and never reaches the wire.
@@ -3304,6 +3308,30 @@ async fn handle_stream_frame(
     }
 }
 
+/// Offer one executor binary download piece to the
+/// waiting request for its transfer (#831), bound to
+/// the authenticated instance the transfer was admitted
+/// for (#542) like every transfer frame: a piece from
+/// another instance is dropped and logged. No piece is
+/// ever answered here — the range acknowledgement
+/// terminates the chunk.
+fn handle_binary_piece(
+    state: &AppState,
+    source: &FrameSource,
+    piece: musecutor_protocol::binary_transfer::BinaryTransferPiece,
+) {
+    use crate::pending_transfers::OfferOutcome;
+
+    let transfer_id = piece.transfer_id.clone();
+    let outcome = state.pending_transfers.offer_chunk(source, piece);
+    if outcome == OfferOutcome::WrongInstance {
+        eprintln!(
+            "musecutor-server: transfer piece for {transfer_id} from wrong instance {}/{} dropped",
+            source.machine, source.user
+        );
+    }
+}
+
 /// Offer one executor transfer frame to the waiting
 /// request for its transfer (#799). Started, piece, and
 /// acknowledgement frames deliver to the waiter and record
@@ -3314,7 +3342,10 @@ async fn handle_stream_frame(
 /// instance is dropped and logged, so a forged
 /// acknowledgement cannot confirm a landing that never
 /// happened. No frame is ever answered here — the next
-/// client chunk is the only continuation.
+/// client chunk is the only continuation. JSON pieces
+/// stay accepted here until #834; download pieces
+/// normally arrive binary (#831) through
+/// [`handle_binary_piece`].
 fn handle_transfer_frame(state: &AppState, source: &FrameSource, frame: ChannelFrame) {
     use crate::pending_transfers::OfferOutcome;
 
@@ -3326,7 +3357,7 @@ fn handle_transfer_frame(state: &AppState, source: &FrameSource, frame: ChannelF
         }
         ChannelFrame::TransferChunk { chunk } => {
             let transfer_id = chunk.transfer_id.clone();
-            let outcome = state.pending_transfers.offer_chunk(source, chunk);
+            let outcome = state.pending_transfers.offer_json_chunk(source, chunk);
             (transfer_id, outcome)
         }
         ChannelFrame::TransferAck { ack } => {
@@ -3669,14 +3700,25 @@ async fn handle_channel_socket(
                 let Ok(message) = noise::decrypt_channel_message(&mut transport, &data) else {
                     break;
                 };
-                let ChannelMessage::Json(frame) = message else {
-                    // Download pieces still travel as JSON
-                    // in this step (#831 sends them binary):
-                    // a binary piece from the executor is
-                    // unexpected channel input and drops
-                    // the connection.
-                    break;
-                };
+                let frame =
+                    match message {
+                        // A binary download piece (#831)
+                        // delivers to its transfer's waiter,
+                        // bound to this authenticated
+                        // instance like a transfer frame; a
+                        // superseded generation injects
+                        // nothing.
+                        ChannelMessage::Binary(piece) => {
+                            if !state.channel_registry.lock().is_ok_and(|registry| {
+                                registry.is_current(&machine, &user, generation)
+                            }) {
+                                break;
+                            }
+                            handle_binary_piece(&state, &source, piece);
+                            continue 'pump;
+                        }
+                        ChannelMessage::Json(frame) => frame,
+                    };
                 match *frame {
                     ChannelFrame::Ping { sequence } => {
                         let pong = ChannelFrame::Pong { sequence };
@@ -4451,13 +4493,24 @@ pub(crate) mod tests {
         let running = state.pending_transfers.running_snapshot();
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].info.total_bytes, Some(5));
-        // Pieces and acks deliver; progress is the highest
-        // byte seen.
+        // Binary pieces (#831) and acks deliver; progress
+        // is the highest byte seen. A JSON piece stays
+        // accepted until #834 and converts to the same
+        // event.
+        handle_binary_piece(
+            &state,
+            &frame_source(),
+            musecutor_protocol::binary_transfer::BinaryTransferPiece {
+                transfer_id: "t1".to_owned(),
+                offset: 0,
+                data: b"hel".to_vec(),
+            },
+        );
         handle_transfer_frame(
             &state,
             &frame_source(),
             ChannelFrame::TransferChunk {
-                chunk: TransferChunk::new("t1".to_owned(), 0, b"hello"),
+                chunk: TransferChunk::new("t1".to_owned(), 3, b"lo"),
             },
         );
         handle_transfer_frame(
@@ -4471,10 +4524,19 @@ pub(crate) mod tests {
                 },
             },
         );
-        assert!(matches!(
-            events.recv().await,
-            Some(crate::pending_transfers::TransferEvent::Chunk(_))
-        ));
+        match events.recv().await {
+            Some(crate::pending_transfers::TransferEvent::Chunk(piece)) => {
+                assert_eq!(piece.data, b"hel");
+            }
+            other => panic!("expected binary piece event, got {other:?}"),
+        }
+        match events.recv().await {
+            Some(crate::pending_transfers::TransferEvent::Chunk(piece)) => {
+                assert_eq!(piece.offset, 3);
+                assert_eq!(piece.data, b"lo");
+            }
+            other => panic!("expected converted piece event, got {other:?}"),
+        }
         assert!(matches!(
             events.recv().await,
             Some(crate::pending_transfers::TransferEvent::Ack(_))
@@ -5771,7 +5833,7 @@ pub(crate) mod tests {
     /// 1234 confirmed so far, so the card has a progress
     /// bar denominator.
     fn seed_running_transfer(state: &AppState, at: i64) {
-        use musecutor_protocol::transfer::{TransferChunk, TransferStarted};
+        use musecutor_protocol::transfer::TransferStarted;
 
         state
             .pending_transfers
@@ -5805,7 +5867,11 @@ pub(crate) mod tests {
         );
         state.pending_transfers.offer_chunk(
             &source,
-            TransferChunk::new("transfer-running".to_owned(), 1229, b"hello"),
+            musecutor_protocol::binary_transfer::BinaryTransferPiece {
+                transfer_id: "transfer-running".to_owned(),
+                offset: 1229,
+                data: b"hello".to_vec(),
+            },
         );
     }
 
@@ -7296,6 +7362,9 @@ pub(crate) mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn download_start_range_chunk_and_progress() {
+        use musecutor_protocol::binary_transfer::{
+            BinaryTransferPiece, MAX_BINARY_TRANSFER_PLAINTEXT_BYTES, exact_fill_tail_len,
+        };
         use musecutor_protocol::transfer::{TransferAck, TransferChunk, TransferStarted};
         use sha2::{Digest, Sha384};
 
@@ -7402,19 +7471,42 @@ pub(crate) mod tests {
                 ..
             } if length == chunk_cap
         ));
-        for (index, piece) in payload
-            .chunks(musecutor_protocol::chunking::CHUNK_RAW_BYTES)
-            .enumerate()
-        {
-            pending.offer_chunk(
-                &transfer_frame_source(),
-                TransferChunk::new(
-                    transfer_id.clone(),
-                    u64::try_from(index * musecutor_protocol::chunking::CHUNK_RAW_BYTES).unwrap(),
-                    piece,
-                ),
-            );
+        // A stray piece at another offset (an earlier
+        // timed-out attempt) is dropped by collection;
+        // the exact pieces continue the range.
+        pending.offer_chunk(
+            &transfer_frame_source(),
+            BinaryTransferPiece {
+                transfer_id: transfer_id.clone(),
+                offset: 1,
+                data: b"stray".to_vec(),
+            },
+        );
+        // Exact-fill binary pieces (#831): each full piece
+        // fills the 65,519-byte maximum Noise plaintext,
+        // a 4 MiB range is 65 pieces, and the ragged
+        // final piece carries the remainder.
+        let mut pos = 0_usize;
+        let mut piece_count = 0_usize;
+        while pos < payload.len() {
+            let tail_len =
+                exact_fill_tail_len(&transfer_id, pos as u64, payload.len() - pos).unwrap();
+            let piece = BinaryTransferPiece {
+                transfer_id: transfer_id.clone(),
+                offset: pos as u64,
+                data: payload[pos..pos + tail_len].to_vec(),
+            };
+            if pos + tail_len < payload.len() {
+                assert_eq!(
+                    piece.encode_plaintext().unwrap().len(),
+                    MAX_BINARY_TRANSFER_PLAINTEXT_BYTES
+                );
+            }
+            pending.offer_chunk(&transfer_frame_source(), piece);
+            pos += tail_len;
+            piece_count += 1;
         }
+        assert_eq!(piece_count, 65);
         pending.offer_ack(
             &transfer_frame_source(),
             TransferAck {
@@ -7462,11 +7554,14 @@ pub(crate) mod tests {
                 ..
             } if offset == chunk_cap
         ));
-        pending.offer_chunk(
+        // The JSON piece path stays accepted until #834:
+        // the final range's pieces arrive as JSON and
+        // convert to the same raw-tail events.
+        pending.offer_json_chunk(
             &transfer_frame_source(),
             TransferChunk::new(transfer_id.clone(), chunk_cap, b"hel"),
         );
-        pending.offer_chunk(
+        pending.offer_json_chunk(
             &transfer_frame_source(),
             TransferChunk::new(transfer_id.clone(), chunk_cap + 3, b"lo"),
         );

@@ -42,6 +42,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use musecutor_protocol::binary_transfer::BinaryTransferPiece;
 use musecutor_protocol::transfer::{
     TRANSFER_IDLE_TIMEOUT_SECS, TRANSFER_START_TIMEOUT_SECS, TransferAbortReason, TransferAck,
     TransferChunk, TransferDirection, TransferStarted,
@@ -91,8 +92,12 @@ pub enum RegisterError {
 pub enum TransferEvent {
     /// Start answer: whole-file size and SHA-384.
     Started(TransferStarted),
-    /// One internal download piece.
-    Chunk(TransferChunk),
+    /// One internal download piece as a binary piece
+    /// (#831): the waiting request appends its raw tail
+    /// with no base64 decode. A JSON piece accepted
+    /// until #834 is converted to this type at offer
+    /// time, so collection sees one piece type.
+    Chunk(BinaryTransferPiece),
     /// Acknowledgement or pushback.
     Ack(TransferAck),
     /// Transfer aborted before completion.
@@ -344,8 +349,8 @@ impl PendingTransfers {
     /// waiting — chunks are sequential, so a second
     /// concurrent chunk request is refused by the caller.
     pub fn begin_wait(&self, transfer_id: &str) -> Option<mpsc::Receiver<TransferEvent>> {
-        // Download pieces of one 4 MiB chunk: 228 at
-        // 18 KiB JSON pieces in this step, plus the
+        // Download pieces of one 4 MiB chunk: about 65
+        // exact-fill binary pieces (#831), plus the
         // terminating ack. The channel is bounded well
         // past that so offering never suspends the channel
         // pump; the waiting request drains it.
@@ -438,21 +443,56 @@ impl PendingTransfers {
         outcome
     }
 
-    /// Offer one download piece: records the highest byte
-    /// seen for progress and delivers to the chunk waiter.
-    pub fn offer_chunk(&self, source: &FrameSource, chunk: TransferChunk) -> OfferOutcome {
+    /// Offer one binary download piece (#831): records
+    /// the highest byte seen for progress and delivers
+    /// the raw tail to the chunk waiter.
+    pub fn offer_chunk(&self, source: &FrameSource, piece: BinaryTransferPiece) -> OfferOutcome {
         let mut entries = crate::lock_unpoisoned(&self.entries);
-        let Some(entry) = entries.get_mut(&chunk.transfer_id) else {
+        let Some(entry) = entries.get_mut(&piece.transfer_id) else {
             return OfferOutcome::UnknownTransfer;
         };
         if !entry.source_admitted(source) {
             return OfferOutcome::WrongInstance;
         }
         entry.starting = false;
-        if let Some(next) = chunk.next_offset() {
+        if let Some(next) = piece
+            .offset
+            .checked_add(u64::try_from(piece.data.len()).unwrap_or(u64::MAX))
+        {
             self.note_progress(entry, next);
         }
-        Self::deliver(entry, TransferEvent::Chunk(chunk))
+        Self::deliver(entry, TransferEvent::Chunk(piece))
+    }
+
+    /// Offer one JSON download piece, accepted until
+    /// #834 removes the JSON piece path: its base64 tail
+    /// decodes here, once, and the piece then travels
+    /// the same binary-piece event as a binary piece, so
+    /// chunk collection appends raw bytes either way. A
+    /// piece whose tail does not decode records no
+    /// progress and delivers nothing; the terminating
+    /// ack then mismatches the collected bytes and the
+    /// chunk answers malformed, as before.
+    pub fn offer_json_chunk(&self, source: &FrameSource, chunk: TransferChunk) -> OfferOutcome {
+        let Ok(data) = chunk.data_bytes() else {
+            let mut entries = crate::lock_unpoisoned(&self.entries);
+            let Some(entry) = entries.get_mut(&chunk.transfer_id) else {
+                return OfferOutcome::UnknownTransfer;
+            };
+            if !entry.source_admitted(source) {
+                return OfferOutcome::WrongInstance;
+            }
+            entry.starting = false;
+            return OfferOutcome::NoWaiter;
+        };
+        self.offer_chunk(
+            source,
+            BinaryTransferPiece {
+                transfer_id: chunk.transfer_id,
+                offset: chunk.offset,
+                data,
+            },
+        )
     }
 
     /// Offer an acknowledgement/pushback: records the
@@ -742,14 +782,38 @@ mod tests {
         // total is known from the start answer (#798).
         let mut events = pending.begin_wait("t1").unwrap();
         assert_eq!(
-            pending.offer_chunk(&source(), TransferChunk::new("t1".to_owned(), 0, b"hello")),
+            pending.offer_chunk(
+                &source(),
+                BinaryTransferPiece {
+                    transfer_id: "t1".to_owned(),
+                    offset: 0,
+                    data: b"hello".to_vec(),
+                }
+            ),
             OfferOutcome::Delivered
         );
-        assert!(matches!(events.recv().await, Some(TransferEvent::Chunk(_))));
+        match events.recv().await {
+            Some(TransferEvent::Chunk(piece)) => assert_eq!(piece.data, b"hello"),
+            other => panic!("expected binary piece event, got {other:?}"),
+        }
+
         let running = pending.running_snapshot();
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].bytes, 5);
         assert_eq!(running[0].info.total_bytes, Some(10));
+        // A JSON piece is still accepted until #834 and
+        // arrives as the same binary piece event.
+        assert_eq!(
+            pending.offer_json_chunk(&source(), TransferChunk::new("t1".to_owned(), 5, b"world")),
+            OfferOutcome::Delivered
+        );
+        match events.recv().await {
+            Some(TransferEvent::Chunk(piece)) => {
+                assert_eq!(piece.offset, 5);
+                assert_eq!(piece.data, b"world");
+            }
+            other => panic!("expected converted piece event, got {other:?}"),
+        }
         // Final ack completes: the card leaves the snapshot.
         pending.offer_ack(
             &source(),

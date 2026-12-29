@@ -526,9 +526,11 @@ plaintext arriving in a Noise message refuses on receipt.
 The maximum Noise wire message is 65535 bytes including
 the 16-byte ChaChaPoly tag, so the maximum channel
 plaintext is 65519 bytes (a full binary transfer piece,
-defined in section 7.4 but not yet carried, fills it
-exactly; upload pieces travel that way (#830) and
-download pieces remain JSON `transfer_chunk` frames).
+defined in section 7.4, fills it exactly; transfer
+pieces travel that way in both directions (#830,
+#831), and the JSON `transfer_chunk` piece path stays
+accepted on both ends until #834 but neither end
+sends it).
 WebSocket message and frame
 size caps at both ends equal 65535 bytes. A decrypt or
 parse failure drops the connection. Encode/encrypt
@@ -680,7 +682,7 @@ frame being written):
 | 1 | `stream` |
 | 2 | `stream_final` |
 | 3 | `dispatch`, `upload_start`, `download_start` |
-| 4 | `transfer_chunk` |
+| 4 | binary transfer pieces (and JSON `transfer_chunk` pieces accepted until #834) |
 | 5 | `transfer_ack` |
 
 ### 7.4 Frame catalogue
@@ -691,7 +693,7 @@ plaintext, at most 32768 bytes of JSON in one Noise
 message. Direction: E = executor to coordinator,
 C = coordinator to executor.
 
-Carried for upload pieces (#824, #827, #830): a binary
+Carried for transfer pieces in both directions (#824, #827, #830, #831): a binary
 transfer piece plaintext starts with a prefix byte
 `0x00`, then a u16 big-endian envelope length, a
 `{"type":"binary-transfer","transfer_id","offset","length"}`
@@ -712,11 +714,17 @@ prefix byte refuses as malformed. The coordinator splits
 an accepted upload chunk into exact-fill pieces (about
 65 per 4 MiB chunk, the final piece of a ragged chunk
 carrying the remainder) and the executor feeds them to
-its exact-offset upload receiver; download pieces remain
-the JSON `transfer_chunk` frames below until #831, the
-JSON piece path stays accepted on the executor until
-#834, and a binary piece arriving at the coordinator
-drops the connection in this intermediate state.
+its exact-offset upload receiver. The executor serves
+a download range as exact-fill pieces (about 65 per
+4 MiB range, ragged final piece) followed by the
+range `transfer_ack`, through its outbound priority
+queue where pieces rank below control and above the
+acknowledgement, so the acknowledgement never
+overtakes its pieces; the coordinator appends the
+raw tails with no base64 decode, preserving
+exact-continuation and stray-piece handling. The
+JSON `transfer_chunk` piece path below stays accepted
+on both ends until #834, but neither end sends it.
 
 | `type` | Dir | Fields |
 | --- | --- | --- |
@@ -733,7 +741,7 @@ drops the connection in this intermediate state.
 | `transfer_started` | E | `started: TransferStarted` |
 | `transfer_range` | C | `transfer_id: string`, `offset: u64`, `length: u64` |
 | `transfer_offer` | C | `transfer_id: string`, `offset: u64`, `length: u64` |
-| `transfer_chunk` | both | `chunk: TransferChunk` (internal piece) |
+| `transfer_chunk` | both | `chunk: TransferChunk` (internal piece, accepted until #834, sent by neither end) |
 | `transfer_ack` | E | `ack: TransferAck` |
 | `transfer_abort` | both | `transfer_id: string`, `reason: TransferAbortReason` |
 | `transfer_complete` | C | `transfer_id: string` |
@@ -1339,10 +1347,11 @@ body of exactly `length` bytes — a 4 MiB chunk is a
 and an explicit `Content-Length` of exactly `length`
 headers. Abort and error answers stay JSON records, so
 the content type alone tells chunk bytes from structured
-answers. The coordinator splits
-and reassembles internal Noise-channel pieces (18 KiB
-raw `transfer_chunk` frames); that framing is invisible
-to the client.
+answers. Internal Noise-channel
+pieces are exact-fill binary pieces in both
+directions (#830, #831), reassembled invisibly to
+the client; the JSON piece path stays accepted until
+#834.
 
 Upload: the client offers a chunk at an offset as an
 `application/octet-stream` body (#821) framed byte-exactly
@@ -1936,7 +1945,7 @@ sequenceDiagram
         S->>E: transfer_offer {offset, length}
         E-->>S: transfer_ack {wanted offset} (pushback or accept)
         opt accepted
-            S->>E: transfer_chunk pieces (internal)
+            S->>E: binary pieces (internal)
             E-->>S: transfer_ack {next_offset, landed?}
         end
         S-->>C: {"type":"ack",…}
@@ -1960,7 +1969,7 @@ sequenceDiagram
     loop sequential ranges of at most 4 MiB
         C->>S: POST /v1/transfers/{id}/chunks {proof, chunk{offset, length}}
         S->>E: transfer_range {offset, length}
-        E-->>S: transfer_chunk pieces + transfer_ack {range end}
+        E-->>S: binary pieces + transfer_ack {range end}
         S-->>C: raw range bytes (application/octet-stream, offset header)
     end
     C->>C: verify size + SHA-384, fsync, mode, atomic land
