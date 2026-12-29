@@ -3,7 +3,10 @@
 //! The dial-out loop feeds `UploadStart`, `DownloadStart`,
 //! `TransferRange`, `TransferOffer`, binary upload pieces
 //! (#830) and JSON `TransferChunk` pieces (accepted until
-//! #834), `TransferAbort`, and `TransferComplete` here. Both directions start with
+//! #834, sent by neither end), `TransferAbort`, and
+//! `TransferComplete` here. Download ranges answer with
+//! exact-fill binary pieces (#831) followed by the range
+//! acknowledgement. Both directions start with
 //! the signed, verified start (audit entry appended before
 //! anything opens) and answer `TransferStarted` with the
 //! whole-file size and SHA-384 — measured and hashed at
@@ -34,9 +37,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use musecutor_protocol::binary_transfer::BinaryTransferPiece;
-use musecutor_protocol::channel::ChannelFrame;
-use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
+use musecutor_protocol::binary_transfer::{BinaryTransferPiece, exact_fill_tail_len};
+use musecutor_protocol::channel::{ChannelFrame, ChannelMessage};
 use musecutor_protocol::jws::IssuerVerifyingKey;
 use musecutor_protocol::pop::NonceStore;
 use musecutor_protocol::transfer::{
@@ -575,13 +577,20 @@ impl Transfers {
         None
     }
 
-    /// Handle one `TransferRange` (#799): validate bounds
-    /// against the started size and chunk cap, serve the
-    /// range statelessly as internal pieces, record the
-    /// highest byte (completion and its audit at the last
-    /// byte), and end with an acknowledgement naming the
-    /// offset one past the range. An invalid range or a
-    /// changed file aborts the transfer.
+    /// Handle one `TransferRange` (#799, #831): validate
+    /// bounds against the started size and chunk cap,
+    /// serve the range statelessly as exact-fill binary
+    /// pieces (each full piece one 65,519-byte maximum
+    /// Noise plaintext, its raw tail
+    /// `65,519 - 3 - envelope_len` bytes, the final piece
+    /// of a ragged range carrying the remainder), record
+    /// the highest byte (completion and its audit at the
+    /// last byte), and end with an acknowledgement naming
+    /// the offset one past the range. The pieces rank
+    /// above `transfer_ack` in the outbound priority
+    /// queue, so the acknowledgement never overtakes
+    /// them. An invalid range or a changed file aborts
+    /// the transfer.
     pub async fn handle_range(
         &mut self,
         audit_log: &std::path::Path,
@@ -589,12 +598,12 @@ impl Transfers {
         offset: u64,
         length: u64,
         now: i64,
-    ) -> Vec<ChannelFrame> {
+    ) -> Vec<ChannelMessage> {
         if let Some(frame) = self.expire_if_stale(audit_log, transfer_id, now).await {
-            return vec![frame];
+            return vec![frame.into()];
         }
         let Some(ActiveTransfer::Download(download)) = self.active.get_mut(transfer_id) else {
-            return vec![abort(transfer_id, TransferAbortReason::Policy)];
+            return vec![abort(transfer_id, TransferAbortReason::Policy).into()];
         };
         download.last_activity = now;
         let data = match download.sender.read_range(offset, length).await {
@@ -602,21 +611,28 @@ impl Transfers {
             Err(error) => {
                 let reason = download_reason(&error);
                 self.end(audit_log, transfer_id, reason, now).await;
-                return vec![abort(transfer_id, reason)];
+                return vec![abort(transfer_id, reason).into()];
             }
         };
         let end = offset + length;
-        let mut frames: Vec<ChannelFrame> = data
-            .chunks(CHUNK_RAW_BYTES)
-            .enumerate()
-            .map(|(index, piece)| ChannelFrame::TransferChunk {
-                chunk: TransferChunk::new(
-                    transfer_id.to_owned(),
-                    offset + u64::try_from(index * CHUNK_RAW_BYTES).unwrap_or(u64::MAX),
-                    piece,
-                ),
-            })
-            .collect();
+        let mut frames: Vec<ChannelMessage> = Vec::new();
+        let mut pos = 0_usize;
+        while pos < data.len() {
+            let remaining = data.len() - pos;
+            let piece_offset = offset + u64::try_from(pos).unwrap_or(u64::MAX);
+            // The transfer ID came from a verified start
+            // and fits the envelope cap; if it ever did
+            // not, the remainder rides as one piece and
+            // encode refuses it instead of truncating.
+            let tail_len =
+                exact_fill_tail_len(transfer_id, piece_offset, remaining).unwrap_or(remaining);
+            frames.push(ChannelMessage::Binary(BinaryTransferPiece {
+                transfer_id: transfer_id.to_owned(),
+                offset: piece_offset,
+                data: data[pos..pos + tail_len].to_vec(),
+            }));
+            pos += tail_len;
+        }
         if let Some(ActiveTransfer::Download(download)) = self.active.get_mut(transfer_id) {
             download.highest = download.highest.max(end);
             if download.highest >= download.sender.size() && !download.audit_done {
@@ -628,7 +644,7 @@ impl Transfers {
                 download.audit_done = true;
             }
         }
-        frames.push(ack(transfer_id, end, false));
+        frames.push(ack(transfer_id, end, false).into());
         frames
     }
 
@@ -1052,10 +1068,28 @@ mod tests {
         }
     }
 
+    fn ack_of_message(message: &ChannelMessage) -> (u64, bool) {
+        match message {
+            ChannelMessage::Json(frame) => ack_of(frame),
+            other @ ChannelMessage::Binary(_) => {
+                panic!("expected transfer ack message, got {other:?}")
+            }
+        }
+    }
+
     fn abort_reason(frame: &ChannelFrame) -> TransferAbortReason {
         match frame {
             ChannelFrame::TransferAbort { reason, .. } => *reason,
             other => panic!("expected transfer abort, got {other:?}"),
+        }
+    }
+
+    fn abort_reason_of_message(message: &ChannelMessage) -> TransferAbortReason {
+        match message {
+            ChannelMessage::Json(frame) => abort_reason(frame),
+            other @ ChannelMessage::Binary(_) => {
+                panic!("expected transfer abort message, got {other:?}")
+            }
         }
     }
 
@@ -1335,22 +1369,25 @@ mod tests {
             }
             other => panic!("expected started, got {other:?}"),
         }
-        // Sequential ranges serve exact bytes and end with
-        // an ack; the last byte completes and audits.
+        // Sequential ranges serve exact bytes as binary
+        // pieces and end with an ack; the last byte
+        // completes and audits.
         let frames = transfers.handle_range(&audit, &id, 0, 6, NOW).await;
         assert_eq!(frames.len(), 2);
         match &frames[0] {
-            ChannelFrame::TransferChunk { chunk } => {
-                assert_eq!(chunk.data_bytes().unwrap(), CONTENTS[..6]);
+            ChannelMessage::Binary(piece) => {
+                assert_eq!(piece.transfer_id, id);
+                assert_eq!(piece.offset, 0);
+                assert_eq!(piece.data, CONTENTS[..6]);
             }
-            other => panic!("expected piece, got {other:?}"),
+            other @ ChannelMessage::Json(_) => panic!("expected binary piece, got {other:?}"),
         }
-        assert_eq!(ack_of(&frames[1]), (6, false));
+        assert_eq!(ack_of_message(&frames[1]), (6, false));
         let frames = transfers
             .handle_range(&audit, &id, 6, CONTENTS.len() as u64 - 6, NOW)
             .await;
         assert_eq!(
-            ack_of(frames.last().unwrap()),
+            ack_of_message(frames.last().unwrap()),
             (CONTENTS.len() as u64, false)
         );
         let logged = std::fs::read_to_string(&audit).unwrap();
@@ -1360,7 +1397,7 @@ mod tests {
         );
         // A retried range after completion still serves.
         let frames = transfers.handle_range(&audit, &id, 0, 6, NOW).await;
-        assert_eq!(ack_of(frames.last().unwrap()), (6, false));
+        assert_eq!(ack_of_message(frames.last().unwrap()), (6, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1405,7 +1442,7 @@ mod tests {
             .handle_range(&audit, &id, 0, CONTENTS.len() as u64, NOW)
             .await;
         assert_eq!(
-            ack_of(frames.last().unwrap()),
+            ack_of_message(frames.last().unwrap()),
             (CONTENTS.len() as u64, false)
         );
         // Completed but unsignalled: the slot is still
@@ -1560,6 +1597,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_range_serves_exact_fill_binary_pieces_then_ack() {
+        use musecutor_protocol::binary_transfer::{
+            MAX_BINARY_TRANSFER_PLAINTEXT_BYTES, exact_fill_tail_len,
+        };
+
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+
+        // A range past two full pieces with a ragged tail:
+        // full pieces fill the 65,519-byte maximum Noise
+        // plaintext exactly (one Noise message, one
+        // WebSocket binary message), offsets continue
+        // exactly, reassembly is byte-exact, and the ack
+        // follows the pieces it terminates.
+        let dir = temp_dir("exact-fill");
+        let contents: Vec<u8> = (0..200_000_u32)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        std::fs::write(dir.join("report.txt"), &contents).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let (request, policy) = download_request(&dir, 31);
+        let id = request.body.transfer_id.clone();
+        let mut transfers = Transfers::default();
+        start_download(&mut transfers, &policy, &audit, &request, NOW).await;
+        let frames = transfers
+            .handle_range(&audit, &id, 0, contents.len() as u64, NOW)
+            .await;
+        assert_eq!(frames.len(), 5, "four pieces plus the ack");
+        let mut received = Vec::new();
+        for (index, frame) in frames[..4].iter().enumerate() {
+            let ChannelMessage::Binary(piece) = frame else {
+                panic!("expected binary piece, got {frame:?}");
+            };
+            assert_eq!(piece.transfer_id, id);
+            assert_eq!(piece.offset, received.len() as u64);
+            if index < 3 {
+                assert_eq!(
+                    piece.data.len(),
+                    exact_fill_tail_len(&id, piece.offset, usize::MAX).unwrap()
+                );
+                assert_eq!(
+                    piece.encode_plaintext().unwrap().len(),
+                    MAX_BINARY_TRANSFER_PLAINTEXT_BYTES
+                );
+            }
+            received.extend_from_slice(&piece.data);
+        }
+        assert_eq!(received, contents);
+        assert_eq!(
+            ack_of_message(frames.last().unwrap()),
+            (contents.len() as u64, false)
+        );
+        // The last byte completed and audited exactly once,
+        // with the whole-file hash from the start.
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(logged.matches("transfer_completion").count(), 1, "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn range_and_chunk_cap_bounds_abort_cleanly() {
         if nix::unistd::getuid().is_root() {
             return;
@@ -1575,7 +1673,10 @@ mod tests {
         let frames = transfers
             .handle_range(&audit, &id, 0, MAX_CLIENT_CHUNK_BYTES + 1, NOW)
             .await;
-        assert_eq!(abort_reason(&frames[0]), TransferAbortReason::ChunkTooLarge);
+        assert_eq!(
+            abort_reason_of_message(&frames[0]),
+            TransferAbortReason::ChunkTooLarge
+        );
         assert_eq!(transfers.active_count(), 0);
         let logged = std::fs::read_to_string(&audit).unwrap();
         assert!(
@@ -1708,7 +1809,7 @@ mod tests {
             .await;
         assert_eq!(transfers.active_count(), 1);
         let frames = transfers.handle_range(&audit, &id, 0, 6, NOW + 180).await;
-        assert_eq!(ack_of(frames.last().unwrap()), (6, false));
+        assert_eq!(ack_of_message(frames.last().unwrap()), (6, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

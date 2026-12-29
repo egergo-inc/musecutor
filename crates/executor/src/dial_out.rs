@@ -4,15 +4,16 @@
 //! coordinator static key, sends Hello, expects Welcome, then
 //! pumps channel messages: JSON control frames in both
 //! directions, binary upload pieces inbound (#830), and
-//! JSON download pieces outbound until #831. Reconnects
-//! with backoff forever.
+//! binary download pieces outbound (#831). The JSON
+//! piece path stays accepted inbound until #834.
+//! Reconnects with backoff forever.
 
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
 use musecutor_protocol::channel::{AuditReport, ChannelFrame, ChannelMessage, PROTOCOL_VERSION};
 use musecutor_protocol::noise_channel as noise;
-use musecutor_protocol::priority::{PriorityQueue, frame_priority};
+use musecutor_protocol::priority::{PriorityQueue, message_priority};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::backoff::Backoff;
@@ -518,7 +519,10 @@ const INBOUND_QUEUE_CAPACITY: usize = 16;
 
 /// Bounded outbound queue between the channel loop and the
 /// priority writer task; a full queue backpressures the loop,
-/// never drops a frame.
+/// never drops a frame. A queued binary download piece
+/// holds at most a 65,519-byte plaintext, so the queue
+/// buffers at most about 1 MiB of pieces (#831); the
+/// writer's priority backlog drains it after every send.
 const OUTBOUND_QUEUE_CAPACITY: usize = 16;
 
 /// WebSocket keepalive ping interval while connected. Well
@@ -601,13 +605,17 @@ type CancelRegistry =
 
 /// What the channel loop hands the priority writer task: the
 /// writer is the only task that writes to the socket sink once
-/// the connection is established. Outbound messages are
-/// still JSON frames in this step — download pieces go
-/// binary in #831 — so the queue carries frames and the
-/// writer encrypts them as single Noise messages.
+/// the connection is established. The queue carries channel
+/// messages — JSON control frames and binary download
+/// pieces (#831) — and the writer encrypts each as one
+/// Noise message in one WebSocket binary message. A
+/// binary piece ranks below control and above
+/// `transfer_ack`, so a control frame overtakes queued
+/// pieces and an acknowledgement never overtakes the
+/// pieces it terminates.
 enum Outbound {
-    /// One JSON channel frame to encrypt and write.
-    Frame(Box<ChannelFrame>),
+    /// One channel message to encrypt and write.
+    Message(Box<ChannelMessage>),
     /// WebSocket pong payload answering a peer ping; control
     /// class, like a channel pong frame.
     WsPong(Vec<u8>),
@@ -619,7 +627,7 @@ impl Outbound {
     /// Scheduling priority, lower is sooner.
     fn priority(&self) -> u8 {
         match self {
-            Self::Frame(frame) => frame_priority(frame),
+            Self::Message(message) => message_priority(message),
             Self::WsPong(_) | Self::WsPing => 0,
         }
     }
@@ -1026,7 +1034,7 @@ async fn drain_queued_stream_frames(
             break;
         };
         retain_stream_frame(buffer, &frame);
-        queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+        queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into()))).await?;
         forwarded += 1;
     }
     Ok(forwarded)
@@ -1379,7 +1387,7 @@ async fn writer_task(
         drain_outbound(&mut queue, &mut outbound_rx);
         let Some(item) = queue.pop() else { continue };
         let sent = match item {
-            Outbound::Frame(frame) => send_frame_sink(&mut sink, &transport, &frame).await,
+            Outbound::Message(message) => send_message_sink(&mut sink, &transport, &message).await,
             Outbound::WsPong(payload) => {
                 bounded_sink_send(&mut sink, Message::Pong(payload.into())).await
             }
@@ -1494,7 +1502,7 @@ async fn channel_loop(
                             .handle_binary_piece(&config.audit_log, &piece, now_unix())
                             .await
                         {
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
                                 .await?;
                         }
                     }
@@ -1502,7 +1510,7 @@ async fn channel_loop(
                     ChannelFrame::Ping { sequence } => {
                         queue_outbound(
                             outbound_tx,
-                            Outbound::Frame(Box::new(ChannelFrame::Pong { sequence })),
+                            Outbound::Message(Box::new(ChannelFrame::Pong { sequence }.into())),
                         )
                         .await?;
                     }
@@ -1593,10 +1601,10 @@ async fn channel_loop(
                                 chunk,
                             };
                             retain_stream_frame(buffer, &marker);
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(marker)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(marker.into())))
                                 .await?;
                             let frame = apply_outcome(buffer, refused_id, outcome);
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
                                 .await?;
                         }
                     }
@@ -1633,7 +1641,7 @@ async fn channel_loop(
                             )
                             .await
                         {
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
                                 .await?;
                         }
                     }
@@ -1655,7 +1663,7 @@ async fn channel_loop(
                                 now_unix(),
                             )
                         {
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
                                 .await?;
                         }
                     }
@@ -1664,10 +1672,13 @@ async fn channel_loop(
                         offset,
                         length,
                     } => {
-                        // Pieces then the range ack, queued in
-                        // order; the ack's lower priority keeps
-                        // it behind the pieces it terminates.
-                        for frame in transfers
+                        // Binary pieces then the range ack,
+                        // queued in order through the
+                        // priority queue; the ack's lower
+                        // priority keeps it behind the
+                        // pieces it terminates, while a
+                        // control frame overtakes both.
+                        for message in transfers
                             .handle_range(
                                 &config.audit_log,
                                 &transfer_id,
@@ -1677,7 +1688,7 @@ async fn channel_loop(
                             )
                             .await
                         {
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(message)))
                                 .await?;
                         }
                     }
@@ -1696,7 +1707,7 @@ async fn channel_loop(
                             )
                             .await
                         {
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
                                 .await?;
                         }
                     }
@@ -1708,7 +1719,7 @@ async fn channel_loop(
                             .handle_piece(&config.audit_log, &chunk, now_unix())
                             .await
                         {
-                            queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame)))
+                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
                                 .await?;
                         }
                     }
@@ -1751,14 +1762,14 @@ async fn channel_loop(
             // backpressure until stream acks prune the buffer.
             start_outcome = transfers.next_start_outcome(), if transfers.has_starting() => {
                 let frame = transfers.finish_download_start(start_outcome, now_unix());
-                queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+                queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into()))).await?;
             }
             stream_frame = stream_rx.recv(), if buffer.chunk_len() < MAX_UNACKED_STREAM_CHUNKS => {
                 let Some(frame) = stream_frame else {
                     return Err("stream queue closed".to_owned());
                 };
                 retain_stream_frame(buffer, &frame);
-                queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+                queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into()))).await?;
             }
             outcome = outcome_rx.recv() => {
                 let Some((command_id, handled)) = outcome else {
@@ -1770,23 +1781,26 @@ async fn channel_loop(
                 // or retain past the chunk cap (#551).
                 drain_queued_stream_frames(stream_rx, buffer, outbound_tx).await?;
                 let frame = apply_outcome(buffer, command_id, handled);
-                queue_outbound(outbound_tx, Outbound::Frame(Box::new(frame))).await?;
+                queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into()))).await?;
             }
         }
     }
 }
 
-/// Encrypt and write one frame through the split sink, locking
-/// the shared Noise transport for this frame only.
-async fn send_frame_sink(
+/// Encrypt and write one channel message through the
+/// split sink, locking the shared Noise transport for
+/// this message only: a JSON control frame under the
+/// JSON cap, or a binary download piece filling at most
+/// the 65,519-byte maximum Noise plaintext (#831), each
+/// one Noise message in one WebSocket binary message.
+async fn send_message_sink(
     sink: &mut futures_util::stream::SplitSink<Socket, Message>,
     transport: &Arc<tokio::sync::Mutex<noise::TransportState>>,
-    frame: &ChannelFrame,
+    message: &ChannelMessage,
 ) -> Result<(), String> {
-    let json = serde_json::to_vec(frame).map_err(|err| err.to_string())?;
     let ciphertext = {
         let mut transport = transport.lock().await;
-        noise::encrypt_json_frame(&mut transport, &json).map_err(|_| "encrypt failed")?
+        noise::encrypt_channel_message(&mut transport, message).map_err(|_| "encrypt failed")?
     };
     bounded_sink_send(sink, Message::Binary(ciphertext.into())).await
 }
@@ -1848,7 +1862,7 @@ mod tests {
     use musecutor_protocol::channel::AuditReport;
 
     use super::{
-        CONCURRENCY_STDERR, CommandOutcome, FINALS_FULL_STDERR, ForwardedOutput,
+        CONCURRENCY_STDERR, ChannelMessage, CommandOutcome, FINALS_FULL_STDERR, ForwardedOutput,
         MAX_UNACKED_STREAM_CHUNKS, NO_HELPER_STDERR, Outbound, Outcome, POLICY_STDERR,
         PONG_DEADLINE, PongTracker, STREAM_QUEUE_CAPACITY, UNAUTHORIZED_STDERR, apply_outcome,
         connect_and_handshake, drain_outbound, drain_queued_stream_frames,
@@ -2969,21 +2983,24 @@ mod tests {
     #[tokio::test]
     async fn writer_backlog_writes_control_before_bulk() {
         // Backlog accumulated while the writer was blocked on a
-        // send: a stream final and a stream chunk queued before
+        // send: a stream final, a stream chunk, a binary
+        // download piece, and its transfer ack queued before
         // the ping/pongs. Draining into the priority backlog must
         // write ping and both pongs first (FIFO among control),
-        // then the stream chunk, then the final.
+        // then the stream chunk, then the final, then the
+        // piece, and the ack never overtakes its piece.
         let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Outbound>(8);
         let finished = outcome(2);
         for item in [
-            Outbound::Frame(Box::new(
+            Outbound::Message(Box::new(
                 musecutor_protocol::channel::ChannelFrame::StreamFinal {
                     command_id: "c1".to_owned(),
                     stream_final: finished.stream_final,
                     audit: finished.audit,
-                },
+                }
+                .into(),
             )),
-            Outbound::Frame(Box::new(
+            Outbound::Message(Box::new(
                 musecutor_protocol::channel::ChannelFrame::Stream {
                     command_id: "c1".to_owned(),
                     chunk: musecutor_protocol::stream::StreamChunk::new(
@@ -2991,13 +3008,31 @@ mod tests {
                         0,
                         b"x",
                     ),
+                }
+                .into(),
+            )),
+            Outbound::Message(Box::new(ChannelMessage::Binary(
+                musecutor_protocol::binary_transfer::BinaryTransferPiece {
+                    transfer_id: "t1".to_owned(),
+                    offset: 0,
+                    data: b"piece".to_vec(),
                 },
+            ))),
+            Outbound::Message(Box::new(
+                musecutor_protocol::channel::ChannelFrame::TransferAck {
+                    ack: musecutor_protocol::transfer::TransferAck {
+                        transfer_id: "t1".to_owned(),
+                        next_offset: 5,
+                        landed: false,
+                    },
+                }
+                .into(),
             )),
             Outbound::WsPing,
             Outbound::WsPong(b"peer".to_vec()),
-            Outbound::Frame(Box::new(musecutor_protocol::channel::ChannelFrame::Pong {
-                sequence: 7,
-            })),
+            Outbound::Message(Box::new(
+                musecutor_protocol::channel::ChannelFrame::Pong { sequence: 7 }.into(),
+            )),
         ] {
             outbound_tx.send(item).await.unwrap();
         }
@@ -3008,15 +3043,24 @@ mod tests {
             kinds.push(match item {
                 Outbound::WsPing => "ws-ping",
                 Outbound::WsPong(_) => "ws-pong",
-                Outbound::Frame(frame) => match *frame {
-                    musecutor_protocol::channel::ChannelFrame::Pong { .. } => "pong",
-                    musecutor_protocol::channel::ChannelFrame::Stream { .. } => "stream",
-                    musecutor_protocol::channel::ChannelFrame::StreamFinal { .. } => "final",
-                    _ => "other",
+                Outbound::Message(message) => match *message {
+                    ChannelMessage::Binary(_) => "piece",
+                    ChannelMessage::Json(frame) => match *frame {
+                        musecutor_protocol::channel::ChannelFrame::Pong { .. } => "pong",
+                        musecutor_protocol::channel::ChannelFrame::Stream { .. } => "stream",
+                        musecutor_protocol::channel::ChannelFrame::StreamFinal { .. } => "final",
+                        musecutor_protocol::channel::ChannelFrame::TransferAck { .. } => "ack",
+                        _ => "other",
+                    },
                 },
             });
         }
-        assert_eq!(kinds, ["ws-ping", "ws-pong", "pong", "stream", "final"]);
+        assert_eq!(
+            kinds,
+            [
+                "ws-ping", "ws-pong", "pong", "stream", "final", "piece", "ack"
+            ]
+        );
     }
     #[test]
     fn root_store_is_webpki_plus_ssl_cert_file() {

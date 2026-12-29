@@ -10,10 +10,10 @@ pub const CHUNK_RAW_BYTES: usize = 18 * 1024;
 /// Longest unpadded-base64url `data` string a JSON
 /// transfer chunk may carry: the encoding of
 /// [`CHUNK_RAW_BYTES`] raw bytes. JSON internal pieces
-/// (download pieces in this step, and upload pieces the
-/// executor still accepts until #834) are capped here;
-/// binary upload pieces fill one maximum Noise plaintext instead
-/// (#830). The client chunk cap itself is checked at
+/// (accepted on both ends until #834, sent by neither)
+/// are capped here; binary pieces fill one maximum
+/// Noise plaintext instead (#830, #831). The client
+/// chunk cap itself is checked at
 /// coordinator intake before the chunk proof nonce is
 /// recorded.
 pub const MAX_CHUNK_DATA_CHARS: usize = CHUNK_RAW_BYTES.div_ceil(3) * 4;
