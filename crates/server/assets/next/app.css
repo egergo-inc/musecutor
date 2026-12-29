@@ -5,6 +5,7 @@
   --ok:#4cc38a; --bad:#f26d6d; --amber:#e8b44a; --accent:#7aa7ff; --accent-ink:#0b1226;
   --shadow:0 18px 44px rgba(0,0,0,.38),0 2px 8px rgba(0,0,0,.28);
   --radius:18px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --toasts-h:0px; /* toast stack height + gap, set by toast() in main.js (#854) */
   color-scheme:dark;
 }
 @media (prefers-color-scheme:light){
@@ -54,7 +55,7 @@ a{color:var(--accent)}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--bad)}
 .dot.on{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 18%,transparent);animation:pulse 2.4s infinite}
 @keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--ok) 6%,transparent)}}
-.wrap{max-width:1120px;margin:0 auto;padding:26px clamp(14px,3vw,30px) 70px}
+.wrap{max-width:1120px;margin:0 auto;padding:26px clamp(14px,3vw,30px) calc(70px + var(--toasts-h))}
 .hero{display:flex;gap:22px;align-items:center;margin:6px 0 24px}
 .hero-mascot{flex:0 0 auto;width:118px;height:118px;display:grid;place-items:end center;
   background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);
@@ -170,7 +171,8 @@ pre.out{background:#0a0c12;color:#d7e0f2;border:1px solid var(--line);border-rad
 .exec-running-row{display:grid;gap:6px}
 .exec-running-row .purpose{margin:0}
 .exec-running-cmd{margin:0}
-.toasts{position:fixed;right:18px;bottom:18px;z-index:60;display:grid;gap:10px;max-width:min(380px,92vw)}
+.toasts{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));z-index:60;
+  display:grid;gap:10px;max-width:min(380px,92vw);pointer-events:none}
 .toast{background:var(--panel2);border:1px solid var(--line);border-left:5px solid var(--ok);
   border-radius:14px;padding:13px 16px;box-shadow:var(--shadow);font-weight:650;animation:arrive .35s ease}
 .toast.warn{border-left-color:var(--amber)} .toast.bad{border-left-color:var(--bad)}
@@ -203,7 +205,7 @@ pre.out{background:#0a0c12;color:#d7e0f2;border:1px solid var(--line);border-rad
   .hero{gap:14px}.hero-mascot{width:84px;height:84px;border-radius:22px}.hero-mascot .mascot{height:74px}
   .bubble::before{display:none}
   .req-card{grid-template-columns:1fr}
-  .actions{position:sticky;bottom:12px;z-index:20;background:var(--panel);
+  .actions{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom) + var(--toasts-h));z-index:20;background:var(--panel);
     backdrop-filter:blur(10px);padding:10px;border:1px solid var(--line);border-radius:17px;box-shadow:var(--shadow)}
   table,thead,tbody,tr,td{display:block}
   thead{display:none}

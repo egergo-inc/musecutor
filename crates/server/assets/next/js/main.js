@@ -117,7 +117,27 @@ function toast(msg, kind = "") {
   if (!box) return;
   const el = h("div", { class: `toast ${kind}` }, msg);
   box.appendChild(el);
-  setTimeout(() => el.remove(), 5200);
+  syncToastSpace(box);
+  setTimeout(() => {
+    el.remove();
+    syncToastSpace(box);
+  }, 5200);
+}
+
+/**
+ * Reserve layout space for the fixed toast stack (#854): the
+ * stylesheet lifts the mobile sticky approve/deny bar and grows
+ * the page bottom padding by `--toasts-h`, so a toast (for
+ * example the reconnect notice) never covers the action row or
+ * the last controls on a phone-width viewport.
+ * @param {HTMLElement} box
+ */
+function syncToastSpace(box) {
+  // Stack height, a 10px gap above it, and the 6px by which the
+  // toast stack's bottom offset (18px) exceeds the action bar's
+  // (12px), so the bar clears the stack by the full gap.
+  const reserved = box.children.length ? box.offsetHeight + 16 : 0;
+  document.documentElement.style.setProperty("--toasts-h", `${reserved}px`);
 }
 
 /** @returns {string} login URL returning to the current screen */
