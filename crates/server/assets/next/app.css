@@ -52,7 +52,15 @@ a{color:var(--accent)}
 @keyframes bump{35%{transform:scale(1.45) rotate(-6deg)}}
 .top-actions{margin-left:auto;display:flex;align-items:center;gap:14px}
 .live{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;font-weight:650}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--bad)}
+/* Header hamburger menu (#866) is narrow-viewport only: on
+   desktop the menu wrappers unwrap (display:contents) so the
+   theme/notifications/log-out pills render inline exactly as
+   before, and the hamburger button and menu status row do
+   not render. The dropdown presentation lives in the
+   max-width:760px block below. */
+.menu-wrap,.header-menu,.header-menu[hidden]{display:contents}
+.top-actions .btn-menu,.menu-status{display:none}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--bad);flex:0 0 auto}
 .dot.on{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 18%,transparent);animation:pulse 2.4s infinite}
 @keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--ok) 6%,transparent)}}
 .wrap{max-width:1120px;margin:0 auto;padding:26px clamp(14px,3vw,30px) calc(70px + var(--toasts-h))}
@@ -220,9 +228,23 @@ pre.out{background:#0a0c12;color:#d7e0f2;border:1px solid var(--line);border-rad
   .brand-mascot .mascot{height:30px}
   .brand-text{font-size:16px}
   .brand-text small{display:none}
-  .top-actions{gap:6px;flex-wrap:wrap;justify-content:flex-end}
-  .live{font-size:12.5px;gap:5px}
-  .top-actions .btn-ghost{padding:6px 10px;font-size:13.5px;white-space:nowrap;border-radius:999px}
+  .top-actions{gap:10px}
+  /* Narrow: bare Live dot in the header line, controls under
+     the hamburger; dot plus text as the menu's first row. */
+  .live{gap:0}
+  #liveLabel{display:none}
+  .menu-wrap{display:block;position:relative}
+  .top-actions .btn-menu{display:grid;place-items:center;width:38px;height:38px;padding:0;border-radius:12px}
+  .header-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:40;min-width:230px;
+    display:grid;gap:2px;padding:8px;background:var(--panel);border:1px solid var(--line);
+    border-radius:16px;box-shadow:var(--shadow)}
+  .header-menu[hidden]{display:none}
+  .menu-status{display:flex;align-items:center;gap:8px;padding:9px 12px;color:var(--muted);
+    font-size:13px;font-weight:650;border-bottom:1px solid var(--line);margin-bottom:4px}
+  .menu-item{border:0;background:transparent;font-weight:700;text-align:left;
+    justify-content:flex-start;padding:11px 12px;border-radius:10px;min-height:44px}
+  .menu-item:hover{background:var(--panel2);transform:none}
+  .menu-item[aria-pressed="true"]{border-color:transparent;color:var(--ok)}
   .mainnav{order:3;width:100%;margin:0;overflow-x:auto;flex-wrap:nowrap;padding-bottom:2px}
   .mainnav a{white-space:nowrap;padding:6px 10px;font-size:14px}
   .wrap{padding-top:14px}

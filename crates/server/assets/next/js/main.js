@@ -358,16 +358,23 @@ function render(force = false) {
       restoreMascotPhase(brand, phase);
     }
   }
+  // Connection state (#866): dot plus text in the desktop
+  // header; on narrow viewports the label hides (bare dot in
+  // the header line) and dot plus text is the hamburger
+  // menu's first row. Both labels carry the same words.
+  const liveText = connected
+    ? "Live"
+    : unauthorized
+      ? "Signed out"
+      : "Reconnecting…";
   const dot = $("#liveDot");
   if (dot) dot.className = `dot${connected ? " on" : ""}`;
+  const menuDot = $("#menuDot");
+  if (menuDot) menuDot.className = `dot${connected ? " on" : ""}`;
   const liveLabel = $("#liveLabel");
-  if (liveLabel) {
-    liveLabel.textContent = connected
-      ? "Live"
-      : unauthorized
-        ? "Signed out"
-        : "Reconnecting…";
-  }
+  if (liveLabel) liveLabel.textContent = liveText;
+  const menuLabel = $("#menuLabel");
+  if (menuLabel) menuLabel.textContent = liveText;
   const banner = $("#authBanner");
   if (banner) banner.hidden = !unauthorized;
   const bannerLink = $("#authBannerLink");
@@ -838,6 +845,44 @@ const notifications = initNotifications({
     navigate(pathFor({ name: "request", id }));
   },
 });
+
+// Header hamburger menu (#866): narrow viewports only (the
+// button does not render on desktop, where the controls stay
+// inline). Closes on selection, outside tap, and Escape.
+const menuBtn = $("#menuBtn");
+const headerMenu = $("#headerMenu");
+/** @param {boolean} open */
+function setMenuOpen(open) {
+  if (!menuBtn || !headerMenu) return;
+  headerMenu.hidden = !open;
+  menuBtn.setAttribute("aria-expanded", String(open));
+}
+if (menuBtn && headerMenu) {
+  menuBtn.addEventListener("click", () => {
+    setMenuOpen(headerMenu.hidden);
+  });
+  headerMenu.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest("button")) {
+      setMenuOpen(false);
+    }
+  });
+  document.addEventListener("click", (event) => {
+    if (headerMenu.hidden) return;
+    if (
+      event.target instanceof Node &&
+      !headerMenu.contains(event.target) &&
+      !menuBtn.contains(event.target)
+    ) {
+      setMenuOpen(false);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !headerMenu.hidden) {
+      setMenuOpen(false);
+      menuBtn.focus();
+    }
+  });
+}
 
 const logoutBtn = $("#logoutBtn");
 if (logoutBtn) {
