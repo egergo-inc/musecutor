@@ -790,7 +790,8 @@ StreamFinal     = {"exit_code": i32|null, "timed_out": bool,
 StreamAck       = {"stream": "stdout"|"stderr", "next_offset": u64}
 AuditReport     = {"jti": string, "machine": string, "user": string,
                    "sudo": bool, "purpose": string, "command": string,
-                   "at": i64, "rejection_reason": string|null}
+                   "argv": [string]|null, "at": i64,
+                   "rejection_reason": string|null}
 TransferAck     = {"transfer_id": string, "next_offset": u64,
                    "landed": bool (default false, omitted when false)}
 ```
@@ -809,6 +810,19 @@ ran. Transfers never elevate and report `sudo: false`.
 The same meaning holds for the `sudo` field in
 executor/helper audit log entries (section 11.1) and
 coordinator audit rows (section 11.2).
+
+In `AuditReport`, `command` is the lossy space-joined argv
+rendering kept for display and search, and `argv` is the
+exact argv array as presented (#849): `null` for transfers,
+for rejections whose presented command had no well-formed
+string-array argv, and in reports predating the field
+(absent parses as `null`). Argv is carried whole or not at
+all: a final frame that cannot fit the JSON frame cap with
+argv drops `argv` whole (logged executor-side) rather than
+carrying a partial argv or wedging delivery. cwd and env
+stay in the executor-local audit log only. The executor
+sanity-checks the helper's report argv against the
+presented argv exactly, like the rendered command.
 
 `command_id` is `{jti}-{16 random bytes, base64url}`, minted
 by the coordinator per dispatch. Chunk `offset` is the byte
@@ -1683,7 +1697,7 @@ the restore remedy). Tables:
   shared by create/poll (`jti = request_id`) and
   command/transfer/chunk (`jti` = session `jti`).
 - `audit_entries(id PK, jti, machine, user, sudo, purpose,
-  command, at, command_id, exit_code, timed_out, cancelled,
+  command, argv_json, at, command_id, exit_code, timed_out, cancelled,
   stdout_bytes, stderr_bytes, stdout_sha384_hex,
   stderr_sha384_hex, rejection_reason, duration_ms,
   stdout_base64url, stderr_base64url, stdout_truncated,
@@ -1699,8 +1713,14 @@ reconnect superseded previous connection.`, command
 from accepted chunks only, capped at 65536 bytes per stream
 (worst case about 160 KiB per row); `rejection_reason` is
 truncated to 512 chars; resent finals dedupe on
-`command_id`. Audit rows are never pruned by code. The UI
-shows the newest 50.
+`command_id`. Exact argv is stored whole as a JSON string
+array in nullable `argv_json` (migration v14; pre-existing
+rows keep `NULL`, a malformed stored value reads back as
+absent, never partial) and served beside `command` in the
+audit snapshot; the running snapshot carries the presented
+argv the same way, `null` when it was not a well-formed
+string array (#849). Audit rows are never pruned by code.
+The UI shows the newest 50.
 
 In-memory only, lost on coordinator restart: UI sessions,
 pending OIDC authorizations, channel registry, stream and

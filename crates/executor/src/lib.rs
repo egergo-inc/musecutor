@@ -475,6 +475,9 @@ impl PreparedCommand {
             sudo: self.entry.sudo,
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
+            // Exact argv beside the lossy rendering (#849);
+            // cwd/env stay in the local audit log only.
+            argv: Some(self.entry.argv.clone()),
             at: self.entry.at,
             rejection_reason: None,
         }
@@ -1075,6 +1078,8 @@ impl PreparedTransfer {
             sudo: self.entry.sudo,
             purpose: self.entry.purpose.clone(),
             command: self.entry.command.clone(),
+            // Transfers run no command (#849).
+            argv: None,
             at: self.entry.at,
             rejection_reason: None,
         }

@@ -863,24 +863,16 @@ async fn command(State(state): State<AppState>, body: axum::body::Bytes) -> impl
     // joined with spaces (the raw command
     // JSON when argv is not a string array, as the
     // executor's rejection audit renders it).
+    // Exact argv when well-formed (#849), matching what
+    // the audit entry will carry on completion.
+    let presented_argv = musecutor_protocol::channel::presented_argv(&parsed.command);
     let running_info = crate::pending_streams::RunningCommandInfo {
         purpose: parsed.proof.payload.purpose.clone(),
-        command: {
-            let argv = parsed
-                .command
-                .get("argv")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|argv| {
-                    argv.iter()
-                        .map(serde_json::Value::as_str)
-                        .collect::<Option<Vec<_>>>()
-                })
-                .map(|argv| argv.join(" "));
-            match argv {
-                Some(argv) => argv,
-                None => parsed.command.to_string(),
-            }
+        command: match &presented_argv {
+            Some(argv) => argv.join(" "),
+            None => parsed.command.to_string(),
         },
+        argv: presented_argv,
         elevated: parsed.proof.payload.elevate,
         started_at: now,
     };
@@ -3052,6 +3044,8 @@ struct NextAuditSnapshot {
     sudo: bool,
     purpose: String,
     command: String,
+    /// Exact argv (#849), null when absent.
+    argv: Option<Vec<String>>,
     at: i64,
     rejection_reason: Option<String>,
     completion: Option<crate::AuditCompletion>,
@@ -3309,6 +3303,7 @@ async fn next_audit(
                             sudo: entry.sudo,
                             purpose: entry.purpose,
                             command: entry.command,
+                            argv: entry.argv,
                             at: entry.at,
                             rejection_reason: entry.rejection_reason,
                             completion: entry.completion,
@@ -3342,6 +3337,8 @@ struct NextRunningSnapshot {
     elevated: bool,
     purpose: String,
     command: String,
+    /// Exact argv (#849), null when absent.
+    argv: Option<Vec<String>>,
     started_at: i64,
     stdout_bytes: u64,
     stdout_base64url: Option<String>,
@@ -3411,6 +3408,7 @@ async fn next_running(
                     elevated: running.info.elevated,
                     purpose: running.info.purpose,
                     command: running.info.command,
+                    argv: running.info.argv,
                     started_at: running.info.started_at,
                     stdout_bytes: running.stdout_bytes,
                     stdout_truncated: truncated(&running.recorded_stdout, running.stdout_bytes),
@@ -3505,6 +3503,8 @@ fn record_transfer_audit(
         false,
         &running.info.purpose,
         &command,
+        // Transfers run no command (#849).
+        None,
         now(),
         Some(&completion),
         rejection_reason,
@@ -3724,7 +3724,12 @@ async fn handle_stream_frame(
         } => {
             let outcome: FinalOutcome = state
                 .pending_streams
-                .offer_final(source, &command_id, stream_final.clone(), audit.clone())
+                .offer_final(
+                    source,
+                    &command_id,
+                    stream_final.clone(),
+                    audit.as_ref().clone(),
+                )
                 .await;
             if matches!(outcome, FinalOutcome::WrongInstance) {
                 eprintln!(
@@ -3765,6 +3770,7 @@ async fn handle_stream_frame(
                     audit.sudo,
                     &audit.purpose,
                     &audit.command,
+                    audit.argv.as_deref(),
                     audit.at,
                     Some(&completion),
                     audit.rejection_reason.as_deref(),
@@ -4080,6 +4086,7 @@ async fn handle_channel_socket(
             false,
             "Executor channel reconnect superseded previous connection.",
             "channel-reconnect",
+            None,
             now(),
             None,
             None,
@@ -4614,6 +4621,7 @@ pub(crate) mod tests {
         crate::pending_streams::RunningCommandInfo {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
+            argv: Some(vec!["true".to_owned()]),
             elevated: false,
             started_at: 0,
         }
@@ -5281,6 +5289,7 @@ pub(crate) mod tests {
             sudo: false,
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
+            argv: Some(vec!["true".to_owned()]),
             at: 0,
             rejection_reason: None,
         };
@@ -6263,6 +6272,7 @@ pub(crate) mod tests {
                 true,
                 "Check host-b uptime before deciding on a reboot.",
                 "uptime",
+                Some(&["uptime".to_owned()]),
                 at,
                 Some(&completion),
                 None,
@@ -6281,6 +6291,7 @@ pub(crate) mod tests {
                 crate::pending_streams::RunningCommandInfo {
                     purpose: "Watch the fictional log.".to_owned(),
                     command: "tail -f fictional.log".to_owned(),
+                    argv: Some(vec!["tail".into(), "-f".into(), "fictional.log".into()]),
                     elevated: true,
                     started_at: at - 5,
                 },
@@ -6431,6 +6442,7 @@ pub(crate) mod tests {
         assert!(entry["id"].as_i64().is_some_and(|id| id > 0));
         assert_eq!(entry["command_id"], "cmd-1");
         assert_eq!(entry["command"], "uptime");
+        assert_eq!(entry["argv"], serde_json::json!(["uptime"]));
         assert_eq!(entry["completion"]["exit_code"], 0);
         assert_eq!(entry["completion"]["stdout_bytes"], 5);
         assert_eq!(entry["completion"]["stdout_base64url"], "aGVsbG8");
@@ -6443,6 +6455,10 @@ pub(crate) mod tests {
         assert_eq!(running["elevated"], true);
         assert_eq!(running["purpose"], "Watch the fictional log.");
         assert_eq!(running["command"], "tail -f fictional.log");
+        assert_eq!(
+            running["argv"],
+            serde_json::json!(["tail", "-f", "fictional.log"])
+        );
         assert_eq!(running["stdout_bytes"], 7);
         // "tick 1\n" in the audit snapshot's base64url encoding.
         assert_eq!(running["stdout_base64url"], "dGljayAxCg");

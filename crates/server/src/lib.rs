@@ -468,8 +468,15 @@ pub struct AuditRecord {
     pub sudo: bool,
     /// One-sentence purpose from the proof of possession.
     pub purpose: String,
-    /// Command as presented.
+    /// Command as presented: the lossy space-joined argv
+    /// rendering kept for display and search (#849).
     pub command: String,
+    /// Exact argv as presented (#849); `None` for transfers,
+    /// rejections without a well-formed presented argv,
+    /// channel notices, and rows predating the argv column.
+    /// A malformed stored value reads back as absent, never
+    /// as a partial argv.
+    pub argv: Option<Vec<String>>,
     /// Time, Unix seconds.
     pub at: i64,
     /// Stream-final completion metadata, when the entry came
@@ -630,6 +637,11 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS push_subscriptions_identity
         ON push_subscriptions (identity);",
+    // v14: exact command argv on coordinator audit entries
+    // (#849), stored whole as a JSON string array beside the
+    // lossy space-joined `command` rendering; nullable, and
+    // pre-existing rows keep null. cwd/env stay executor-local.
+    "ALTER TABLE audit_entries ADD COLUMN argv_json TEXT;",
 ];
 
 fn migrate(conn: &mut Connection) -> Result<(), ServerError> {
@@ -1741,6 +1753,7 @@ impl Store {
         sudo: bool,
         purpose: &str,
         command: &str,
+        argv: Option<&[String]>,
         at: i64,
         completion: Option<&AuditCompletion>,
         rejection_reason: Option<&str>,
@@ -1757,10 +1770,10 @@ impl Store {
                   exit_code, timed_out, cancelled, stdout_bytes, stderr_bytes,
                   stdout_sha384_hex, stderr_sha384_hex, rejection_reason,
                   stdout_base64url, stderr_base64url,
-                  stdout_truncated, stderr_truncated, duration_ms)
+                  stdout_truncated, stderr_truncated, duration_ms, argv_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                          ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, ?18, ?19, ?20, ?21)",
+                         ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     command_id,
                     jti,
@@ -1790,6 +1803,11 @@ impl Store {
                     completion
                         .and_then(|completion| completion.duration_ms)
                         .map(bytes),
+                    // Exact argv whole or not at all (#849):
+                    // serialized as one JSON string array; a
+                    // serialization failure stores null rather
+                    // than a partial argv.
+                    argv.and_then(|argv| serde_json::to_string(argv).ok()),
                 ],
             )
             .map_err(|_| ServerError::Store)?;
@@ -1832,7 +1850,7 @@ impl Store {
                         stderr_bytes, stdout_sha384_hex, stderr_sha384_hex,
                         rejection_reason, stdout_base64url, stderr_base64url,
                         stdout_truncated, stderr_truncated, duration_ms,
-                        COALESCE(command_id, '')
+                        COALESCE(command_id, ''), argv_json
                  FROM audit_entries
                  WHERE (?1 IS NULL OR id < ?1)
                  ORDER BY id DESC LIMIT ?2",
@@ -1876,6 +1894,11 @@ impl Store {
                     sudo: row.get::<_, i64>(4)? != 0,
                     purpose: row.get(5)?,
                     command: row.get(6)?,
+                    // Malformed stored argv reads back absent,
+                    // never partial (#849).
+                    argv: row
+                        .get::<_, Option<String>>(22)?
+                        .and_then(|stored| serde_json::from_str::<Vec<String>>(&stored).ok()),
                     at: row.get(7)?,
                     command_id: row.get(21)?,
                     completion,
@@ -2495,6 +2518,7 @@ pub(crate) mod tests {
                     false,
                     "Check uptime.",
                     "uptime",
+                    None,
                     NOW,
                     None,
                     None,
@@ -2522,6 +2546,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn audit_argv_round_trips_exactly_and_malformed_reads_absent() {
+        // #849: spaces, quotes, semicolons, $, empty strings
+        // and newlines survive storage exactly; a malformed
+        // stored value reads back absent, never partial.
+        let mut store = Store::in_memory().unwrap();
+        let argv = vec![
+            "a b".to_owned(),
+            "c\"d".to_owned(),
+            "e;f".to_owned(),
+            "$HOME".to_owned(),
+            String::new(),
+            "g\nh".to_owned(),
+        ];
+        assert!(
+            store
+                .record_audit(
+                    "cmd-argv",
+                    "jti-1",
+                    "host-a",
+                    "alice",
+                    false,
+                    "Check argv.",
+                    &argv.join(" "),
+                    Some(&argv),
+                    NOW,
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_audit(
+                    "cmd-no-argv",
+                    "jti-1",
+                    "host-a",
+                    "alice",
+                    false,
+                    "Transfer.",
+                    "download /srv/report.txt",
+                    None,
+                    NOW,
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        let entries = store.recent_audit(10).unwrap();
+        assert_eq!(entries[0].argv, None);
+        assert_eq!(entries[1].argv, Some(argv));
+        store
+            .conn
+            .execute(
+                "UPDATE audit_entries SET argv_json = '[\"a\", 1]' WHERE command_id = 'cmd-argv'",
+                [],
+            )
+            .unwrap();
+        let entries = store.recent_audit(10).unwrap();
+        assert_eq!(entries[1].argv, None);
+    }
+
+    #[test]
     fn audit_page_cursor_is_stable_under_live_inserts() {
         let mut store = Store::in_memory().unwrap();
         let record = |store: &mut Store, n: i64| {
@@ -2534,6 +2620,7 @@ pub(crate) mod tests {
                     false,
                     "Check uptime.",
                     &format!("cmd-{n}"),
+                    None,
                     NOW + n,
                     None,
                     None,
@@ -2607,6 +2694,7 @@ pub(crate) mod tests {
                     false,
                     "Check uptime.",
                     "uptime",
+                    None,
                     NOW,
                     Some(&completion),
                     Some("audit log write failed: No space left on device"),

@@ -52,6 +52,7 @@
  * @property {boolean} sudo
  * @property {string} purpose
  * @property {string} command
+ * @property {string[] | null} argv  exact argv (#849), null when absent
  * @property {string} outcome
  * @property {"ok" | "bad" | "warn"} kind
  * @property {AuditStream | null} stdout
@@ -72,6 +73,7 @@
  * @property {boolean} elevated  this command runs as root
  * @property {string} purpose
  * @property {string} command
+ * @property {string[] | null} argv  exact argv (#849), null when absent
  * @property {AuditStream} stdout  received bytes + capped prefix
  * @property {AuditStream} stderr
  */
@@ -180,6 +182,17 @@ const num = (v) => {
 };
 /** @param {unknown} v @returns {boolean} */
 const bool = (v) => v === true || v === 1 || v === "true";
+/**
+ * Exact argv (#849): only an array of strings counts;
+ * anything else (absent, null, mixed types) is null, never
+ * a partial argv.
+ * @param {unknown} v
+ * @returns {string[] | null}
+ */
+const argv = (v) =>
+  Array.isArray(v) && v.every((element) => typeof element === "string")
+    ? v
+    : null;
 
 /**
  * Unix seconds from a seconds, milliseconds or RFC3339 value.
@@ -333,7 +346,7 @@ function auditRow(r) {
           ? "warn"
           : "ok";
   const commandId = str(pick(r, "command_id", "commandId"));
-  const command = str(pick(r, "command", "argv_text", "argv"));
+  const command = str(pick(r, "command", "argv_text"));
   // A transfer audit entry (#661) carries the executor's
   // transfer command text; its outcome reads as a transfer
   // outcome, not a process exit.
@@ -351,6 +364,7 @@ function auditRow(r) {
     sudo: bool(pick(r, "sudo", "elevated", "elevate")),
     purpose: str(r.purpose),
     command,
+    argv: argv(r.argv),
     transfer,
     outcome: transfer && label === "exit 0" ? "completed" : label,
     kind: transfer && label === "exit 0" ? "ok" : kind,
@@ -373,6 +387,7 @@ function runningRow(r) {
     elevated: bool(pick(r, "elevated", "elevate")),
     purpose: str(r.purpose),
     command: str(r.command),
+    argv: argv(r.argv),
     stdout: completionStream(r, "stdout"),
     stderr: completionStream(r, "stderr"),
   };

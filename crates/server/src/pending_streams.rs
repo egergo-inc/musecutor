@@ -247,6 +247,10 @@ pub struct RunningCommandInfo {
     pub purpose: String,
     /// Command as presented, argv joined with spaces.
     pub command: String,
+    /// Exact argv as presented (#849), `None` when the
+    /// presented argv was not a well-formed string array;
+    /// matches what the audit entry carries on completion.
+    pub argv: Option<Vec<String>>,
     /// Whether this command runs elevated as root.
     pub elevated: bool,
     /// Registration time, Unix seconds.
@@ -835,6 +839,7 @@ mod tests {
         RunningCommandInfo {
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
+            argv: Some(vec!["true".to_owned()]),
             elevated: false,
             started_at: 0,
         }
@@ -856,6 +861,7 @@ mod tests {
             sudo: false,
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
+            argv: Some(vec!["true".to_owned()]),
             at: 0,
             rejection_reason: None,
         }
@@ -1263,6 +1269,11 @@ mod tests {
                 RunningCommandInfo {
                     purpose: "Watch the fictional log.".to_owned(),
                     command: "tail -f fictional.log".to_owned(),
+                    argv: Some(vec![
+                        "tail".to_owned(),
+                        "-f".to_owned(),
+                        "fictional.log".to_owned(),
+                    ]),
                     elevated: false,
                     started_at: 42,
                 },

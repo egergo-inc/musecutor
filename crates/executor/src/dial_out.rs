@@ -151,11 +151,14 @@ fn rejection_outcome(
     use musecutor_protocol::stream::{OutputStream, StreamChunk, StreamFinal};
     use sha2::Digest as _;
 
-    let command = serde_json::from_value::<crate::CommandSpec>(request.command.clone())
-        .map_or_else(
-            |_| request.command.to_string(),
-            |spec| crate::command_rendering(&spec),
-        );
+    let spec = serde_json::from_value::<crate::CommandSpec>(request.command.clone()).ok();
+    let command = spec
+        .as_ref()
+        .map_or_else(|| request.command.to_string(), crate::command_rendering);
+    // Exact argv when the presented command parsed as a
+    // spec, absent when it did not (#849): never a partial
+    // argv reconstructed from a malformed presentation.
+    let argv = spec.map(|spec| spec.argv);
     let chunk = StreamChunk::new(
         OutputStream::Stderr,
         forwarded.stderr_bytes,
@@ -183,6 +186,7 @@ fn rejection_outcome(
                 sudo,
                 purpose: request.proof.payload.purpose.clone(),
                 command,
+                argv,
                 at: now,
                 rejection_reason: Some(rejection_reason.to_owned()),
             },
@@ -266,22 +270,18 @@ fn forward_elevated_streaming_or_reject(
     // session, user, or command than the one forwarded is
     // broken or fake, and its final is not trusted.
     let result = result.and_then(|(stream_final, audit)| {
-        let command = request
-            .command
-            .get("argv")
-            .and_then(serde_json::Value::as_array)
-            .map(|argv| {
-                argv.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
+        // Exact presented argv (#849): a non-string element
+        // makes the whole argv malformed, never a partial
+        // argv with that element dropped.
+        let argv = musecutor_protocol::channel::presented_argv(&request.command);
+        let command = argv.as_ref().map(|argv| argv.join(" "));
         if audit.jti == request.proof.payload.jti
             && audit.machine == policy.machine
             && audit.user == policy.user.clone().unwrap_or_default()
             && audit.sudo
             && audit.purpose == request.proof.payload.purpose
             && command.as_deref() == Some(audit.command.as_str())
+            && audit.argv == argv
             && audit.rejection_reason.is_none()
         {
             Ok((stream_final, audit))
@@ -989,8 +989,25 @@ fn spawn_elevated_streaming(
 fn apply_outcome(
     buffer: &mut crate::result_buffer::ResultBuffer,
     command_id: String,
-    outcome: Outcome,
+    mut outcome: Outcome,
 ) -> ChannelFrame {
+    // The report now carries the command twice, rendering
+    // plus exact argv (#849), under the same JSON frame
+    // cap. A final that cannot fit with argv drops argv
+    // whole, logged, rather than wedging delivery on an
+    // unencodable frame or storing a partial argv; the
+    // retained resend copy is the same dropped-argv frame.
+    if outcome.audit.argv.is_some() {
+        let frame = ChannelFrame::StreamFinal {
+            command_id: command_id.clone(),
+            stream_final: outcome.stream_final.clone(),
+            audit: Box::new(outcome.audit.clone()),
+        };
+        if ChannelMessage::from(frame).encode_plaintext().is_err() {
+            eprintln!("stream final audit argv dropped whole: report exceeds channel frame cap");
+            outcome.audit.argv = None;
+        }
+    }
     // At the finals cap the frame still goes out, unretained:
     // buffering it would grow memory without bound behind a
     // coordinator that never acks (#551).
@@ -1006,7 +1023,7 @@ fn apply_outcome(
     ChannelFrame::StreamFinal {
         command_id,
         stream_final: outcome.stream_final,
-        audit: outcome.audit,
+        audit: Box::new(outcome.audit),
     }
 }
 
@@ -1271,7 +1288,7 @@ async fn connect_once(
             &ChannelFrame::StreamFinal {
                 command_id,
                 stream_final: buffered.stream_final,
-                audit: buffered.audit,
+                audit: Box::new(buffered.audit),
             },
         )
         .await?;
@@ -2253,6 +2270,7 @@ mod tests {
             sudo: false,
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
+            argv: Some(vec!["true".to_owned()]),
             at: 0,
             rejection_reason: None,
         }
@@ -2432,6 +2450,154 @@ mod tests {
     }
 
     #[test]
+    fn rejection_report_carries_exact_argv_or_none() {
+        // #849: a rejection whose presented command parsed
+        // as a spec carries the exact argv (spaces, empty
+        // strings); a malformed presentation carries none,
+        // never a partial argv.
+        let policy = test_policy();
+        let mut request = elevated_request();
+        request.command = serde_json::json!({
+            "argv": ["a b", "", "c;d"], "cwd": null, "env": [], "timeout_secs": 120
+        });
+        let (_chunk, outcome) = rejection_outcome(
+            &policy,
+            &request,
+            42,
+            true,
+            "marker",
+            "reason",
+            ForwardedOutput::default(),
+            false,
+        );
+        assert_eq!(
+            outcome.audit.argv,
+            Some(vec!["a b".to_owned(), String::new(), "c;d".to_owned()])
+        );
+        request.command = serde_json::json!({"argv": ["a", 1]});
+        let (_chunk, outcome) = rejection_outcome(
+            &policy,
+            &request,
+            42,
+            true,
+            "marker",
+            "reason",
+            ForwardedOutput::default(),
+            false,
+        );
+        assert_eq!(outcome.audit.argv, None);
+    }
+
+    #[test]
+    fn oversize_final_drops_argv_whole_not_partial() {
+        // #849 boundedness: rendering plus argv past the
+        // JSON frame cap drops argv whole so the final
+        // still encodes and delivers; no partial argv is
+        // retained for resend either.
+        let big = "x".repeat(20_000);
+        let outcome = Outcome {
+            stream_final: musecutor_protocol::stream::StreamFinal {
+                exit_code: Some(0),
+                timed_out: false,
+                cancelled: false,
+                signal: None,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                stdout_sha384_hex: crate::sha384_hex(b""),
+                stderr_sha384_hex: crate::sha384_hex(b""),
+            },
+            audit: AuditReport {
+                jti: "j".to_owned(),
+                machine: "host-a".to_owned(),
+                user: "carol".to_owned(),
+                sudo: false,
+                purpose: "Test.".to_owned(),
+                command: big.clone(),
+                argv: Some(vec![big]),
+                at: 0,
+                rejection_reason: None,
+            },
+        };
+        let mut buffer = crate::result_buffer::ResultBuffer::default();
+        let frame = apply_outcome(&mut buffer, "c1".to_owned(), outcome);
+        let musecutor_protocol::channel::ChannelFrame::StreamFinal { audit, .. } = &frame else {
+            panic!("final frame expected");
+        };
+        assert_eq!(audit.argv, None);
+        assert!(
+            ChannelMessage::from(frame).encode_plaintext().is_ok(),
+            "dropped-argv final fits the frame cap"
+        );
+        assert_eq!(buffer.pending_finals()[0].1.audit.argv, None);
+    }
+
+    #[test]
+    fn helper_argv_mismatch_is_refused_like_command_mismatch() {
+        // #849: the helper's audit argv must equal the
+        // presented argv exactly; the same lossy rendering
+        // from a different argv split is refused.
+        use std::io::{BufRead, BufReader, Write};
+        let path = std::env::temp_dir().join(format!(
+            "musecutor-helper-argv-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut stream = reader.into_inner();
+            let reply = serde_json::json!({
+                "type": "stream_final",
+                "stream_final": {
+                    "exit_code": 0, "timed_out": false, "cancelled": false,
+                    "signal": null, "stdout_bytes": 0, "stderr_bytes": 0,
+                    "stdout_sha384_hex": "ab", "stderr_sha384_hex": "cd"
+                },
+                "audit": {
+                    "jti": "j1", "machine": "host-a", "user": "carol",
+                    "sudo": true, "purpose": "Restart the service.",
+                    "command": "systemctl restart svc",
+                    "argv": ["systemctl restart", "svc"],
+                    "at": 42, "rejection_reason": null
+                }
+            });
+            writeln!(stream, "{reply}").unwrap();
+        });
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let outcome = forward_elevated_streaming_or_reject(
+            &test_policy(),
+            Some(&path),
+            nix::unistd::getuid().as_raw(),
+            &elevated_request(),
+            42,
+            "c1",
+            &stream_tx,
+            &cancel_rx,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(outcome.stream_final.exit_code, None);
+        assert!(outcome.audit.rejection_reason.is_some());
+        // The refusal report itself carries the presented argv.
+        assert_eq!(
+            outcome.audit.argv,
+            Some(vec![
+                "systemctl".to_owned(),
+                "restart".to_owned(),
+                "svc".to_owned()
+            ])
+        );
+        let _ = marker_chunk(&mut stream_rx, "c1", 0);
+    }
+
+    #[test]
     fn helper_rejection_streams_rejection() {
         // A helper that answers Rejected also completes
         // promptly, with its own marker and no reason oracle.
@@ -2530,7 +2696,8 @@ mod tests {
                 "stdout_bytes": stdout_bytes, "stderr_bytes": 0,
                 "stdout_sha384_hex": "ab", "stderr_sha384_hex": "cd"},
             "audit": {"jti": "j1", "machine": "host-a", "user": "carol", "sudo": true,
-                "purpose": "Restart the service.", "command": "systemctl restart svc", "at": 42}})
+                "purpose": "Restart the service.", "command": "systemctl restart svc",
+                "argv": ["systemctl", "restart", "svc"], "at": 42}})
     }
 
     #[test]
@@ -2983,7 +3150,7 @@ mod tests {
                 musecutor_protocol::channel::ChannelFrame::StreamFinal {
                     command_id: "c1".to_owned(),
                     stream_final: finished.stream_final,
-                    audit: finished.audit,
+                    audit: Box::new(finished.audit),
                 }
                 .into(),
             )),

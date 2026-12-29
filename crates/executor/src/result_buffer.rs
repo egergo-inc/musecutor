@@ -148,6 +148,7 @@ mod tests {
             sudo: false,
             purpose: "Test.".to_owned(),
             command: "true".to_owned(),
+            argv: Some(vec!["true".to_owned()]),
             at: 0,
             rejection_reason: None,
         }
