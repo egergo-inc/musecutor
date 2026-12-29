@@ -35,10 +35,11 @@
 //! `tail = 65,519 - 3 - envelope_len` raw bytes and
 //! encrypts to exactly 65,535 wire bytes.
 //!
-//! This codec is defined ahead of the pumps carrying it
-//! (#829-#831); nothing sends or accepts this framing on the
-//! channel yet, and the live piece framing remains the JSON
-//! `transfer_chunk` frame until those steps land.
+//! The coordinator sends this framing for upload pieces
+//! and the executor accepts it (#830); download pieces
+//! still travel as JSON `transfer_chunk` frames until
+//! #831, and the JSON piece path stays accepted until
+//! #834 removes it.
 
 use serde::{Deserialize, Serialize};
 

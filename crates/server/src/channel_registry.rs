@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 
-use musecutor_protocol::channel::ChannelFrame;
+use musecutor_protocol::channel::ChannelMessage;
 use tokio::sync::Notify;
 
 struct Connection {
@@ -20,7 +20,7 @@ struct Connection {
     package_version: String,
     connected_at: i64,
     last_seen_at: i64,
-    sender: SyncSender<ChannelFrame>,
+    sender: SyncSender<ChannelMessage>,
     notify: Arc<Notify>,
     close: Arc<Notify>,
 }
@@ -65,25 +65,28 @@ pub struct ConnectedExecutor {
     pub last_seen_at: i64,
 }
 
-/// Cap on frames queued for one executor instance in the
+/// Cap on messages queued for one executor instance in the
 /// dispatch channel, and separately in the pump's outbound
 /// priority backlog (#707): a stalled executor accumulates at
-/// most twice this many frames, and dispatch past the cap
+/// most twice this many messages, and dispatch past the cap
 /// refuses `dispatch_queue_full` instead of growing without
 /// bound. Relay registries cap at 64 streams plus 64
 /// transfers, so 256 leaves room for every admitted relay's
-/// start plus control frames.
+/// start plus control frames. A queued binary upload piece
+/// holds at most a 65,519-byte plaintext (#830), so a
+/// backlog of pieces alone buffers at most about 32 MiB
+/// across both queues (512 messages).
 pub const DISPATCH_QUEUE_CAP: usize = 256;
 
 /// Why dispatching a frame to an executor instance failed.
 #[derive(Debug)]
 pub enum DispatchError {
     /// No matching instance is connected, or its channel is
-    /// closed. Carries the frame back.
-    Offline(Box<ChannelFrame>),
+    /// closed. Carries the message back.
+    Offline(Box<ChannelMessage>),
     /// The instance's bounded dispatch queue is full (#707).
-    /// Carries the frame back.
-    QueueFull(Box<ChannelFrame>),
+    /// Carries the message back.
+    QueueFull(Box<ChannelMessage>),
 }
 
 /// Connected executors by `(machine, user)` identity.
@@ -121,7 +124,7 @@ impl ChannelRegistry {
         protocol_version: u32,
         package_version: &str,
         now: i64,
-        sender: SyncSender<ChannelFrame>,
+        sender: SyncSender<ChannelMessage>,
         notify: Arc<Notify>,
     ) -> (u64, Arc<Notify>, Option<Arc<Notify>>) {
         self.next_generation += 1;
@@ -190,7 +193,8 @@ impl ChannelRegistry {
             && self.absent_since_generation.get(&key) == Some(&generation)
     }
 
-    /// Send a frame to a connected executor instance. Fails fast
+    /// Send a message to a connected executor instance: a
+    /// JSON frame or a binary upload piece (#830). Fails fast
     /// when no matching instance is connected: no stale queue.
     /// The queue is bounded ([`DISPATCH_QUEUE_CAP`], #707):
     /// dispatch never blocks and never grows it past the cap.
@@ -200,19 +204,25 @@ impl ChannelRegistry {
     /// Returns [`DispatchError::Offline`] when the instance is
     /// not connected or its channel is closed, and
     /// [`DispatchError::QueueFull`] when its dispatch queue is
-    /// at the cap; both carry the frame back.
+    /// at the cap; both carry the message back.
     pub fn dispatch(
         &self,
         machine: &str,
         user: &str,
-        frame: ChannelFrame,
+        message: impl Into<ChannelMessage>,
     ) -> Result<(), DispatchError> {
+        let message = message.into();
         match self.connections.get(&(machine.to_owned(), user.to_owned())) {
             Some(connection) => {
-                connection.sender.try_send(frame).map_err(|err| match err {
-                    TrySendError::Full(frame) => DispatchError::QueueFull(Box::new(frame)),
-                    TrySendError::Disconnected(frame) => DispatchError::Offline(Box::new(frame)),
-                })?;
+                connection
+                    .sender
+                    .try_send(message)
+                    .map_err(|err| match err {
+                        TrySendError::Full(message) => DispatchError::QueueFull(Box::new(message)),
+                        TrySendError::Disconnected(message) => {
+                            DispatchError::Offline(Box::new(message))
+                        }
+                    })?;
                 // Wake the frame pump. `notify_one` stores a
                 // permit when the pump is not waiting yet, so a
                 // dispatch racing the pump's drain is not lost;
@@ -221,7 +231,7 @@ impl ChannelRegistry {
                 connection.notify.notify_one();
                 Ok(())
             }
-            None => Err(DispatchError::Offline(Box::new(frame))),
+            None => Err(DispatchError::Offline(Box::new(message))),
         }
     }
 
@@ -280,7 +290,7 @@ impl ChannelRegistry {
 mod tests {
     use std::sync::{Arc, mpsc};
 
-    use musecutor_protocol::channel::ChannelFrame;
+    use musecutor_protocol::channel::{ChannelFrame, ChannelMessage};
     use tokio::sync::Notify;
 
     use super::ChannelRegistry;
@@ -304,7 +314,11 @@ mod tests {
         registry
             .dispatch("host-a", "alice", ChannelFrame::Ping { sequence: 1 })
             .unwrap();
-        assert!(matches!(rx1.recv().unwrap(), ChannelFrame::Ping { .. }));
+        assert!(matches!(
+            rx1.recv().unwrap(),
+            ChannelMessage::Json(frame)
+                if matches!(*frame, ChannelFrame::Ping { .. })
+        ));
 
         let (tx2, _rx2) = mpsc::sync_channel(super::DISPATCH_QUEUE_CAP);
         let (gen2, _close2, previous) = registry.register(
@@ -366,7 +380,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             rx_alice.recv().unwrap(),
-            ChannelFrame::Ping { .. }
+            ChannelMessage::Json(frame)
+                if matches!(*frame, ChannelFrame::Ping { .. })
         ));
         // No instance for carol: dispatch fails fast.
         assert!(

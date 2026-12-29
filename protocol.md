@@ -527,8 +527,9 @@ The maximum Noise wire message is 65535 bytes including
 the 16-byte ChaChaPoly tag, so the maximum channel
 plaintext is 65519 bytes (a full binary transfer piece,
 defined in section 7.4 but not yet carried, fills it
-exactly; live internal pieces remain JSON
-`transfer_chunk` frames). WebSocket message and frame
+exactly; upload pieces travel that way (#830) and
+download pieces remain JSON `transfer_chunk` frames).
+WebSocket message and frame
 size caps at both ends equal 65535 bytes. A decrypt or
 parse failure drops the connection. Encode/encrypt
 failure on a dispatch or transfer frame cancels that
@@ -690,7 +691,7 @@ plaintext, at most 32768 bytes of JSON in one Noise
 message. Direction: E = executor to coordinator,
 C = coordinator to executor.
 
-Defined but not yet carried (#824, #827): a binary
+Carried for upload pieces (#824, #827, #830): a binary
 transfer piece plaintext starts with a prefix byte
 `0x00`, then a u16 big-endian envelope length, a
 `{"type":"binary-transfer","transfer_id","offset","length"}`
@@ -707,9 +708,15 @@ alone is never 65,519 bytes) and encrypts to exactly
 alone discriminates a piece from a JSON control frame
 (which starts with `{`); discrimination never depends on
 the envelope cap or the length prefix value, and a wrong
-prefix byte refuses as malformed. Until the pump steps
-land, live internal pieces remain the JSON
-`transfer_chunk` frames below.
+prefix byte refuses as malformed. The coordinator splits
+an accepted upload chunk into exact-fill pieces (about
+65 per 4 MiB chunk, the final piece of a ragged chunk
+carrying the remainder) and the executor feeds them to
+its exact-offset upload receiver; download pieces remain
+the JSON `transfer_chunk` frames below until #831, the
+JSON piece path stays accepted on the executor until
+#834, and a binary piece arriving at the coordinator
+drops the connection in this intermediate state.
 
 | `type` | Dir | Fields |
 | --- | --- | --- |
@@ -1825,7 +1832,7 @@ backoff until the 60 s idle timeout.
 | Reconnect backoff | 1 s doubling to 60 s |
 | Executor disconnect grace | 15 s, then in-flight relays fail `executor_disconnected` |
 | Coordinator relays | 64 stream + 64 transfer |
-| Coordinator dispatch queue | 256 frames per executor instance in the dispatch channel plus 256 in the pump outbound backlog; past the cap dispatch refuses `dispatch_queue_full` |
+| Coordinator dispatch queue | 256 messages per executor instance in the dispatch channel plus 256 in the pump outbound backlog; past the cap dispatch refuses `dispatch_queue_full` |
 | Command relay deadline | 130 s (120 + 10 grace) |
 | Transfer start/chunk answer deadline | 180 s executor start hash, coordinator waits 190 s; 20 s chunk (retryable) |
 | Executor retained chunks / finals | 64 / 64 |

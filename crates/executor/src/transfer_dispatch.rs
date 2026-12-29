@@ -1,8 +1,9 @@
 //! Executor file-transfer channel dispatch (#58, #799).
 //!
 //! The dial-out loop feeds `UploadStart`, `DownloadStart`,
-//! `TransferRange`, `TransferOffer`, `TransferChunk`, and
-//! `TransferAbort`, and `TransferComplete` frames here. Both directions start with
+//! `TransferRange`, `TransferOffer`, binary upload pieces
+//! (#830) and JSON `TransferChunk` pieces (accepted until
+//! #834), `TransferAbort`, and `TransferComplete` here. Both directions start with
 //! the signed, verified start (audit entry appended before
 //! anything opens) and answer `TransferStarted` with the
 //! whole-file size and SHA-384 — measured and hashed at
@@ -33,6 +34,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use musecutor_protocol::binary_transfer::BinaryTransferPiece;
 use musecutor_protocol::channel::ChannelFrame;
 use musecutor_protocol::chunking::CHUNK_RAW_BYTES;
 use musecutor_protocol::jws::IssuerVerifyingKey;
@@ -689,13 +691,10 @@ impl Transfers {
         Some(ack(transfer_id, offset, false))
     }
 
-    /// Handle one internal upload piece (#799): it must
-    /// continue the accepted chunk at the exact expected
-    /// offset. Intermediate pieces answer nothing; the
-    /// piece completing the client chunk answers the next
-    /// wanted offset, landing and auditing when it was the
-    /// final byte and the hash verifies. Anything else is
-    /// a protocol violation and aborts the transfer.
+    /// Handle one JSON internal upload piece (#799),
+    /// accepted until #834 removes the JSON piece path:
+    /// decode the base64 tail and feed the same receiver
+    /// as a binary piece.
     pub async fn handle_piece(
         &mut self,
         audit_log: &std::path::Path,
@@ -711,20 +710,69 @@ impl Transfers {
                 .await;
             return Some(abort(&transfer_id, TransferAbortReason::Policy));
         };
+        self.handle_piece_bytes(audit_log, &transfer_id, chunk.offset, &data, now)
+            .await
+    }
+
+    /// Handle one binary internal upload piece (#830):
+    /// its raw tail feeds the same exact-offset receiver
+    /// as a JSON piece, with no base64 decode. Malformed
+    /// binary framing never reaches here — the channel
+    /// message decode refuses it and drops the connection
+    /// before anything is dispatched or written.
+    pub async fn handle_binary_piece(
+        &mut self,
+        audit_log: &std::path::Path,
+        piece: &BinaryTransferPiece,
+        now: i64,
+    ) -> Option<ChannelFrame> {
+        if let Some(frame) = self
+            .expire_if_stale(audit_log, &piece.transfer_id, now)
+            .await
+        {
+            return Some(frame);
+        }
+        self.handle_piece_bytes(
+            audit_log,
+            &piece.transfer_id,
+            piece.offset,
+            &piece.data,
+            now,
+        )
+        .await
+    }
+
+    /// Handle one internal upload piece's bytes (#799):
+    /// it must continue the accepted chunk at the exact
+    /// expected offset and fit the offer's remaining
+    /// length. Intermediate pieces answer nothing; the
+    /// piece completing the client chunk answers the next
+    /// wanted offset, landing and auditing when it was the
+    /// final byte and the hash verifies. Anything else is
+    /// a protocol violation and aborts the transfer.
+    async fn handle_piece_bytes(
+        &mut self,
+        audit_log: &std::path::Path,
+        transfer_id: &str,
+        offset: u64,
+        data: &[u8],
+        now: i64,
+    ) -> Option<ChannelFrame> {
+        let transfer_id = transfer_id.to_owned();
         let Some(ActiveTransfer::Upload(upload)) = self.active.get_mut(&transfer_id) else {
             return Some(abort(&transfer_id, TransferAbortReason::Policy));
         };
         upload.last_activity = now;
         let piece_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
         if upload.offer_remaining == 0
-            || chunk.offset != upload.expected
+            || offset != upload.expected
             || piece_len > upload.offer_remaining
         {
             self.end(audit_log, &transfer_id, TransferAbortReason::Policy, now)
                 .await;
             return Some(abort(&transfer_id, TransferAbortReason::Policy));
         }
-        match upload.receiver.write_piece(chunk.offset, &data).await {
+        match upload.receiver.write_piece(offset, data).await {
             Ok(_) => {}
             Err(error) => {
                 let reason = upload_reason(error);
@@ -1139,6 +1187,130 @@ mod tests {
         assert_eq!(transfers.active_count(), 0);
         assert_eq!(std::fs::read_to_string(&audit).unwrap(), logged);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn binary_upload_pieces_exact_offset_pushback_and_landing() {
+        use musecutor_protocol::binary_transfer::{BinaryTransferPiece, exact_fill_tail_len};
+
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        // Full exact-fill binary pieces and a ragged final piece
+        // in one accepted client chunk.
+        let contents: Vec<u8> = (0..600_000_u32)
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let dir = temp_dir("binary-upload");
+        let audit = dir.join("audit.jsonl");
+        let (request, policy) = upload_request(&dir, &contents, 21);
+        let id = request.body.transfer_id.clone();
+        let mut transfers = Transfers::default();
+        transfers
+            .handle_upload_start(
+                &policy,
+                &issuer().verifying_key(),
+                &audit,
+                Some(&limits()),
+                &request,
+                &nonce_store(),
+                NOW,
+            )
+            .await
+            .unwrap();
+        // Pushback first: no pieces accepted for that offer.
+        let frame = transfers
+            .handle_offer(&audit, &id, 5, 5, NOW)
+            .await
+            .unwrap();
+        assert_eq!(ack_of(&frame), (0, false));
+        let frame = transfers
+            .handle_offer(&audit, &id, 0, contents.len() as u64, NOW)
+            .await
+            .unwrap();
+        assert_eq!(ack_of(&frame), (0, false));
+        let mut pieces: Vec<&[u8]> = Vec::new();
+        let mut split_pos = 0_usize;
+        while split_pos < contents.len() {
+            let tail =
+                exact_fill_tail_len(&id, split_pos as u64, contents.len() - split_pos).unwrap();
+            pieces.push(&contents[split_pos..split_pos + tail]);
+            split_pos += tail;
+        }
+        assert!(pieces.len() > 2);
+        assert!(
+            pieces[..pieces.len() - 1]
+                .iter()
+                .all(|piece| piece.len() > 60_000)
+        );
+        let mut offset = 0_u64;
+        for (index, data) in pieces.iter().enumerate() {
+            let answer = transfers
+                .handle_binary_piece(
+                    &audit,
+                    &BinaryTransferPiece {
+                        transfer_id: id.clone(),
+                        offset,
+                        data: data.to_vec(),
+                    },
+                    NOW,
+                )
+                .await;
+            offset += data.len() as u64;
+            if index + 1 < pieces.len() {
+                assert!(answer.is_none(), "intermediate piece answers nothing");
+            } else {
+                // Final byte: hash-verified landing, slot
+                // released at once (#825).
+                assert_eq!(ack_of(&answer.unwrap()), (contents.len() as u64, true));
+            }
+        }
+        assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), contents);
+        assert_eq!(transfers.active_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Exact-offset and offer-remaining violations abort
+        // without landing anything.
+        for (tag, piece_offset, piece_len) in [("gap", 3_u64, 3_usize), ("overrun", 0, 7)] {
+            let dir = temp_dir(tag);
+            let audit = dir.join("audit.jsonl");
+            let (request, policy) = upload_request(&dir, CONTENTS, 22);
+            let id = request.body.transfer_id.clone();
+            let mut transfers = Transfers::default();
+            transfers
+                .handle_upload_start(
+                    &policy,
+                    &issuer().verifying_key(),
+                    &audit,
+                    Some(&limits()),
+                    &request,
+                    &nonce_store(),
+                    NOW,
+                )
+                .await
+                .unwrap();
+            transfers
+                .handle_offer(&audit, &id, 0, 6, NOW)
+                .await
+                .unwrap();
+            let frame = transfers
+                .handle_binary_piece(
+                    &audit,
+                    &BinaryTransferPiece {
+                        transfer_id: id.clone(),
+                        offset: piece_offset,
+                        data: vec![b'x'; piece_len],
+                    },
+                    NOW,
+                )
+                .await
+                .unwrap();
+            assert_eq!(abort_reason(&frame), TransferAbortReason::Policy, "{tag}");
+            assert!(!dir.join("report.txt").exists(), "{tag} lands nothing");
+            assert_eq!(transfers.active_count(), 0, "{tag}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
