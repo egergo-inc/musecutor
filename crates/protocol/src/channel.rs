@@ -20,8 +20,14 @@ use crate::transfer::{
 /// Version 0 is reserved for peers predating this field, which
 /// parse through the serde default and are then refused with
 /// the same named reason. Bump on any wire-incompatible frame
-/// change.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// change. Version 4 raises the WebSocket message/frame
+/// caps to one maximum Noise message (65,535 wire bytes,
+/// 65,519 plaintext bytes) for binary transfer pieces
+/// (#829); version 3 capped the wire at a 32 KiB JSON
+/// frame plus tag. The greeting framing is unchanged, so
+/// a version-3 peer is refused by name from its announced
+/// version.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// One command forwarded from the server to an executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,9 +76,12 @@ pub struct AuditReport {
     pub rejection_reason: Option<String>,
 }
 
-/// One frame on the Noise channel, JSON inside the encrypted
-/// transport. Frames are capped near 32 KiB on the wire to limit
-/// head-of-line blocking; large payloads chunk.
+/// One frame on the Noise channel: JSON plaintext in one
+/// Noise transport message in one WebSocket binary
+/// message. JSON plaintext is capped at 32 KiB to limit
+/// head-of-line blocking; large payloads chunk. Internal
+/// transfer pieces still travel as JSON `transfer_chunk`
+/// frames in this step.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChannelFrame {
@@ -307,7 +316,7 @@ mod frame_tests {
             )
             .is_err()
         );
-        assert_eq!(super::PROTOCOL_VERSION, 3);
+        assert_eq!(super::PROTOCOL_VERSION, 4);
 
         // Streaming frames (#68) round-trip with their tags.
         let frames = [

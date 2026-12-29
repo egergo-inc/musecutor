@@ -4,7 +4,7 @@ This document specifies the wire protocol between all musecutor
 components: the client, the coordinator (server), per-host
 executors, and the optional root helper, plus the OIDC approver
 flow. It describes the protocol as implemented at
-`PROTOCOL_VERSION = 3`; field names, reason strings, and numeric
+`PROTOCOL_VERSION = 4`; field names, reason strings, and numeric
 limits are taken from the source (`crates/protocol`,
 `crates/server`, `crates/executor`, `crates/client`). Internal
 design truth, including rationale and rejected alternatives,
@@ -133,10 +133,16 @@ Topology facts:
 - Coordinator, executors, helper, and client upgrade in
   **lockstep**. There is no mixed-version compatibility
   promise and no negotiation.
-- The wire version is `PROTOCOL_VERSION: u32 = 3`
+- The wire version is `PROTOCOL_VERSION: u32 = 4`
   (`crates/protocol/src/channel.rs`), separate from the
   package version. It is bumped on any wire-incompatible
-  frame change. `0` is reserved for pre-field peers: a missing
+  frame change; version 4 raises the WebSocket
+  message/frame caps to one maximum Noise message
+  (65535 wire bytes, 65519 plaintext bytes) for binary
+  transfer pieces, where version 3 capped the wire at
+  32784 bytes. The greeting framing is unchanged, so a
+  version-3 peer is refused by name from its announced
+  version. `0` is reserved for pre-field peers: a missing
   `protocol_version` field parses as `0` and is refused by
   name.
 - Every binary reports `--version` as
@@ -509,14 +515,33 @@ never pruned by code (section 11).
 
 The executor connects to `GET /v1/channel` on the coordinator
 and upgrades to WebSocket. Each WebSocket binary message
-carries exactly one Noise message: during the handshake, one
-handshake message; afterwards, one encrypted channel frame
-(JSON plaintext, section 7.4). WebSocket message and frame
-size caps equal the maximum wire frame size, 32784 bytes
-(32768 bytes plaintext + 16-byte ChaChaPoly tag). A frame
-whose plaintext would exceed 32768 bytes is never sent;
-encode/encrypt failure on a dispatch or transfer frame
-cancels that relay so the client fails fast.
+carries exactly one Noise message, with no multi-message
+container: during the handshake, one handshake message;
+afterwards, one encrypted channel message. A JSON channel
+frame (section 7.4) — `hello`, `welcome`, and `refused`
+included — is one Noise message whose plaintext is at
+most 32768 bytes; that JSON cap is enforced at encode,
+before a nonce is consumed, and an oversize JSON
+plaintext arriving in a Noise message refuses on receipt.
+The maximum Noise wire message is 65535 bytes including
+the 16-byte ChaChaPoly tag, so the maximum channel
+plaintext is 65519 bytes (a full binary transfer piece,
+defined in section 7.4 but not yet carried, fills it
+exactly; live internal pieces remain JSON
+`transfer_chunk` frames). WebSocket message and frame
+size caps at both ends equal 65535 bytes. A decrypt or
+parse failure drops the connection. Encode/encrypt
+failure on a dispatch or transfer frame cancels that
+relay so the client fails fast.
+
+The 65535-byte cap applies before registration as well,
+so a pre-registration peer can make either side buffer
+one 65535-byte WebSocket message where the old cap
+allowed 32784 bytes. On the coordinator that increase is
+bounded by the admission gate below (only permit holders
+hold upgraded sockets) and the handshake deadline; on the
+executor, by its single pin attempt under the same
+deadline, before any `welcome` is trusted.
 
 Admission is gated before upgrade: at most 32 concurrent
 handshakes, excess connections queue FIFO (at most 64
@@ -661,7 +686,8 @@ frame being written):
 
 Frames are JSON objects tagged by `type`, snake_case,
 unknown fields rejected, carried as Noise transport
-plaintext. Direction: E = executor to coordinator,
+plaintext, at most 32768 bytes of JSON in one Noise
+message. Direction: E = executor to coordinator,
 C = coordinator to executor.
 
 Defined but not yet carried (#824, #827): a binary
@@ -1775,7 +1801,7 @@ backoff until the 60 s idle timeout.
 
 | Limit | Value |
 | --- | --- |
-| Protocol version | 2 |
+| Protocol version | 4 |
 | Session lifetime | default 1800 s, max 7200 s, sudo max 1800 s |
 | Pending request lifetime | 300 s |
 | Session-create rate limit | 1 accepted attempt / 10 s, global |
@@ -1792,7 +1818,8 @@ backoff until the 60 s idle timeout.
 | Transfer idle deadline | 60 s; at most 64 coordinator transfers |
 | Internal piece raw bytes | 18432 (24 KiB base64url) |
 | Client chunk | at most 4 MiB, sequential |
-| Channel frame plaintext | at most 32768 bytes; wire 32784 |
+| JSON channel frame plaintext | at most 32768 bytes in one Noise message |
+| Noise channel message | plaintext at most 65519 bytes; wire at most 65535 bytes; WebSocket message/frame caps equal 65535 bytes |
 | Handshake deadline | 15 s; 32 concurrent, 64 queued, 20 s queue wait |
 | Keepalive | ping 30 s, pong deadline 20 s |
 | Reconnect backoff | 1 s doubling to 60 s |

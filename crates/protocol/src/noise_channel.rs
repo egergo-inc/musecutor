@@ -156,35 +156,61 @@ pub fn into_transport(handshake: HandshakeState) -> Result<TransportState, Chann
         .map_err(|_| ChannelError::Handshake)
 }
 
-/// Maximum plaintext frame size; keeps wire frames near 32 KiB
-/// to limit head-of-line blocking.
-pub const MAX_FRAME_BYTES: usize = 32 * 1024;
+/// Maximum JSON channel-frame plaintext size (#829). The
+/// cap stays on JSON frames even though one Noise message
+/// can carry 65,519 plaintext bytes: it keeps control
+/// frames near 32 KiB to limit head-of-line blocking, and
+/// it is enforced at encode, before any Noise nonce is
+/// consumed, so a refused oversize frame never
+/// desynchronises the transport.
+pub const MAX_JSON_FRAME_BYTES: usize = 32 * 1024;
 
-/// `ChaChaPoly` authentication tag appended to every transport
-/// frame.
+/// `ChaChaPoly` authentication tag appended to every Noise
+/// transport message.
 const AEAD_TAG_BYTES: usize = 16;
 
-/// Maximum wire frame size: a maximum plaintext frame plus the
-/// 16-byte `ChaChaPoly` tag. Handshake messages are far smaller,
-/// so no legitimate WebSocket message or frame on the channel
-/// ever exceeds this; both ends cap the WebSocket layer at it
-/// instead of the library defaults (64 MiB message, 16 MiB
-/// frame), so an unauthenticated peer cannot make either side
-/// buffer a multi-megabyte message before the handshake and
-/// allowlist checks run (#344).
-pub const MAX_WIRE_FRAME_BYTES: usize = MAX_FRAME_BYTES + AEAD_TAG_BYTES;
+/// Maximum Noise transport plaintext: 65,519 bytes, the
+/// 65,535-byte maximum Noise wire message minus the
+/// 16-byte tag. A maximum binary transfer piece plaintext
+/// fills it exactly (#827).
+pub const MAX_NOISE_PLAINTEXT_BYTES: usize = crate::binary_transfer::MAX_NOISE_PLAINTEXT_BYTES;
 
-/// Encrypt one frame for the transport.
+/// Maximum wire frame size: one maximum Noise transport
+/// message, 65,535 bytes. Handshake messages and JSON
+/// frames are far smaller, so no legitimate WebSocket
+/// message or frame on the channel ever exceeds this;
+/// both ends cap the WebSocket layer at it instead of the
+/// library defaults (64 MiB message, 16 MiB frame), so an
+/// unauthenticated peer cannot make either side buffer a
+/// multi-megabyte message before the handshake and
+/// allowlist checks run (#344, #829). The cap applies
+/// before registration too, so a pre-registration peer can
+/// make either side buffer one 65,535-byte message; that
+/// increase over the old 32,784-byte cap is bounded by
+/// the coordinator's admission gate and handshake
+/// deadline, and on the executor by its single pin
+/// attempt under the same deadline.
+pub const MAX_WIRE_FRAME_BYTES: usize = crate::binary_transfer::MAX_NOISE_MESSAGE_BYTES;
+
+/// Encrypt one JSON channel frame as one Noise transport
+/// message for a single WebSocket binary payload (#829).
+/// Every post-handshake JSON message travels this way,
+/// hello, welcome, and refused included; handshake
+/// messages stay bare Noise handshake messages. There is
+/// no multi-message container: one WebSocket binary
+/// message carries exactly one Noise message.
 ///
 /// # Errors
 ///
-/// Returns [`ChannelError::Transport`] when oversized or on
-/// encryption failure.
-pub fn encrypt_frame(
+/// Returns [`ChannelError::Transport`] when the JSON
+/// plaintext is over [`MAX_JSON_FRAME_BYTES`], or on
+/// encryption failure. The oversize refusal happens
+/// before encryption, so it consumes no Noise nonce.
+pub fn encrypt_json_frame(
     transport: &mut TransportState,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ChannelError> {
-    if plaintext.len() > MAX_FRAME_BYTES {
+    if plaintext.len() > MAX_JSON_FRAME_BYTES {
         return Err(ChannelError::Transport);
     }
     let mut out = vec![0_u8; plaintext.len() + AEAD_TAG_BYTES];
@@ -195,29 +221,44 @@ pub fn encrypt_frame(
     Ok(out)
 }
 
-/// Decrypt one transport frame.
+/// Decrypt one JSON channel frame from one Noise transport
+/// message. A plaintext over [`MAX_JSON_FRAME_BYTES`]
+/// refuses even though one Noise message could carry up
+/// to 65,519 bytes: in this step every channel plaintext
+/// is JSON, so the JSON cap bounds both directions.
 ///
 /// # Errors
 ///
-/// Returns [`ChannelError::Transport`] on decryption failure.
-pub fn decrypt_frame(
+/// Returns [`ChannelError::Transport`] on decryption
+/// failure, or when the plaintext exceeds
+/// [`MAX_JSON_FRAME_BYTES`]. No partial plaintext is
+/// released; the caller drops the connection, as for any
+/// decrypt failure.
+pub fn decrypt_json_frame(
     transport: &mut TransportState,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, ChannelError> {
+    if ciphertext.len() > MAX_WIRE_FRAME_BYTES {
+        return Err(ChannelError::Transport);
+    }
     let mut out = vec![0_u8; ciphertext.len()];
     let written = transport
         .read_message(ciphertext, &mut out)
         .map_err(|_| ChannelError::Transport)?;
     out.truncate(written);
+    if out.len() > MAX_JSON_FRAME_BYTES {
+        return Err(ChannelError::Transport);
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ChannelError, HANDSHAKE_DEADLINE, MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
-        coordinator_handshake, encrypt_frame, executor_handshake, generate_static_keypair,
-        into_transport, is_low_order_x25519, remote_static, validate_channel_private_key,
+        ChannelError, HANDSHAKE_DEADLINE, MAX_JSON_FRAME_BYTES, MAX_NOISE_PLAINTEXT_BYTES,
+        MAX_WIRE_FRAME_BYTES, TransportState, coordinator_handshake, decrypt_json_frame,
+        encrypt_json_frame, executor_handshake, generate_static_keypair, into_transport,
+        is_low_order_x25519, remote_static, validate_channel_private_key,
     };
 
     #[test]
@@ -289,8 +330,7 @@ mod tests {
         assert_eq!(&plain[..m], b"hello");
     }
 
-    #[test]
-    fn max_plaintext_frame_encrypts_to_exactly_the_wire_cap() {
+    fn transport_pair() -> (TransportState, TransportState) {
         let (exec_priv, _) = generate_static_keypair().unwrap();
         let (coord_priv, coord_pub) = generate_static_keypair().unwrap();
         let mut initiator = executor_handshake(&exec_priv, &coord_pub).unwrap();
@@ -305,9 +345,71 @@ mod tests {
                 initiator.read_message(&buf[..n], &mut []).unwrap();
             }
         }
-        let mut transport = into_transport(initiator).unwrap();
-        let ciphertext = encrypt_frame(&mut transport, &vec![0_u8; MAX_FRAME_BYTES]).unwrap();
-        assert_eq!(ciphertext.len(), MAX_WIRE_FRAME_BYTES);
-        assert!(encrypt_frame(&mut transport, &vec![0_u8; MAX_FRAME_BYTES + 1]).is_err());
+        (
+            into_transport(initiator).unwrap(),
+            into_transport(responder).unwrap(),
+        )
+    }
+
+    #[test]
+    fn json_frame_is_one_noise_message_and_oversize_refuses_at_encode() {
+        // One Noise message per WebSocket binary message, no
+        // container: the maximum wire frame is one maximum
+        // Noise message, 65,535 bytes (65,519 plaintext +
+        // 16-byte tag), and the WebSocket caps equal it.
+        assert_eq!(MAX_WIRE_FRAME_BYTES, 65_535);
+        assert_eq!(MAX_NOISE_PLAINTEXT_BYTES, 65_519);
+        assert_eq!(MAX_JSON_FRAME_BYTES, 32_768);
+
+        // A maximum JSON plaintext encrypts to plaintext +
+        // tag, with no length prefix.
+        let (mut sender, mut receiver) = transport_pair();
+        let plaintext = vec![b'x'; MAX_JSON_FRAME_BYTES];
+        let payload = encrypt_json_frame(&mut sender, &plaintext).unwrap();
+        assert_eq!(payload.len(), MAX_JSON_FRAME_BYTES + 16);
+        assert_eq!(
+            decrypt_json_frame(&mut receiver, &payload).unwrap(),
+            plaintext
+        );
+
+        // One byte over the JSON cap refuses at encode, before
+        // a nonce is consumed: the next frame still decrypts.
+        let (mut sender, mut receiver) = transport_pair();
+        assert!(encrypt_json_frame(&mut sender, &vec![b'x'; MAX_JSON_FRAME_BYTES + 1]).is_err());
+        let payload = encrypt_json_frame(&mut sender, br#"{"type":"ping","sequence":1}"#).unwrap();
+        assert_eq!(
+            decrypt_json_frame(&mut receiver, &payload).unwrap(),
+            br#"{"type":"ping","sequence":1}"#
+        );
+
+        // An oversize JSON plaintext in a well-formed Noise
+        // message refuses on receipt too, even though one
+        // Noise message could carry it.
+        let (mut sender, mut receiver) = transport_pair();
+        let oversize = vec![b'x'; MAX_JSON_FRAME_BYTES + 1];
+        let mut payload = vec![0_u8; oversize.len() + 16];
+        let written = sender.write_message(&oversize, &mut payload).unwrap();
+        payload.truncate(written);
+        assert!(decrypt_json_frame(&mut receiver, &payload).is_err());
+
+        // A maximum Noise plaintext (65,519 bytes, as a full
+        // binary piece fills) is one 65,535-byte wire
+        // message; one byte more cannot be one Noise
+        // message at all.
+        let (mut sender, mut receiver) = transport_pair();
+        let full = vec![0_u8; MAX_NOISE_PLAINTEXT_BYTES];
+        let mut payload = vec![0_u8; MAX_WIRE_FRAME_BYTES];
+        let written = sender.write_message(&full, &mut payload).unwrap();
+        assert_eq!(written, MAX_WIRE_FRAME_BYTES);
+        payload.truncate(written);
+        // JSON receipt still refuses it over the JSON cap.
+        assert!(decrypt_json_frame(&mut receiver, &payload).is_err());
+        let (mut sender, _receiver) = transport_pair();
+        let mut payload = vec![0_u8; MAX_WIRE_FRAME_BYTES + 16];
+        assert!(
+            sender
+                .write_message(&vec![0_u8; MAX_NOISE_PLAINTEXT_BYTES + 1], &mut payload)
+                .is_err()
+        );
     }
 }

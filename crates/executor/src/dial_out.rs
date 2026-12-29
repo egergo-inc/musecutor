@@ -1088,10 +1088,14 @@ async fn connect_and_handshake_inner(
     elevation_available: bool,
 ) -> Result<(Socket, noise::TransportState), String> {
     let connector = tls_connector()?;
-    // Cap the WebSocket layer at the largest legitimate Noise
-    // wire frame, not the 64 MiB/16 MiB library defaults, so a
-    // compromised coordinator cannot make the executor buffer a
-    // multi-megabyte message (#344).
+    // Cap the WebSocket layer at one maximum Noise message
+    // (65,535 wire bytes), not the 64 MiB/16 MiB library
+    // defaults, so a compromised coordinator cannot make the
+    // executor buffer a multi-megabyte message (#344). The
+    // raised cap (#829) bounds pre-registration buffering to
+    // one 65,535-byte message; pins are tried one attempt at
+    // a time, each under the handshake deadline, before any
+    // welcome is trusted.
     let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(noise::MAX_WIRE_FRAME_BYTES))
         .max_frame_size(Some(noise::MAX_WIRE_FRAME_BYTES));
@@ -1139,8 +1143,9 @@ async fn connect_and_handshake_inner(
     send_frame(&mut socket, &mut transport, &hello).await?;
     // Lockstep upgrades (#539): a protocol mismatch is a named
     // refusal in the log on every reconnect attempt, never a
-    // silent retry loop. A pre-#539 coordinator sends a Welcome
-    // without a protocol version, which parses as 0.
+    // silent retry loop. A coordinator announcing no protocol
+    // version parses as 0, and a protocol-3 welcome is refused
+    // by name (#829).
     match recv_frame(&mut socket, &mut transport).await? {
         ChannelFrame::Welcome {
             protocol_version, ..
@@ -1302,7 +1307,7 @@ async fn reader_task(
             Ok(Message::Binary(data)) => {
                 let plain = {
                     let mut transport = transport.lock().await;
-                    noise::decrypt_frame(&mut transport, &data)
+                    noise::decrypt_json_frame(&mut transport, &data)
                 };
                 let Ok(plain) = plain else { return };
                 let Ok(frame) = serde_json::from_slice(&plain) else {
@@ -1754,7 +1759,7 @@ async fn send_frame_sink(
     let json = serde_json::to_vec(frame).map_err(|err| err.to_string())?;
     let ciphertext = {
         let mut transport = transport.lock().await;
-        noise::encrypt_frame(&mut transport, &json).map_err(|_| "encrypt failed")?
+        noise::encrypt_json_frame(&mut transport, &json).map_err(|_| "encrypt failed")?
     };
     bounded_sink_send(sink, Message::Binary(ciphertext.into())).await
 }
@@ -1781,7 +1786,7 @@ async fn send_frame(
     frame: &ChannelFrame,
 ) -> Result<(), String> {
     let json = serde_json::to_vec(frame).map_err(|err| err.to_string())?;
-    let ciphertext = noise::encrypt_frame(transport, &json).map_err(|_| "encrypt failed")?;
+    let ciphertext = noise::encrypt_json_frame(transport, &json).map_err(|_| "encrypt failed")?;
     socket
         .send(Message::Binary(ciphertext.into()))
         .await
@@ -1795,7 +1800,8 @@ async fn recv_frame(
     loop {
         match socket.next().await {
             Some(Ok(Message::Binary(data))) => {
-                let plain = noise::decrypt_frame(transport, &data).map_err(|_| "decrypt failed")?;
+                let plain =
+                    noise::decrypt_json_frame(transport, &data).map_err(|_| "decrypt failed")?;
                 return serde_json::from_slice(&plain).map_err(|err| err.to_string());
             }
             Some(Ok(Message::Ping(payload))) => {
@@ -1884,13 +1890,16 @@ mod tests {
     }
 
     /// Fake coordinator presenting `coordinator_private`:
-    /// completes XK + Hello/Welcome per accepted connection,
-    /// counting attempts. A connection whose handshake fails
-    /// (wrong pin) is dropped and the next is accepted.
+    /// completes XK per accepted connection, reads the Hello
+    /// (one Noise message), and answers `reply` (welcome or
+    /// refused), counting attempts. A connection whose
+    /// handshake fails (wrong pin) is dropped and the next
+    /// is accepted.
     async fn fake_coordinator(
         listener: tokio::net::TcpListener,
         coordinator_private: [u8; 32],
         attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reply: musecutor_protocol::channel::ChannelFrame,
     ) {
         use futures_util::{SinkExt, StreamExt};
         use musecutor_protocol::noise_channel as noise;
@@ -1947,23 +1956,22 @@ mod tests {
             else {
                 continue;
             };
-            let Ok(plain) = noise::decrypt_frame(&mut transport, &data) else {
+            let Ok(plain) = noise::decrypt_json_frame(&mut transport, &data) else {
                 continue;
             };
-            let Ok(musecutor_protocol::channel::ChannelFrame::Hello { .. }) =
-                serde_json::from_slice(&plain)
+            let Ok(musecutor_protocol::channel::ChannelFrame::Hello {
+                protocol_version, ..
+            }) = serde_json::from_slice(&plain)
             else {
                 continue;
             };
-            let welcome = musecutor_protocol::channel::ChannelFrame::Welcome {
-                now: 0,
-                protocol_version: musecutor_protocol::channel::PROTOCOL_VERSION,
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-            };
-            let Ok(json) = serde_json::to_vec(&welcome) else {
+            if protocol_version != musecutor_protocol::channel::PROTOCOL_VERSION {
+                continue;
+            }
+            let Ok(json) = serde_json::to_vec(&reply) else {
                 continue;
             };
-            let Ok(ciphertext) = noise::encrypt_frame(&mut transport, &json) else {
+            let Ok(ciphertext) = noise::encrypt_json_frame(&mut transport, &json) else {
                 continue;
             };
             let _ = socket
@@ -1992,7 +2000,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _server = tokio::spawn(fake_coordinator(listener, backup_private, attempts.clone()));
+        let _server = tokio::spawn(fake_coordinator(
+            listener,
+            backup_private,
+            attempts.clone(),
+            welcome_frame(),
+        ));
         let connected = connect_and_handshake(
             &format!("ws://{addr}/v1/channel"),
             &private_key,
@@ -2019,6 +2032,7 @@ mod tests {
             listener,
             primary_private,
             attempts.clone(),
+            welcome_frame(),
         ));
         let connected = connect_and_handshake(
             &format!("ws://{addr}/v1/channel"),
@@ -2036,6 +2050,71 @@ mod tests {
             connected.err()
         );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn welcome_frame() -> musecutor_protocol::channel::ChannelFrame {
+        musecutor_protocol::channel::ChannelFrame::Welcome {
+            now: 0,
+            protocol_version: musecutor_protocol::channel::PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_and_old_welcome_are_named_protocol_mismatches() {
+        // A refused frame naming the previous protocol 3,
+        // and a welcome announcing it, both fail the attempt
+        // with the versions named instead of a silent retry
+        // loop (#829).
+        let (private_key, _) =
+            musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+        for (reply, expected) in [
+            (
+                musecutor_protocol::channel::ChannelFrame::Refused {
+                    reason: "protocol_version_mismatch".to_owned(),
+                    expected_protocol_version: musecutor_protocol::channel::PROTOCOL_VERSION,
+                    actual_protocol_version: 3,
+                },
+                "channel refused by coordinator: protocol_version_mismatch \
+                 (coordinator requires protocol 4, executor announced 3)",
+            ),
+            (
+                musecutor_protocol::channel::ChannelFrame::Welcome {
+                    now: 0,
+                    protocol_version: 3,
+                    version: "1.0.0".to_owned(),
+                },
+                "protocol_version_mismatch: coordinator protocol 3 \
+                 (package 1.0.0), executor requires protocol 4",
+            ),
+        ] {
+            let (coordinator_private, coordinator_key) =
+                musecutor_protocol::noise_channel::generate_static_keypair().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let _server = tokio::spawn(fake_coordinator(
+                listener,
+                coordinator_private,
+                attempts.clone(),
+                reply,
+            ));
+            let result = connect_and_handshake(
+                &format!("ws://{addr}/v1/channel"),
+                &private_key,
+                &[coordinator_key],
+                "host-a",
+                "alice",
+                false,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            let Err(err) = result else {
+                panic!("mismatch refuses the attempt");
+            };
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
