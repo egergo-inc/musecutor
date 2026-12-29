@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use musecutor_protocol::binary_transfer::BinaryTransferPiece;
 use musecutor_protocol::transfer::{
     TRANSFER_IDLE_TIMEOUT_SECS, TRANSFER_START_TIMEOUT_SECS, TransferAbortReason, TransferAck,
-    TransferChunk, TransferDirection, TransferStarted,
+    TransferDirection, TransferStarted,
 };
 use tokio::sync::mpsc;
 
@@ -94,10 +94,7 @@ pub enum TransferEvent {
     Started(TransferStarted),
     /// One internal download piece as a binary piece
     /// (#831): the waiting request streams its raw tail
-    /// into the chunk body with no base64 decode (#832).
-    /// A JSON piece accepted until #834 is converted to
-    /// this type at offer time, so streaming sees one
-    /// piece type.
+    /// into the chunk body (#832).
     Chunk(BinaryTransferPiece),
     /// Acknowledgement or pushback.
     Ack(TransferAck),
@@ -465,37 +462,6 @@ impl PendingTransfers {
         Self::deliver(entry, TransferEvent::Chunk(piece))
     }
 
-    /// Offer one JSON download piece, accepted until
-    /// #834 removes the JSON piece path: its base64 tail
-    /// decodes here, once, and the piece then travels
-    /// the same binary-piece event as a binary piece, so
-    /// chunk streaming sends raw bytes either way. A
-    /// piece whose tail does not decode records no
-    /// progress and delivers nothing; the terminating
-    /// ack then mismatches the streamed bytes and the
-    /// chunk fails malformed, as before.
-    pub fn offer_json_chunk(&self, source: &FrameSource, chunk: TransferChunk) -> OfferOutcome {
-        let Ok(data) = chunk.data_bytes() else {
-            let mut entries = crate::lock_unpoisoned(&self.entries);
-            let Some(entry) = entries.get_mut(&chunk.transfer_id) else {
-                return OfferOutcome::UnknownTransfer;
-            };
-            if !entry.source_admitted(source) {
-                return OfferOutcome::WrongInstance;
-            }
-            entry.starting = false;
-            return OfferOutcome::NoWaiter;
-        };
-        self.offer_chunk(
-            source,
-            BinaryTransferPiece {
-                transfer_id: chunk.transfer_id,
-                offset: chunk.offset,
-                data,
-            },
-        )
-    }
-
     /// Offer an acknowledgement/pushback: records the
     /// wanted/served offset as progress, marks a landed
     /// upload (or a download reaching its size) complete,
@@ -821,10 +787,17 @@ mod tests {
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].bytes, 5);
         assert_eq!(running[0].info.total_bytes, Some(10));
-        // A JSON piece is still accepted until #834 and
-        // arrives as the same binary piece event.
+        // A second binary piece arrives as the same
+        // piece event.
         assert_eq!(
-            pending.offer_json_chunk(&source(), TransferChunk::new("t1".to_owned(), 5, b"world")),
+            pending.offer_chunk(
+                &source(),
+                BinaryTransferPiece {
+                    transfer_id: "t1".to_owned(),
+                    offset: 5,
+                    data: b"world".to_vec(),
+                }
+            ),
             OfferOutcome::Delivered
         );
         match events.recv().await {
@@ -832,7 +805,7 @@ mod tests {
                 assert_eq!(piece.offset, 5);
                 assert_eq!(piece.data, b"world");
             }
-            other => panic!("expected converted piece event, got {other:?}"),
+            other => panic!("expected binary piece event, got {other:?}"),
         }
         // Final ack completes: the card leaves the snapshot.
         pending.offer_ack(

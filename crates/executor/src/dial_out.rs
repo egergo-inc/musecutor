@@ -4,8 +4,7 @@
 //! coordinator static key, sends Hello, expects Welcome, then
 //! pumps channel messages: JSON control frames in both
 //! directions, binary upload pieces inbound (#830), and
-//! binary download pieces outbound (#831). The JSON
-//! piece path stays accepted inbound until #834.
+//! binary download pieces outbound (#831).
 //! Reconnects with backoff forever.
 
 use std::sync::Arc;
@@ -1705,18 +1704,6 @@ async fn channel_loop(
                                 length,
                                 now_unix(),
                             )
-                            .await
-                        {
-                            queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))
-                                .await?;
-                        }
-                    }
-                    ChannelFrame::TransferChunk { chunk } => {
-                        // JSON internal upload piece, accepted
-                        // until #834; only the piece
-                        // completing a client chunk answers.
-                        if let Some(frame) = transfers
-                            .handle_piece(&config.audit_log, &chunk, now_unix())
                             .await
                         {
                             queue_outbound(outbound_tx, Outbound::Message(Box::new(frame.into())))

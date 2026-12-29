@@ -8,14 +8,11 @@
 pub const CHUNK_RAW_BYTES: usize = 18 * 1024;
 
 /// Longest unpadded-base64url `data` string a JSON
-/// transfer chunk may carry: the encoding of
-/// [`CHUNK_RAW_BYTES`] raw bytes. JSON internal pieces
-/// (accepted on both ends until #834, sent by neither)
-/// are capped here; binary pieces fill one maximum
-/// Noise plaintext instead (#830, #831). The client
-/// chunk cap itself is checked at
-/// coordinator intake before the chunk proof nonce is
-/// recorded.
+/// stream chunk may carry: the encoding of
+/// [`CHUNK_RAW_BYTES`] raw bytes. Stream chunks are
+/// the only JSON frames carrying base64url data;
+/// transfer pieces travel binary and fill one maximum
+/// Noise plaintext instead (#830, #831, #834).
 pub const MAX_CHUNK_DATA_CHARS: usize = CHUNK_RAW_BYTES.div_ceil(3) * 4;
 
 #[cfg(test)]
