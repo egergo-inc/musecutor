@@ -203,9 +203,12 @@ impl UploadReceiver {
         Ok(UploadChunkOutcome::Accepted { next_offset: end })
     }
 
-    /// Verify size and whole-file hash, fsync, apply any
-    /// signed mode, and atomically land the file at the
-    /// destination. Without explicit overwrite the landing is
+    /// Verify size and whole-file hash, apply any signed
+    /// mode, and atomically land the file at the
+    /// destination. Landing does not fsync (#851):
+    /// completion means the verified bytes were handed to
+    /// the operating system, not that they survive power
+    /// loss. Without explicit overwrite the landing is
     /// a hard link that fails if the destination appeared
     /// meanwhile, never a replacing rename.
     ///
@@ -233,7 +236,6 @@ impl UploadReceiver {
             return Err(UploadError::HashMismatch);
         }
         check_destination(&self.destination, self.overwrite).await?;
-        io(self.file.sync_all().await)?;
         {
             // Apply the signed mode exactly, or the captured
             // umask mode when the start body named none; the
@@ -257,12 +259,6 @@ impl UploadReceiver {
             }
         }
         self.finished = true;
-        // Make the landing itself durable, not just the bytes.
-        if let Some(parent) = self.destination.parent()
-            && let Ok(dir) = tokio::fs::File::open(parent).await
-        {
-            let _ = dir.sync_all().await;
-        }
         Ok(self.destination.clone())
     }
 

@@ -360,7 +360,10 @@ impl PreparedDownload {
     }
 
     /// Verify received bytes against the started size and
-    /// SHA-384, fsync, apply mode, land atomically. Without
+    /// SHA-384, apply mode, land atomically. Landing does
+    /// not fsync (#851): completion means the verified
+    /// bytes were handed to the operating system, not
+    /// that they survive power loss. Without
     /// overwrite the landing is a hard link that fails if
     /// the destination appeared meanwhile.
     ///
@@ -395,7 +398,6 @@ impl PreparedDownload {
             return Err(DownloadReceiveError::HashMismatch);
         }
         check_download_destination(&self.destination, self.overwrite)?;
-        download_io(self.file.sync_all())?;
         let mode = self.mode.unwrap_or(self.landed_mode);
         download_io(
             self.file
