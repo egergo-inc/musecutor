@@ -671,12 +671,17 @@ export function screenSessions(ctx) {
 }
 
 /**
+ * One recorded-output block. The pre carries the owner's stable
+ * key plus the stream name as its scroll anchor and output key
+ * (#845), so a re-render can restore its inner scroll position
+ * and anchor the page to it while it is being read.
+ * @param {string} ownerKey stable card key, e.g. `cmd:{id}`
  * @param {string} name
  * @param {AuditStream | null} st
  * @param {string} [emptyText]
  * @returns {Node[]}
  */
-function streamBlock(name, st, emptyText = "(no recorded output)") {
+function streamBlock(ownerKey, name, st, emptyText = "(no recorded output)") {
   if (!st) return [];
   return [
     h(
@@ -690,7 +695,15 @@ function streamBlock(name, st, emptyText = "(no recorded output)") {
       ),
     ),
     st.text
-      ? h("pre", { class: "out" }, st.text)
+      ? h(
+          "pre",
+          {
+            class: "out",
+            "data-scroll-anchor": `${ownerKey}:${name}`,
+            "data-output-key": `${ownerKey}:${name}`,
+          },
+          st.text,
+        )
       : h("p", { class: "muted small" }, emptyText),
   ].filter((node) => node !== null);
 }
@@ -728,7 +741,7 @@ function runningCard(ctx, r) {
   else ctx.ui.expanded.delete(r.id);
   return h(
     "article",
-    { class: "card card-pad running-card" },
+    { class: "card card-pad running-card", "data-scroll-anchor": `cmd:${r.id}` },
     h(
       "div",
       { class: "row" },
@@ -779,8 +792,8 @@ function runningCard(ctx, r) {
     ),
     open
       ? [
-          ...streamBlock("stdout", r.stdout, "(nothing yet)"),
-          ...streamBlock("stderr", r.stderr, "(nothing yet)"),
+          ...streamBlock(`cmd:${r.id}`, "stdout", r.stdout, "(nothing yet)"),
+          ...streamBlock(`cmd:${r.id}`, "stderr", r.stderr, "(nothing yet)"),
         ]
       : null,
   );
@@ -807,7 +820,10 @@ function transferCard(t) {
       : `${t.bytes.toLocaleString()} bytes so far`;
   return h(
     "article",
-    { class: "card card-pad running-card" },
+    {
+      class: "card card-pad running-card",
+      "data-scroll-anchor": `transfer:${t.id}`,
+    },
     h(
       "div",
       { class: "row" },
@@ -879,7 +895,7 @@ export function screenAudit(ctx) {
     const hasOut = Boolean(e.stdout || e.stderr);
     return h(
       "article",
-      { class: "card card-pad" },
+      { class: "card card-pad", "data-scroll-anchor": `cmd:${e.id}` },
       h(
         "div",
         { class: "row" },
@@ -943,7 +959,10 @@ export function screenAudit(ctx) {
             ],
       ),
       open && hasOut
-        ? [...streamBlock("stdout", e.stdout), ...streamBlock("stderr", e.stderr)]
+        ? [
+            ...streamBlock(`cmd:${e.id}`, "stdout", e.stdout),
+            ...streamBlock(`cmd:${e.id}`, "stderr", e.stderr),
+          ]
         : null,
     );
   });

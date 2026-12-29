@@ -1,6 +1,7 @@
 // Next-UI entry point: path routing, snapshot state, live refetch on
 // WebSocket invalidation, one-second countdown/elapsed ticking. Re-renders
-// preserve scroll, focus, audit search/caret, expanded output and
+// preserve the anchored scroll position and output-block scroll
+// (#845), focus, audit search/caret, expanded output and
 // in-progress approval edits. A non-fresh 401 stops every loop and
 // asks for reauthorization instead of retrying (#663). A hidden tab
 // does no polling at all (#662): no snapshot fetches and no ticker
@@ -11,6 +12,7 @@
 // scoped resync when socket continuity is broken or unknown.
 
 import { $, $$, h } from "./dom.js";
+import { captureScrollState, restoreScrollState } from "./scroll.js";
 import { mascot } from "./mascot.js";
 import { initNotifications } from "./notify.js";
 import {
@@ -191,7 +193,10 @@ function pathFor(route) {
 function navigate(path, replace = false) {
   if (replace) history.replaceState(null, "", path);
   else history.pushState(null, "", path);
-  window.scrollTo(0, 0);
+  // Instant, not the global smooth behavior: render() captures
+  // the scroll position to anchor it (#845), and navigation must
+  // already be at the top when it does.
+  window.scrollTo({ left: 0, top: 0, behavior: "instant" });
   render(true);
   // Navigating fetches the destination screen fresh (#633).
   // pushState fires no popstate, so this is the fetch trigger;
@@ -392,7 +397,12 @@ function render(force = false) {
   }
   lastSig = sig;
 
-  const scrollY = window.scrollY;
+  const app = $("#app");
+  if (!app) return;
+  // Anchor the viewport to the content being read, not the
+  // absolute offset: cards arriving or output growing above the
+  // reader must not shift what is on screen (#845).
+  const scrollState = captureScrollState(app);
   const active = document.activeElement;
   const activeId = active instanceof HTMLElement ? active.id : "";
   const caret =
@@ -400,8 +410,6 @@ function render(force = false) {
       ? active.selectionStart
       : null;
 
-  const app = $("#app");
-  if (!app) return;
   const phase = mascotPhase(app);
   if (unauthorized && !loaded) {
     app.replaceChildren(
@@ -471,7 +479,7 @@ function render(force = false) {
   }
   restoreMascotPhase(app, phase);
   tickCountdowns();
-  window.scrollTo(0, scrollY);
+  restoreScrollState(app, scrollState);
   if (activeId) {
     const el = document.getElementById(activeId);
     if (el) {
