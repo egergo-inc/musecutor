@@ -3,6 +3,7 @@
 
 import { h, svg } from "./dom.js";
 import { mascot } from "./mascot.js";
+import { shellQuoteCommand } from "./shell.js";
 
 /**
  * @typedef {import("./api.js").Snapshot} Snapshot
@@ -216,12 +217,23 @@ async function copyText(ctx, text, what) {
  * never covers command text), and output show/hide is a
  * chevron button beside the block instead of full text
  * buttons squeezing the command.
+ *
+ * Copy (#850) copies the exact argv as a shell-quoted
+ * command line, never the lossy space-joined rendering.
+ * Without recorded argv there is no faithful text to copy,
+ * so the icon is disabled with the reason as its tooltip
+ * instead of silently copying a wrong command. The promise
+ * is argv-faithful only: cwd, env and elevation are not
+ * part of the copied text. Transfer rows pass argv=false
+ * and get no copy control; their text was never a command.
  * @param {Ctx} ctx
- * @param {string} command
+ * @param {string} command rendered command text (display only)
+ * @param {string[] | null | false} argv exact argv (#849),
+ *   null when absent, false for transfer rows
  * @param {{open: boolean, onToggle: () => void} | null} toggle
  * @returns {HTMLElement}
  */
-function commandRow(ctx, command, toggle) {
+function commandRow(ctx, command, argv, toggle) {
   const copyIcon = svg(
     "svg",
     {
@@ -241,6 +253,33 @@ function commandRow(ctx, command, toggle) {
       d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
     }),
   );
+  const copyButton =
+    argv === false
+      ? null
+      : !argv || argv.length === 0
+        ? h(
+            "button",
+            {
+              class: "btn btn-icon cmd-copy",
+              type: "button",
+              disabled: true,
+              title:
+                "Exact argv was not recorded for this command, so there is no faithful command to copy.",
+              "aria-label": "Copy command unavailable: exact argv was not recorded",
+            },
+            copyIcon,
+          )
+        : h(
+            "button",
+            {
+              class: "btn btn-icon cmd-copy",
+              type: "button",
+              title: "Copy the exact argv as a shell-quoted command line",
+              "aria-label": "Copy command",
+              onclick: () => copyText(ctx, shellQuoteCommand(argv), "Command"),
+            },
+            copyIcon,
+          );
   const chevron = toggle
     ? svg(
         "svg",
@@ -267,17 +306,7 @@ function commandRow(ctx, command, toggle) {
       "div",
       { class: "cmd-wrap grow" },
       h("code", { class: "cmd" }, command),
-      h(
-        "button",
-        {
-          class: "btn btn-icon cmd-copy",
-          type: "button",
-          title: "Copy command",
-          "aria-label": "Copy command",
-          onclick: () => copyText(ctx, command, "Command"),
-        },
-        copyIcon,
-      ),
+      copyButton,
     ),
     toggle
       ? h(
@@ -852,7 +881,7 @@ function runningCard(ctx, r) {
       ),
     ),
     h("p", { class: "purpose purpose-sm" }, r.purpose),
-    commandRow(ctx, r.command, {
+    commandRow(ctx, r.command, r.argv, {
       open,
       onToggle: () => {
         if (open) ctx.ui.collapsedRunning.add(r.id);
@@ -983,6 +1012,9 @@ export function screenAudit(ctx) {
       commandRow(
         ctx,
         e.command,
+        // Transfer text was never a command: no copy control
+        // at all (#850). Command rows copy exact argv only.
+        e.transfer ? false : e.argv,
         hasOut
           ? {
               open,

@@ -12,6 +12,9 @@ fi
 if [ "${1:-}" = "--grep-only" ]; then
   exit 0
 fi
+# Shell-quoting unit tests + POSIX round-trip (#850); node is
+# already required for the tsc pass below.
+node --test crates/server/assets/next/shell.test.mjs
 cd crates/server/assets/next
 npm ci --ignore-scripts
 npm run check
