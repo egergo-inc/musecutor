@@ -212,11 +212,139 @@ pub fn decrypt_frame(
     Ok(out)
 }
 
+/// Maximum plaintext in one Noise transport message: the
+/// 65,535-byte Noise message cap minus the 16-byte
+/// `ChaChaPoly` tag.
+pub const MAX_NOISE_PLAINTEXT_BYTES: usize = 65_535 - AEAD_TAG_BYTES;
+
+/// Bytes of big-endian length prefix before each Noise
+/// message in a transport container, matching the length
+/// prefixes used by the transfer framings.
+pub const NOISE_CONTAINER_PREFIX_LEN_BYTES: usize = 4;
+
+/// Maximum plaintext one transport container carries: a
+/// maximum binary transfer piece (#827). Control JSON
+/// frames are far smaller and travel as one-message
+/// containers once the pumps adopt the container (#829).
+pub const MAX_CONTAINER_PLAINTEXT_BYTES: usize =
+    crate::binary_transfer::MAX_BINARY_TRANSFER_PLAINTEXT_BYTES;
+
+/// Maximum WebSocket binary payload carrying one container:
+/// a maximum plaintext plus one length prefix and AEAD tag
+/// per Noise message it subdivides into. Both ends cap the
+/// WebSocket layer at this bound once the pumps adopt the
+/// container (#829), replacing the single-frame cap.
+pub const MAX_WIRE_CONTAINER_BYTES: usize = MAX_CONTAINER_PLAINTEXT_BYTES
+    + MAX_CONTAINER_PLAINTEXT_BYTES.div_ceil(MAX_NOISE_PLAINTEXT_BYTES)
+        * (NOISE_CONTAINER_PREFIX_LEN_BYTES + AEAD_TAG_BYTES);
+
+/// Encrypt one channel-message plaintext as a transport
+/// container for a single WebSocket binary payload:
+/// `[u32 big-endian noise_len][Noise message]...` (#824,
+/// #828). Plaintext subdivides into
+/// [`MAX_NOISE_PLAINTEXT_BYTES`] chunks, each encrypted
+/// under the next sequential Noise nonce; a maximum piece
+/// plaintext ends with a runt final message, which is
+/// accepted rather than sizing pieces for alignment. A
+/// control frame is a one-message container.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Transport`] when the plaintext
+/// is empty or over [`MAX_CONTAINER_PLAINTEXT_BYTES`], or
+/// on encryption failure.
+pub fn encrypt_container(
+    transport: &mut TransportState,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ChannelError> {
+    if plaintext.is_empty() || plaintext.len() > MAX_CONTAINER_PLAINTEXT_BYTES {
+        return Err(ChannelError::Transport);
+    }
+    let messages = plaintext.len().div_ceil(MAX_NOISE_PLAINTEXT_BYTES);
+    let mut out = Vec::with_capacity(
+        plaintext.len() + messages * (NOISE_CONTAINER_PREFIX_LEN_BYTES + AEAD_TAG_BYTES),
+    );
+    for chunk in plaintext.chunks(MAX_NOISE_PLAINTEXT_BYTES) {
+        let mut ciphertext = vec![0_u8; chunk.len() + AEAD_TAG_BYTES];
+        let written = transport
+            .write_message(chunk, &mut ciphertext)
+            .map_err(|_| ChannelError::Transport)?;
+        ciphertext.truncate(written);
+        let noise_len = u32::try_from(ciphertext.len()).map_err(|_| ChannelError::Transport)?;
+        out.extend_from_slice(&noise_len.to_be_bytes());
+        out.extend_from_slice(&ciphertext);
+    }
+    Ok(out)
+}
+
+/// Decrypt one transport container from a WebSocket binary
+/// payload, walking the length prefixes and decrypting in
+/// order so the sequential Noise nonces line up. No
+/// partial plaintext is released: any malformed prefix, a
+/// dropped, reordered, or tampered message, or trailing
+/// bytes refuse the whole container. A failed decrypt
+/// leaves the transport nonce state unusable, so the
+/// caller drops the connection, as it does for any
+/// decrypt failure today.
+///
+/// # Errors
+///
+/// Returns [`ChannelError::Transport`] when the payload is
+/// empty or over [`MAX_WIRE_CONTAINER_BYTES`], a message
+/// length is outside the possible Noise message range, the
+/// payload is truncated or has trailing bytes, the
+/// reassembled plaintext exceeds
+/// [`MAX_CONTAINER_PLAINTEXT_BYTES`], or decryption fails.
+pub fn decrypt_container(
+    transport: &mut TransportState,
+    payload: &[u8],
+) -> Result<Vec<u8>, ChannelError> {
+    if payload.is_empty() || payload.len() > MAX_WIRE_CONTAINER_BYTES {
+        return Err(ChannelError::Transport);
+    }
+    let mut plaintext = Vec::new();
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let prefix: [u8; NOISE_CONTAINER_PREFIX_LEN_BYTES] = rest
+            .get(..NOISE_CONTAINER_PREFIX_LEN_BYTES)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(ChannelError::Transport)?;
+        let noise_len =
+            usize::try_from(u32::from_be_bytes(prefix)).map_err(|_| ChannelError::Transport)?;
+        // A container message carries at least one plaintext
+        // byte plus its tag, and at most a maximum Noise
+        // message; anything else is malformed framing, not
+        // a decrypt attempt.
+        if !(AEAD_TAG_BYTES + 1..=MAX_NOISE_PLAINTEXT_BYTES + AEAD_TAG_BYTES).contains(&noise_len) {
+            return Err(ChannelError::Transport);
+        }
+        let message = rest
+            .get(NOISE_CONTAINER_PREFIX_LEN_BYTES..NOISE_CONTAINER_PREFIX_LEN_BYTES + noise_len)
+            .ok_or(ChannelError::Transport)?;
+        let mut chunk = vec![0_u8; noise_len];
+        let written = transport
+            .read_message(message, &mut chunk)
+            .map_err(|_| ChannelError::Transport)?;
+        chunk.truncate(written);
+        plaintext.extend_from_slice(&chunk);
+        if plaintext.len() > MAX_CONTAINER_PLAINTEXT_BYTES {
+            return Err(ChannelError::Transport);
+        }
+        rest = &rest[NOISE_CONTAINER_PREFIX_LEN_BYTES + noise_len..];
+    }
+    if plaintext.is_empty() {
+        return Err(ChannelError::Transport);
+    }
+    Ok(plaintext)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ChannelError, HANDSHAKE_DEADLINE, MAX_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
-        coordinator_handshake, encrypt_frame, executor_handshake, generate_static_keypair,
+        ChannelError, HANDSHAKE_DEADLINE, MAX_CONTAINER_PLAINTEXT_BYTES, MAX_FRAME_BYTES,
+        MAX_NOISE_PLAINTEXT_BYTES, MAX_WIRE_CONTAINER_BYTES, MAX_WIRE_FRAME_BYTES,
+        NOISE_CONTAINER_PREFIX_LEN_BYTES, TransportState, coordinator_handshake, decrypt_container,
+        encrypt_container, encrypt_frame, executor_handshake, generate_static_keypair,
         into_transport, is_low_order_x25519, remote_static, validate_channel_private_key,
     };
 
@@ -309,5 +437,122 @@ mod tests {
         let ciphertext = encrypt_frame(&mut transport, &vec![0_u8; MAX_FRAME_BYTES]).unwrap();
         assert_eq!(ciphertext.len(), MAX_WIRE_FRAME_BYTES);
         assert!(encrypt_frame(&mut transport, &vec![0_u8; MAX_FRAME_BYTES + 1]).is_err());
+    }
+
+    fn transport_pair() -> (TransportState, TransportState) {
+        let (exec_priv, _) = generate_static_keypair().unwrap();
+        let (coord_priv, coord_pub) = generate_static_keypair().unwrap();
+        let mut initiator = executor_handshake(&exec_priv, &coord_pub).unwrap();
+        let mut responder = coordinator_handshake(&coord_priv).unwrap();
+        let mut buf = vec![0_u8; 4096];
+        for step in 0..3 {
+            if step % 2 == 0 {
+                let n = initiator.write_message(&[], &mut buf).unwrap();
+                responder.read_message(&buf[..n], &mut []).unwrap();
+            } else {
+                let n = responder.write_message(&[], &mut buf).unwrap();
+                initiator.read_message(&buf[..n], &mut []).unwrap();
+            }
+        }
+        (
+            into_transport(initiator).unwrap(),
+            into_transport(responder).unwrap(),
+        )
+    }
+
+    fn container_message_lengths(payload: &[u8]) -> Vec<usize> {
+        let mut lengths = Vec::new();
+        let mut rest = payload;
+        while !rest.is_empty() {
+            let noise_len = usize::try_from(u32::from_be_bytes(
+                rest[..NOISE_CONTAINER_PREFIX_LEN_BYTES].try_into().unwrap(),
+            ))
+            .unwrap();
+            lengths.push(noise_len);
+            rest = &rest[NOISE_CONTAINER_PREFIX_LEN_BYTES + noise_len..];
+        }
+        lengths
+    }
+
+    #[test]
+    fn container_round_trips_at_subdivision_boundaries() {
+        // Small control plaintext: one Noise message.
+        let (mut sender, mut receiver) = transport_pair();
+        let payload = encrypt_container(&mut sender, br#"{"type":"ping","sequence":1}"#).unwrap();
+        assert_eq!(container_message_lengths(&payload).len(), 1);
+        assert_eq!(
+            decrypt_container(&mut receiver, &payload).unwrap(),
+            br#"{"type":"ping","sequence":1}"#
+        );
+        // Exactly one maximum Noise plaintext, then one byte
+        // past it splitting into a full message and a runt.
+        for (size, messages) in [
+            (MAX_NOISE_PLAINTEXT_BYTES, 1),
+            (MAX_NOISE_PLAINTEXT_BYTES + 1, 2),
+            (MAX_CONTAINER_PLAINTEXT_BYTES, 5),
+        ] {
+            let (mut sender, mut receiver) = transport_pair();
+            let plaintext: Vec<u8> = (0..size)
+                .map(|index| u8::try_from(index % 251).unwrap())
+                .collect();
+            let payload = encrypt_container(&mut sender, &plaintext).unwrap();
+            assert!(payload.len() <= MAX_WIRE_CONTAINER_BYTES);
+            let lengths = container_message_lengths(&payload);
+            assert_eq!(lengths.len(), messages, "size {size}");
+            assert_eq!(
+                decrypt_container(&mut receiver, &payload).unwrap(),
+                plaintext
+            );
+        }
+        // A maximum piece plaintext ends with a runt final
+        // message: ragged subdivision is accepted, not
+        // aligned away.
+        let (mut sender, _) = transport_pair();
+        let payload =
+            encrypt_container(&mut sender, &vec![0_u8; MAX_CONTAINER_PLAINTEXT_BYTES]).unwrap();
+        let lengths = container_message_lengths(&payload);
+        assert_eq!(lengths.len(), 5);
+        assert!(*lengths.last().unwrap() < 2048, "{lengths:?}");
+        // Empty and oversize plaintexts never encrypt.
+        let (mut sender, _) = transport_pair();
+        assert!(encrypt_container(&mut sender, b"").is_err());
+        assert!(
+            encrypt_container(&mut sender, &vec![0_u8; MAX_CONTAINER_PLAINTEXT_BYTES + 1]).is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_containers_refuse_without_partial_plaintext() {
+        let plaintext = vec![0x42_u8; MAX_NOISE_PLAINTEXT_BYTES + 100];
+        // Tampering with the second message fails AEAD.
+        let (mut sender, mut receiver) = transport_pair();
+        let mut payload = encrypt_container(&mut sender, &plaintext).unwrap();
+        *payload.last_mut().unwrap() ^= 1;
+        assert!(decrypt_container(&mut receiver, &payload).is_err());
+        // Reordering the two messages breaks nonce order.
+        let (mut sender, mut receiver) = transport_pair();
+        let payload = encrypt_container(&mut sender, &plaintext).unwrap();
+        let first_len = NOISE_CONTAINER_PREFIX_LEN_BYTES + container_message_lengths(&payload)[0];
+        let reordered = [&payload[first_len..], &payload[..first_len]].concat();
+        assert!(decrypt_container(&mut receiver, &reordered).is_err());
+        // Truncated prefix, truncated message, trailing
+        // bytes, empty payload, zero and oversize message
+        // lengths all refuse.
+        let (mut sender, _) = transport_pair();
+        let payload = encrypt_container(&mut sender, b"hello").unwrap();
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        for bad in [
+            Vec::new(),
+            payload[..2].to_vec(),
+            payload[..payload.len() - 1].to_vec(),
+            trailing,
+            vec![0, 0, 0, 0],
+            [65_536_u32.to_be_bytes().as_slice(), b"x"].concat(),
+            vec![0_u8; MAX_WIRE_CONTAINER_BYTES + 1],
+        ] {
+            let (_, mut receiver) = transport_pair();
+            assert!(decrypt_container(&mut receiver, &bad).is_err());
+        }
     }
 }
