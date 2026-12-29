@@ -1500,11 +1500,14 @@ into a same-directory temp file
 created mode `0600`; a stale temp under the ID is
 removed at start, never resumed. On the final byte the
 executor verifies the whole-file SHA-384 before atomic
-landing (fsync, exact signed mode or the umask mode
-captured at temp creation, rename with `overwrite`,
-otherwise hard-link plus unlink so a destination that
-appeared meanwhile fails instead of being replaced;
-parent fsync best-effort). Destination rules: the parent
+landing (exact signed mode or the umask mode captured
+at temp creation, rename with `overwrite`, otherwise
+hard-link plus unlink so a destination that appeared
+meanwhile fails instead of being replaced). Landing
+does not fsync in either direction: transfer completion
+means the verified bytes were handed to the operating
+system and atomically landed, not that they survive
+power loss. Destination rules: the parent
 must pre-exist as a directory (nothing creates
 directories); an existing non-regular destination
 (including symlink) is refused; an existing regular
@@ -2009,7 +2012,7 @@ sequenceDiagram
         end
         S-->>C: {"type":"ack",…}
     end
-    E->>E: verify SHA-384, fsync, mode, atomic land, audit
+    E->>E: verify SHA-384, mode, atomic land, audit
 ```
 
 ### 14.5 Download
@@ -2031,7 +2034,7 @@ sequenceDiagram
         E-->>S: binary pieces + transfer_ack {range end}
         S-->>C: raw range bytes (application/octet-stream, offset header)
     end
-    C->>C: verify size + SHA-384, fsync, mode, atomic land
+    C->>C: verify size + SHA-384, mode, atomic land
 ```
 
 ### 14.6 Revocation
