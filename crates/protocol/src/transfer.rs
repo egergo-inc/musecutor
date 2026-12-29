@@ -20,8 +20,10 @@
 //! names an offset and length the executor serves statelessly
 //! by range, an upload chunk offers bytes at an offset the
 //! executor either accepts or pushes back with the offset it
-//! wants. The coordinator splits and reassembles the internal
-//! channel pieces; that framing is invisible to the client.
+//! wants. The coordinator splits upload chunks into internal
+//! channel pieces and streams download pieces into the chunk
+//! response body as they arrive (#832); that framing is
+//! invisible to the client.
 //! Completion is the last byte (plus, for an upload, the
 //! verified hash and atomic landing); a download then
 //! closes on the client's explicit completion signal
@@ -89,10 +91,14 @@ pub const TRANSFER_IDLE_TIMEOUT_SECS: i64 = 60;
 pub const TRANSFER_START_TIMEOUT_SECS: i64 = 180;
 /// Content type of a successful download chunk answer
 /// (#808): the body is the raw range bytes, exactly
-/// `length` of them, with no base64 or JSON envelope.
-/// Every other transfer answer (started, ack, abort,
-/// error) stays a JSON record, so the client tells chunk
-/// bytes from structured answers by content type alone.
+/// `length` of them under an explicit content length,
+/// streamed piece by piece as they arrive (#832), with
+/// no base64 or JSON envelope. Every other transfer
+/// answer (started, ack, abort, error) stays a JSON
+/// record, so the client tells chunk bytes from
+/// structured answers by content type alone; a body
+/// that ends short of the content length is a failed,
+/// retryable chunk, never data.
 pub const DOWNLOAD_CHUNK_CONTENT_TYPE: &str = "application/octet-stream";
 /// Header naming the transfer a raw download chunk
 /// belongs to (#808).

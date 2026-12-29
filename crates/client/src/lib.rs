@@ -709,6 +709,99 @@ mod tests {
     }
 
     #[test]
+    fn truncated_download_chunk_body_is_refused_and_reserves() {
+        // #832: a download chunk body streams under an
+        // explicit content length, so a mid-stream failure
+        // ends it short. The client must refuse the
+        // partial bytes as a transient failure (the range
+        // is retried) and never return them as chunk data;
+        // the re-served range then answers whole.
+        use std::io::{Read as _, Write as _};
+
+        use musecutor_protocol::transfer::{
+            DOWNLOAD_CHUNK_CONTENT_TYPE, DOWNLOAD_CHUNK_OFFSET_HEADER,
+            DOWNLOAD_CHUNK_TRANSFER_ID_HEADER,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // First answer truncated at 5 of 10 bytes, the
+            // re-served range whole; both close cleanly so
+            // only the content length exposes the short
+            // body.
+            for body in [&b"hello"[..], &b"helloworld"[..]] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 4096];
+                loop {
+                    let read = stream.read(&mut buf).unwrap();
+                    assert!(read > 0, "request closes early");
+                    request.extend_from_slice(&buf[..read]);
+                    let Some(header_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {DOWNLOAD_CHUNK_CONTENT_TYPE}\r\n\
+                     {DOWNLOAD_CHUNK_TRANSFER_ID_HEADER}: t-test\r\n\
+                     {DOWNLOAD_CHUNK_OFFSET_HEADER}: 0\r\n\
+                     content-length: 10\r\nconnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+                stream.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+        });
+        let transport = Transport {
+            base_url: format!("http://{addr}"),
+            bearer_token: "test-token".to_owned(),
+        };
+        let request = transfer::Post {
+            content_type: "application/json",
+            headers: Vec::new(),
+            body: b"{}",
+        };
+        let error = transport
+            .post_transfer_answer(
+                "download transfer t-test",
+                "t-test",
+                "/v1/transfers/t-test/chunks",
+                &request,
+            )
+            .err()
+            .expect("truncated body is refused");
+        assert!(error.is_transient(), "short body retries: {error}");
+        let answer = transport
+            .post_transfer_answer(
+                "download transfer t-test",
+                "t-test",
+                "/v1/transfers/t-test/chunks",
+                &request,
+            )
+            .unwrap();
+        match answer {
+            transfer::Answer::Chunk { offset, data } => {
+                assert_eq!(offset, 0);
+                assert_eq!(data, b"helloworld");
+            }
+            transfer::Answer::Json(value) => panic!("chunk bytes expected, got {value}"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn curl_command_refuses_plaintext_remote_base_url() {
         let session = Session::from_seeds("request-4".to_owned(), [7_u8; 32], [8_u8; 32]);
         let command = serde_json::json!({"argv": ["true"]});
@@ -3009,7 +3102,14 @@ impl Transport {
     /// tells them apart, so structured abort/error
     /// answers are never mistaken for file bytes. The
     /// request carries an explicit content length of
-    /// exactly the body length.
+    /// exactly the body length. A download chunk body
+    /// streams (#832): a failure after its headers ends
+    /// the body short of the explicit content length,
+    /// and that short body is refused here as a
+    /// transient transport failure — the caller retries
+    /// the same range — never returned as chunk data;
+    /// the whole-file hash check remains the final
+    /// integrity gate either way.
     fn post_transfer_answer(
         &self,
         what: &str,
@@ -3086,9 +3186,17 @@ impl Transport {
             let cap = usize::try_from(MAX_CLIENT_CHUNK_BYTES).unwrap_or(usize::MAX);
             let data = read_capped(response.body_mut().as_reader(), cap)?;
             if data.len() != content_length {
-                return Err(ClientError::Transport(
-                    "malformed download chunk answer: content-length mismatch".into(),
-                ));
+                // The streamed body ended short of its
+                // explicit content length (#832): a
+                // mid-stream abort, malformed piece, or
+                // timeout on the coordinator. Refuse the
+                // partial bytes as a transient failure so
+                // the range is retried, never data.
+                return Err(ClientError::Transport(format!(
+                    "download chunk stream ended short: {} of {content_length} bytes; \
+                     the range is retryable",
+                    data.len()
+                )));
             }
             return Ok(transfer::Answer::Chunk { offset, data });
         }
