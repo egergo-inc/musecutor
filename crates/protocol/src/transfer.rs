@@ -589,8 +589,9 @@ impl DownloadComplete {
 /// client's fresh proof of possession hashes, so the proof
 /// binds the chunk bytes by their SHA-384 without the
 /// coordinator re-serializing megabytes to verify it. The
-/// coordinator recomputes the hash over the presented
-/// bytes and refuses a mismatch before dispatch.
+/// coordinator recomputes the hash incrementally as the
+/// accepted chunk body streams (#833); a final mismatch
+/// aborts the transfer, since pieces already flowed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadChunkMeta {
@@ -760,7 +761,8 @@ impl TransferAbortReason {
             }
             Self::Policy => "policy: refused by executor local policy",
             Self::HashMismatch => {
-                "hash_mismatch: received bytes do not match the whole-file SHA-384"
+                "hash_mismatch: received bytes do not match the signed SHA-384; \
+                 the transfer is aborted and nothing landed, start a fresh transfer"
             }
             Self::ChangedWhileReading => {
                 "changed_while_reading: file changed since the download start hashed it; start a fresh transfer"

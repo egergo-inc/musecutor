@@ -710,11 +710,12 @@ alone is never 65,519 bytes) and encrypts to exactly
 alone discriminates a piece from a JSON control frame
 (which starts with `{`); discrimination never depends on
 the envelope cap or the length prefix value, and a wrong
-prefix byte refuses as malformed. The coordinator splits
-an accepted upload chunk into exact-fill pieces (about
-65 per 4 MiB chunk, the final piece of a ragged chunk
-carrying the remainder) and the executor feeds them to
-its exact-offset upload receiver. The executor serves
+prefix byte refuses as malformed. The coordinator streams
+an accepted upload chunk body into exact-fill pieces as
+it arrives (#833; about 65 per 4 MiB chunk, the final
+piece of a ragged chunk carrying the remainder) and the
+executor feeds them to its exact-offset upload
+receiver. The executor serves
 a download range as exact-fill pieces (about 65 per
 4 MiB range, ragged final piece) followed by the
 range `transfer_ack`, through its outbound priority
@@ -1389,11 +1390,33 @@ and the signed metadata `sha384` (unpadded base64url)
 covers the raw chunk bytes, so hash, offset, and length
 are covered by the signature while the data bytes are
 bound through the signed hash, not signed directly. A
-transfer ID not matching the route, a `length` not equal
-to the remaining raw byte count, or a `sha384` not
-covering those bytes refuses `400 malformed` before
-proof verification; tampered metadata fails the proof
-itself with `401`. The only headers are content type and
+transfer ID not matching the route, or a `length` not
+equal to the raw byte count the explicit content length
+names, refuses `400 malformed` before proof
+verification; tampered metadata fails the proof itself
+with `401`. The coordinator reads and verifies the
+envelope first and runs the offer/pushback exchange
+before consuming piece bytes (#833): on pushback it
+answers the wanted offset while the client may still be
+sending, feeding no pieces and draining and discarding
+the remaining body so the client's send completes and
+the early answer arrives; the client sends the chunk
+body as a stream (envelope segment, then chunk bytes)
+and handles that early answer. On accept, body bytes
+are forwarded as exact-fill binary pieces as they
+arrive while the chunk SHA-384 is computed
+incrementally, overlapping the client-to-coordinator
+and coordinator-to-executor hops; the
+chunk-completing piece is withheld until the final
+length and hash verify. Because pieces flow before the
+hash is complete, a final length/hash mismatch aborts
+the transfer — `hash_mismatch` abort record, executor
+temp deleted, slot released, nothing lands — rather
+than refusing a retryable chunk; the client error names
+the fresh-start remedy. A body ending short of the
+signed length is instead a retryable `chunk_truncated`
+error, and pieces already fed reconcile by pushback on
+the retry. The only headers are content type and
 an explicit `Content-Length` of exactly the framed body
 length (4 prefix bytes + envelope JSON + chunk bytes);
 the proof, carrying a 3,309-byte ML-DSA-65 signature,
@@ -1406,8 +1429,8 @@ record naming the wanted offset, with `"landed": true`
 when the final byte hash-verified and landed. Pushback
 sends no pieces; the client adjusts to the wanted
 offset. The coordinator records the wanted offset as
-uploaded progress and feeds an accepted chunk to the
-executor as internal pieces. Upload size must be
+uploaded progress and streams an accepted chunk to the
+executor as internal pieces as its body arrives. Upload size must be
 greater than 0: a zero-size upload start refuses
 `malformed` before proof verification. The landed
 acknowledgement closes the upload immediately
@@ -1443,10 +1466,11 @@ offline answers a retryable error and keeps the entry
 for the client's signal retry; with no signal the
 60-second idle timeout closes both sides.
 
-Executor offline, dispatch-queue-full, and answer
-timeout are retryable `{"type": "error", "error":
+Executor offline, dispatch-queue-full, answer
+timeout, and a chunk body ending short of its signed
+length are retryable `{"type": "error", "error":
 "executor_offline"|"dispatch_queue_full"|
-"executor_timeout", …}` records. The client retries the
+"executor_timeout"|"chunk_truncated", …}` records. The client retries the
 same chunk with backoff until the 60-second idle
 timeout; pushback (upload) and range re-service
 (download) reconcile a chunk the executor did process.
