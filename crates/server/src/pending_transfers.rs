@@ -93,10 +93,11 @@ pub enum TransferEvent {
     /// Start answer: whole-file size and SHA-384.
     Started(TransferStarted),
     /// One internal download piece as a binary piece
-    /// (#831): the waiting request appends its raw tail
-    /// with no base64 decode. A JSON piece accepted
-    /// until #834 is converted to this type at offer
-    /// time, so collection sees one piece type.
+    /// (#831): the waiting request streams its raw tail
+    /// into the chunk body with no base64 decode (#832).
+    /// A JSON piece accepted until #834 is converted to
+    /// this type at offer time, so streaming sees one
+    /// piece type.
     Chunk(BinaryTransferPiece),
     /// Acknowledgement or pushback.
     Ack(TransferAck),
@@ -468,11 +469,11 @@ impl PendingTransfers {
     /// #834 removes the JSON piece path: its base64 tail
     /// decodes here, once, and the piece then travels
     /// the same binary-piece event as a binary piece, so
-    /// chunk collection appends raw bytes either way. A
+    /// chunk streaming sends raw bytes either way. A
     /// piece whose tail does not decode records no
     /// progress and delivers nothing; the terminating
-    /// ack then mismatches the collected bytes and the
-    /// chunk answers malformed, as before.
+    /// ack then mismatches the streamed bytes and the
+    /// chunk fails malformed, as before.
     pub fn offer_json_chunk(&self, source: &FrameSource, chunk: TransferChunk) -> OfferOutcome {
         let Ok(data) = chunk.data_bytes() else {
             let mut entries = crate::lock_unpoisoned(&self.entries);

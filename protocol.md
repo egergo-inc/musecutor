@@ -1339,18 +1339,35 @@ Download: the client requests `offset`+`length`; the
 executor serves exactly that range statelessly (bounds
 validated against the started size; re-serving a range
 is how a retry reconciles) and the coordinator records
-the highest byte seen for UI/audit. A successful answer is
-the raw range bytes (#808): an `application/octet-stream`
-body of exactly `length` bytes — a 4 MiB chunk is a
-4 MiB body, with no base64 expansion — carrying
-`x-musecutor-transfer-id`, `x-musecutor-chunk-offset`,
-and an explicit `Content-Length` of exactly `length`
-headers. Abort and error answers stay JSON records, so
-the content type alone tells chunk bytes from structured
-answers. Internal Noise-channel
-pieces are exact-fill binary pieces in both
-directions (#830, #831), reassembled invisibly to
-the client; the JSON piece path stays accepted until
+the highest byte seen for UI/audit as pieces arrive. A
+successful answer is the raw range bytes (#808): an
+`application/octet-stream` body of exactly `length`
+bytes — a 4 MiB chunk is a 4 MiB body, with no base64
+expansion — carrying `x-musecutor-transfer-id`,
+`x-musecutor-chunk-offset`, an explicit
+`Content-Length` of exactly `length`, and
+`x-accel-buffering: no` headers. The coordinator
+streams each internal piece into that body as it
+arrives (#832) instead of collecting the chunk first:
+the headers go out with the first valid piece, and a
+failure before that piece (executor offline, abort,
+malformed piece, timeout) still answers the JSON
+abort/error record, so the content type alone tells
+chunk bytes from structured answers. After the
+headers, a mid-stream abort, malformed piece or
+acknowledgement, or timeout ends the body short of
+the explicit content length; the client refuses a
+short body as a failed, retryable chunk and
+re-requests the range, never treating partial bytes
+as data, with the whole-file hash check as the final
+gate. The final byte is withheld until the range
+acknowledgement validates, so every failure before
+that acknowledgement ends the body short; completion
+audits at that acknowledgement for the final range,
+before the body closes, exactly once. Internal
+Noise-channel pieces are exact-fill binary pieces in
+both directions (#830, #831), invisible to the
+client; the JSON piece path stays accepted until
 #834.
 
 Upload: the client offers a chunk at an offset as an

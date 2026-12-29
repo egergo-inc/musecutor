@@ -1613,7 +1613,12 @@ async fn transfer_chunks(
     };
     let machine = transfer.session.machine.clone();
     let user = transfer.session.user.clone();
-    let response = match chunk {
+    // A download chunk streams its body after this
+    // handler returns (#832), so it owns the waiter and
+    // ends the wait itself — on a pre-header JSON answer
+    // here, or in its body task once the stream ends. An
+    // upload chunk answers inline, so its wait ends here.
+    match chunk {
         ClientChunk::Download(request) => {
             download_chunk(
                 &state,
@@ -1622,12 +1627,12 @@ async fn transfer_chunks(
                 &user,
                 &request,
                 size,
-                &mut events,
+                events,
             )
             .await
         }
         ClientChunk::Upload { offset, data } => {
-            upload_chunk(
+            let response = upload_chunk(
                 &state,
                 &transfer_id,
                 &machine,
@@ -1637,11 +1642,11 @@ async fn transfer_chunks(
                 size,
                 &mut events,
             )
-            .await
+            .await;
+            state.pending_transfers.end_wait(&transfer_id);
+            response
         }
-    };
-    state.pending_transfers.end_wait(&transfer_id);
-    response
+    }
 }
 
 /// Client download completion signal (#811):
@@ -1752,13 +1757,41 @@ async fn transfer_complete(
     }))
 }
 
-/// Serve one download chunk: dispatch the range, collect
-/// the internal pieces into exactly the requested bytes,
-/// and answer the raw bytes (#808), so a 4 MiB chunk is a
-/// 4 MiB body instead of 5,592,408 base64url chars in a
-/// JSON record. Progress and completion were recorded by
-/// the frame offers; the last byte audits completion
-/// here.
+/// Serve one download chunk (#808, #832): dispatch the
+/// range, then stream each internal piece into the raw
+/// HTTP body as it arrives instead of collecting the
+/// whole chunk first, so the executor-to-coordinator and
+/// coordinator-to-client hops overlap. The raw headers
+/// and an explicit content length of exactly the
+/// requested length go out with the first valid piece;
+/// a failure before that piece (dispatch refusal, abort,
+/// malformed piece, closed relay, deadline) still
+/// answers the JSON error record, told apart from chunk
+/// bytes by content type as before.
+///
+/// After the headers, a mid-stream abort, malformed
+/// piece or acknowledgement, closed relay, or deadline
+/// ends the body short of the explicit content length
+/// with a stream error; the client refuses a short body
+/// as a failed, retryable chunk and re-requests the
+/// range, never treating the partial bytes as data. The
+/// final byte is withheld until the range
+/// acknowledgement validates, so every failure before
+/// that acknowledgement — including one after the last
+/// piece — ends the body short and stays signalable;
+/// only then is the final byte released and the body
+/// closed at exactly the content length. Progress was
+/// recorded by the frame offers as pieces arrived, and
+/// completion audits at the validating acknowledgement
+/// for the final range, before the body closes, exactly
+/// once as before.
+///
+/// This function owns the waiter: it ends the wait on a
+/// pre-header answer, and the body task ends it when
+/// the stream succeeds, fails, or the client
+/// disconnects — before the final byte or the stream
+/// error is queued, so a client that observes either
+/// can retry the range without meeting `transfer_busy`.
 #[allow(clippy::too_many_arguments)]
 async fn download_chunk(
     state: &AppState,
@@ -1767,7 +1800,7 @@ async fn download_chunk(
     user: &str,
     request: &musecutor_protocol::transfer::DownloadChunkRequest,
     size: u64,
-    events: &mut tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+    mut events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
 ) -> Response {
     use crate::pending_transfers::TransferEvent;
 
@@ -1783,77 +1816,232 @@ async fn download_chunk(
     )
     .await
     {
+        state.pending_transfers.end_wait(transfer_id);
         return transfer_error_response(code, transfer_id);
     }
     state.pending_transfers.touch(transfer_id);
-    let mut data: Vec<u8> = Vec::with_capacity(usize::try_from(request.length).unwrap_or(0));
     let deadline = Instant::now() + TRANSFER_CHUNK_DEADLINE;
-    loop {
+    // Pre-header phase: wait for the first valid piece.
+    // Binary pieces (#831) must continue the range
+    // exactly; a stray piece from an earlier timed-out
+    // attempt at another offset is dropped, one at the
+    // expected offset is the same bytes, and an empty
+    // piece carries no range byte and is dropped like a
+    // stray. A piece overrunning the requested range is
+    // malformed, as is an acknowledgement before any
+    // piece: the range is non-empty, so it cannot
+    // validate yet.
+    let first = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match recv_transfer_event(events, remaining).await {
-            Some(Some(TransferEvent::Chunk(piece))) => {
-                // Binary pieces (#831) must continue the
-                // range exactly; a stray piece from an
-                // earlier timed-out attempt at another
-                // offset is dropped, one at the expected
-                // offset is the same bytes. The raw tail
-                // appends with no base64 decode; a piece
-                // overrunning the requested range is
-                // malformed.
-                let expected = request.offset + data.len() as u64;
-                if piece.transfer_id == transfer_id && piece.offset == expected {
-                    if data.len() + piece.data.len()
-                        <= usize::try_from(request.length).unwrap_or(usize::MAX)
-                    {
-                        data.extend_from_slice(&piece.data);
-                    } else {
-                        return transfer_error_response("malformed", transfer_id);
-                    }
-                }
-            }
-            Some(Some(TransferEvent::Ack(ack))) => {
-                if ack.transfer_id != transfer_id
-                    || ack.next_offset != request.offset + request.length
-                    || data.len() as u64 != request.length
-                {
+        match recv_transfer_event(&mut events, remaining).await {
+            Some(Some(TransferEvent::Chunk(piece)))
+                if piece.transfer_id == transfer_id
+                    && piece.offset == request.offset
+                    && !piece.data.is_empty() =>
+            {
+                if piece.data.len() as u64 > request.length {
+                    state.pending_transfers.end_wait(transfer_id);
                     return transfer_error_response("malformed", transfer_id);
                 }
-                if ack.next_offset >= size {
-                    audit_transfer_complete(state, transfer_id, size);
-                }
-                return (
-                    [
-                        (
-                            axum::http::header::CONTENT_TYPE,
-                            musecutor_protocol::transfer::DOWNLOAD_CHUNK_CONTENT_TYPE.to_owned(),
-                        ),
-                        (
-                            axum::http::HeaderName::from_static(
-                                musecutor_protocol::transfer::DOWNLOAD_CHUNK_TRANSFER_ID_HEADER,
-                            ),
-                            transfer_id.to_owned(),
-                        ),
-                        (
-                            axum::http::HeaderName::from_static(
-                                musecutor_protocol::transfer::DOWNLOAD_CHUNK_OFFSET_HEADER,
-                            ),
-                            request.offset.to_string(),
-                        ),
-                        // Explicit, not framework-derived: a
-                        // future streaming change must not
-                        // silently switch to chunked encoding.
-                        (axum::http::header::CONTENT_LENGTH, data.len().to_string()),
-                    ],
-                    data,
-                )
-                    .into_response();
+                break piece.data;
+            }
+            Some(Some(TransferEvent::Chunk(_) | TransferEvent::Started(_))) => {}
+            Some(Some(TransferEvent::Ack(_))) => {
+                state.pending_transfers.end_wait(transfer_id);
+                return transfer_error_response("malformed", transfer_id);
             }
             Some(Some(TransferEvent::Abort { reason, .. })) => {
+                state.pending_transfers.end_wait(transfer_id);
                 return transfer_abort_response(transfer_id, reason);
             }
-            Some(Some(TransferEvent::Started(_))) => {}
-            Some(None) => return transfer_error_response("transfer_closed", transfer_id),
-            None => return transfer_error_response("executor_timeout", transfer_id),
+            Some(None) => {
+                state.pending_transfers.end_wait(transfer_id);
+                return transfer_error_response("transfer_closed", transfer_id);
+            }
+            None => {
+                state.pending_transfers.end_wait(transfer_id);
+                return transfer_error_response("executor_timeout", transfer_id);
+            }
+        }
+    };
+    // Headers go out now, with the first piece streaming
+    // behind them through a bounded body channel: a slow
+    // client backpressures this task, and pieces already
+    // offered wait in the bounded waiter channel. The
+    // explicit content length is the requested length,
+    // not a framework-derived body size, so a short
+    // stream is detectable against it and the answer
+    // never silently switches to chunked encoding.
+    let (body_tx, body_rx) =
+        tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+    tokio::spawn(stream_download_body(
+        state.clone(),
+        transfer_id.to_owned(),
+        request.offset,
+        request.length,
+        size,
+        deadline,
+        first,
+        events,
+        body_tx,
+    ));
+    let stream = futures_util::stream::unfold(body_rx, |mut body_rx| async move {
+        body_rx.recv().await.map(|item| (item, body_rx))
+    });
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                musecutor_protocol::transfer::DOWNLOAD_CHUNK_CONTENT_TYPE.to_owned(),
+            ),
+            (
+                axum::http::HeaderName::from_static(
+                    musecutor_protocol::transfer::DOWNLOAD_CHUNK_TRANSFER_ID_HEADER,
+                ),
+                transfer_id.to_owned(),
+            ),
+            (
+                axum::http::HeaderName::from_static(
+                    musecutor_protocol::transfer::DOWNLOAD_CHUNK_OFFSET_HEADER,
+                ),
+                request.offset.to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_LENGTH,
+                request.length.to_string(),
+            ),
+            // Reverse proxies that buffer upstream
+            // responses would otherwise hold pieces until
+            // the chunk ends, defeating the streaming;
+            // this header is the canonical per-response
+            // opt-out, as on the NDJSON relay.
+            (
+                axum::http::HeaderName::from_static("x-accel-buffering"),
+                "no".to_owned(),
+            ),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Stream one download chunk body after its headers
+/// (#832): send the first piece, then each exact-
+/// continuation piece as it arrives, withholding the
+/// final byte until the range acknowledgement
+/// validates. Any abort, malformed piece or
+/// acknowledgement, closed relay, or deadline before
+/// that acknowledgement ends the body short of its
+/// explicit content length with a stream error; the
+/// waiter is released before the final byte or the
+/// error is queued, and a client disconnect is noticed
+/// through the body channel closing even while the
+/// executor is silent.
+#[allow(clippy::too_many_arguments)]
+async fn stream_download_body(
+    state: AppState,
+    transfer_id: String,
+    offset: u64,
+    length: u64,
+    size: u64,
+    deadline: Instant,
+    first: Vec<u8>,
+    mut events: tokio::sync::mpsc::Receiver<crate::pending_transfers::TransferEvent>,
+    body_tx: tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+) {
+    use crate::pending_transfers::TransferEvent;
+
+    let mut received = first.len() as u64;
+    let mut held_final: Option<u8> = None;
+    let mut to_send = first;
+    if received == length {
+        held_final = to_send.pop();
+    }
+    if !to_send.is_empty()
+        && body_tx
+            .send(Ok(axum::body::Bytes::from(to_send)))
+            .await
+            .is_err()
+    {
+        // The client disconnected before the first
+        // piece landed; the range re-serves on retry.
+        state.pending_transfers.end_wait(&transfer_id);
+        return;
+    }
+    // End the body short: release the waiter first so
+    // the client's retry is never `transfer_busy`,
+    // then queue the stream error that truncates the
+    // body against its explicit content length.
+    macro_rules! fail_short {
+        () => {{
+            state.pending_transfers.end_wait(&transfer_id);
+            let _ = body_tx
+                .send(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "download chunk stream ended short",
+                )))
+                .await;
+            return;
+        }};
+    }
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            fail_short!();
+        }
+        let event = tokio::select! {
+            event = events.recv() => event,
+            // A client disconnect is noticed even while
+            // the executor is silent, through the body
+            // channel closing.
+            () = body_tx.closed() => {
+                state.pending_transfers.end_wait(&transfer_id);
+                return;
+            }
+            () = tokio::time::sleep(remaining) => fail_short!(),
+        };
+        match event {
+            Some(TransferEvent::Chunk(piece))
+                if piece.transfer_id == transfer_id
+                    && piece.offset == offset + received
+                    && !piece.data.is_empty() =>
+            {
+                if received + piece.data.len() as u64 > length {
+                    fail_short!();
+                }
+                received += piece.data.len() as u64;
+                let mut data = piece.data;
+                if received == length {
+                    held_final = data.pop();
+                }
+                if !data.is_empty()
+                    && body_tx
+                        .send(Ok(axum::body::Bytes::from(data)))
+                        .await
+                        .is_err()
+                {
+                    state.pending_transfers.end_wait(&transfer_id);
+                    return;
+                }
+            }
+            Some(TransferEvent::Chunk(_) | TransferEvent::Started(_)) => {}
+            Some(TransferEvent::Ack(ack)) => {
+                if ack.transfer_id != transfer_id
+                    || ack.next_offset != offset + length
+                    || received != length
+                {
+                    fail_short!();
+                }
+                if ack.next_offset >= size {
+                    audit_transfer_complete(&state, &transfer_id, size);
+                }
+                state.pending_transfers.end_wait(&transfer_id);
+                if let Some(byte) = held_final {
+                    let _ = body_tx.send(Ok(axum::body::Bytes::from(vec![byte]))).await;
+                }
+                return;
+            }
+            Some(TransferEvent::Abort { .. }) | None => fail_short!(),
         }
     }
 }
@@ -7651,6 +7839,232 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(frames.try_recv().is_err());
+    }
+
+    /// Start one download of `size` bytes against the fake
+    /// executor and return everything a chunk test needs:
+    /// the app, pending transfers, audit store, session
+    /// `jti`, transfer ID, and the dispatched-frame
+    /// receiver.
+    async fn started_download(
+        size: u64,
+    ) -> (
+        axum::Router,
+        Arc<crate::pending_transfers::PendingTransfers>,
+        Arc<Mutex<Store>>,
+        String,
+        String,
+        std::sync::mpsc::Receiver<ChannelMessage>,
+    ) {
+        use musecutor_protocol::transfer::TransferStarted;
+        use sha2::{Digest, Sha384};
+
+        let (state, token, jti, mut frames) = approved_transfer_state(true);
+        let pending = Arc::clone(&state.pending_transfers);
+        let store = Arc::clone(&state.store);
+        let transfer_id = Base64UrlUnpadded::encode_string(&[7; 16]);
+        let app = router(state);
+        let start = spawn_post(
+            app.clone(),
+            "/v1/transfers".to_owned(),
+            download_start_body(&token, &jti, 61),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::DownloadStart { .. }
+        ));
+        pending.offer_started(
+            &transfer_frame_source(),
+            TransferStarted {
+                transfer_id: transfer_id.clone(),
+                size,
+                sha384: Base64UrlUnpadded::encode_string(&Sha384::digest(b"helloworld")),
+                next_offset: 0,
+            },
+        );
+        let value = response_json(start.await.unwrap()).await;
+        assert_eq!(value["type"], "started");
+        assert_eq!(value["started"]["size"], size);
+        (app, pending, store, jti, transfer_id, frames)
+    }
+
+    fn offer_download_piece(
+        pending: &crate::pending_transfers::PendingTransfers,
+        transfer_id: &str,
+        offset: u64,
+        data: &[u8],
+    ) {
+        pending.offer_chunk(
+            &transfer_frame_source(),
+            musecutor_protocol::binary_transfer::BinaryTransferPiece {
+                transfer_id: transfer_id.to_owned(),
+                offset,
+                data: data.to_vec(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn download_chunk_streams_first_piece_before_ack() {
+        use futures_util::StreamExt as _;
+        use musecutor_protocol::transfer::TransferAck;
+
+        let (app, pending, store, jti, transfer_id, mut frames) = started_download(10).await;
+        let chunk = spawn_post(
+            app,
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            download_chunk_body(&jti, &transfer_id, 0, 10, 81),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferRange {
+                offset: 0,
+                length: 10,
+                ..
+            }
+        ));
+        // The first piece alone releases the raw headers
+        // with the explicit content length (#832): the
+        // response and its first body bytes arrive before
+        // the rest of the range and before the range
+        // acknowledgement, where collection would have
+        // held both until the ack.
+        offer_download_piece(&pending, &transfer_id, 0, b"hello");
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), chunk)
+            .await
+            .expect("headers stream with the first piece")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            musecutor_protocol::transfer::DOWNLOAD_CHUNK_CONTENT_TYPE
+        );
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        let mut stream = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("first piece streams before the ack")
+            .expect("body frame")
+            .unwrap();
+        assert_eq!(&first[..], b"hello");
+        // The remainder streams behind it; the final byte
+        // is released only once the ack validates, and
+        // completion audits before the body closes.
+        offer_download_piece(&pending, &transfer_id, 5, b"world");
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 10,
+                landed: false,
+            },
+        );
+        let mut rest = Vec::new();
+        while let Some(frame) = stream.next().await {
+            rest.extend_from_slice(&frame.unwrap());
+        }
+        assert_eq!(rest, b"world");
+        assert!(pending.running_snapshot().is_empty());
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn download_chunk_truncated_stream_reserves_cleanly() {
+        use futures_util::StreamExt as _;
+        use musecutor_protocol::transfer::TransferAck;
+
+        let (app, pending, store, jti, transfer_id, mut frames) = started_download(10).await;
+        let chunk = spawn_post(
+            app.clone(),
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            download_chunk_body(&jti, &transfer_id, 0, 10, 82),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferRange { .. }
+        ));
+        offer_download_piece(&pending, &transfer_id, 0, b"hello");
+        let response = chunk.await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+        let mut stream = response.into_body().into_data_stream();
+        let first = stream.next().await.expect("body frame").unwrap();
+        assert_eq!(&first[..], b"hello");
+        // A malformed piece overrunning the range after
+        // the headers ends the body short with a stream
+        // error: 5 of the explicit 10 bytes, never a
+        // complete-looking body the client could accept.
+        offer_download_piece(&pending, &transfer_id, 5, b"world!");
+        let truncated = stream.next().await.expect("stream error frame");
+        assert!(truncated.is_err(), "truncated stream errors: {truncated:?}");
+        drop(stream);
+        // The waiter was released before the error was
+        // queued, so the retried range re-serves cleanly
+        // instead of meeting `transfer_busy`, and the
+        // full body lands byte-exact.
+        let retry = spawn_post(
+            app,
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            download_chunk_body(&jti, &transfer_id, 0, 10, 83),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferRange {
+                offset: 0,
+                length: 10,
+                ..
+            }
+        ));
+        offer_download_piece(&pending, &transfer_id, 0, b"hello");
+        offer_download_piece(&pending, &transfer_id, 5, b"world");
+        pending.offer_ack(
+            &transfer_frame_source(),
+            TransferAck {
+                transfer_id: transfer_id.clone(),
+                next_offset: 10,
+                landed: false,
+            },
+        );
+        let response = retry.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"helloworld");
+        assert_eq!(store.lock().unwrap().recent_audit(10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn download_chunk_abort_before_first_piece_answers_json() {
+        use musecutor_protocol::transfer::TransferAbortReason;
+
+        let (app, pending, _store, jti, transfer_id, mut frames) = started_download(10).await;
+        let chunk = spawn_post(
+            app,
+            format!("/v1/transfers/{transfer_id}/chunks"),
+            download_chunk_body(&jti, &transfer_id, 0, 10, 84),
+        );
+        assert!(matches!(
+            next_dispatched_frame(&mut frames).await,
+            ChannelFrame::TransferRange { .. }
+        ));
+        // No piece has streamed, so no raw headers were
+        // sent: the abort still answers the JSON abort
+        // record, told apart from chunk bytes by content
+        // type (#832).
+        pending.offer_abort(
+            &transfer_frame_source(),
+            &transfer_id,
+            TransferAbortReason::Io,
+        );
+        let response = chunk.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let value = response_json(response).await;
+        assert_eq!(value["type"], "abort");
+        assert_eq!(value["transfer_id"], transfer_id);
+        assert_eq!(value["reason"], "io");
     }
 
     #[tokio::test]
