@@ -261,6 +261,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
+        with:
+          # Shared with the check job (#864): restore the
+          # toolchain/dependency cache it saves instead of
+          # paying full setup on every run.
+          cache-shared-key: check-release
       - name: Build workspace binaries
         run: cargo build --workspace --locked
       - name: End-to-end test

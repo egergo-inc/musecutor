@@ -31,8 +31,20 @@ pub const MAX_TTL_SECS: i64 = MAX_SESSION_LIFETIME_SECS;
 pub const SUDO_MAX_TTL_SECS: i64 = MAX_SUDO_SESSION_LIFETIME_SECS;
 /// Pending session-request lifetime in seconds.
 pub const PENDING_EXPIRY_SECS: i64 = 5 * 60;
-/// Minimum interval between accepted create attempts.
+/// Minimum interval between accepted create attempts. This is
+/// the production default; the operator may override it in
+/// config (`MUSECUTOR_CREATE_RATE_LIMIT_SECS`, #864) — the e2e
+/// harness sets it to zero so session-create scenarios do not
+/// sleep out the limit. It is read only from local config at
+/// startup, never from a request.
 pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
+/// Seconds an executor instance may be absent before its
+/// in-flight relays fail (#599). Production default; operator
+/// config (`MUSECUTOR_EXECUTOR_DISCONNECT_GRACE_SECS`, #864)
+/// may override — the e2e harness scales it down so the
+/// double-fault scenario runs in seconds, not half a minute.
+/// Local config only, never request-controlled.
+pub const EXECUTOR_DISCONNECT_GRACE_SECS: u64 = 15;
 /// Retention for terminal (expired or denied) session-request
 /// rows. Pending rows expire in minutes and approved rows back
 /// the sessions UI, but expired/denied rows otherwise accumulate
@@ -88,6 +100,14 @@ pub struct Config {
     pub allowed_machines: HashSet<String>,
     /// Unix users a session may target.
     pub allowed_users: HashSet<String>,
+    /// Minimum interval between accepted create attempts
+    /// (#864); [`CREATE_RATE_LIMIT_SECS`] unless the operator
+    /// configured otherwise at startup.
+    pub create_rate_limit_secs: i64,
+    /// Executor-absence grace before in-flight relays fail
+    /// (#599, #864); [`EXECUTOR_DISCONNECT_GRACE_SECS`] unless
+    /// the operator configured otherwise at startup.
+    pub executor_disconnect_grace_secs: u64,
 }
 
 impl Config {
@@ -103,6 +123,8 @@ impl Config {
             master_token_sha384: Sha384::digest(master_token.as_bytes()).into(),
             allowed_machines,
             allowed_users,
+            create_rate_limit_secs: CREATE_RATE_LIMIT_SECS,
+            executor_disconnect_grace_secs: EXECUTOR_DISCONNECT_GRACE_SECS,
         }
     }
 
@@ -1037,7 +1059,7 @@ impl Store {
             return Err(ServerError::Unauthorized);
         }
         if let Some(last) = self.last_create_attempt
-            && now - last < CREATE_RATE_LIMIT_SECS
+            && now - last < config.create_rate_limit_secs
         {
             return Err(ServerError::RateLimited);
         }
@@ -2215,6 +2237,42 @@ pub(crate) mod tests {
             store.check_and_record_nonce_at("req-1", &[6; 16], NOW + CREATE_RATE_LIMIT_SECS),
             "duplicate refusal must not burn the nonce"
         );
+    }
+
+    #[test]
+    fn create_rate_limit_is_configurable_with_production_default() {
+        // #864: the default config keeps the production limit,
+        // so a second create inside it is rate-limited; an
+        // operator-configured zero (the e2e harness) lets
+        // back-to-back creates through in the same second.
+        assert_eq!(config().create_rate_limit_secs, CREATE_RATE_LIMIT_SECS);
+        let mut store = Store::in_memory().unwrap();
+        store
+            .create_request(&config(), TOKEN, &request(false, None), None, None, NOW)
+            .unwrap();
+        assert!(matches!(
+            store.create_request(&config(), TOKEN, &request(false, None), None, None, NOW),
+            Err(ServerError::RateLimited)
+        ));
+        let mut zero = config();
+        zero.create_rate_limit_secs = 0;
+        let mut second = request(false, None);
+        second.body.request_id = "req-2".to_owned();
+        let body_json = serde_json::to_vec(&second.body).unwrap();
+        second.proof = sign_pop(
+            &session(),
+            &second.body.request_id,
+            "POST",
+            "/v1/session-requests",
+            &body_json,
+            NOW,
+            &[7; 16],
+            &second.body.purpose,
+        )
+        .unwrap();
+        store
+            .create_request(&zero, TOKEN, &second, None, None, NOW)
+            .unwrap();
     }
 
     #[test]

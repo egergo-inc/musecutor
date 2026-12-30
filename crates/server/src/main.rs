@@ -208,6 +208,35 @@ struct Args {
         default_value = ""
     )]
     trusted_proxies: String,
+
+    /// Minimum interval between accepted session-create
+    /// attempts, in seconds (#864). The default is the
+    /// production rate limit; zero disables it. Operator
+    /// config read once at startup — no request can change
+    /// it. The e2e harness sets zero so its create scenarios
+    /// do not sleep out the limit.
+    #[arg(
+        long,
+        env = "MUSECUTOR_CREATE_RATE_LIMIT_SECS",
+        hide_env_values = true,
+        default_value_t = musecutor_server::CREATE_RATE_LIMIT_SECS,
+        value_parser = clap::value_parser!(i64).range(0..=3600)
+    )]
+    create_rate_limit_secs: i64,
+
+    /// Seconds an executor instance may be absent before its
+    /// in-flight relays fail (#599, #864). The default is the
+    /// production grace; operator config read once at
+    /// startup. The e2e harness scales it down so the
+    /// double-fault scenario runs in seconds.
+    #[arg(
+        long,
+        env = "MUSECUTOR_EXECUTOR_DISCONNECT_GRACE_SECS",
+        hide_env_values = true,
+        default_value_t = musecutor_server::EXECUTOR_DISCONNECT_GRACE_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    executor_disconnect_grace_secs: u64,
 }
 
 /// Secret argument ids paired with the environment variable that is
@@ -713,6 +742,8 @@ async fn main() {
             .expect("MUSECUTOR_MASTER_TOKEN_SHA384_HEX must be set"),
         allowed_machines,
         allowed_users,
+        create_rate_limit_secs: args.create_rate_limit_secs,
+        executor_disconnect_grace_secs: args.executor_disconnect_grace_secs,
     };
     let store = open_store(&args.db);
     let notifier = args.discord_webhook_url.map(|webhook_url| {

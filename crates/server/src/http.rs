@@ -100,8 +100,13 @@ pub const MAX_CONCURRENT_CHANNEL_HANDSHAKES: usize = 32;
 /// resume should still win; an instance still absent
 /// after it is treated as dead and its clients fail
 /// promptly instead of waiting out the 130-second relay
-/// deadline.
-pub const EXECUTOR_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
+/// deadline. The value is operator config
+/// (`MUSECUTOR_EXECUTOR_DISCONNECT_GRACE_SECS`, #864)
+/// defaulting to
+/// [`crate::EXECUTOR_DISCONNECT_GRACE_SECS`]; this constant
+/// is that default as a [`Duration`].
+pub const EXECUTOR_DISCONNECT_GRACE: Duration =
+    Duration::from_secs(crate::EXECUTOR_DISCONNECT_GRACE_SECS);
 /// Bound on one channel-pump socket send (#709): a dead peer
 /// that stops reading cannot park the pump past this, and the
 /// supersede close signal is observed during the send, not
@@ -4272,8 +4277,9 @@ async fn handle_channel_socket(
         // The timer carries this connection's generation, so
         // it cannot fire into a later absence (#607).
         let state = state.clone();
+        let grace = Duration::from_secs(state.config.executor_disconnect_grace_secs);
         tokio::spawn(async move {
-            tokio::time::sleep(EXECUTOR_DISCONNECT_GRACE).await;
+            tokio::time::sleep(grace).await;
             fail_disconnected_instance(&state, &machine, &user, generation);
         });
     }
@@ -6651,6 +6657,8 @@ pub(crate) mod tests {
             master_token_sha384: [0_u8; 48],
             allowed_machines: std::collections::HashSet::new(),
             allowed_users: std::collections::HashSet::from(["carol".to_owned()]),
+            create_rate_limit_secs: crate::CREATE_RATE_LIMIT_SECS,
+            executor_disconnect_grace_secs: crate::EXECUTOR_DISCONNECT_GRACE_SECS,
         });
         let response = router(state)
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
