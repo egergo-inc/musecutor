@@ -1260,6 +1260,7 @@ async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) 
                 path,
                 total_bytes,
                 started_at: now(),
+                started: Instant::now(),
             },
         ) {
             return error_response(match error {
@@ -3493,11 +3494,9 @@ fn record_transfer_audit(
         stderr_base64url: None,
         stdout_truncated: false,
         stderr_truncated: false,
-        duration_ms: Some(
-            u64::try_from(now().saturating_sub(running.info.started_at).max(0))
-                .unwrap_or(0)
-                .saturating_mul(1000),
-        ),
+        // Sub-second precision from the registration
+        // instant (#875), not whole Unix seconds.
+        duration_ms: Some(running.info.elapsed_ms()),
     };
     let recorded = lock_unpoisoned(&state.store).record_audit(
         &running.info.id,
@@ -4620,6 +4619,7 @@ pub(crate) mod tests {
             path: "/srv/report.txt".to_owned(),
             total_bytes: None,
             started_at: 0,
+            started: Instant::now(),
         }
     }
 
