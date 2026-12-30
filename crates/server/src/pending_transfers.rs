@@ -163,6 +163,19 @@ pub struct RunningTransferInfo {
     pub total_bytes: Option<u64>,
     /// Registration time, Unix seconds.
     pub started_at: i64,
+    /// Registration instant, for the coordinator-measured
+    /// audit duration with sub-second precision (#875):
+    /// `started_at` alone only resolves whole seconds.
+    pub started: Instant,
+}
+
+impl RunningTransferInfo {
+    /// Elapsed milliseconds since registration, saturating
+    /// at `u64::MAX` rather than wrapping.
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
 }
 
 /// One in-flight transfer as the running snapshot serves
@@ -731,6 +744,7 @@ mod tests {
             path: "/srv/report.txt".to_owned(),
             total_bytes: None,
             started_at: 42,
+            started: Instant::now(),
         }
     }
 
@@ -741,6 +755,20 @@ mod tests {
             sha384: "A".repeat(64),
             next_offset: 0,
         }
+    }
+
+    #[test]
+    fn elapsed_ms_has_sub_second_precision() {
+        // #875: the audit duration must not collapse to
+        // whole seconds the way the Unix-seconds
+        // `started_at` difference did.
+        let mut info = info(TransferDirection::Download);
+        info.started = Instant::now()
+            .checked_sub(Duration::from_millis(1234))
+            .unwrap();
+        let elapsed = info.elapsed_ms();
+        assert!((1234..1500).contains(&elapsed), "elapsed {elapsed}ms");
+        assert_ne!(elapsed % 1000, 0, "elapsed {elapsed}ms is whole seconds");
     }
 
     #[tokio::test]
