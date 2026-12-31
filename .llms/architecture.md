@@ -52,7 +52,8 @@
   - A peer predating protocol versioning announces no version field, parses as protocol 0, and gets the same named refusal; allowlist refusal stays silent
   - The UI executors page shows each connected instance's protocol and package version
   - Command dispatch routes by `(claims.machine, claims.user)` and fails fast when no matching instance is connected; the per-instance dispatch queue is bounded at 256 frames plus a 256-frame pump outbound backlog, past which dispatch refuses `dispatch_queue_full` instead of accumulating behind a stalled executor (#707)
-  - Sudo approval and elevate-flagged dispatch fail fast when the matching instance does not advertise elevation availability
+  - Sudo approval minting does not check executor liveness or elevation availability (#877): a sudo session approved while the matching instance is disconnected or advertises no helper mints normally, its TTL runs from approval, and elevation works once an instance with a helper connects within the TTL; elevate-flagged dispatch still fails fast with `elevation_unavailable` when the connected instance does not advertise elevation availability
+  - The approval request screen shows the target instance's connected/elevation state from the executors snapshot, updating live on connect/disconnect invalidation, and warns when the executor is offline or advertises no sudo; the approver can narrow sudo off or deny (#877)
   - No early data and no stale queued commands on wake
   - Priority writer scheduling and ~32 KiB JSON frames limit TCP head-of-line blocking
   - Implemented: both outbound writers schedule their backlogs by frame priority, control first and FIFO within a class; the coordinator pump drains dispatch, stream, transfer, and pong frames into the same priority backlog

@@ -44,7 +44,7 @@
   - `MUSECUTOR_CHANNEL_URL` is `wss://` to the coordinator channel endpoint, with plaintext `ws://` accepted only to a loopback host
   - `MUSECUTOR_AUDIT_LOG` defaults to `musecutor-audit.jsonl`; each instance needs its own audit path in a directory its user can write
   - `MUSECUTOR_COORDINATOR_BACKUP_PUBLIC_KEY_HEX` is optional (64 hex digits); when set, the executor tries the primary pin first and then the backup pin, each with a fresh connection and handshake, so coordinator key failover needs no executor reconfiguration, and a backup pin equal to the primary refuses startup; the backup private key never lives in this repo or on executors
-  - `MUSECUTOR_HELPER_SOCKET` is optional; configuring it advertises elevation availability and enables sudo sessions, and omitting it makes the instance refuse sudo sessions outright
+  - `MUSECUTOR_HELPER_SOCKET` is optional; configuring it advertises elevation availability and enables elevation, and omitting it makes the instance refuse elevate-flagged commands; sudo approval minting is not blocked either way (#877)
   - `MUSECUTOR_COMMAND_MAX_CONCURRENT` bounds commands executing at once per executor instance, default 16 (#810); dispatches beyond it are refused, never queued unboundedly, and values outside 1..=1024 refuse startup
   - File transfer requires `MUSECUTOR_TRANSFER_MAX_FILE_BYTES` with no invented default; without it, every transfer start is refused as policy. `MUSECUTOR_TRANSFER_MAX_CONCURRENT` defaults to 8 when the file-size cap is configured (#810), an explicit value overrides, and setting it without the file-size cap or outside 1..=1024 refuses startup
   - The executor has no health endpoint; its log lines report channel connect, clean disconnect, and connection failure
