@@ -77,7 +77,7 @@ pub const MAX_CLIENT_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// activity, in seconds (#799). Expiry is the fallback
 /// closure when a download completion signal (#811)
 /// never arrives, and an incomplete transfer that
-/// expires is audited aborted/expired with the bytes
+/// times out is audited aborted/timed-out with the bytes
 /// moved.
 pub const TRANSFER_IDLE_TIMEOUT_SECS: i64 = 60;
 /// Longest a transfer start may take before its answer is
@@ -278,7 +278,7 @@ pub struct DownloadRequest {
 /// Body of one upload start (#550, #799): the whole signed
 /// agreement, hashed into the proof of possession. There is
 /// no resume: a transfer ID already live is refused, and an
-/// expired transfer's temp file is deleted.
+/// timed-out transfer's temp file is deleted.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadStart {
@@ -602,8 +602,9 @@ pub enum TransferAbortReason {
     /// A client chunk exceeds [`MAX_CLIENT_CHUNK_BYTES`].
     ChunkTooLarge,
     /// The transfer sat idle past
-    /// [`TRANSFER_IDLE_TIMEOUT_SECS`] and expired incomplete.
-    Expired,
+    /// [`TRANSFER_IDLE_TIMEOUT_SECS`] without a successful
+    /// chunk and timed out incomplete (#879).
+    IdleTimeout,
     /// The start answer (download hash) did not finish
     /// inside [`TRANSFER_START_TIMEOUT_SECS`].
     StartTimeout,
@@ -634,7 +635,7 @@ impl TransferAbortReason {
             Self::Io => "io",
             Self::RangeInvalid => "range_invalid",
             Self::ChunkTooLarge => "chunk_too_large",
-            Self::Expired => "expired",
+            Self::IdleTimeout => "idle_timeout",
             Self::StartTimeout => "start_timeout",
         }
     }
@@ -694,8 +695,8 @@ impl TransferAbortReason {
             Self::ChunkTooLarge => {
                 "chunk_too_large: client chunk exceeds the 4 MiB cap; send smaller chunks"
             }
-            Self::Expired => {
-                "expired: transfer sat idle past the 60s timeout and expired; start a fresh transfer"
+            Self::IdleTimeout => {
+                "idle_timeout: transfer sat idle past the 60s timeout; start a fresh transfer"
             }
             Self::StartTimeout => {
                 "start_timeout: download start hashing exceeded the start deadline; start a fresh transfer"
@@ -1017,7 +1018,7 @@ mod tests {
             (TransferAbortReason::Io, "\"io\""),
             (TransferAbortReason::RangeInvalid, "\"range_invalid\""),
             (TransferAbortReason::ChunkTooLarge, "\"chunk_too_large\""),
-            (TransferAbortReason::Expired, "\"expired\""),
+            (TransferAbortReason::IdleTimeout, "\"idle_timeout\""),
         ] {
             assert_eq!(serde_json::to_string(&reason).unwrap(), json);
             assert_eq!(reason.code(), json.trim_matches('"'));

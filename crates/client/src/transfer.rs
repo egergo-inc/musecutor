@@ -758,7 +758,7 @@ impl Retry {
         let deadline = self.last_success + Duration::from_secs(TRANSFER_IDLE_TIMEOUT_SECS as u64);
         if Instant::now() + self.delay >= deadline {
             return Err(ClientError::Transport(format!(
-                "expired: {what} did not succeed within the 60s idle timeout; start a fresh transfer"
+                "idle_timeout: {what} did not succeed within the 60s idle timeout; start a fresh transfer"
             )));
         }
         std::thread::sleep(self.delay);

@@ -328,17 +328,25 @@ function auditRow(r) {
   const timedOut = bool(hasCompletion ? completion.timed_out : pick(r, "timed_out", "timedOut"));
   const cancelled = bool(hasCompletion ? completion.cancelled : r.cancelled);
   let label = outcome;
+  // A transfer that ran and then timed out was not
+  // rejected (#879): it reads as a timeout, like a
+  // timed-out command, not a refusal.
+  const transferTimeout =
+    rejection === "idle_timeout" || rejection === "start_timeout";
   if (!label) {
-    if (rejection) label = `rejected: ${str(rejection)}`;
+    if (transferTimeout) label = "timed out";
+    else if (rejection) label = `rejected: ${str(rejection)}`;
     else if (!hasCompletion) label = "—";
     else if (timedOut) label = "no exit code, timed out";
     else if (cancelled) label = "no exit code, cancelled";
     else if (exitCode !== undefined && exitCode !== null) label = `exit ${num(exitCode)}`;
     else label = "no exit code";
   }
-  const kind = rejection || (exitCode !== undefined && exitCode !== null && num(exitCode) !== 0)
-    ? "bad"
-    : timedOut || cancelled
+  const kind = transferTimeout
+    ? "warn"
+    : rejection || (exitCode !== undefined && exitCode !== null && num(exitCode) !== 0)
+      ? "bad"
+      : timedOut || cancelled
       ? "warn"
       : label.startsWith("rejected") || /^exit [^0]/.test(label)
         ? "bad"

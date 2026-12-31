@@ -987,7 +987,7 @@ record, or a retryable error record on answer timeout.
 client chunk (section 10.2) and answers one JSON record:
 `chunk` (download bytes), `ack` (upload wanted offset,
 `landed` on completion), `abort`, or a retryable
-`error`. Unknown/expired transfer is
+`error`. Unknown/timed-out transfer is
 `404 {"error": "unknown_transfer"}`; an over-cap chunk
 is `400 {"error": "chunk_too_large", "max_chunk_bytes":
 4194304}` before proof verification.
@@ -1050,7 +1050,7 @@ The coordinator audit store also records file-transfer outcomes: completion at t
 | 401 | `unauthorized` | Master token, token, registry, key binding, or proof failure |
 | 403 | `policy` | Machine/user not allowlisted; sudo approval policy |
 | 403 | `root_refused` | File transfer for user `root` |
-| 404 | `unknown_transfer` | Chunk for an unknown or expired transfer |
+| 404 | `unknown_transfer` | Chunk for an unknown or timed-out transfer |
 | 409 | `duplicate` | Duplicate `request_id`; live transfer id |
 | 413 | (framework) | Body over the route cap |
 | 429 | `rate_limited` | Session-create rate limit (1 per 10 s, global) |
@@ -1361,7 +1361,7 @@ the raw bytes as the body (below).
 A chunk over 4 MiB refuses `400 chunk_too_large` before
 proof verification, so the nonce is not burned; an
 out-of-file range refuses `400 range_invalid`; an
-unknown or expired transfer is `404 unknown_transfer`;
+unknown or timed-out transfer is `404 unknown_transfer`;
 a concurrent chunk for the same transfer is
 `409 transfer_busy` (chunks are sequential).
 
@@ -1575,7 +1575,7 @@ completed upload's state leaves on landing itself
 (#825), the executor slot and coordinator entry
 released with the landed acknowledgement instead of
 at expiry. An incomplete
-timeout audits aborted/expired with bytes moved.
+timeout audits aborted/timed-out with bytes moved.
 Session expiry or revocation aborts in-flight transfers
 (`cancelled` dispatched; the next chunk proof refuses
 against the dead session). Active transfers survive
@@ -1589,7 +1589,7 @@ Abort reasons (`TransferAbortReason`, snake_case):
 `size_cap_exceeded`, `transfers_not_configured`,
 `concurrency_limit`, `not_regular_file`, `policy`,
 `hash_mismatch`, `changed_while_reading`, `io`,
-`range_invalid`, `chunk_too_large`, `expired`,
+`range_invalid`, `chunk_too_large`, `idle_timeout`,
 `start_timeout`.
 
 Start-refusal HTTP mapping: 400 `path_invalid` /

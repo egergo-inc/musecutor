@@ -19,9 +19,9 @@
 //! byte and hash verification (#811), releasing the
 //! entry immediately; the 60-second idle timeout is the
 //! fallback closure for a client that never signals —
-//! [`PendingTransfers::expire_idle`] removes stale
+//! [`PendingTransfers::expire_timed_out`] removes stale
 //! entries and hands incomplete ones to the caller for
-//! the aborted/expired audit record. A completed entry
+//! the aborted/timed-out audit record. A completed entry
 //! leaves the running snapshot at the last byte. An
 //! upload closes on the executor's landed
 //! acknowledgement (#825): the route relaying it drops
@@ -216,14 +216,18 @@ pub struct TransferState {
     pub complete: bool,
 }
 
-/// One entry removed by idle expiry, for the caller's
-/// audit record when it expired incomplete.
+/// One entry removed by a deadline sweep, for the
+/// caller's audit record when it timed out incomplete.
 #[derive(Clone, Debug)]
-pub struct ExpiredTransfer {
+pub struct TimedOutTransfer {
     /// Running row at expiry.
     pub running: RunningTransfer,
     /// Whether it had already completed (no abort audit).
     pub complete: bool,
+    /// Which deadline fired: the start deadline while the
+    /// start answer was pending, the idle timeout after
+    /// it (#879).
+    pub reason: TransferAbortReason,
 }
 
 struct Entry {
@@ -683,9 +687,9 @@ impl PendingTransfers {
     /// start deadline while the start answer is pending,
     /// the idle timeout afterwards,
     /// returning them for audit: incomplete ones are
-    /// aborted/expired with bytes moved, completed ones
+    /// aborted/timed-out with bytes moved, completed ones
     /// simply leave. Injected clock for tests.
-    pub fn expire_idle(&self, now: Instant) -> Vec<ExpiredTransfer> {
+    pub fn expire_timed_out(&self, now: Instant) -> Vec<TimedOutTransfer> {
         let mut entries = crate::lock_unpoisoned(&self.entries);
         let ids: Vec<String> = entries
             .iter()
@@ -699,20 +703,25 @@ impl PendingTransfers {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let expired: Vec<ExpiredTransfer> = ids
+        let timed_out: Vec<TimedOutTransfer> = ids
             .into_iter()
             .filter_map(|id| {
-                entries.remove(&id).map(|entry| ExpiredTransfer {
+                entries.remove(&id).map(|entry| TimedOutTransfer {
                     complete: entry.complete || entry.audit_done,
+                    reason: if entry.starting {
+                        TransferAbortReason::StartTimeout
+                    } else {
+                        TransferAbortReason::IdleTimeout
+                    },
                     running: entry.running(&id),
                 })
             })
             .collect();
         drop(entries);
-        if !expired.is_empty() {
+        if !timed_out.is_empty() {
             self.notify_running();
         }
-        expired
+        timed_out
     }
 }
 
@@ -921,12 +930,13 @@ mod tests {
         pending.touch_at("t1", t0 + Duration::from_secs(50));
         assert!(
             pending
-                .expire_idle(t0 + Duration::from_secs(110))
+                .expire_timed_out(t0 + Duration::from_secs(110))
                 .is_empty()
         );
-        let expired = pending.expire_idle(t0 + Duration::from_secs(111));
+        let expired = pending.expire_timed_out(t0 + Duration::from_secs(111));
         assert_eq!(expired.len(), 1);
         assert!(!expired[0].complete);
+        assert_eq!(expired[0].reason, TransferAbortReason::IdleTimeout);
         assert_eq!(expired[0].running.bytes, 4);
         assert!(pending.state("t1").is_none());
     }
@@ -940,11 +950,21 @@ mod tests {
             .unwrap();
         // A hash slower than the 60s idle timeout is not
         // swept mid-start; the 180s start deadline governs.
-        assert!(pending.expire_idle(t0 + Duration::from_secs(61)).is_empty());
-        assert!(pending.expire_idle(t0 + TRANSFER_START_TIMEOUT).is_empty());
-        let expired = pending.expire_idle(t0 + TRANSFER_START_TIMEOUT + Duration::from_secs(1));
+        assert!(
+            pending
+                .expire_timed_out(t0 + Duration::from_secs(61))
+                .is_empty()
+        );
+        assert!(
+            pending
+                .expire_timed_out(t0 + TRANSFER_START_TIMEOUT)
+                .is_empty()
+        );
+        let expired =
+            pending.expire_timed_out(t0 + TRANSFER_START_TIMEOUT + Duration::from_secs(1));
         assert_eq!(expired.len(), 1);
         assert!(!expired[0].complete);
+        assert_eq!(expired[0].reason, TransferAbortReason::StartTimeout);
         // Once the start answer lands, idle expiry applies
         // from the answer, not registration.
         pending
@@ -956,10 +976,12 @@ mod tests {
         pending.touch_at("t2", t0 + Duration::from_secs(120));
         assert!(
             pending
-                .expire_idle(t0 + Duration::from_secs(180))
+                .expire_timed_out(t0 + Duration::from_secs(180))
                 .is_empty()
         );
-        assert_eq!(pending.expire_idle(t0 + Duration::from_secs(181)).len(), 1);
+        let idle = pending.expire_timed_out(t0 + Duration::from_secs(181));
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].reason, TransferAbortReason::IdleTimeout);
     }
 
     #[tokio::test]
@@ -1008,7 +1030,7 @@ mod tests {
         assert!(pending.release_completed("t1", "jti-1").is_none());
         assert!(
             pending
-                .expire_idle(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
+                .expire_timed_out(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
                 .is_empty()
         );
         // Uploads never release on the download signal;
@@ -1035,7 +1057,7 @@ mod tests {
         assert!(pending.release_landed_upload("t2").is_none());
         assert!(
             pending
-                .expire_idle(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
+                .expire_timed_out(Instant::now() + TRANSFER_IDLE_TIMEOUT + Duration::from_secs(1))
                 .is_empty()
         );
         // A download never releases on the landed path.

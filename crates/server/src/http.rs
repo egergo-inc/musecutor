@@ -1050,20 +1050,20 @@ fn transfer_error_response(error: &str, transfer_id: &str) -> Response {
     }))
 }
 
-/// Expire coordinator transfer state idle past the timeout
-/// (#799) and audit incomplete expiries as
-/// aborted/expired with bytes moved. Runs on transfer
+/// Drop coordinator transfer state past its deadline
+/// (#799) and audit incomplete timeouts as
+/// aborted/timed-out with bytes moved. Runs on transfer
 /// route entry and running/audit snapshot reads; the
 /// executor expires its own state on its keepalive tick,
 /// so no frame is dispatched here.
-fn sweep_expired_transfers(state: &AppState) {
-    for expired in state.pending_transfers.expire_idle(Instant::now()) {
-        if !expired.complete {
+fn sweep_timed_out_transfers(state: &AppState) {
+    for timed_out in state.pending_transfers.expire_timed_out(Instant::now()) {
+        if !timed_out.complete {
             record_transfer_audit(
                 state,
-                &expired.running,
-                expired.running.bytes,
-                Some("expired"),
+                &timed_out.running,
+                timed_out.running.bytes,
+                Some(timed_out.reason.code()),
             );
         }
     }
@@ -1188,7 +1188,7 @@ fn binary_upload_pieces<'a>(
 /// sides when no signal arrives.
 #[allow(clippy::too_many_lines)]
 async fn transfer_start(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    sweep_expired_transfers(&state);
+    sweep_timed_out_transfers(&state);
     let Some(issuer) = &state.issuer else {
         return error_response(ServerError::Store);
     };
@@ -1490,7 +1490,7 @@ async fn transfer_chunks(
 ) -> Response {
     use musecutor_protocol::transfer::{TransferDirection, validate_chunk_range};
 
-    sweep_expired_transfers(&state);
+    sweep_timed_out_transfers(&state);
     let mut body = ChunkBody::new(body);
     // A declared body past the chunk cap refuses before
     // anything is read; the route body limit bounds the
@@ -2055,7 +2055,7 @@ async fn transfer_complete(
 ) -> Response {
     use musecutor_protocol::transfer::TransferDirection;
 
-    sweep_expired_transfers(&state);
+    sweep_timed_out_transfers(&state);
     let Some(transfer) = state.pending_transfers.state(&transfer_id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -3387,7 +3387,7 @@ async fn next_running(
     State(state): State<AppState>,
     ui_session: tower_sessions::Session,
 ) -> Response {
-    sweep_expired_transfers(&state);
+    sweep_timed_out_transfers(&state);
     if !next_ui_authenticated(&ui_session).await {
         return next_json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
@@ -5084,11 +5084,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn expired_transfer_audits_aborted_with_bytes() {
+    async fn start_timeout_transfer_audits_aborted_with_bytes() {
         // #799: an unanswered start expires on the start
         // deadline plus grace (190s), not the 60s idle
         // timeout; the sweep audits incomplete transfers
-        // as expired with bytes moved, completed ones
+        // as start_timeout with bytes moved, completed ones
         // silently.
         let state = test_state(tower_sessions::MemoryStore::default());
         let past = Instant::now()
@@ -5107,11 +5107,14 @@ pub(crate) mod tests {
                 past,
             )
             .unwrap();
-        sweep_expired_transfers(&state);
+        sweep_timed_out_transfers(&state);
         assert!(state.pending_transfers.state("t-old").is_none());
         let entries = state.store.lock().unwrap().recent_audit(10).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].rejection_reason.as_deref(), Some("expired"));
+        assert_eq!(
+            entries[0].rejection_reason.as_deref(),
+            Some("start_timeout")
+        );
     }
 
     #[tokio::test]
@@ -8754,7 +8757,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert!(frames.try_recv().is_err());
-        // A chunk for an unknown (or expired) transfer is
+        // A chunk for an unknown (or timed-out) transfer is
         // a 404.
         let (state, _token, jti, _frames) = approved_transfer_state(true);
         let response = router(state)
