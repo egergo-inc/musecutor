@@ -253,7 +253,10 @@ function translateHashRoute() {
  * Snapshot kinds a route displays. Audit shows running cards
  * above the finished entries and Executors lists each
  * executor's running commands, so both display `running`
- * beside their own kind (#624, #636).
+ * beside their own kind (#624, #636). The request screen
+ * shows the target executor's connected/elevation state, so
+ * it displays `executors` beside `pending` and updates live
+ * on connect/disconnect (#877).
  * @param {{name: string}} route
  * @returns {Kind[]}
  */
@@ -261,6 +264,7 @@ function routeKinds(route) {
   if (route.name === "sessions") return ["sessions"];
   if (route.name === "audit") return ["audit", "running"];
   if (route.name === "executors") return ["executors", "running"];
+  if (route.name === "request") return ["pending", "executors"];
   return ["pending"];
 }
 

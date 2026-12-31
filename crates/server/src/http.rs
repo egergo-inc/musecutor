@@ -2452,10 +2452,10 @@ enum ApproveFailure {
     Error(ServerError),
 }
 
-/// Approval core for the JSON action endpoint (#611): elevation availability, narrowing-only
-/// intent validation, minting and notifications are identical
-/// in one place; the handler only decodes and shapes the
-/// response.
+/// Approval core for the JSON action endpoint (#611):
+/// narrowing-only intent validation, minting and notifications
+/// are identical in one place; the handler only decodes and
+/// shapes the response.
 fn approve_core(
     state: &AppState,
     session: &crate::ui::Session,
@@ -2472,18 +2472,16 @@ fn approve_core(
     // behind this approval.
     let prepared = {
         let mut store = lock_unpoisoned(&state.store);
-        // Sudo approval fails fast when the matching executor
-        // instance does not advertise elevation availability.
-        if sudo {
-            let request = store.get_request(request_id, now()).ok().flatten();
-            let available = request.as_ref().is_some_and(|request| {
-                lock_unpoisoned(&state.channel_registry)
-                    .elevation_available(&request.machine, &request.user)
-            });
-            if !available {
-                return Err(ApproveFailure::Error(ServerError::Policy));
-            }
-        }
+        // Approval minting does not check executor liveness or
+        // elevation availability (#877): liveness is not
+        // authorization, and plain sessions already mint while
+        // the executor is offline. A sudo session minted while
+        // the executor is disconnected or advertises no helper
+        // simply cannot elevate until an instance with a helper
+        // connects; elevate-flagged dispatch still fails fast
+        // with `elevation_unavailable`. The request screen
+        // surfaces the executor state so the approver decides
+        // with eyes open and can narrow sudo off.
         let intent = match crate::ui::approve(
             &mut store,
             session,
@@ -5725,14 +5723,16 @@ pub(crate) mod tests {
     /// Next-UI JSON action harness (#611): an app with issuer
     /// signing configured, one pending request seeded at wall
     /// time (the handlers read `now()`), an executor registered
-    /// with the given elevation availability, and a logged-in
-    /// UI session whose CSRF cookie and authenticity token are
-    /// harvested from a page GET, as a browser would hold them.
+    /// with the given elevation availability (`None` registers
+    /// no executor, so the instance is offline, #877), and a
+    /// logged-in UI session whose CSRF cookie and authenticity
+    /// token are harvested from a page GET, as a browser would
+    /// hold them.
     #[allow(clippy::too_many_lines)]
     async fn next_ui_app(
         amr: &[&str],
         sudo_request: bool,
-        elevation: bool,
+        elevation: Option<bool>,
     ) -> (Router, String, String, Arc<Mutex<Store>>) {
         let session_store = tower_sessions::MemoryStore::default();
         let mut state = test_state(session_store.clone());
@@ -5760,17 +5760,20 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
-        let (tx, _rx) = std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
-        state.channel_registry.lock().unwrap().register(
-            "host-b",
-            "carol",
-            elevation,
-            PROTOCOL_VERSION,
-            "0.1.0",
-            now(),
-            tx,
-            Arc::new(tokio::sync::Notify::new()),
-        );
+        if let Some(elevation) = elevation {
+            let (tx, _rx) =
+                std::sync::mpsc::sync_channel(crate::channel_registry::DISPATCH_QUEUE_CAP);
+            state.channel_registry.lock().unwrap().register(
+                "host-b",
+                "carol",
+                elevation,
+                PROTOCOL_VERSION,
+                "0.1.0",
+                now(),
+                tx,
+                Arc::new(tokio::sync::Notify::new()),
+            );
+        }
         let seed = tower_sessions::Session::new(
             None,
             std::sync::Arc::new(session_store),
@@ -5861,7 +5864,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn next_ui_approve_plain_narrowed_and_revoke() {
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, Some(false)).await;
         // Narrowed TTL approves and mints.
         let (status, body) = post_json(
             &app,
@@ -5893,7 +5896,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn next_ui_approve_refuses_widening() {
         // TTL above the requested hour is refused as policy.
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], false, true).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], false, Some(true)).await;
         let (status, body) = post_json(
             &app,
             "/ui/next/api/requests/req-1/approve",
@@ -5920,7 +5923,7 @@ pub(crate) mod tests {
     async fn next_ui_sudo_approve_fresh_auth_gate() {
         // Password-only session: 428 (not 401, #778) with the
         // fresh-login redirect.
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], true, true).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], true, Some(true)).await;
         let (status, body) = post_json(
             &app,
             "/ui/next/api/requests/req-1/approve",
@@ -5938,7 +5941,7 @@ pub(crate) mod tests {
         );
         assert_eq!(store.lock().unwrap().list_sessions(10).unwrap().len(), 0);
         // Fresh second factor: the same approval mints with sudo.
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], true, true).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], true, Some(true)).await;
         let (status, body) = post_json(
             &app,
             "/ui/next/api/requests/req-1/approve",
@@ -5954,12 +5957,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn next_ui_sudo_approve_mints_while_executor_offline_or_without_elevation() {
+        // #877: approval minting does not check executor
+        // liveness or elevation availability. A disconnected
+        // executor and a connected executor advertising no
+        // helper both mint the sudo session; elevation simply
+        // cannot be exercised until an instance with a helper
+        // connects, and elevate dispatch still fails fast.
+        for elevation in [None, Some(false)] {
+            let (app, cookie, csrf, store) = next_ui_app(&["pwd", "totp"], true, elevation).await;
+            let (status, body) = post_json(
+                &app,
+                "/ui/next/api/requests/req-1/approve",
+                &cookie,
+                serde_json::json!({"csrf": csrf, "ttl_secs": 900, "sudo": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "elevation {elevation:?}");
+            assert_eq!(body, serde_json::json!({"status": "approved"}));
+            let sessions = store.lock().unwrap().list_sessions(10).unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].sudo);
+        }
+    }
+
+    #[tokio::test]
     async fn next_ui_request_deep_link_serves_shell_and_preserves_return() {
         // The fresh-auth redirect returns to
         // /ui/next/requests/{id}; path routing (#647) serves the
         // shell there, and this router-level test pins it
         // against a 404 regression (#655).
-        let (app, cookie, _csrf, _store) = next_ui_app(&["pwd"], false, false).await;
+        let (app, cookie, _csrf, _store) = next_ui_app(&["pwd"], false, Some(false)).await;
         let response = app
             .clone()
             .oneshot(
@@ -5997,7 +6025,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn next_ui_deny_csrf_and_auth() {
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, Some(false)).await;
         // Bad CSRF token: JSON 403 `csrf` (#785), request untouched.
         let (status, body) = post_json(
             &app,
@@ -6055,7 +6083,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn next_ui_push_subscribe_unsubscribe_and_gates() {
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, false).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, Some(false)).await;
         let mut point = vec![0x04_u8];
         point.extend_from_slice(&[7_u8; 64]);
         let p256dh = Base64UrlUnpadded::encode_string(&point);
@@ -6912,7 +6940,7 @@ pub(crate) mod tests {
         // #687: denying an already-approved request must not
         // report denial, must not edit the Discord message to
         // denied, and must leave the live session alone.
-        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, true).await;
+        let (app, cookie, csrf, store) = next_ui_app(&["pwd"], false, Some(true)).await;
         let (status, body) = post_json(
             &app,
             "/ui/next/api/requests/req-1/approve",

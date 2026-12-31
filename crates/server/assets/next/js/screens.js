@@ -502,6 +502,58 @@ export function screenRequest(ctx, id) {
     ttlInput.value = String(a.ttl);
   });
 
+  // Executor liveness for this request's instance, from the
+  // executors snapshot the request route also displays, so it
+  // updates live on connect/disconnect invalidation (#877).
+  // Approval mints regardless; this only informs the approver.
+  const executor = ctx.data.executors.find(
+    (e) => e.machine === r.machine && e.user === r.user,
+  );
+  const executorState = !executor
+    ? "Offline"
+    : executor.elevation
+      ? "Connected · sudo available"
+      : "Connected · no sudo";
+  const executorBanner = !executor
+    ? h(
+        "div",
+        { class: "sudo-banner" },
+        mascot("droopy", "Pip looking droopy", "droopy"),
+        h(
+          "div",
+          {},
+          h("strong", {}, "The executor is offline."),
+          h("br"),
+          h(
+            "span",
+            { class: "muted" },
+            "Approving still mints the session and the TTL runs from approval; " +
+              "commands, sudo included, work once the executor reconnects. " +
+              "Deny or let it expire if you would rather decide while it is connected.",
+          ),
+        ),
+      )
+    : r.sudo && !executor.elevation
+      ? h(
+          "div",
+          { class: "sudo-banner" },
+          mascot("droopy", "Pip looking droopy", "droopy"),
+          h(
+            "div",
+            {},
+            h("strong", {}, "The executor does not advertise sudo."),
+            h("br"),
+            h(
+              "span",
+              { class: "muted" },
+              "It is connected without a root helper, so granting sudo will not " +
+                "make elevation work. You can narrow sudo off below, or approve " +
+                "anyway and elevation will work if a helper appears within the TTL.",
+            ),
+          ),
+        )
+      : null;
+
   // Freshness is a server-computed deadline (#629): the
   // button and banner say up front whether approving with
   // sudo goes straight through or detours through
@@ -600,11 +652,13 @@ export function screenRequest(ctx, id) {
         ago(r.createdAt),
       ),
       sudoBanner,
+      executorBanner,
       h(
         "div",
         { class: "scope" },
         cell("Machine", r.machine),
         cell("User", r.user),
+        cell("Executor", executorState),
         cell("Sudo", r.sudo ? "Requested" : "Not requested"),
         cell("Requested TTL", fmtTTL(r.ttlSecs)),
         cell("Requestor IP", r.requestorIp, true),
