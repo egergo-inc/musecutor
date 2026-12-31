@@ -112,6 +112,20 @@ pub const EXECUTOR_DISCONNECT_GRACE: Duration =
 /// supersede close signal is observed during the send, not
 /// only while the pump is idle.
 pub const CHANNEL_SEND_DEADLINE: Duration = Duration::from_secs(30);
+/// Bound on executor-channel inactivity (#883): the pump
+/// closes a registered channel that receives no inbound
+/// frame — binary channel frame or WebSocket ping — for
+/// this long, unregistering the executor so the disconnect
+/// grace starts. Keepalive stays executor-driven (30 s
+/// ping, 20 s pong deadline on its side); the coordinator
+/// only enforces that the mandatory pings actually arrive,
+/// so 60 s is two missed pings. The value is operator
+/// config (`MUSECUTOR_CHANNEL_INACTIVITY_DEADLINE_SECS`)
+/// defaulting to
+/// [`crate::CHANNEL_INACTIVITY_DEADLINE_SECS`]; this
+/// constant is that default as a [`Duration`].
+pub const CHANNEL_INACTIVITY_DEADLINE: Duration =
+    Duration::from_secs(crate::CHANNEL_INACTIVITY_DEADLINE_SECS);
 
 /// Fail every in-flight relay of an executor instance that
 /// disconnected and did not reconnect within
@@ -4103,22 +4117,28 @@ async fn handle_channel_socket(
     }
     // Pump dispatched frames out and executor frames in. The
     // queue drains unconditionally at the top of every
-    // iteration, then the pump waits in `select!` on either an
-    // inbound socket frame or the dispatch `Notify`: no
-    // polling timeout, and no lost wakeup, because a dispatch
-    // during the drain or the inbound handling stores a
-    // `Notify` permit that the next wait consumes immediately,
-    // and a dispatch racing a ready socket frame is picked up
-    // by the next drain either way. Cancelling `socket.recv()`
-    // when the `Notify` wins is safe: it is a stream
-    // `poll_next`, and the previous 100 ms timeout cancelled
-    // it on every idle iteration.
+    // iteration, then the pump waits in `select!` on an
+    // inbound socket frame, the dispatch `Notify`, or the
+    // inactivity deadline: no polling timeout, and no lost
+    // wakeup, because a dispatch during the drain or the
+    // inbound handling stores a `Notify` permit that the next
+    // wait consumes immediately, and a dispatch racing a ready
+    // socket frame is picked up by the next drain either way.
+    // Cancelling `socket.recv()` when another arm wins is
+    // safe: it is a stream `poll_next`, and the previous
+    // 100 ms timeout cancelled it on every idle iteration.
+    // Only inbound frames move the inactivity deadline
+    // (#883): outbound dispatch proves nothing about the
+    // executor, so a busy coordinator cannot keep a gone
+    // executor registered by talking at it.
     // Outbound messages wait in a priority backlog, mirroring
     // the executor writer: control first, then stream chunks,
     // stream finals, dispatch, transfer pieces, FIFO
     // within a class. The backlog re-drains after every send,
     // so control arriving mid-write jumps queued pieces; a
     // message already being written is never preempted.
+    let inactivity_deadline = Duration::from_secs(state.config.channel_inactivity_deadline_secs);
+    let mut inactive_until = tokio::time::Instant::now() + inactivity_deadline;
     let mut outbound = PriorityQueue::default();
     'pump: loop {
         drain_dispatch(&mut outbound, &receiver);
@@ -4176,10 +4196,23 @@ async fn handle_channel_socket(
         let message = tokio::select! {
             () = close.notified() => break 'pump,
             () = notify.notified() => continue 'pump,
+            () = tokio::time::sleep_until(inactive_until) => {
+                // No inbound frame inside the deadline: the
+                // executor is gone or partitioned without a
+                // close (#883). Exiting unregisters it and
+                // starts the disconnect grace below, exactly
+                // like a socket error.
+                eprintln!(
+                    "executor {machine}/{user} channel inactive for {}s: closing",
+                    inactivity_deadline.as_secs()
+                );
+                break 'pump;
+            }
             message = socket.recv() => message,
         };
         match message {
             Some(Ok(Message::Binary(data))) => {
+                inactive_until = tokio::time::Instant::now() + inactivity_deadline;
                 lock_unpoisoned(&state.channel_registry).touch(&machine, &user, generation, now());
                 // Decrypt and classify one channel message
                 // (#830): malformed binary framing or JSON
@@ -4243,6 +4276,13 @@ async fn handle_channel_socket(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
+                // A keepalive ping is inbound activity like
+                // any frame (#883): it resets the inactivity
+                // deadline and advances last-seen, so an idle
+                // but live executor stays registered and its
+                // last-seen time stays honest.
+                inactive_until = tokio::time::Instant::now() + inactivity_deadline;
+                lock_unpoisoned(&state.channel_registry).touch(&machine, &user, generation, now());
                 // Answer executor keepalive pings so neither
                 // direction of the channel idles out at a
                 // reverse proxy.
@@ -4257,7 +4297,12 @@ async fn handle_channel_socket(
                 }
             }
             Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-            Some(Ok(_)) => {}
+            Some(Ok(_)) => {
+                // Any other inbound frame (a pong) still
+                // proves the peer is responsive (#883).
+                inactive_until = tokio::time::Instant::now() + inactivity_deadline;
+                lock_unpoisoned(&state.channel_registry).touch(&machine, &user, generation, now());
+            }
         }
     }
     let was_current =
@@ -5496,6 +5541,196 @@ pub(crate) mod tests {
         assert!(gate.try_acquire().is_some(), "released slots admit again");
     }
 
+    /// A registered fake executor over a real socket (#883):
+    /// Noise XK handshake and Hello exactly as the executor
+    /// dial-out performs them, against a served router whose
+    /// inactivity deadline and disconnect grace are scaled to
+    /// seconds. Returns the state (for registry/relay
+    /// assertions), the client socket, and the server task.
+    async fn fake_executor_channel(
+        inactivity_secs: u64,
+        grace_secs: u64,
+    ) -> (
+        AppState,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use musecutor_protocol::noise_channel as noise;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (executor_private, executor_public) = noise::generate_static_keypair().unwrap();
+        let (coordinator_private, coordinator_public) = noise::generate_static_keypair().unwrap();
+        let mut state = test_state(tower_sessions::MemoryStore::default());
+        let mut cfg = config();
+        cfg.channel_inactivity_deadline_secs = inactivity_secs;
+        cfg.executor_disconnect_grace_secs = grace_secs;
+        state.config = Arc::new(cfg);
+        state.channel_private_key = Some(Arc::new(coordinator_private));
+        let mut executor_hex = String::with_capacity(64);
+        for byte in executor_public {
+            use std::fmt::Write as _;
+            write!(executor_hex, "{byte:02x}").unwrap();
+        }
+        state.executor_allowlist = Arc::new(
+            musecutor_protocol::allowlist::ExecutorAllowlist::parse(&format!(
+                "host-b/carol={executor_hex}"
+            ))
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router_state = state.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(router_state)).await;
+        });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/channel"))
+            .await
+            .unwrap();
+        let mut handshake =
+            noise::executor_handshake(&executor_private, &coordinator_public).unwrap();
+        let mut buf = vec![0_u8; 4096];
+        for step in 0..3 {
+            if step % 2 == 0 {
+                let written = handshake.write_message(&[], &mut buf).unwrap();
+                socket
+                    .send(WsMessage::Binary(buf[..written].to_vec().into()))
+                    .await
+                    .unwrap();
+            } else {
+                let Some(Ok(WsMessage::Binary(data))) = socket.next().await else {
+                    panic!("handshake reply expected");
+                };
+                handshake.read_message(&data, &mut []).unwrap();
+            }
+        }
+        assert!(handshake.is_handshake_finished());
+        let mut transport = noise::into_transport(handshake).unwrap();
+        let hello = ChannelFrame::Hello {
+            machine: "host-b".to_owned(),
+            user: "carol".to_owned(),
+            elevation_available: false,
+            version: "0.0.0-test".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let ciphertext =
+            noise::encrypt_json_frame(&mut transport, &serde_json::to_vec(&hello).unwrap())
+                .unwrap();
+        socket
+            .send(WsMessage::Binary(ciphertext.into()))
+            .await
+            .unwrap();
+        let Some(Ok(WsMessage::Binary(data))) = socket.next().await else {
+            panic!("welcome expected");
+        };
+        let plain = noise::decrypt_json_frame(&mut transport, &data).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ChannelFrame>(&plain).unwrap(),
+            ChannelFrame::Welcome { .. }
+        ));
+        (state, socket, server)
+    }
+
+    async fn wait_until_registered(state: &AppState, want: bool) {
+        for _ in 0..100 {
+            if lock_unpoisoned(&state.channel_registry).is_connected("host-b", "carol") == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("executor registered={want} within deadline");
+    }
+
+    #[tokio::test]
+    async fn silent_executor_channel_expires_and_grace_fails_relay() {
+        // #883: an executor that registers and then goes
+        // silent (vanished network, no close) is unregistered
+        // at the inactivity deadline, and the existing
+        // disconnect grace then fails its in-flight relay as
+        // executor_disconnected instead of leaving the client
+        // on the relay deadline.
+        use futures_util::StreamExt;
+
+        let (state, mut socket, server) = fake_executor_channel(1, 1).await;
+        wait_until_registered(&state, true).await;
+        let mut relay = state
+            .pending_streams
+            .register_for_session(
+                "cmd-inactive",
+                crate::pending_streams::RelaySession {
+                    jti: "session-jti".to_owned(),
+                    machine: "host-b".to_owned(),
+                    user: "carol".to_owned(),
+                },
+                running_info(),
+            )
+            .unwrap();
+        wait_until_registered(&state, false).await;
+        // The coordinator closed its side of the socket.
+        let closed = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("socket close within deadline");
+        assert!(
+            matches!(closed, None | Some(Err(_)))
+                || matches!(
+                    closed,
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                ),
+            "coordinator closes the inactive channel, got {closed:?}"
+        );
+        // Grace expiry drops the relay and marks it
+        // disconnected for its relay task.
+        let ended = tokio::time::timeout(Duration::from_secs(5), relay.recv())
+            .await
+            .expect("relay ends within grace");
+        assert!(ended.is_none(), "relay queue closed by grace");
+        assert!(state.pending_streams.take_disconnected("cmd-inactive"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ping_only_traffic_keeps_channel_alive_and_advances_last_seen() {
+        // #883: WebSocket keepalive pings alone — no channel
+        // frames — reset the inactivity deadline and advance
+        // last-seen, so an idle but live executor is never
+        // expired and its last-seen time stays honest.
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (state, mut socket, server) = fake_executor_channel(2, 15).await;
+        wait_until_registered(&state, true).await;
+        let initial_last_seen =
+            lock_unpoisoned(&state.channel_registry).connected()[0].last_seen_at;
+        // Ping for longer than the 2 s inactivity deadline.
+        for _ in 0..10 {
+            socket
+                .send(WsMessage::Ping(Vec::new().into()))
+                .await
+                .unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .expect("pong within deadline")
+                .expect("socket open")
+                .expect("pong frame");
+            assert!(
+                matches!(pong, WsMessage::Pong(_)),
+                "ping answered with pong, got {pong:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let connected = lock_unpoisoned(&state.channel_registry).connected();
+        assert_eq!(connected.len(), 1, "ping-only executor stays registered");
+        assert!(
+            connected[0].last_seen_at > initial_last_seen,
+            "pings advance last-seen: {} -> {}",
+            initial_last_seen,
+            connected[0].last_seen_at
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn channel_upgrade_refused_when_handshake_cap_full() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6659,6 +6894,7 @@ pub(crate) mod tests {
             allowed_users: std::collections::HashSet::from(["carol".to_owned()]),
             create_rate_limit_secs: crate::CREATE_RATE_LIMIT_SECS,
             executor_disconnect_grace_secs: crate::EXECUTOR_DISCONNECT_GRACE_SECS,
+            channel_inactivity_deadline_secs: crate::CHANNEL_INACTIVITY_DEADLINE_SECS,
         });
         let response = router(state)
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())

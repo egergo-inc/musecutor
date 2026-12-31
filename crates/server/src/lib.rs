@@ -45,6 +45,19 @@ pub const CREATE_RATE_LIMIT_SECS: i64 = 10;
 /// double-fault scenario runs in seconds, not half a minute.
 /// Local config only, never request-controlled.
 pub const EXECUTOR_DISCONNECT_GRACE_SECS: u64 = 15;
+/// Seconds a registered executor channel may sit without any
+/// inbound frame before the coordinator closes it and treats
+/// the executor as disconnected (#883). The executor pings
+/// every 30 seconds, so 60 seconds is two missed pings,
+/// tolerating a ping delayed behind bulk frames; without
+/// this deadline a vanished executor (no FIN/RST) is only
+/// noticed by TCP errors or a reverse proxy's read timeout,
+/// and the disconnect grace never starts. Production
+/// default; operator config
+/// (`MUSECUTOR_CHANNEL_INACTIVITY_DEADLINE_SECS`) may
+/// override — tests scale it down so inactivity expiry runs
+/// in seconds. Local config only, never request-controlled.
+pub const CHANNEL_INACTIVITY_DEADLINE_SECS: u64 = 60;
 /// Retention for terminal (expired or denied) session-request
 /// rows. Pending rows expire in minutes and approved rows back
 /// the sessions UI, but expired/denied rows otherwise accumulate
@@ -108,6 +121,10 @@ pub struct Config {
     /// (#599, #864); [`EXECUTOR_DISCONNECT_GRACE_SECS`] unless
     /// the operator configured otherwise at startup.
     pub executor_disconnect_grace_secs: u64,
+    /// Executor-channel inactivity deadline in seconds
+    /// (#883); [`CHANNEL_INACTIVITY_DEADLINE_SECS`] unless
+    /// the operator configured otherwise at startup.
+    pub channel_inactivity_deadline_secs: u64,
 }
 
 impl Config {
@@ -125,6 +142,7 @@ impl Config {
             allowed_users,
             create_rate_limit_secs: CREATE_RATE_LIMIT_SECS,
             executor_disconnect_grace_secs: EXECUTOR_DISCONNECT_GRACE_SECS,
+            channel_inactivity_deadline_secs: CHANNEL_INACTIVITY_DEADLINE_SECS,
         }
     }
 
