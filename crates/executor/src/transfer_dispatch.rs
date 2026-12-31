@@ -20,7 +20,7 @@
 //! start deadline, never inline in the channel loop, and
 //! 60 seconds without chunk activity expires the transfer
 //! (upload temp deleted, incomplete outcome audited
-//! aborted/expired with bytes moved), and completion is
+//! aborted/timed-out with bytes moved), and completion is
 //! the last byte — for an upload, after the whole-file
 //! hash verifies and the file atomically lands. A
 //! download's state is dropped on the client's explicit
@@ -117,13 +117,13 @@ impl ActiveTransfer {
 }
 
 /// Why a transfer is past its deadline at `now`, if it is:
-/// idle expiry is the designed closure (#799); the session
+/// the idle timeout is the designed closure (#799); the session
 /// expiry is the hard bound regardless of activity.
 fn deadline_reason(active: &ActiveTransfer, now: i64) -> Option<TransferAbortReason> {
     if now >= active.expires_at() {
         Some(TransferAbortReason::Policy)
     } else if now.saturating_sub(active.last_activity()) > TRANSFER_IDLE_SECS {
-        Some(TransferAbortReason::Expired)
+        Some(TransferAbortReason::IdleTimeout)
     } else {
         None
     }
@@ -326,7 +326,7 @@ impl Transfers {
     /// Expire every transfer past its idle timeout or
     /// session expiry (#799): upload temp deleted, permit
     /// released, and an incomplete transfer audited
-    /// aborted/expired with the bytes moved. No frame is
+    /// aborted/timed-out with the bytes moved. No frame is
     /// sent — expiry is the fallback closure, each side
     /// expires its own state. Called on the channel keepalive tick
     /// and before handling a frame for a stale transfer.
@@ -1391,6 +1391,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_idle_timeout_audits_idle_timeout_with_bytes() {
+        if nix::unistd::getuid().is_root() {
+            return;
+        }
+        // #879: a download that ran, moved bytes, then sat
+        // idle past the timeout audits idle_timeout, not
+        // expired and not a rejection.
+        let dir = temp_dir("download-idle");
+        std::fs::write(dir.join("report.txt"), CONTENTS).unwrap();
+        let audit = dir.join("audit.jsonl");
+        let (request, policy) = download_request(&dir, 31);
+        let id = request.body.transfer_id.clone();
+        let mut transfers = Transfers::default();
+        start_download(&mut transfers, &policy, &audit, &request, NOW).await;
+        let frames = transfers.handle_range(&audit, &id, 0, 6, NOW).await;
+        assert_eq!(ack_of_message(frames.last().unwrap()), (6, false));
+        transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS).await;
+        assert_eq!(transfers.active_count(), 1);
+        transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS + 1).await;
+        assert_eq!(transfers.active_count(), 0);
+        let logged = std::fs::read_to_string(&audit).unwrap();
+        assert!(logged.contains("\"event\":\"transfer_abort\""), "{logged}");
+        assert!(
+            logged.contains("\"abort_reason\":\"idle_timeout\""),
+            "{logged}"
+        );
+        assert!(logged.contains("\"bytes_transferred\":6"), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn download_complete_signal_releases_slot_beyond_cap() {
         if nix::unistd::getuid().is_root() {
@@ -1725,7 +1756,7 @@ mod tests {
         assert!(temp.exists());
         // At exactly the timeout the transfer still lives;
         // one second past, the injected-clock sweep expires
-        // it: temp deleted, aborted/expired audit with the
+        // it: temp deleted, aborted/timed-out audit with the
         // bytes moved, slot released.
         transfers.expire(&audit, NOW + TRANSFER_IDLE_SECS).await;
         assert_eq!(transfers.active_count(), 1);
@@ -1735,7 +1766,10 @@ mod tests {
         assert!(!dir.join("report.txt").exists());
         let logged = std::fs::read_to_string(&audit).unwrap();
         assert!(logged.contains("\"event\":\"transfer_abort\""), "{logged}");
-        assert!(logged.contains("\"abort_reason\":\"expired\""), "{logged}");
+        assert!(
+            logged.contains("\"abort_reason\":\"idle_timeout\""),
+            "{logged}"
+        );
         assert!(logged.contains("\"bytes_transferred\":6"), "{logged}");
         // A chunk after expiry answers policy (unknown), it
         // does not resurrect retained state.
