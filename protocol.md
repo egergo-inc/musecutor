@@ -620,8 +620,19 @@ Keepalive is executor-driven: an empty WebSocket ping every
 that later pings do not extend; any inbound pong, ping, or
 decrypted frame clears it; expiry enters reconnect backoff.
 Channel `ping`/`pong` frames (section 7.4) are answered in
-kind. There is no coordinator-side idle deadline after
-registration. Each pump socket send is bounded at 30 s and
+kind. Both sides detect inactivity: the coordinator
+enforces a 60 s inactivity deadline on a registered
+channel — any inbound frame, binary channel frame or
+WebSocket ping, resets it and advances last-seen — and
+expiry closes the channel, unregisters the executor, and
+starts the disconnect grace below, exactly like a socket
+error. 60 s is two missed pings, tolerating a ping delayed
+behind bulk frames; without it a vanished executor (no
+FIN/RST) would only be noticed by TCP errors or a reverse
+proxy's read timeout. The deadline is operator config
+(`MUSECUTOR_CHANNEL_INACTIVITY_DEADLINE_SECS`), local only,
+defaulting to 60 s. The coordinator never initiates pings.
+Each pump socket send is bounded at 30 s and
 observes the supersede close signal during the send, so a
 dead peer cannot park the pump; a frame that fails to
 encode is dropped loudly with its real cause (serialization
@@ -1919,7 +1930,7 @@ backoff until the 60 s idle timeout.
 | JSON channel frame plaintext | at most 32768 bytes in one Noise message |
 | Noise channel message | plaintext at most 65519 bytes; wire at most 65535 bytes; WebSocket message/frame caps equal 65535 bytes |
 | Handshake deadline | 15 s; 32 concurrent, 64 queued, 20 s queue wait |
-| Keepalive | ping 30 s, pong deadline 20 s |
+| Keepalive | executor ping 30 s, pong deadline 20 s; coordinator inactivity deadline 60 s (operator-configurable), then disconnect grace |
 | Reconnect backoff | 1 s doubling to 60 s |
 | Executor disconnect grace | 15 s, then in-flight relays fail `executor_disconnected` |
 | Coordinator relays | 64 stream + 64 transfer |

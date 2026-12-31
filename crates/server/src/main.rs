@@ -237,6 +237,20 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..=3600)
     )]
     executor_disconnect_grace_secs: u64,
+
+    /// Seconds a registered executor channel may sit without
+    /// any inbound frame before the coordinator closes it
+    /// and treats the executor as disconnected (#883). The
+    /// default is two missed 30-second executor pings;
+    /// operator config read once at startup.
+    #[arg(
+        long,
+        env = "MUSECUTOR_CHANNEL_INACTIVITY_DEADLINE_SECS",
+        hide_env_values = true,
+        default_value_t = musecutor_server::CHANNEL_INACTIVITY_DEADLINE_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    channel_inactivity_deadline_secs: u64,
 }
 
 /// Secret argument ids paired with the environment variable that is
@@ -744,6 +758,7 @@ async fn main() {
         allowed_users,
         create_rate_limit_secs: args.create_rate_limit_secs,
         executor_disconnect_grace_secs: args.executor_disconnect_grace_secs,
+        channel_inactivity_deadline_secs: args.channel_inactivity_deadline_secs,
     };
     let store = open_store(&args.db);
     let notifier = args.discord_webhook_url.map(|webhook_url| {
